@@ -10,7 +10,12 @@ class FailureEvidenceTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[4]
         workflow = yaml.safe_load((source / '.github/workflows/native-store-candidate.yml').read_text())
         native = workflow['jobs']['native']
-        upload = next(step for step in native['steps'] if step.get('uses') == 'actions/upload-artifact@v4')
+        uploads = [
+            step for step in native['steps']
+            if step.get('uses', '').startswith('actions/upload-artifact@')
+        ]
+        self.assertEqual(len(uploads), 1)
+        upload = uploads[0]
         self.assertEqual(upload['if'], 'always()')
         self.assertEqual(upload['with']['if-no-files-found'], 'error')
         self.assertIn('native', workflow['jobs']['publish']['needs'])
