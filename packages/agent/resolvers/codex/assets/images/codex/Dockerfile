@@ -31,6 +31,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN npm install -g @openai/codex
 
+# Node 26 images stopped bundling Yarn Classic. Preserve Yarn v1 support for mounted projects.
+RUN npm install -g yarn@1.22.22
+
 RUN git config --system user.email "dockpipe@local" \
     && git config --system user.name "Dockpipe" \
     && git config --system init.defaultBranch main \
