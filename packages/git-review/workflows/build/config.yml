@@ -1,0 +1,11 @@
+name: git-review-build
+description: Run the hosted review adapter build with an explicitly selected Go toolchain.
+docker_preflight: false
+dependencies:
+  host:
+    - id: bash
+      command: bash
+steps:
+  - id: build
+    kind: host
+    run: run.sh

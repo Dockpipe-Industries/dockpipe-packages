@@ -1,6 +1,6 @@
 # Claude Code template: Node.js + Claude CLI + the worker baseline DorkPipe orchestration lanes expect.
 # Requires ANTHROPIC_API_KEY or ~/.claude credentials at run time.
-FROM node:20-slim
+FROM node:26-slim
 
 # Keep this base image lean. Consumer workflows can add project-specific tooling at run time with
 # DORKPIPE_ORCH_CONTAINER_APT_PACKAGES or through normal image.packages-derived images.
@@ -27,6 +27,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN npm install -g @anthropic-ai/claude-code
+
+# Node 26 images stopped bundling Yarn Classic. Preserve Yarn v1 support for mounted projects.
+RUN npm install -g yarn@1.22.22
 
 # --system so non-root USER below still sees identity (global would be under /root only).
 RUN git config --system user.email "dockpipe@local" \

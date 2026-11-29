@@ -75,11 +75,15 @@ class WorkflowContractTest(unittest.TestCase):
 
     def test_current_run_artifacts_and_literal_secret_refs_only(self):
         for name in ['catalog-upload', 'catalog-consumer', 'catalog-promote']:
-            for step in self.jobs[name]['steps']:
-                if step.get('uses') == 'actions/download-artifact@v4':
-                    self.assertIn('github.run_id', step['with']['name'])
-                    self.assertIn('github.run_attempt', step['with']['name'])
-                    self.assertNotIn('run-id', step['with'])
+            downloads = [
+                step for step in self.jobs[name]['steps']
+                if step.get('uses', '').startswith('actions/download-artifact@')
+            ]
+            self.assertTrue(downloads, name)
+            for step in downloads:
+                self.assertIn('github.run_id', step['with']['name'])
+                self.assertIn('github.run_attempt', step['with']['name'])
+                self.assertNotIn('run-id', step['with'])
         for name in ['catalog-upload', 'catalog-promote']:
             environments = [step['env'] for step in self.jobs[name]['steps'] if 'env' in step]
             self.assertEqual(len(environments), 1)
@@ -104,7 +108,10 @@ class WorkflowContractTest(unittest.TestCase):
 
     def test_native_consumer_has_only_sparse_helper_checkout_without_credentials(self):
         consumer = self.jobs['catalog-consumer']
-        checkouts = [step for step in consumer['steps'] if step.get('uses') == 'actions/checkout@v4']
+        checkouts = [
+            step for step in consumer['steps']
+            if step.get('uses', '').startswith('actions/checkout@')
+        ]
         self.assertEqual(len(checkouts), 1)
         self.assertEqual(checkouts[0]['with'], {
             'persist-credentials': 'false',

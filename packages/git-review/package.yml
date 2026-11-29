@@ -1,0 +1,13 @@
+schema: 1
+kind: package
+name: git-review
+version: 0.1.0
+min_dockpipe_version: 0.6.39-0
+title: Hosted Git reviews
+platforms: [windows, deb, macos]
+license: Apache-2.0
+description: Read-only provider adapters for hosted pull and merge requests.
+test:
+  script: workflows/test/run.sh
+script_contract:
+  inject: [package_root, script_dir, assets_dir]

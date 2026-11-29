@@ -46,8 +46,16 @@ def inspect_archive(archive):
 def install(archives, output):
     if platform.system() != 'Windows':
         raise ValueError('This toolchain must be installed and qualified on native Windows')
-    if py7zr.__version__ != '1.0.0':
-        raise ValueError('Use the SHA-256-locked py7zr 1.0.0 extractor environment')
+
+    extractor_lock = (ROOT / 'tooling/extractor-requirements.lock.txt').read_text(encoding='utf-8')
+    pins = [
+        line.split()[0].removeprefix('py7zr==')
+        for line in extractor_lock.splitlines()
+        if line.startswith('py7zr==')
+    ]
+    if pins != [py7zr.__version__]:
+        raise ValueError('Use the SHA-256-locked py7zr extractor environment')
+
     lock = json.loads((ROOT / 'tooling/toolchain.lock.json').read_text())
     expected_receipt = {'schema': 1, 'lock_sha256': hashlib.sha256(
         (ROOT / 'tooling/toolchain.lock.json').read_bytes()).hexdigest()}
