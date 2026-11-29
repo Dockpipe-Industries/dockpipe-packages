@@ -79,17 +79,24 @@ func readGitHub(ctx context.Context, transport http.RoundTripper, repository Rep
 		return Review{}, errors.New("GitHub returned a different or invalid review")
 	}
 
-	page := "?per_page=" + strconv.Itoa(githubPageSize)
-	if err := githubJSON(ctx, client, pull+"/files"+page, &result.Files); err != nil {
+	files, err := githubRevisionFiles(ctx, client, base, result.PullRequest)
+	if err != nil {
 		return Review{}, err
 	}
+	if len(files) > githubPageSize {
+		result.More = true
+		files = files[:githubPageSize]
+	}
+	result.Files = files
+
+	page := "?per_page=" + strconv.Itoa(githubPageSize)
 	if err := githubJSON(ctx, client, base+"/issues/"+reviewNumber+"/comments"+page, &result.Comments); err != nil {
 		return Review{}, err
 	}
 	if err := githubJSON(ctx, client, pull+"/comments"+page, &result.Inline); err != nil {
 		return Review{}, err
 	}
-	if len(result.Files) > githubPageSize || len(result.Comments) > githubPageSize || len(result.Inline) > githubPageSize {
+	if len(result.Comments) > githubPageSize || len(result.Inline) > githubPageSize {
 		return Review{}, errors.New("GitHub returned more items than the requested page size")
 	}
 
@@ -104,9 +111,38 @@ func readGitHub(ctx context.Context, transport http.RoundTripper, repository Rep
 	}
 
 	result.PullRequest = final
-	result.More = len(result.Files) < final.ChangedFiles || len(result.Comments) < final.Comments ||
+	result.More = result.More || len(result.Files) < final.ChangedFiles || len(result.Comments) < final.Comments ||
 		len(result.Inline) < final.ReviewComments
 	return result, nil
+}
+
+func githubRevisionFiles(ctx context.Context, client *http.Client, repositoryAPI string, review PullRequest) ([]ChangedFile, error) {
+	head := review.Head.SHA
+	headRepository := review.Head.Repo.FullName
+	if headRepository != "" && !strings.EqualFold(headRepository, review.Base.Repo.FullName) {
+		if !githubRepositoryPath.MatchString("/" + headRepository) {
+			return nil, errors.New("GitHub returned an invalid pull request fork")
+		}
+		owner, _, _ := strings.Cut(headRepository, "/")
+		head = owner + ":" + head
+	}
+
+	// GitHub includes the comparison's files on page one, independent of the
+	// commit page size. Pin both refs to SHAs and request a single commit.
+	address := repositoryAPI + "/compare/" + review.Base.SHA + "..." + head + "?per_page=1&page=1"
+	var comparison struct {
+		Base      Ref           `json:"base_commit"`
+		MergeBase Ref           `json:"merge_base_commit"`
+		Files     []ChangedFile `json:"files"`
+	}
+	if err := githubJSON(ctx, client, address, &comparison); err != nil {
+		return nil, fmt.Errorf("cannot load the GitHub revision diff: %w", err)
+	}
+	if comparison.Base.SHA != review.Base.SHA || !githubCommitID.MatchString(comparison.MergeBase.SHA) ||
+		(comparison.Files == nil && review.ChangedFiles > 0) {
+		return nil, errors.New("GitHub did not return the requested revision diff")
+	}
+	return comparison.Files, nil
 }
 
 func githubJSON(ctx context.Context, client *http.Client, address string, output any) error {

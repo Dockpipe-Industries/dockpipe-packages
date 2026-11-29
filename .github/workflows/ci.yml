@@ -52,7 +52,7 @@ jobs:
           DOCKPIPE_GO_SDK_INPUTS: ${{ runner.temp }}/sdk-inputs
         run: |
           "$DOCKPIPE_BIN" --workflow-file workflows/codeql.build/config.yml --
-          "$DOCKPIPE_BIN" --workflow-file workflows/catalog.test/config.yml --
+          GO_BIN="$(command -v go)" "$DOCKPIPE_BIN" --workflow-file workflows/catalog.test/config.yml --
   test-windows:
     runs-on: windows-latest
     permissions:

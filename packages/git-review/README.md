@@ -11,6 +11,8 @@ Bitbucket and Azure DevOps accept caller-supplied provider OAuth bearer tokens. 
 
 The executable accepts one JSON object on standard input. Close standard input after writing it. Read one review object on standard output, preceded by a device-code event when GitHub device authorization is requested. Errors use standard error. The in-process Go adapter has the same read contract for builds that cannot run subprocesses.
 
+The review has a `more` boolean. When true, show the review as partial and offer a link to the provider for the full changes and discussion. GitHub returns at most 30 files, 30 conversation comments, and 30 inline comments per request. The file comparison uses the pull request's exact base and head commit SHAs. Private GitHub reads require repository **Pull requests: Read** and **Contents: Read** permissions.
+
 ```json
 {"provider":"github","repository":"https://github.com/owner/repository","number":123}
 ```

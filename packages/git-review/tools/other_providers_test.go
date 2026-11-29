@@ -61,6 +61,24 @@ func TestBitbucketDiffRedirectStaysOnRepository(t *testing.T) {
 	}
 }
 
+func TestBitbucketPatchesKeepSpacesInHeaderPaths(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		old  string
+		new  string
+	}{
+		{name: "unquoted", old: "a/a b.txt\t", new: "b/a b.txt\t"},
+		{name: "quoted", old: "\"a/a b.txt\"\t", new: "\"b/a b.txt\"\t"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			raw := fmt.Sprintf("diff --git a/a b.txt b/a b.txt\n--- %s\n+++ %s\n@@ -1 +1 @@\n-old\n+new", test.old, test.new)
+			if !strings.Contains(bitbucketPatches(raw)["a b.txt"], "+new") {
+				t.Fatal("patch was lost for a filename with spaces")
+			}
+		})
+	}
+}
+
 func TestAzureReviewKeepsIterationFilesAndThreads(t *testing.T) {
 	head := strings.Repeat("a", 40)
 	base := strings.Repeat("b", 40)

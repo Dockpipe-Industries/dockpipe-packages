@@ -234,6 +234,7 @@ func bitbucketPatches(raw string) map[string]string {
 }
 
 func bitbucketDiffPath(value, prefix string) string {
+	value = strings.TrimSuffix(value, "\t")
 	if strings.HasPrefix(value, `"`) {
 		decoded, err := strconv.Unquote(value)
 		if err != nil {
