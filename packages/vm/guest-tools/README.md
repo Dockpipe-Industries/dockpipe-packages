@@ -28,7 +28,7 @@ have read-only access; the runtime protects status writes for SYSTEM/admins.
 
 `tooling/toolchain.lock.json` pins six official Qt/MinGW/CMake/Ninja archives by
 exact URL, byte count and SHA-256. `tooling/extractor-requirements.lock.txt` pins
-py7zr 1.0.0 and every Windows Python 3.13 dependency by version and wheel digest.
+py7zr and every Windows Python 3.13 dependency by version and wheel digest.
 Use a dedicated extractor environment and `pip install --require-hashes` with
 that lock. Verify the archive hashes before extraction, then run:
 
