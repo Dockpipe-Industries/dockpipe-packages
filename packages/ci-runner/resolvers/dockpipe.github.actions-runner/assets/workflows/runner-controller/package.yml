@@ -1,0 +1,9 @@
+schema: 1
+kind: workflow
+name: github-actions-runner-controller
+version: 0.1.0
+namespace: dockpipeproject
+license: Apache-2.0
+requires_resolvers: [dockpipe.github.actions-runner]
+requires_capabilities: [ci.runner]
+platforms: [deb, macos]

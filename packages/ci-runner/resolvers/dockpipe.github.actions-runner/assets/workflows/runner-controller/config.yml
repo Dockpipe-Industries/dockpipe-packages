@@ -1,0 +1,10 @@
+name: github-actions-runner-controller
+description: Check runner health or request a one-job handoff for a restricted workflow.
+platforms: [deb, macos]
+docker_preflight: false
+vars:
+  DOCKPIPE_CI_CONTROLLER_OPERATION: status
+steps:
+  - id: runner-controller
+    kind: host
+    run: assets/scripts/runner-controller.py

@@ -1,0 +1,10 @@
+schema: 1
+kind: package
+name: ci-runner
+version: 0.1.0
+title: CI runner resolvers
+description: Select a CI provider runner for an enrolled Dockpipe worker.
+license: Apache-2.0
+includes_resolvers: [dockpipe.github.actions-runner]
+test:
+  script: tests/run.sh
