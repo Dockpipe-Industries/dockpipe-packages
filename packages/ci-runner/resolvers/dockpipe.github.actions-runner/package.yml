@@ -1,0 +1,9 @@
+schema: 1
+kind: resolver
+name: dockpipe.github.actions-runner
+version: 0.1.0
+title: GitHub Actions CI runner
+description: Admit a pinned GitHub Actions runner and run a one-job session on a guest.
+capability: ci.runner
+catalog_type: integration
+categories: [development, infrastructure]
