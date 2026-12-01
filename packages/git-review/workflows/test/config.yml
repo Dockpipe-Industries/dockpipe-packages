@@ -1,0 +1,11 @@
+name: git-review-test
+description: Run the hosted review adapter test with an explicitly selected Go toolchain.
+docker_preflight: false
+dependencies:
+  host:
+    - id: bash
+      command: bash
+steps:
+  - id: test
+    kind: host
+    run: run.sh

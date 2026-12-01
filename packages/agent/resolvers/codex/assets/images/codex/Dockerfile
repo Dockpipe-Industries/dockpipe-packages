@@ -1,6 +1,6 @@
 # Codex template: Node.js + Codex CLI + the worker baseline DorkPipe orchestration lanes expect.
 # Requires OPENAI_API_KEY or Codex login at run time.
-FROM node:20-slim
+FROM node:26-slim
 
 # Do not install distro bubblewrap: Debian's /usr/bin/bwrap is often too old and lacks --argv0,
 # which Codex's sandbox passes — that breaks exec with "bwrap: Unknown option --argv0".
@@ -30,6 +30,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN npm install -g @openai/codex
+
+# Node 26 images stopped bundling Yarn Classic. Preserve Yarn v1 support for mounted projects.
+RUN npm install -g yarn@1.22.22
 
 RUN git config --system user.email "dockpipe@local" \
     && git config --system user.name "Dockpipe" \

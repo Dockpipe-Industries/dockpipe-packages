@@ -1,0 +1,9 @@
+schema: 1
+kind: resolver
+name: git-review
+version: 0.1.0
+min_dockpipe_version: 0.6.39-0
+title: Hosted Git reviews
+platforms: [windows, deb, macos]
+license: Apache-2.0
+description: Client-side Git review provider resolution and authorization.
