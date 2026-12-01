@@ -1,0 +1,11 @@
+{
+  "version": "2.338.2",
+  "assets": {
+    "linux/arm64": {"size": 140231317, "sha256": "670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945"},
+    "linux/x64": {"size": 228071396, "sha256": "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"},
+    "macos/arm64": {"size": 128748638, "sha256": "25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388"},
+    "macos/x64": {"size": 132966038, "sha256": "109fff505a34014a7e8d1acb850c33d404811102f572b8fb9788e2fff013cc49"},
+    "windows/arm64": {"size": 95289164, "sha256": "0790e3f586c2c5388ed8e293e7cef01bd0e8a2c5c68dd0a628f848b61da4b3a7"},
+    "windows/x64": {"size": 104210683, "sha256": "a1f17aa987fc8158bc7521d284912267a0d01b7c2c4684b33c86783b5e8221cc"}
+  }
+}

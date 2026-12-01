@@ -1,0 +1,3 @@
+DOCKPIPE_CI_RUNNER_PROTOCOL=dockpipe.ci.runner/v1
+DOCKPIPE_CI_RUNNER_SESSION_WORKFLOW=assets/workflows/runner-session/config.yml
+DOCKPIPE_CI_RUNNER_CONTROLLER_WORKFLOW=assets/workflows/runner-controller/config.yml

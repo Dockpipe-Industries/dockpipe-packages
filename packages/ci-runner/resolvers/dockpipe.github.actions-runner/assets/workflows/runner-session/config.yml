@@ -1,0 +1,10 @@
+name: github-actions-runner-session
+description: Verify the guest runner archive or start one explicitly authorized GitHub Actions job.
+platforms: [deb, macos, windows]
+docker_preflight: false
+vars:
+  DOCKPIPE_CI_RUNNER_OPERATION: inspect
+steps:
+  - id: runner-session
+    kind: host
+    run: assets/scripts/runner-session.py
