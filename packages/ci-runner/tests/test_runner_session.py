@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import hashlib
 import io
@@ -17,6 +18,8 @@ SCRIPT = WORKFLOW / "assets/scripts/runner-session.py"
 SPEC = importlib.util.spec_from_file_location("runner_session", SCRIPT)
 SESSION = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SESSION)
+JIT_FILES = {".runner": "e30=", ".credentials": "e30=", ".credentials_rsaparams": "e30="}
+JIT_CONFIG = base64.b64encode(json.dumps(JIT_FILES).encode("utf-8")).decode("ascii")
 
 
 class RunnerSessionTests(unittest.TestCase):
@@ -58,16 +61,49 @@ class RunnerSessionTests(unittest.TestCase):
                     SESSION.verify_archive(source, asset)
 
     def test_bad_secret_cannot_enter_launch_arguments(self):
-        self.assertEqual(SESSION.decode_job_config("e30="), "e30=")
+        self.assertEqual(SESSION.decode_job_config(JIT_CONFIG), JIT_CONFIG)
         for invalid in ("", "abc&def", "e30=\n"):
             with self.assertRaisesRegex(SESSION.RunnerError, "JIT configuration"):
                 SESSION.decode_job_config(invalid)
+
+    def test_jit_configuration_rejects_unexpected_files_and_invalid_contents(self):
+        for invalid in (
+            [],
+            {},
+            {".runner": "e30="},
+            {**JIT_FILES, "extra.txt": "e30="},
+            {**JIT_FILES, ".credentials": "not base64"},
+            {**JIT_FILES, ".credentials": ""},
+            {**JIT_FILES, ".credentials": None},
+        ):
+            with self.subTest(case=invalid):
+                encoded = base64.b64encode(json.dumps(invalid).encode("utf-8")).decode("ascii")
+                with self.assertRaisesRegex(SESSION.RunnerError, "JIT configuration"):
+                    SESSION.decode_job_config(encoded)
+
+        duplicate = b'{".runner":"e30=",".credentials":"e30=",".runner":"e30="}'
+        with self.assertRaisesRegex(SESSION.RunnerError, "JIT configuration"):
+            SESSION.decode_job_config(base64.b64encode(duplicate).decode("ascii"))
+
+    def test_unexpected_jit_file_stops_run_once_before_launch(self):
+        files = {**JIT_FILES, "unexpected.txt": "e30="}
+        encoded = base64.b64encode(json.dumps(files).encode("utf-8")).decode("ascii")
+        environment = {
+            "DOCKPIPE_CI_RUNNER_OPERATION": "run-once",
+            "DOCKPIPE_CI_RUNNER_ARCHIVE": str(Path.cwd() / "archive"),
+            "DOCKPIPE_CI_RUNNER_ENABLE": "true",
+            "DOCKPIPE_GITHUB_JIT_CONFIG": encoded,
+        }
+        with patch.dict(os.environ, environment, clear=True), patch.object(SESSION, "run_session") as run:
+            with self.assertRaisesRegex(SESSION.RunnerError, "expected runner files"):
+                SESSION.main()
+            run.assert_not_called()
 
     def test_run_requires_opt_in_and_scrubs_controller_tokens(self):
         environment = {
             "DOCKPIPE_CI_RUNNER_OPERATION": "run-once",
             "DOCKPIPE_CI_RUNNER_ARCHIVE": str(Path.cwd() / "archive"),
-            "DOCKPIPE_GITHUB_JIT_CONFIG": "e30=",
+            "DOCKPIPE_GITHUB_JIT_CONFIG": JIT_CONFIG,
             "GH_TOKEN": "controller-token",
             "CUSTOM_VAULT_TOKEN": "private-token",
             "PATH": "/guest/bin",
@@ -78,7 +114,7 @@ class RunnerSessionTests(unittest.TestCase):
             os.environ["DOCKPIPE_CI_RUNNER_ENABLE"] = "true"
             with patch.object(SESSION, "run_session", return_value=43) as run:
                 self.assertEqual(SESSION.main(), 43)
-                self.assertEqual(run.call_args.args[2], "e30=")
+                self.assertEqual(run.call_args.args[2], JIT_CONFIG)
                 self.assertEqual(run.call_args.args[3], {"PATH": "/guest/bin"})
 
     def test_linux_session_launches_verified_listener_and_cleans_workspace(self):
@@ -101,13 +137,13 @@ class RunnerSessionTests(unittest.TestCase):
             def execute(arguments, *, cwd, env, check):
                 workspaces.append(cwd)
                 self.assertEqual(Path(arguments[0]).read_bytes(), contents)
-                self.assertEqual(arguments[1:], ["run", "--jitconfig", "e30="])
+                self.assertEqual(arguments[1:], ["run", "--jitconfig", JIT_CONFIG])
                 self.assertEqual(env, {})
                 self.assertFalse(check)
                 return subprocess.CompletedProcess(arguments, 7)
 
             with patch.object(SESSION.subprocess, "run", side_effect=execute):
-                self.assertEqual(SESSION.run_session(archive, asset, "e30=", {}), 7)
+                self.assertEqual(SESSION.run_session(archive, asset, JIT_CONFIG, {}), 7)
             self.assertEqual(len(workspaces), 1)
             self.assertFalse(workspaces[0].exists())
 

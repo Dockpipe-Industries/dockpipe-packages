@@ -23,9 +23,10 @@ actual worker OS and architecture. The initial resolver is
 The GitHub resolver uses a one-job JIT configuration issued by an independent
 controller. A subsequent job needs a new configuration. Pause that controller
 and let the current session exit when reclaiming the guest. The provider controller can report
-runner health and issue a JIT configuration after checking the exact organization
-runner group and trusted workflow. Guest provisioning, delivery of the secret
-to an enrolled guest, and idle-session revocation still need live integration.
+runner health, issue a JIT configuration after checking the exact organization
+runner group and trusted workflow, and revoke an offline, idle runner.
+Guest provisioning, delivery of the secret to an enrolled guest, and
+GitHub lifecycle operations still need live integration.
 
 ## Guest platforms
 
@@ -62,20 +63,28 @@ inputs:
 
 | Operation | Inputs |
 | --- | --- |
-| Both | `DOCKPIPE_GITHUB_ORGANIZATION`, `DOCKPIPE_GITHUB_RUNNER_NAME` (a unique `dockpipe-` name) |
-| `status` | `DOCKPIPE_GITHUB_RUNNER_ID` from the prepare receipt |
+| All | `DOCKPIPE_GITHUB_ORGANIZATION`, `DOCKPIPE_GITHUB_RUNNER_NAME` (a unique `dockpipe-` name) |
+| `status` or `revoke` | `DOCKPIPE_GITHUB_RUNNER_ID` from the prepare receipt or a verified GitHub runner record |
 | `prepare` | `DOCKPIPE_GITHUB_RUNNER_GROUP_ID`, `DOCKPIPE_GITHUB_TRUSTED_WORKFLOW` (for example `owner/repo/.github/workflows/pilot.yml@refs/heads/dev`), `DOCKPIPE_GITHUB_RUNNER_LABEL` (a `dockpipe-` label), and `DOCKPIPE_GITHUB_JIT_OUTPUT` (new file under an owner-only directory) |
 
 Set `DOCKPIPE_CI_CONTROLLER_OPERATION` via the controller workflow. Use an
 organization runner group dedicated to the selected repository and restricted
-to the single trusted workflow at a protected branch ref. The controller writes
-the configuration to a mode-0600 file and prints only the runner receipt. Move
-the JIT configuration through the guest's secret channel, then remove the
-controller copy.
+to the single trusted workflow at a protected branch ref. The controller
+publishes the complete configuration as a new mode-0600 file and prints only
+the runner receipt. Move the JIT configuration through the guest's secret
+channel, then remove the controller copy.
+
+If publishing fails after GitHub confirms the runner identity, the controller
+attempts to revoke that exact registration. After an interrupted or unconfirmed
+request, check the unique runner name in GitHub before retrying. To reclaim an
+abandoned registration, stop the guest before invoking `revoke`. The controller
+verifies the ID, name, offline status, and idle state before requesting removal.
 
 For a trusted job, use the workflow operation `run-once` with
 `DOCKPIPE_CI_RUNNER_ENABLE=true` and the same absolute archive location. Supply
 `DOCKPIPE_GITHUB_JIT_CONFIG` through the guest's approved secret environment.
+The guest validates the configuration file names and encoded contents before
+starting the listener.
 The controller's GitHub administration credential stays outside the guest.
 Keep the guest isolated from host files, other LAN services, and Nucleon.
 

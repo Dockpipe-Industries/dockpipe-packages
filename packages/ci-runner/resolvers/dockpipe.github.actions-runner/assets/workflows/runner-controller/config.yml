@@ -1,5 +1,5 @@
 name: github-actions-runner-controller
-description: Check runner health or request a one-job handoff for a restricted workflow.
+description: Check runner health, prepare a restricted one-job handoff, or revoke an offline runner.
 platforms: [deb, macos]
 docker_preflight: false
 vars:

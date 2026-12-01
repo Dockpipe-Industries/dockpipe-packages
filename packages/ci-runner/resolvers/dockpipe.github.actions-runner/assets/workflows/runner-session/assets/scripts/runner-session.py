@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import base64
-import binascii
 import hashlib
 import json
 import os
@@ -17,6 +16,8 @@ SYSTEMS = {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}
 MACHINES = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}
 ASSET_SYSTEMS = {"linux": "linux", "macos": "osx", "windows": "win"}
 CHUNK_SIZE = 1024 * 1024
+REQUIRED_JIT_FILES = {".runner", ".credentials"}
+ALLOWED_JIT_FILES = REQUIRED_JIT_FILES | {".credentials_rsaparams"}
 RUNNER_ENVIRONMENT = {
     "APPDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "HOME", "LANG", "LOCALAPPDATA",
     "LOGNAME", "PATH", "PATHEXT", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
@@ -74,15 +75,33 @@ def read_archive(archive, asset, staged=None):
         raise RunnerError("Runner archive does not match its pinned size and SHA-256")
 
 
+def unique_jit_files(pairs):
+    files = dict(pairs)
+    if len(files) != len(pairs):
+        raise ValueError("Duplicate JIT configuration file")
+    return files
+
+
 def decode_job_config(value):
     if len(value) > 16 * 1024:
         raise RunnerError("GitHub JIT configuration exceeds the session limit")
     try:
-        decoded = base64.b64decode(value, validate=True)
-    except (ValueError, binascii.Error):
+        decoded = base64.b64decode(value, validate=True).decode("utf-8")
+        config = json.loads(decoded, object_pairs_hook=unique_jit_files)
+    except (ValueError, RecursionError):
         raise RunnerError("Supply a GitHub JIT configuration via the secret environment") from None
-    if not decoded:
-        raise RunnerError("Supply a GitHub JIT configuration via the secret environment")
+
+    if not isinstance(config, dict) or not REQUIRED_JIT_FILES <= config.keys() <= ALLOWED_JIT_FILES:
+        raise RunnerError("GitHub JIT configuration must contain only the expected runner files")
+
+    for contents in config.values():
+        if not isinstance(contents, str) or not contents:
+            raise RunnerError("GitHub JIT configuration must contain valid runner file contents")
+        try:
+            base64.b64decode(contents, validate=True)
+        except ValueError:
+            raise RunnerError("GitHub JIT configuration must contain valid runner file contents") from None
+
     return value
 
 
