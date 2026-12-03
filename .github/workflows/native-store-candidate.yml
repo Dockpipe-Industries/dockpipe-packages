@@ -26,7 +26,7 @@ jobs:
       - id: prepare
         name: Bind the accepted commit once without a self-referential source lock
         run: python -B workflows/package/package-native-store-candidate/assets/scripts/prepare_ci.py --template release/native-store.lock.json --output native-inputs
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: native-inputs-${{ github.sha }}
           path: native-inputs
@@ -70,7 +70,7 @@ jobs:
           DOCKPIPE_NATIVE_OUTPUT: ${{ runner.temp }}/native-store-output
           DOCKPIPE_NATIVE_FETCH: '1'
         run: python -B workflows/package/package-native-store-candidate/assets/scripts/bootstrap.py
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: native-catalog-${{ matrix.platform }}-${{ github.sha }}
@@ -99,7 +99,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python -B workflows/package/package-native-store-candidate/assets/scripts/publish_candidate.py --candidate-dir candidates --lock native-inputs/effective-lock.json --output publication
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: native-catalog-publication-${{ github.sha }}
           path: publication

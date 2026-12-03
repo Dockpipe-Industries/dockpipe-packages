@@ -129,7 +129,7 @@ jobs:
           --request "$CATALOG_PROMOTION_REQUEST"
           --request-sha256 "$CATALOG_PROMOTION_REQUEST_SHA256"
           --bundle "$RUNNER_TEMP/catalog-bundle"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: catalog-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/catalog-bundle
@@ -164,7 +164,7 @@ jobs:
           --bundle "$RUNNER_TEMP/catalog-bundle"
           --bundle-sha256 '${{ needs.catalog-prepare.outputs.bundle_sha256 }}'
           --state "$RUNNER_TEMP/catalog-upload" --execute
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: catalog-upload-${{ github.run_id }}-${{ github.run_attempt }}
@@ -222,7 +222,7 @@ jobs:
               "--platform", os.environ["CATALOG_NATIVE_PLATFORM"],
               "--state", str(temporary / "catalog-consumer"),
           ], check=True)
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: catalog-consumer-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -275,7 +275,7 @@ jobs:
           --bundle-sha256 '${{ needs.catalog-prepare.outputs.bundle_sha256 }}'
           --receipts "$RUNNER_TEMP/catalog-receipts"
           --state "$RUNNER_TEMP/catalog-promotion" --execute
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: catalog-promotion-result-${{ github.run_id }}-${{ github.run_attempt }}
