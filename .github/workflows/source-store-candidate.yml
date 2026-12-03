@@ -37,7 +37,7 @@ jobs:
             source-output/dockpipe-catalog-linux-amd64.tar.gz
             source-output/candidate.json
             source-output/consumer-proof.json
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: source-catalog-${{ github.sha }}
           path: |
