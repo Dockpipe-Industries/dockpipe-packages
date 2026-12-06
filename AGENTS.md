@@ -30,7 +30,7 @@ source into this repository or use a sibling checkout as an implicit dependency.
 - Report exact checks and skipped native/provider/platform proof. Portable test
   success is not native rendering or package-distribution qualification.
 
-For dependent GitHub pull requests, use `dorkpipe-github-pr-stacks` ([the curated stack skill](https://github.com/Dockpipe-Industries/dorkpipe/tree/51818d8d13ff3409af033f74ac57b085675a3027/packages/dorkpipe/resolvers/dorkpipe/assets/skills/dorkpipe-github-pr-stacks)) to verify the native stack, number PR titles, and check the landing branch.
+For dependent GitHub pull requests, use `dorkpipe-github-pr-stacks` ([the curated stack skill](https://github.com/Dockpipe-Industries/dorkpipe/tree/39d365159a472764c21a5804e7d2b2312211a6aa/packages/dorkpipe/resolvers/dorkpipe/assets/skills/dorkpipe-github-pr-stacks)) to verify the native stack, number PR titles, and check the landing branch.
 
 ## Direction
 
