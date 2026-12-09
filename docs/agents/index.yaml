@@ -4,6 +4,11 @@ external_sources:
   runtime: https://github.com/Dockpipe-Industries/dockpipe
   language: https://github.com/Dockpipe-Industries/pipelang
 routes:
+  pr_stack:
+    read:
+    - AGENTS.md
+    skills:
+    - dorkpipe-pr-stacks
   orientation:
     read:
     - AGENTS.md

@@ -30,6 +30,8 @@ source into this repository or use a sibling checkout as an implicit dependency.
 - Report exact checks and skipped native/provider/platform proof. Portable test
   success is not native rendering or package-distribution qualification.
 
+For dependent pull or merge requests, use `dorkpipe-pr-stacks` ([the curated stack skill](https://github.com/Dockpipe-Industries/dorkpipe/tree/67efed78ef0daf09a79490d6a5128b757d568257/packages/dorkpipe/resolvers/dorkpipe/assets/skills/dorkpipe-pr-stacks)) to verify the chain, number its layers, and show the final landing branch.
+
 ## Direction
 
 The long-term ecosystem direction is a gradual C++ implementation across
