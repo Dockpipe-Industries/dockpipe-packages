@@ -39,3 +39,32 @@ The long-term ecosystem direction is a gradual C++ implementation across
 Dockpipe, packages and PipeLang. Preserve behavior and public contracts through
 bounded, independently verified replacements. This extraction does not implement
 that rewrite. See [direction](docs/agents/cpp-direction.md).
+
+## Parameter wrapping and method documentation
+
+- When a method or function declaration wraps, keep the first parameter on the
+  declaration line. Put each remaining parameter on its own line, indented one
+  level from the declaration. Follow language syntax and any required formatter.
+- Use language-native documentation comments for public methods and functions,
+  such as `///` XML comments in C#. Document private helpers the same way when
+  callers need to know about a deadline, a side effect, or a failure condition.
+  Describe the contract and meaningful parameters, results, cancellation, and
+  failure behavior where they affect callers.
+
+## Structured data and JSON
+
+Apply this rule to authored code, tests, fixtures, and build tooling.
+
+- Use typed request, response, and configuration models for structured data.
+  Serialize and parse them through the language's standard library or the
+  repository's existing codecs.
+- In PipeLang, use `json(...) Record` and the generated codecs for stable
+  schemas. Use `JsonNode` for genuinely dynamic payloads and the SDK JSON
+  writer for dynamic structures.
+- Use serializers or codecs to produce JSON. Compare decoded values in tests.
+  Never assemble JSON through string concatenation, interpolation, or
+  handwritten escaping outside intentional raw test fixtures.
+- Tests may use or generate raw JSON when they deliberately exercise malformed
+  input, exact wire bytes, protocol framing, or a size or streaming limit.
+  Document the property or threshold under test and why the fixture needs
+  control of the raw input.
