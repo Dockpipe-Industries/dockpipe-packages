@@ -15,6 +15,7 @@ source into this repository or use a sibling checkout as an implicit dependency.
 
 ## Rules
 
+- Preserve blank lines between logical sections. Do not compress or remove spacing that aids readability.
 - Keep product behavior in the owning package's YAML, assets, scripts and tests.
 - Use Dockpipe workflows as repository build, test and release entrypoints.
 - Put workflow-specific scripts beside `config.yml`; shared helpers belong at
