@@ -38,3 +38,13 @@ The long-term ecosystem direction is a gradual C++ implementation across
 Dockpipe, packages and PipeLang. Preserve behavior and public contracts through
 bounded, independently verified replacements. This extraction does not implement
 that rewrite. See [direction](docs/agents/cpp-direction.md).
+
+## Parameter wrapping and method documentation
+
+- When a method or function declaration wraps, keep the first parameter on the
+  declaration line. Put each remaining parameter on its own line, indented one
+  level from the declaration. Follow language syntax and any required formatter.
+- Use the language's built-in documentation syntax where available for public
+  methods and functions, and for internal ones with behavior callers need to
+  understand. Document the contract and any non-obvious parameters, return
+  values, failure modes, cancellation, or side effects.
