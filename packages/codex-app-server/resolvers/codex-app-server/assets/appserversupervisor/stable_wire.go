@@ -92,6 +92,14 @@ func (p LifecyclePolicy) stableThreadParams() map[string]any {
 			},
 		}
 	}
+	if p.Sandbox == providerSandboxReadOnly {
+		// review/start inherits the thread's settings. A configured review
+		// model would otherwise take precedence over the user's selection.
+		params["config"] = map[string]any{
+			"review_model":           p.Model,
+			"model_reasoning_effort": p.ReasoningEffort,
+		}
+	}
 	return params
 }
 

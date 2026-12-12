@@ -64,6 +64,31 @@ func (s *Supervisor) Cancel(parent context.Context, intent providersession.Cance
 		s.mu.Unlock()
 		return s.rejectCancellation(DisconnectEventOrdering)
 	}
+	if ready := s.lifecycle.reviewInterruptReady; ready != nil {
+		s.mu.Unlock()
+		select {
+		case <-ready:
+		case <-parent.Done():
+		}
+		s.mu.Lock()
+		if s.finishedCancellationLocked(client, intent) {
+			s.mu.Unlock()
+			return ErrCancellationTurnFinished
+		}
+		if parent.Err() != nil {
+			s.mu.Unlock()
+			s.fail(DisconnectRequestDeadline)
+			return ErrCancellationUnavailable
+		}
+		if !s.ownsLifecycleClientLocked(client) || !s.lifecycle.active || s.lifecycle.reviewInterruptID == "" {
+			s.mu.Unlock()
+			return ErrCancellationUnavailable
+		}
+	}
+	interruptTurnID := s.lifecycle.turnID
+	if s.lifecycle.reviewInterruptID != "" {
+		interruptTurnID = s.lifecycle.reviewInterruptID
+	}
 	pending := &pendingCancellation{intent: intent}
 	s.lifecycle.cancellation = pending
 	s.sequence++
@@ -83,7 +108,7 @@ func (s *Supervisor) Cancel(parent context.Context, intent providersession.Cance
 			close(applied)
 		}
 	}()
-	result, err := s.lifecycleRequestOrdered(parent, client, "turn/interrupt", map[string]any{"threadId": intent.Session.SessionID, "turnId": intent.Correlation.InteractionID}, applied)
+	result, err := s.lifecycleRequestOrdered(parent, client, "turn/interrupt", map[string]any{"threadId": intent.Session.SessionID, "turnId": interruptTurnID}, applied)
 	if err != nil {
 		if s.finishedCancellation(client, intent) {
 			return ErrCancellationTurnFinished
@@ -101,7 +126,7 @@ func (s *Supervisor) Cancel(parent context.Context, intent providersession.Cance
 		return ErrCancellationTurnFinished
 	}
 	threadID, turnID, risk, reason := projectInterrupt(result)
-	if reason != "" || (threadID != "" && (threadID != intent.Session.SessionID || turnID != intent.Correlation.InteractionID)) {
+	if reason != "" || (threadID != "" && (threadID != intent.Session.SessionID || turnID != interruptTurnID)) {
 		if reason == "" {
 			reason = DisconnectCorrelationMismatch
 		}
@@ -111,7 +136,7 @@ func (s *Supervisor) Cancel(parent context.Context, intent providersession.Cance
 	var riskEvent *providersession.Event
 	s.mu.Lock()
 	if !s.ownsLifecycleClientLocked(client) || s.lifecycle.cancellation != pending || !s.lifecycle.active ||
-		(threadID != "" && (s.lifecycle.threadID != threadID || s.lifecycle.turnID != turnID)) {
+		s.lifecycle.turnID != intent.Correlation.InteractionID || (threadID != "" && s.lifecycle.threadID != threadID) {
 		s.mu.Unlock()
 		return s.rejectCancellation(DisconnectEventOrdering)
 	}
@@ -242,6 +267,7 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 		return providersession.Event{}, DisconnectUnsupportedLifecycle
 	}
 	if (!s.lifecycle.turnNotified && status == "completed") ||
+		(status == "completed" && s.lifecycle.review != noReview && s.lifecycle.review != reviewExited) ||
 		(s.lifecycle.itemID != "" && (s.lifecycle.cancellation == nil || status != "interrupted")) {
 		return providersession.Event{}, DisconnectEventOrdering
 	}
@@ -268,6 +294,7 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 		if status == "interrupted" {
 			s.lifecycle.lastFinishedTurn = turnID
 			s.lifecycle.turnID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.turnNotified, s.lifecycle.itemID = "", false, false, false, ""
+			s.lifecycle.clearReview()
 			s.completedTurnText = ""
 			s.completedTurnTextReady = false
 			s.state = providersession.StateCancelled
@@ -276,6 +303,7 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 		}
 	}
 	s.lifecycle.turnID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.turnNotified = "", false, false, false
+	s.lifecycle.clearReview()
 	if status != "interrupted" {
 		s.lifecycle.lastFinishedTurn = turnID
 	}

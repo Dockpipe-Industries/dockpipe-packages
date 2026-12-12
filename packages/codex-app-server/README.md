@@ -80,6 +80,33 @@ uses `thread`, `delta`, `tool`, `approval`, `decision_received`, `usage`, and
 `done` messages. The decision receipt confirms that the supervisor delivered
 the correlated response. One `done` terminates every request.
 
+For a native review, send `read_only: true` and exactly one `review` object
+on the start line. The required `prompt` describes the request in local
+history. Only the structured target is sent to `review/start`. Codex runs
+the review inline on the selected read-only thread. Thread startup and
+resume set `review_model` and `model_reasoning_effort` from the selected
+model and effort so an inherited review model cannot silently replace it.
+
+| Review target | Required object fields |
+| --- | --- |
+| Working tree including untracked files | `type: "uncommittedChanges"` |
+| Base branch | `type: "baseBranch"`, `branch` (up to 128 ASCII bytes, conservative Git names) |
+| Single commit | `type: "commit"`, `sha` (40 or 64 lowercase hexadecimal characters) |
+| Custom | `type: "custom"`, `instructions` (printable UTF-8, LF and tabs, up to 8192 bytes) |
+
+Branch and commit targets require a Git checkout. The bridge checks for
+a worktree marker before starting Codex. Codex resolves the requested ref
+at runtime, so a missing or changed ref can still prevent completion.
+
+Review cannot include attachments, a terminal preview, steering or
+interactive decisions. Use `cancel` to interrupt. Only a reply naming the
+selected thread is accepted. The supervisor emits the completed review
+text once, ignoring the private draft and the repeated rollout message.
+Detached delivery is unsupported. Review launches request `turn/started`
+to correlate Codex's separate interrupt ID. An early Stop waits within
+the cancellation deadline for this ID. Only an acknowledged interruption
+and the original review turn's interrupted event confirm cancellation.
+
 A start request with the required text prompt may include one `image` or an
 `images` array of two to four attachments. Send only one of those fields.
 Each attachment is a canonical `data:image/png;base64,...` or
