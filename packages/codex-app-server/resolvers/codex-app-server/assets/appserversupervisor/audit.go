@@ -372,6 +372,9 @@ func (j *auditJournal) recoverCursor(ctx context.Context, evidence string, sessi
 	if err := candidate.validate(evidence, session); err != nil || candidate.LastEvent != cursor {
 		return errors.New("audit recovery cursor is invalid")
 	}
+	if err := candidate.validatePersistenceCompleted(session, cursor); err != nil {
+		return err
+	}
 	if err := candidate.validateRecoveryIncarnation(session, cursor, incarnation); err != nil {
 		return err
 	}
@@ -395,6 +398,9 @@ func (j *auditJournal) recoverCursorAfterIdleShutdown(ctx context.Context, evide
 	}
 	if err := candidate.validate(evidence, session); err != nil || candidate.LastEvent < cursor || candidate.LastEvent > cursor+1 {
 		return 0, errors.New("audit recovery cursor is invalid")
+	}
+	if err := candidate.validatePersistenceCompleted(session, cursor); err != nil {
+		return 0, err
 	}
 	if err := candidate.validateRecoveryIncarnation(session, cursor, incarnation); err != nil {
 		return 0, err
@@ -444,35 +450,50 @@ func (d auditDocument) validateRecoveryIncarnation(session providersession.Sessi
 	return errors.New("audit recovery idle evidence is missing")
 }
 
+func (d auditDocument) validatePersistenceCompleted(session providersession.SessionRef, cursor uint64) error {
+	foundIdle := false
+	for _, segment := range d.Segments {
+		for _, record := range segment.Records {
+			if record.EventSequence == cursor {
+				foundIdle = record.Session == session && record.Summary == "thread_idle"
+				continue
+			}
+			if !foundIdle {
+				continue
+			}
+			if record.EventSequence != 0 {
+				return errors.New("audit evidence lacks completed idle persistence")
+			}
+			if record.Operation == "persistence" && record.Outcome == "completed" && record.Lifecycle == "idle" && record.Summary == "thread_idle" && record.Session == session {
+				return nil
+			}
+		}
+	}
+	return errors.New("audit evidence lacks completed idle persistence")
+}
+
 // MakeStoreDirectory durably installs any missing directory entries before writes.
 func MakeStoreDirectory(directory string) error {
-	var missing []string
-	current := filepath.Clean(directory)
-	for {
-		if _, err := os.Stat(current); err == nil {
-			break
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		missing = append(missing, current)
-		parent := filepath.Dir(current)
-		if parent == current {
-			return errors.New("store directory has no existing ancestor")
-		}
-		current = parent
-	}
+	return makeStoreDirectory(directory, SyncDirectory)
+}
+
+// Existing directories may be left by a previous failed sync. Recommit the
+// complete ancestor chain on every retry rather than relying on process memory.
+func makeStoreDirectory(directory string, syncDirectory func(string) error) error {
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return err
 	}
-	for _, created := range missing {
-		if err := SyncDirectory(created); err != nil {
+	current := filepath.Clean(directory)
+	for {
+		if err := syncDirectory(current); err != nil {
 			return err
 		}
-		if err := SyncDirectory(filepath.Dir(created)); err != nil {
-			return err
+		parent := filepath.Dir(current)
+		if parent == current {
+			return nil
 		}
+		current = parent
 	}
-	return nil
 }
 
 // SyncDirectory commits package-owned directory entries where directory fsync is supported.

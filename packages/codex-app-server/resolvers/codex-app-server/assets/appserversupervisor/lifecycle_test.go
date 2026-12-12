@@ -693,7 +693,9 @@ func TestLifecycleSteerRejectsNonSteerableAndBadResponse(t *testing.T) {
 	if turn.err != nil {
 		t.Fatal(turn.err)
 	}
+	s.mu.Lock()
 	s.lifecycle.steerable = false
+	s.mu.Unlock()
 	if err := s.SteerTurn(context.Background(), turn.ref, policy, "turn-input-2"); !errors.Is(err, ErrLifecycleRejected) {
 		t.Fatalf("non-steerable error = %v", err)
 	}

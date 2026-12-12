@@ -96,6 +96,7 @@ type lifecycleState struct {
 	itemID                 string
 	itemType               string
 	itemChanges            []providerFileChange
+	idlePublishing         chan struct{}
 	deferredIdle           bool
 	earlyNotifications     []earlyNotification
 	earlyNotificationBytes int
@@ -548,6 +549,22 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
 	s.mu.Lock()
+	// A reserved idle publication must finish before a new turn can invalidate
+	// its snapshot. A terminal event can also lose this race in the other
+	// direction, in which case it skips publishing its deferred idle.
+	for idleDone := s.lifecycle.idlePublishing; idleDone != nil; idleDone = s.lifecycle.idlePublishing {
+		s.mu.Unlock()
+		select {
+		case <-idleDone:
+		case <-ctx.Done():
+			return LifecycleReference{}, ErrLifecycleUnavailable
+		}
+		s.mu.Lock()
+	}
+	if ctx.Err() != nil {
+		s.mu.Unlock()
+		return LifecycleReference{}, ErrLifecycleUnavailable
+	}
 	client := s.client
 	threadID := s.lifecycle.threadID
 	if !s.ownsLifecycleClientLocked(client) || threadID == "" || s.lifecycle.active || reference != s.lifecycleReferenceLocked("") {
@@ -559,6 +576,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
 	}
 	s.lifecycle.startPending = true
+	s.lifecycle.deferredIdle = false
 	s.mu.Unlock()
 	params := policy.params()
 	if s.initialization.StableWire {

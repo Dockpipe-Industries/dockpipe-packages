@@ -87,16 +87,17 @@ type protocolClient struct {
 	stableWire bool
 	readDone   chan struct{}
 
-	mu            sync.Mutex
-	nextID        uint64
-	pending       map[uint64]pendingRPC
-	reason        DisconnectReason
-	done          chan struct{}
-	failOnce      sync.Once
-	writer        chan struct{}
-	activity      chan struct{}
-	eventNotify   func(string, json.RawMessage) DisconnectReason
-	requestNotify func(uint64, string, json.RawMessage) DisconnectReason
+	mu               sync.Mutex
+	nextID           uint64
+	pending          map[uint64]pendingRPC
+	retiredInterrupt uint64
+	reason           DisconnectReason
+	done             chan struct{}
+	failOnce         sync.Once
+	writer           chan struct{}
+	activity         chan struct{}
+	eventNotify      func(string, json.RawMessage) DisconnectReason
+	requestNotify    func(uint64, string, json.RawMessage) DisconnectReason
 }
 
 func newProtocolClient(stdin io.WriteCloser, stdout io.ReadCloser, liveness time.Duration, failFunc func(DisconnectReason)) *protocolClient {
@@ -145,6 +146,8 @@ func (c *protocolClient) initialize(parent context.Context, deadline time.Durati
 	return info, nil
 }
 
+var errInterruptRejected = errors.New("provider rejected interruption")
+
 type pendingRPC struct {
 	method   string
 	response chan json.RawMessage
@@ -174,13 +177,29 @@ func (c *protocolClient) requestOrdered(ctx context.Context, method string, para
 	}
 	select {
 	case result := <-response:
-		return result, nil
+		if ctx.Err() == nil {
+			if result == nil {
+				return nil, errInterruptRejected
+			}
+			return result, nil
+		}
 	case <-c.done:
 		return nil, errors.New("transport failed")
 	case <-ctx.Done():
-		c.fail(DisconnectRequestDeadline)
-		return nil, ctx.Err()
 	}
+	if method == "turn/interrupt" {
+		// The lifecycle owner checks for a matching terminal event before
+		// deciding whether an unanswered interruption is fatal.
+		c.mu.Lock()
+		if _, waiting := c.pending[id]; waiting {
+			c.retiredInterrupt = id
+			delete(c.pending, id)
+		}
+		c.mu.Unlock()
+	} else {
+		c.fail(DisconnectRequestDeadline)
+	}
+	return nil, ctx.Err()
 }
 
 func (c *protocolClient) notify(ctx context.Context, method string, params map[string]any) error {
@@ -276,7 +295,7 @@ func (c *protocolClient) read(stdout io.ReadCloser) {
 	defer close(c.readDone)
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 4096), maxWireFrameBytes)
-	scanner.Split(c.splitFrame)
+	scanner.Split(c.frameSplitter())
 	for scanner.Scan() {
 		c.touch()
 		frame := scanner.Bytes()
@@ -360,14 +379,19 @@ func (c *protocolClient) handle(frame []byte) bool {
 			c.fail(DisconnectMalformedEnvelope)
 			return false
 		}
-		if len(envelope.Error) != 0 {
-			c.fail(DisconnectProviderError)
-			return false
-		}
 		c.mu.Lock()
+		if c.retiredInterrupt == id {
+			c.retiredInterrupt = 0
+			c.mu.Unlock()
+			return true
+		}
 		response, found := c.pending[id]
 		delete(c.pending, id)
 		c.mu.Unlock()
+		if len(envelope.Error) != 0 && response.method != "turn/interrupt" {
+			c.fail(DisconnectProviderError)
+			return false
+		}
 		if !found {
 			c.fail(DisconnectCorrelationMismatch)
 			return false

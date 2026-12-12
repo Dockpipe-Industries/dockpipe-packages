@@ -137,7 +137,7 @@ func (s *Supervisor) Catalog(ctx context.Context) (providersession.ModelReasonin
 	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
 	defer cancel()
 	if !s.lifecycleMu.LockContext(ctx) {
-		return providersession.ModelReasoningCatalog{}, ErrModelPolicyUnavailable
+		return providersession.ModelReasoningCatalog{}, errors.Join(ErrModelPolicyUnavailable, ctx.Err())
 	}
 	defer s.lifecycleMu.Unlock()
 
@@ -191,7 +191,13 @@ func (s *Supervisor) policySelectionReadyLocked(client *protocolClient) bool {
 // The returned snapshot keeps the existing human-review/workspace-write policy;
 // native policy and capability selection require separate seams.
 func (s *Supervisor) SelectModelReasoning(selection providersession.ModelReasoningSelection) (providersession.EffectivePolicySnapshot, error) {
-	s.lifecycleMu.Lock()
+	return s.selectModelReasoning(context.Background(), selection)
+}
+
+func (s *Supervisor) selectModelReasoning(ctx context.Context, selection providersession.ModelReasoningSelection) (providersession.EffectivePolicySnapshot, error) {
+	if !s.lifecycleMu.LockContext(ctx) {
+		return providersession.EffectivePolicySnapshot{}, ctx.Err()
+	}
 	defer s.lifecycleMu.Unlock()
 
 	s.mu.RLock()
@@ -199,21 +205,24 @@ func (s *Supervisor) SelectModelReasoning(selection providersession.ModelReasoni
 	ready := s.policySelectionReadyLocked(client)
 	if !ready || s.modelCatalog == nil {
 		s.mu.RUnlock()
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectLifecycleRejected)
 	}
 	catalog := cloneModelReasoningCatalog(*s.modelCatalog)
 	if s.effectivePolicy != nil {
 		policy := cloneEffectivePolicy(*s.effectivePolicy)
 		s.mu.RUnlock()
 		if policy.Selection != selection {
-			return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+			return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
+		}
+		if err := ctx.Err(); err != nil {
+			return providersession.EffectivePolicySnapshot{}, err
 		}
 		return policy, nil
 	}
 	s.mu.RUnlock()
 
 	if err := selection.Validate(catalog); err != nil {
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
 	policy := providersession.EffectivePolicySnapshot{
 		Selection:             selection,
@@ -229,13 +238,17 @@ func (s *Supervisor) SelectModelReasoning(selection providersession.ModelReasoni
 		},
 	}
 	if err := policy.Validate(catalog); err != nil {
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
 
 	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return providersession.EffectivePolicySnapshot{}, err
+	}
 	if !s.policySelectionReadyLocked(client) {
 		s.mu.Unlock()
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectLifecycleRejected)
 	}
 	stored := cloneEffectivePolicy(policy)
 	s.effectivePolicy = &stored
@@ -247,25 +260,38 @@ func (s *Supervisor) SelectModelReasoning(selection providersession.ModelReasoni
 // policy advertisement against the existing model snapshot. It performs no
 // provider request and grants no lifecycle authority.
 func (s *Supervisor) ProjectNativePolicies(advertisement NativePolicyAdvertisement) (NativePolicyCatalog, error) {
-	s.lifecycleMu.Lock()
+	return s.projectNativePolicies(context.Background(), advertisement)
+}
+
+func (s *Supervisor) projectNativePolicies(ctx context.Context, advertisement NativePolicyAdvertisement) (NativePolicyCatalog, error) {
+	if !s.lifecycleMu.LockContext(ctx) {
+		return NativePolicyCatalog{}, ctx.Err()
+	}
 	defer s.lifecycleMu.Unlock()
 
 	catalog, reason := projectNativePolicyCatalog(advertisement)
 	if reason != "" {
-		return NativePolicyCatalog{}, s.rejectModelPolicy(reason)
+		return NativePolicyCatalog{}, s.rejectModelPolicyContext(ctx, reason)
 	}
 
 	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return NativePolicyCatalog{}, err
+	}
 	ready := s.policySelectionReadyLocked(s.client) && s.modelCatalog != nil && s.effectivePolicy != nil
 	if !ready {
 		s.mu.Unlock()
-		return NativePolicyCatalog{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
+		return NativePolicyCatalog{}, s.rejectModelPolicyContext(ctx, DisconnectLifecycleRejected)
 	}
 	if s.nativePolicyCatalog != nil {
 		pinned := cloneNativePolicyCatalog(*s.nativePolicyCatalog)
 		s.mu.Unlock()
 		if !sameNativePolicyCatalog(pinned, catalog) {
-			return NativePolicyCatalog{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+			return NativePolicyCatalog{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
+		}
+		if err := ctx.Err(); err != nil {
+			return NativePolicyCatalog{}, err
 		}
 		return pinned, nil
 	}
@@ -280,7 +306,13 @@ func (s *Supervisor) ProjectNativePolicies(advertisement NativePolicyAdvertiseme
 // per-session confirmations. Lifecycle use still requires every other pinned
 // dimension plus an exact provider-private mapping.
 func (s *Supervisor) SelectNativePolicies(selection NativePolicySelection) (providersession.EffectivePolicySnapshot, error) {
-	s.lifecycleMu.Lock()
+	return s.selectNativePolicies(context.Background(), selection)
+}
+
+func (s *Supervisor) selectNativePolicies(ctx context.Context, selection NativePolicySelection) (providersession.EffectivePolicySnapshot, error) {
+	if !s.lifecycleMu.LockContext(ctx) {
+		return providersession.EffectivePolicySnapshot{}, ctx.Err()
+	}
 	defer s.lifecycleMu.Unlock()
 
 	s.mu.RLock()
@@ -288,7 +320,7 @@ func (s *Supervisor) SelectNativePolicies(selection NativePolicySelection) (prov
 	ready := s.policySelectionReadyLocked(client) && s.modelCatalog != nil && s.nativePolicyCatalog != nil && s.effectivePolicy != nil
 	if !ready {
 		s.mu.RUnlock()
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectLifecycleRejected)
 	}
 	modelCatalog := cloneModelReasoningCatalog(*s.modelCatalog)
 	policyCatalog := cloneNativePolicyCatalog(*s.nativePolicyCatalog)
@@ -297,28 +329,32 @@ func (s *Supervisor) SelectNativePolicies(selection NativePolicySelection) (prov
 	s.mu.RUnlock()
 
 	if selection.CatalogRef != policyCatalog.CatalogRef {
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
 	approval, approvalOK := advertisedApprovalPolicy(policyCatalog, selection.ApprovalRef)
 	sandbox, sandboxOK := advertisedSandboxPolicy(policyCatalog, selection.SandboxRef)
 	if !approvalOK || !sandboxOK || approval.AuthorityExpanding != selection.ApprovalSessionConfirmed || sandbox.AuthorityExpanding != selection.SandboxSessionConfirmed {
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
 
 	selectedApproval := providersession.PolicySelection{SelectedRef: approval.PolicyRef, EffectiveRef: approval.PolicyRef, AuthorityExpanding: approval.AuthorityExpanding, SessionConfirmed: selection.ApprovalSessionConfirmed}
 	selectedSandbox := providersession.PolicySelection{SelectedRef: sandbox.PolicyRef, EffectiveRef: sandbox.PolicyRef, AuthorityExpanding: sandbox.AuthorityExpanding, SessionConfirmed: selection.SandboxSessionConfirmed}
 	if alreadySelected && (policy.Approval != selectedApproval || policy.Sandbox != selectedSandbox) {
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
 	policy.Approval, policy.Sandbox = selectedApproval, selectedSandbox
 	if err := policy.Validate(modelCatalog); err != nil {
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
 
 	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return providersession.EffectivePolicySnapshot{}, err
+	}
 	if !s.policySelectionReadyLocked(client) {
 		s.mu.Unlock()
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectLifecycleRejected)
 	}
 	stored := cloneEffectivePolicy(policy)
 	s.effectivePolicy = &stored
@@ -331,25 +367,38 @@ func (s *Supervisor) SelectNativePolicies(selection NativePolicySelection) (prov
 // capability advertisement. It does not infer support from availability or
 // enable any capability.
 func (s *Supervisor) ProjectCapabilities(advertisement CapabilityAdvertisement) (CapabilityCatalog, error) {
-	s.lifecycleMu.Lock()
+	return s.projectCapabilities(context.Background(), advertisement)
+}
+
+func (s *Supervisor) projectCapabilities(ctx context.Context, advertisement CapabilityAdvertisement) (CapabilityCatalog, error) {
+	if !s.lifecycleMu.LockContext(ctx) {
+		return CapabilityCatalog{}, ctx.Err()
+	}
 	defer s.lifecycleMu.Unlock()
 
 	catalog, reason := projectCapabilityCatalog(advertisement)
 	if reason != "" {
-		return CapabilityCatalog{}, s.rejectModelPolicy(reason)
+		return CapabilityCatalog{}, s.rejectModelPolicyContext(ctx, reason)
 	}
 
 	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return CapabilityCatalog{}, err
+	}
 	ready := s.policySelectionReadyLocked(s.client) && s.modelCatalog != nil && s.nativePolicyCatalog != nil && s.effectivePolicy != nil && s.nativePoliciesSelected
 	if !ready {
 		s.mu.Unlock()
-		return CapabilityCatalog{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
+		return CapabilityCatalog{}, s.rejectModelPolicyContext(ctx, DisconnectLifecycleRejected)
 	}
 	if s.capabilityCatalog != nil {
 		pinned := cloneCapabilityCatalog(*s.capabilityCatalog)
 		s.mu.Unlock()
 		if !sameCapabilityCatalog(pinned, catalog) {
-			return CapabilityCatalog{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+			return CapabilityCatalog{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
+		}
+		if err := ctx.Err(); err != nil {
+			return CapabilityCatalog{}, err
 		}
 		return pinned, nil
 	}
@@ -366,7 +415,13 @@ func (s *Supervisor) ProjectCapabilities(advertisement CapabilityAdvertisement) 
 // lifecycle baseline. Retaining a private mapping does not wire it into
 // initialization or lifecycle dispatch.
 func (s *Supervisor) SelectCapabilities(selection CapabilitySelection) (providersession.EffectivePolicySnapshot, error) {
-	s.lifecycleMu.Lock()
+	return s.selectCapabilities(context.Background(), selection)
+}
+
+func (s *Supervisor) selectCapabilities(ctx context.Context, selection CapabilitySelection) (providersession.EffectivePolicySnapshot, error) {
+	if !s.lifecycleMu.LockContext(ctx) {
+		return providersession.EffectivePolicySnapshot{}, ctx.Err()
+	}
 	defer s.lifecycleMu.Unlock()
 
 	s.mu.RLock()
@@ -374,7 +429,7 @@ func (s *Supervisor) SelectCapabilities(selection CapabilitySelection) (provider
 	ready := s.policySelectionReadyLocked(client) && s.modelCatalog != nil && s.capabilityCatalog != nil && s.effectivePolicy != nil && s.nativePoliciesSelected
 	if !ready {
 		s.mu.RUnlock()
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectLifecycleRejected)
 	}
 	modelCatalog := cloneModelReasoningCatalog(*s.modelCatalog)
 	capabilityCatalog := cloneCapabilityCatalog(*s.capabilityCatalog)
@@ -383,20 +438,20 @@ func (s *Supervisor) SelectCapabilities(selection CapabilitySelection) (provider
 	s.mu.RUnlock()
 
 	if selection.CatalogRef != capabilityCatalog.CatalogRef || len(selection.Enabled) > len(capabilityCatalog.Capabilities) {
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
 	enabled := make(map[string]CapabilityChoice, len(selection.Enabled))
 	for _, choice := range selection.Enabled {
 		if !validID(choice.CapabilityRef) {
-			return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+			return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 		}
 		if _, duplicate := enabled[choice.CapabilityRef]; duplicate {
-			return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+			return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 		}
 		option, advertised := advertisedCapability(capabilityCatalog, choice.CapabilityRef)
 		requiresConfirmation := option.AuthorityExpanding || option.Experimental
 		if !advertised || !option.Supported || choice.SessionConfirmed != requiresConfirmation {
-			return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+			return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 		}
 		enabled[choice.CapabilityRef] = choice
 	}
@@ -414,17 +469,21 @@ func (s *Supervisor) SelectCapabilities(selection CapabilitySelection) (provider
 		})
 	}
 	if alreadySelected && !sameCapabilityRecords(policy.Capabilities, records) {
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
 	policy.Capabilities = records
 	if err := policy.Validate(modelCatalog); err != nil {
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
 
 	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return providersession.EffectivePolicySnapshot{}, err
+	}
 	if !s.policySelectionReadyLocked(client) {
 		s.mu.Unlock()
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectLifecycleRejected)
 	}
 	stored := cloneEffectivePolicy(policy)
 	s.effectivePolicy = &stored
@@ -457,13 +516,20 @@ func BaselineLifecyclePolicy(workspace, model, reasoning string) (LifecyclePolic
 // policy with every capability disabled. Availability never enables the
 // retained request-attestation mapping.
 func (s *Supervisor) SelectBaselinePolicy(ctx context.Context, model, reasoning string) (providersession.EffectivePolicySnapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
+	defer cancel()
 	return s.selectAgentPolicy(ctx, model, reasoning, false)
 }
 
 // SelectAgentPolicy selects the exact model and matching native sandbox mode.
 func (s *Supervisor) SelectAgentPolicy(ctx context.Context, policy LifecyclePolicy) (providersession.EffectivePolicySnapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return providersession.EffectivePolicySnapshot{}, err
+	}
 	if err := policy.validate(); err != nil {
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
 	readOnly := policy.Sandbox == providerSandboxReadOnly
 	if readOnly {
@@ -472,7 +538,7 @@ func (s *Supervisor) SelectAgentPolicy(ctx context.Context, policy LifecyclePoli
 		}
 	} else if policy.Sandbox != providerSandboxWorkspaceWrite || policy.ApprovalPolicy != providerApprovalPolicyUntrusted ||
 		policy.Reviewer != providerApprovalsReviewerUser || policy.AutoReview {
-		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
 	return s.selectAgentPolicy(ctx, policy.Model, policy.ReasoningEffort, readOnly)
 }
@@ -480,9 +546,12 @@ func (s *Supervisor) SelectAgentPolicy(ctx context.Context, policy LifecyclePoli
 // bindReadOnlyWorkspace ties configuration readback to the path used by this
 // connection. A later lifecycle request must supply that exact workspace.
 func (s *Supervisor) bindReadOnlyWorkspace(ctx context.Context, policy LifecyclePolicy) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	client, ready := s.lifecycleReady()
 	if !ready {
-		return s.rejectModelPolicy(DisconnectLifecycleRejected)
+		return s.rejectModelPolicyContext(ctx, DisconnectLifecycleRejected)
 	}
 	if err := s.verifyReadOnlyConfig(ctx, policy.Workspace); err != nil {
 		s.fail(DisconnectUnsafeConfiguration)
@@ -490,13 +559,17 @@ func (s *Supervisor) bindReadOnlyWorkspace(ctx context.Context, policy Lifecycle
 	}
 
 	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	if !s.ownsLifecycleClientLocked(client) {
 		s.mu.Unlock()
 		return ErrModelPolicyUnavailable
 	}
 	if workspace := s.lifecycle.readOnlyWorkspace; workspace != "" && workspace != policy.Workspace {
 		s.mu.Unlock()
-		return s.rejectModelPolicy(DisconnectPolicyMismatch)
+		return s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
 	s.lifecycle.readOnlyWorkspace = policy.Workspace
 	s.mu.Unlock()
@@ -508,7 +581,7 @@ func (s *Supervisor) selectAgentPolicy(ctx context.Context, model, reasoning str
 	if err != nil {
 		return providersession.EffectivePolicySnapshot{}, err
 	}
-	if _, err := s.SelectModelReasoning(providersession.ModelReasoningSelection{CatalogRef: catalog.CatalogRef, ModelRef: model, ReasoningRef: reasoning}); err != nil {
+	if _, err := s.selectModelReasoning(ctx, providersession.ModelReasoningSelection{CatalogRef: catalog.CatalogRef, ModelRef: model, ReasoningRef: reasoning}); err != nil {
 		return providersession.EffectivePolicySnapshot{}, err
 	}
 	advertisement := baselineNativePolicyAdvertisement()
@@ -522,18 +595,18 @@ func (s *Supervisor) selectAgentPolicy(ctx context.Context, model, reasoning str
 			PolicyRef: sandboxRef, Stable: true, Available: true, providerSandbox: providerSandboxReadOnly, providerSandboxType: "readOnly",
 		})
 	}
-	nativeCatalog, err := s.ProjectNativePolicies(advertisement)
+	nativeCatalog, err := s.projectNativePolicies(ctx, advertisement)
 	if err != nil {
 		return providersession.EffectivePolicySnapshot{}, err
 	}
-	if _, err := s.SelectNativePolicies(NativePolicySelection{CatalogRef: nativeCatalog.CatalogRef, ApprovalRef: approvalRef, SandboxRef: sandboxRef}); err != nil {
+	if _, err := s.selectNativePolicies(ctx, NativePolicySelection{CatalogRef: nativeCatalog.CatalogRef, ApprovalRef: approvalRef, SandboxRef: sandboxRef}); err != nil {
 		return providersession.EffectivePolicySnapshot{}, err
 	}
-	capabilityCatalog, err := s.ProjectCapabilities(baselineCapabilityAdvertisement())
+	capabilityCatalog, err := s.projectCapabilities(ctx, baselineCapabilityAdvertisement())
 	if err != nil {
 		return providersession.EffectivePolicySnapshot{}, err
 	}
-	return s.SelectCapabilities(CapabilitySelection{CatalogRef: capabilityCatalog.CatalogRef})
+	return s.selectCapabilities(ctx, CapabilitySelection{CatalogRef: capabilityCatalog.CatalogRef})
 }
 
 func baselineNativePolicyAdvertisement() NativePolicyAdvertisement {
@@ -559,6 +632,13 @@ func baselineCapabilityAdvertisement() CapabilityAdvertisement {
 		providerCapability: providerCapabilityAttestation,
 		providerEnabled:    true,
 	}}}
+}
+
+func (s *Supervisor) rejectModelPolicyContext(ctx context.Context, reason DisconnectReason) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.rejectModelPolicy(reason)
 }
 
 func (s *Supervisor) rejectModelPolicy(reason DisconnectReason) error {

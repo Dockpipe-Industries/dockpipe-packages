@@ -52,17 +52,39 @@ func (c *protocolClient) projectHistory(frame []byte) ([]byte, bool) {
 	return projected, true
 }
 
-func (c *protocolClient) splitFrame(data []byte, atEOF bool) (int, []byte, error) {
-	advance, frame, err := bufio.ScanLines(data, atEOF)
-	if err != nil || frame != nil || len(data) < maxFrameBytes {
-		return advance, frame, err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, request := range c.pending {
-		if c.stableWire && request.method == "thread/resume" {
+// Scanner keeps the unconsumed prefix on partial reads, even when it
+// reallocates the underlying buffer. Remember only its length.
+func (c *protocolClient) frameSplitter() bufio.SplitFunc {
+	checked := 0
+	return func(data []byte, atEOF bool) (int, []byte, error) {
+		newline := bytes.IndexByte(data[checked:], '\n')
+		if newline >= 0 || atEOF {
+			end := len(data)
+			advance := end
+			if newline >= 0 {
+				end = checked + newline
+				advance = end + 1
+			}
+			checked = 0
+			if advance == 0 {
+				return 0, nil, nil
+			}
+			if end > 0 && data[end-1] == '\r' {
+				end--
+			}
+			return advance, data[:end], nil
+		}
+		checked = len(data)
+		if checked < maxFrameBytes {
 			return 0, nil, nil
 		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for _, request := range c.pending {
+			if c.stableWire && request.method == "thread/resume" {
+				return 0, nil, nil
+			}
+		}
+		return 0, nil, bufio.ErrTooLong
 	}
-	return 0, nil, bufio.ErrTooLong
 }

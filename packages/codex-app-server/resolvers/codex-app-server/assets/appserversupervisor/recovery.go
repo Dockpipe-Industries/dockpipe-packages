@@ -352,6 +352,11 @@ func (s *Supervisor) VerifyIdleContinuation(ctx context.Context) error {
 	default:
 		return errors.New("idle continuation requires completed shutdown")
 	}
+	select {
+	case <-s.disconnectPublished:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	s.mu.RLock()
 	store, journal := s.store, s.audit
 	evidence, session := s.recoveryEvidence, s.session

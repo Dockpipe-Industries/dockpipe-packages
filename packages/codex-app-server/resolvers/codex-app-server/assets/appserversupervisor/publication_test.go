@@ -1,6 +1,7 @@
 package appserversupervisor
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"testing"
@@ -204,9 +205,15 @@ func TestStartupTimeoutDoesNotWaitForDisconnectAudit(t *testing.T) {
 	store := &stalledJournalStore{release: make(chan struct{})}
 	defer close(store.release)
 	s.audit = newAuditJournal(s.session, s.recoveryEvidence, store)
-	started := time.Now()
-	if err := s.Start(context.Background()); !errors.Is(err, ErrStartupDeadline) || s.State() != providersession.StateDisconnected || time.Since(started) > 500*time.Millisecond {
-		t.Fatalf("startup failed to close promptly: %v", err)
+	done := make(chan error, 1)
+	go func() { done <- s.Start(context.Background()) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrStartupDeadline) || s.State() != providersession.StateDisconnected {
+			t.Fatalf("startup failed to close promptly: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("startup waited on disconnect audit")
 	}
 	select {
 	case <-child.reaped:
@@ -242,8 +249,8 @@ func TestCancelledPublicationDoesNotReuseAuditedTurnSequence(t *testing.T) {
 		return ""
 	})
 	terminal := nextEvent(t, s)
-	if reason != DisconnectAuditFailure || terminal.Sequence != 2 || terminal.Summary != string(DisconnectAuditFailure) {
-		t.Fatalf("expired start was delivered or its sequence was reused: %+v", terminal)
+	if reason != DisconnectAuditFailure || providersession.ValidateNextSequence(0, terminal.Sequence) != nil || terminal.Summary != string(DisconnectAuditFailure) {
+		t.Fatalf("invalid stream termination: %+v", terminal)
 	}
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
@@ -257,4 +264,111 @@ func TestCancelledPublicationDoesNotReuseAuditedTurnSequence(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("delivery failure evidence missing")
+}
+
+func TestStartupBoundsHandshakeAndReadyPersistence(t *testing.T) {
+	for _, stage := range []string{"handshake", "ready"} {
+		t.Run(stage, func(t *testing.T) {
+			deadlines := testDeadlines()
+			deadlines.Startup = 100 * time.Millisecond
+			child := newFakeChild()
+			s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) {
+				return child, nil
+			}}, deadlines)
+			store := &stalledJournalStore{release: make(chan struct{})}
+			defer close(store.release)
+			s.audit = newAuditJournal(s.session, s.recoveryEvidence, store)
+			started := time.Now()
+			if stage == "ready" {
+				go func() {
+					scanner := bufio.NewScanner(child.stdinR)
+					if scanner.Scan() {
+						info := `{"userAgent":"codex/0.144.1","codexHome":"/tmp","platformFamily":"unix","platformOs":"linux"}`
+						_, _ = child.stdoutW.Write([]byte(response(1, info)))
+						scanner.Scan()
+					}
+				}()
+			}
+			done := make(chan error, 1)
+			go func() { done <- s.Start(context.Background()) }()
+			var result error
+			select {
+			case result = <-done:
+			case <-time.After(500 * time.Millisecond):
+				t.Fatal("handshake exceeded startup budget")
+			}
+			if !errors.Is(result, ErrStartupDeadline) || time.Since(started) > 500*time.Millisecond || s.Initialization().SchemaVersion != "" {
+				t.Fatalf("startup status = %v, initialization = %+v", result, s.Initialization())
+			}
+			select {
+			case <-child.reaped:
+			case <-time.After(time.Second):
+				t.Fatal("startup timeout abandoned child")
+			}
+		})
+	}
+}
+
+func TestShutdownReturnsConfirmedExitWhileDisconnectAuditStalls(t *testing.T) {
+	child := newFakeChild()
+	s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) {
+		return child, nil
+	}}, testDeadlines())
+	if err := startInitialized(t, s, child, ""); err != nil {
+		t.Fatal(err)
+	}
+	store := &stalledJournalStore{release: make(chan struct{})}
+	defer close(store.release)
+	s.audit.store = store
+	go func() {
+		var data [1]byte
+		_, _ = child.stdinR.Read(data[:])
+		child.exit(nil)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if err := s.Shutdown(ctx); err != nil || !s.ShutdownRecord().ExitSuccessful {
+		t.Fatalf("shutdown result = %v, record = %+v", err, s.ShutdownRecord())
+	}
+	select {
+	case <-s.disconnectPublished:
+		t.Fatal("stalled audit was incorrectly confirmed")
+	default:
+	}
+}
+
+type rejectFirstSave struct {
+	memoryAuditStore
+	rejected bool
+}
+
+func (store *rejectFirstSave) Save(ctx context.Context, evidence string, data []byte) error {
+	if !store.rejected {
+		store.rejected = true
+		return errors.New("save failed before installation")
+	}
+	return store.memoryAuditStore.Save(ctx, evidence, data)
+}
+
+func TestRejectedPublicationUsesNextAvailableJournalCursor(t *testing.T) {
+	s := newTestSupervisor(t, fakeLauncher{}, testDeadlines())
+	s.audit = newAuditJournal(s.session, s.recoveryEvidence, &rejectFirstSave{})
+	if s.emit(providersession.StateReady, "initialized", "initialization", "completed") {
+		t.Fatal("reported readiness after rejected save")
+	}
+	event := nextEvent(t, s)
+	if providersession.ValidateNextSequence(0, event.Sequence) != nil || event.State != providersession.StateDisconnected {
+		t.Fatalf("invalid stream termination: %+v", event)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		s.audit.mu.Lock()
+		last := s.audit.document.LastEvent
+		s.audit.mu.Unlock()
+		if last == 1 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("missing disconnect after pre-install rejection")
 }

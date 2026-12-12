@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -266,6 +267,73 @@ func TestApprovalPresentationUnavailableDuringExpiry(t *testing.T) {
 	}
 	if s.State() != providersession.StateWaitingForApproval {
 		t.Fatal("approval display lookup changed the expiry owner's lifecycle state")
+	}
+}
+
+type approvalAuditGate struct {
+	AuditStore
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (gate *approvalAuditGate) Save(ctx context.Context, evidence string, data []byte) error {
+	gate.once.Do(func() { close(gate.entered) })
+	<-gate.release
+	return gate.AuditStore.Save(ctx, evidence, data)
+}
+
+func TestDecisionDeliveryAuditHonorsCallerContext(t *testing.T) {
+	t.Run("approval", func(t *testing.T) {
+		s, child, scanner, _, _ := startApprovalTurn(t)
+		event := approvalRequest(t, s, child, 20, "item/commandExecution/requestApproval",
+			`{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1"}`)
+		assertBoundedDeliveryAudit(t, s, scanner, ErrDecisionUnavailable, func(ctx context.Context) error {
+			return s.Decide(ctx, providersession.ApprovalDecision{
+				Correlation: event.Approval.Correlation, Decision: providersession.DecisionApprove,
+			})
+		})
+	})
+	t.Run("user input", func(t *testing.T) {
+		s, _, scanner, request, prompt := startUserInputRequest(t)
+		assertBoundedDeliveryAudit(t, s, scanner, ErrUserInputResponseUnavailable, func(ctx context.Context) error {
+			return s.RespondUserInput(ctx, providersession.UserInputResponse{
+				Correlation: request.Correlation, PromptRef: request.PromptRef,
+				SelectedOptionRefs: []string{prompt.Options[0].OptionRef},
+			})
+		})
+	})
+}
+
+func assertBoundedDeliveryAudit(t *testing.T, s *Supervisor, scanner *bufio.Scanner, expected error, deliver func(context.Context) error) {
+	t.Helper()
+	gate := &approvalAuditGate{entered: make(chan struct{}), release: make(chan struct{})}
+	defer close(gate.release)
+	s.audit.mu.Lock()
+	gate.AuditStore = s.audit.store
+	s.audit.store = gate
+	s.audit.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- deliver(ctx) }()
+	if !scanner.Scan() {
+		t.Fatal("the valid reply did not reach the native child")
+	}
+	select {
+	case <-gate.entered:
+	case <-time.After(time.Second):
+		t.Fatal("delivery did not reach the audit store")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, expected) {
+			t.Fatalf("delivery confirmed without its audit: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("delivery audit ignored the cancelled operation")
 	}
 }
 

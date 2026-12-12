@@ -14,9 +14,10 @@ import (
 // the existing provider-neutral intent; this package maps it to the exact
 // active private turn and waits for the terminal confirmation.
 var (
-	ErrCancellationUnavailable  = errors.New("app server cancellation is unavailable")
-	ErrCancellationRejected     = errors.New("app server cancellation was rejected")
-	ErrCancellationTurnFinished = errors.New("app server turn finished before interruption")
+	ErrCancellationUnavailable     = errors.New("app server cancellation is unavailable")
+	ErrCancellationRejected        = errors.New("app server cancellation was rejected")
+	ErrCancellationTurnFinished    = errors.New("app server turn finished before interruption")
+	ErrCancellationApprovalPending = errors.New("app server turn is awaiting an approval decision")
 )
 
 type pendingCancellation struct {
@@ -46,7 +47,7 @@ func (s *Supervisor) Cancel(parent context.Context, intent providersession.Cance
 		s.mu.Unlock()
 		return ErrCancellationTurnFinished
 	}
-	if !s.ownsLifecycleClientLocked(client) || s.state != providersession.StateRunning || !s.lifecycle.active || s.lifecycle.pending != nil || s.lifecycle.cancellation != nil {
+	if !s.ownsLifecycleClientLocked(client) || !s.lifecycle.active || s.lifecycle.cancellation != nil {
 		s.mu.Unlock()
 		return s.rejectCancellation(DisconnectEventOrdering)
 	}
@@ -54,6 +55,14 @@ func (s *Supervisor) Cancel(parent context.Context, intent providersession.Cance
 	if intent.Session != s.session || intent.Correlation != expected {
 		s.mu.Unlock()
 		return s.rejectCancellation(DisconnectCorrelationMismatch)
+	}
+	if s.state == providersession.StateWaitingForApproval && s.lifecycle.pending != nil {
+		s.mu.Unlock()
+		return ErrCancellationApprovalPending
+	}
+	if s.state != providersession.StateRunning || s.lifecycle.pending != nil {
+		s.mu.Unlock()
+		return s.rejectCancellation(DisconnectEventOrdering)
 	}
 	pending := &pendingCancellation{intent: intent}
 	s.lifecycle.cancellation = pending
@@ -76,7 +85,16 @@ func (s *Supervisor) Cancel(parent context.Context, intent providersession.Cance
 	}()
 	result, err := s.lifecycleRequestOrdered(parent, client, "turn/interrupt", map[string]any{"threadId": intent.Session.SessionID, "turnId": intent.Correlation.InteractionID}, applied)
 	if err != nil {
-		s.fail(client.failureReason())
+		if s.finishedCancellation(client, intent) {
+			return ErrCancellationTurnFinished
+		}
+		reason := client.failureReason()
+		if errors.Is(err, errInterruptRejected) {
+			reason = DisconnectProviderError
+		} else if errors.Is(err, context.DeadlineExceeded) || parent.Err() != nil {
+			reason = DisconnectRequestDeadline
+		}
+		s.fail(reason)
 		return ErrCancellationUnavailable
 	}
 	if s.finishedCancellation(client, intent) {
@@ -248,6 +266,7 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 		}
 		s.lifecycle.cancellation = nil
 		if status == "interrupted" {
+			s.lifecycle.lastFinishedTurn = turnID
 			s.lifecycle.turnID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.turnNotified, s.lifecycle.itemID = "", false, false, false, ""
 			s.completedTurnText = ""
 			s.completedTurnTextReady = false

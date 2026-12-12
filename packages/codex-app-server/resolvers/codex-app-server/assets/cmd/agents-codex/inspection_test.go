@@ -15,6 +15,8 @@ import (
 
 const fixtureInspectionMode = "AGENTS_CODEX_FIXTURE_INSPECTION"
 
+var qualifiedSkillName = strings.Repeat("p", 63) + ":" + strings.Repeat("s", 64)
+
 func TestInspectProjectsOnlyAllowedMetadata(t *testing.T) {
 	_, unusedState := fakeEnvironment(t)
 	cases := []struct {
@@ -24,7 +26,7 @@ func TestInspectProjectsOnlyAllowedMetadata(t *testing.T) {
 		{section: "models", labels: []string{"fixture-model"}},
 		{section: "account", labels: []string{"Signed in to ChatGPT (Plus)"}},
 		{section: "usage", labels: []string{"Primary window (300 min) · 75% remaining", "Secondary window · 9% remaining"}},
-		{section: "skills", labels: []string{"Fixture Skill · Enabled"}},
+		{section: "skills", labels: []string{"Fixture Skill · Enabled", qualifiedSkillName + " · Enabled"}},
 		{section: "mcp", labels: []string{"-fixture-server · Enabled", "_fixture-unavailable · Disabled"}},
 		{section: "plugins", labels: []string{"fixture-plugin · Enabled"}},
 	}
@@ -226,7 +228,8 @@ func fakeInspectionReply(request fakeRequest, mode, privateMarker string) (any, 
 			return nil, errors.New("unexpected skill scope")
 		}
 		skill := map[string]any{"name": "Fixture Skill", "enabled": true, "path": privateMarker, "description": privateMarker}
-		return map[string]any{"data": []any{map[string]any{"cwd": params.Cwds[0], "skills": []any{skill}}}}, nil
+		namespaced := map[string]any{"name": qualifiedSkillName, "enabled": true, "path": privateMarker}
+		return map[string]any{"data": []any{map[string]any{"cwd": params.Cwds[0], "skills": []any{skill, namespaced}}}}, nil
 	case "config/read":
 		var params struct {
 			Cwd           string `json:"cwd"`

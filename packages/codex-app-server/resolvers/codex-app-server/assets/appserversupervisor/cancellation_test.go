@@ -54,6 +54,12 @@ func TestCancellationProjectsIntentDeliversExactInterruptAndWaitsForTerminal(t *
 	if event.Kind != providersession.EventStateChanged || event.State != providersession.StateCancelled || event.Summary != "cancelled" || event.Correlation != intent.Correlation {
 		t.Fatalf("cancelled terminal projection = %+v", event)
 	}
+	if err := s.Cancel(context.Background(), intent); !errors.Is(err, ErrCancellationTurnFinished) {
+		t.Fatalf("late cancel after confirmed interruption = %v", err)
+	}
+	if s.State() != providersession.StateCancelled {
+		t.Fatalf("late stop changed the confirmed state to %s", s.State())
+	}
 }
 
 func TestCancellationAcceptsCurrentEmptyInterruptAcknowledgement(t *testing.T) {
@@ -203,6 +209,49 @@ func TestNormalCompletionBeforeInterruptAcknowledgementKeepsIdle(t *testing.T) {
 	sendNotification(t, child, "thread/status/changed", `{"threadId":"thread-1","status":"idle"}`)
 	if event := nextEvent(t, s); event.Summary != "thread_idle" || s.State() == providersession.StateDisconnected {
 		t.Fatalf("idle was lost after a late cancellation: %+v", event)
+	}
+}
+
+func TestLateInterruptErrorPreservesCompletedTurn(t *testing.T) {
+	s, child, scanner, _, turn := startEventTurn(t)
+	done := beginCancellation(t, s, scanner, cancellationIntent(turn))
+	sendNotification(t, child, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`)
+	if event := nextEvent(t, s); event.Summary != "turn_completed" {
+		t.Fatalf("terminal = %+v", event)
+	}
+	// Exercise a JSON-RPC error response instead of an interrupt acknowledgement.
+	_, _ = child.stdoutW.Write([]byte(`{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"turn already completed"}}` + "\n"))
+	if err := <-done; !errors.Is(err, ErrCancellationTurnFinished) {
+		t.Fatalf("late interrupt error = %v", err)
+	}
+	sendNotification(t, child, "thread/status/changed", `{"threadId":"thread-1","status":"idle"}`)
+	if event := nextEvent(t, s); event.Summary != "thread_idle" || s.State() == providersession.StateDisconnected {
+		t.Fatalf("idle was lost after RPC error: %+v", event)
+	}
+}
+
+func TestCancellationKeepsConnectionWhenExactTurnHasPendingApproval(t *testing.T) {
+	s, _, _, _, turn := startEventTurn(t)
+	s.mu.Lock()
+	s.state = providersession.StateWaitingForApproval
+	s.lifecycle.pending = &pendingRequest{kind: pendingCommand}
+	s.mu.Unlock()
+	client, _ := s.lifecycleReady()
+	before := protocolRequestID(client)
+	intent := cancellationIntent(turn)
+	if err := s.Cancel(context.Background(), intent); !errors.Is(err, ErrCancellationApprovalPending) {
+		t.Fatalf("pending approval error = %v", err)
+	}
+	if s.State() != providersession.StateWaitingForApproval || protocolRequestID(client) != before {
+		t.Fatal("cancel disturbed the pending approval")
+	}
+
+	intent.Correlation.InteractionID = "other-turn"
+	if err := s.Cancel(context.Background(), intent); !errors.Is(err, ErrCancellationRejected) {
+		t.Fatalf("mismatched pending approval error = %v", err)
+	}
+	if event := nextEvent(t, s); event.Summary != string(DisconnectCorrelationMismatch) {
+		t.Fatalf("mismatched pending approval event = %+v", event)
 	}
 }
 

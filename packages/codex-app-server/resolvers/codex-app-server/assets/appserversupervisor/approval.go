@@ -133,7 +133,11 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 		s.mu.Unlock()
 		return DisconnectMalformedEnvelope
 	}
-	if params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID || params.ItemID != s.lifecycle.itemID {
+	// A native user-input tool call sends its request with a call ID but
+	// without a separate item/started notification.
+	standaloneQuestion := s.initialization.StableWire && kind == pendingUserInput && s.lifecycle.itemID == ""
+	if params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID ||
+		(!standaloneQuestion && params.ItemID != s.lifecycle.itemID) {
 		if params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID {
 			s.lastNotification = "approval_turn_mismatch"
 		} else {
@@ -154,7 +158,7 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 	s.lifecycle.requestCounter++
 	requestRef := "request-" + strconv.FormatUint(s.lifecycle.requestCounter, 10)
 	decisionRef := "decision-" + strconv.FormatUint(s.lifecycle.requestCounter, 10)
-	correlation := s.eventCorrelation(s.lifecycle.turnID, s.lifecycle.itemID)
+	correlation := s.eventCorrelation(s.lifecycle.turnID, params.ItemID)
 	correlation.RequestID, correlation.DecisionID = requestRef, decisionRef
 	pending := &pendingRequest{providerID: providerID, kind: kind, correlation: correlation, nativeDenial: nativeDenial}
 	if s.initialization.StableWire {
@@ -169,6 +173,9 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 		}
 		pending.prompt = &prompt
 		pending.input = &input
+		if standaloneQuestion {
+			s.lifecycle.turnNotified = true
+		}
 	} else {
 		approval := providersession.ApprovalRequest{
 			Correlation:      correlation,
@@ -565,7 +572,7 @@ func (s *Supervisor) RespondUserInput(parent context.Context, response providers
 		s.fail(DisconnectTransportClosed)
 		return ErrUserInputResponseUnavailable
 	}
-	if !s.auditOperation("user_input", "delivered", "waiting", "user_input_delivered", correlation, started) {
+	if !s.auditOperationContext(ctx, "user_input", "delivered", "waiting", "user_input_delivered", correlation, started) {
 		return ErrUserInputResponseUnavailable
 	}
 	return nil
@@ -655,7 +662,7 @@ func (s *Supervisor) Decide(parent context.Context, decision providersession.App
 		s.fail(DisconnectTransportClosed)
 		return ErrDecisionUnavailable
 	}
-	if !s.auditOperation("approval", "delivered", "waiting", "approval_delivered", decision.Correlation, started) {
+	if !s.auditOperationContext(ctx, "approval", "delivered", "waiting", "approval_delivered", decision.Correlation, started) {
 		return ErrDecisionUnavailable
 	}
 	if decision.Decision == providersession.DecisionDeny {

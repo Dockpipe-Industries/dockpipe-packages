@@ -60,9 +60,16 @@ optional `thread`, `model`, `reasoning`, `read_only`, and `state_dir`. Subsequen
 request `cancel`, `steer` with `text`, or `decision` with `id` and `allow`. Output
 uses `thread`, `delta`, `tool`, `approval`, `decision_received`, `usage`, and
 `done` messages. The decision receipt confirms that the supervisor delivered
-the correlated response. One
-`done` terminates every request. Provider-native free-form questions leave the
-turn outcome unknown.
+the correlated response. One `done` terminates every request.
+
+A writable turn can also emit a non-secret `question` with an opaque `id`,
+`text` and `options`. Reply once with `op: "answer"`, the matching `id` and
+either a listed `choice` ID or, when the list is empty, nonblank `text` up to
+4096 UTF-8 bytes. The `answer_received` event acknowledges dispatch. Multiple
+questions, secret prompts and custom Other answers are unsupported. Stopping
+a pending question never fabricates a response. The adapter respects the
+native configuration. In Codex CLI 0.144.1, `codex features list` reports
+`default_mode_request_user_input` under development and off by default.
 
 ## Provider inspection
 

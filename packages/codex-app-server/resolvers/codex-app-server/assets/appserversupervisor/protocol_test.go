@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -382,9 +381,26 @@ func TestResumeHistoryBudgetRequiresMatchingStableRequest(t *testing.T) {
 	}
 }
 
+type recordingStdin struct {
+	attempt chan struct{}
+}
+
+func (writer recordingStdin) Write(data []byte) (int, error) {
+	select {
+	case writer.attempt <- struct{}{}:
+	default:
+	}
+	return len(data), nil
+}
+
+func (recordingStdin) Close() error {
+	return nil
+}
+
 func TestClaimTimeoutCannotDispatchAfterReturn(t *testing.T) {
 	child := newFakeChild()
-	client := newProtocolClient(child.stdinW, child.stdoutR, time.Second, func(DisconnectReason) {})
+	writer := recordingStdin{attempt: make(chan struct{}, 1)}
+	client := newProtocolClient(writer, child.stdoutR, time.Second, func(DisconnectReason) {})
 	defer child.stdoutW.Close()
 	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -411,8 +427,31 @@ func TestClaimTimeoutCannotDispatchAfterReturn(t *testing.T) {
 	}
 	close(release)
 	<-finished
-	child.stdinW.Close()
-	if data, err := io.ReadAll(child.stdinR); err != nil || len(data) != 0 {
+	select {
+	case <-writer.attempt:
 		t.Fatal("late claim wrote to the provider")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestFrameSplitterResetsAcrossPartialReadsAndEOF(t *testing.T) {
+	client := protocolClient{}
+	split := client.frameSplitter()
+	for _, prefix := range []string{"abc", "abcd", "abcd\r"} {
+		if advance, token, err := split([]byte(prefix), false); advance != 0 || token != nil || err != nil {
+			t.Fatal("consumed partial line")
+		}
+	}
+	advance, token, err := split([]byte("abcd\r\nx\ny"), false)
+	if advance != 6 || string(token) != "abcd" || err != nil {
+		t.Fatal("invalid first frame")
+	}
+	advance, token, err = split([]byte("x\ny"), true)
+	if advance != 2 || string(token) != "x" || err != nil {
+		t.Fatal("skipped newline on next frame")
+	}
+	advance, token, err = split([]byte("y"), true)
+	if advance != 1 || string(token) != "y" || err != nil {
+		t.Fatal("lost final unterminated frame")
 	}
 }
