@@ -342,10 +342,13 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 			submitDecision(message)
 		}
 		if cancelRequested && completed.Type == "" && pendingOperation == "steer" && pending != nil {
-			// An unanswered steer owns the lifecycle lock. Shut down the
-			// transport now and preserve the unconfirmed outcome.
-			completed = terminal("unknown", "Cancellation closed the Codex session while a steering request was pending.")
-			break
+			if !consumeCompletedSteer(pending) {
+				// An unanswered steer can still hold the lifecycle lock.
+				completed = terminal("unknown", "Cancellation closed the Codex session while a steering request was pending.")
+				break
+			}
+			pending = nil
+			pendingOperation = ""
 		}
 		if cancelRequested && (awaitingCancelApproval || (approvalAnswered && approval != nil)) && approvalTimer == nil {
 			approvalTimer = time.NewTimer(approvalCancelDeadline)
@@ -594,6 +597,17 @@ func continuationLost(completed outputMessage) outputMessage {
 	}
 	completed.Text += "Codex continuation could not be saved."
 	return completed
+}
+
+// Stop can win the input select even when a previous steer has returned.
+// Either result frees the lifecycle lock and permits a native interrupt.
+func consumeCompletedSteer(result <-chan error) bool {
+	select {
+	case <-result:
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *adapter) control(ctx context.Context, turn appserversupervisor.LifecycleReference, message inputMessage, approval *providersession.ApprovalRequest) <-chan error {

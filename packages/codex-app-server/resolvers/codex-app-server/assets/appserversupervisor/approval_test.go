@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -419,7 +420,20 @@ func assertExpiryCancelsQueuedResponse(t *testing.T, s *Supervisor, scanner *buf
 	}
 }
 
-func TestNativeDenialAcknowledgmentDoesNotPublishRunning(t *testing.T) {
+type denialResponseWriter struct {
+	io.WriteCloser
+	written chan struct{}
+	release <-chan struct{}
+}
+
+func (writer denialResponseWriter) Write(data []byte) (int, error) {
+	written, err := writer.WriteCloser.Write(data)
+	close(writer.written)
+	<-writer.release
+	return written, err
+}
+
+func TestEarlyNativeDenialAcknowledgmentPreservesDeliveryReceipt(t *testing.T) {
 	s, child, scanner, _, _ := startApprovalTurn(t)
 	event := approvalRequest(t, s, child, 22, "item/commandExecution/requestApproval",
 		`{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1"}`)
@@ -427,6 +441,11 @@ func TestNativeDenialAcknowledgmentDoesNotPublishRunning(t *testing.T) {
 	if !ready {
 		t.Fatal("fixture lost its transport")
 	}
+	responseWritten := make(chan struct{})
+	returnWrite := make(chan struct{})
+	var releaseWrite sync.Once
+	defer releaseWrite.Do(func() { close(returnWrite) })
+	client.stdin = denialResponseWriter{WriteCloser: client.stdin, written: responseWritten, release: returnWrite}
 	gate := &approvalAuditGate{entered: make(chan struct{}), release: make(chan struct{})}
 	var releaseAudit sync.Once
 	defer releaseAudit.Do(func() { close(gate.release) })
@@ -444,22 +463,56 @@ func TestNativeDenialAcknowledgmentDoesNotPublishRunning(t *testing.T) {
 		t.Fatal("denial did not reach Codex")
 	}
 	select {
-	case <-gate.entered:
+	case <-responseWritten:
 	case <-time.After(time.Second):
-		t.Fatal("denial delivery did not start auditing")
+		t.Fatal("fixture writer did not deliver the denial")
 	}
 	sendNotification(t, child, "serverRequest/resolved", `{"threadId":"thread-1","requestId":22}`)
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		s.mu.RLock()
+		pending := s.lifecycle.pending
+		acknowledged := pending != nil && pending.timer == nil
+		s.mu.RUnlock()
+		if acknowledged {
+			break
+		}
+		select {
+		case <-ticker.C:
+		case <-client.done:
+			t.Fatal("denial acknowledgement closed the transport before delivery auditing")
+		case <-deadline.C:
+			t.Fatal("fixture did not process the native acknowledgement")
+		}
+	}
 	select {
-	case <-client.done:
+	case <-gate.entered:
+		t.Fatal("delivery audit started before the transport returned")
+	default:
+	}
+	releaseWrite.Do(func() { close(returnWrite) })
+	select {
+	case <-gate.entered:
 	case <-time.After(time.Second):
-		t.Fatal("denial acknowledgement did not close the transport")
+		t.Fatal("acknowledgement prevented auditing the denial")
+	}
+	if state := s.State(); state != providersession.StateWaitingForApproval {
+		t.Fatalf("denial acknowledgement changed state before the audit: %s", state)
 	}
 	releaseAudit.Do(func() { close(gate.release) })
 	if event := nextEvent(t, s); event.State != providersession.StateDisconnected || event.Summary != string(DisconnectApprovalDenied) {
 		t.Fatalf("denial acknowledgement published another state: %+v", event)
 	}
-	if err := <-result; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("denial delivery was not confirmed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("denial decision did not return after auditing")
 	}
 }
 

@@ -823,3 +823,16 @@ func noticeUsage(notice func(string, any), threadID, turnID string) {
 		"threadId": threadID, "turnId": turnID, "tokenUsage": map[string]any{"last": usage, "total": usage, "modelContextWindow": 128000},
 	})
 }
+
+func TestStopConsumesCompletedSteerWithoutWaiting(t *testing.T) {
+	for _, err := range []error{nil, errors.New("steer rejected")} {
+		pending := make(chan error, 1)
+		if consumeCompletedSteer(pending) {
+			t.Fatal("unfinished steer treated as completed")
+		}
+		pending <- err
+		if !consumeCompletedSteer(pending) || len(pending) != 0 {
+			t.Fatalf("completed steer not consumed: %v", err)
+		}
+	}
+}
