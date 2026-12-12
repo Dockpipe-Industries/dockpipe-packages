@@ -107,7 +107,11 @@ func TestWorkspaceFileSearchRejectsMalformedAndUnscopedPaths(t *testing.T) {
 	}{
 		{relativePath: "/absolute", fileName: "absolute"},
 		{relativePath: "C:/drive", fileName: "drive"},
-		{relativePath: "folder/file:stream", fileName: "file:stream"},
+		{relativePath: "C:drive", fileName: "C:drive"},
+		{relativePath: `C:\drive`, fileName: `C:\drive`},
+		{relativePath: `\server\share`, fileName: `\server\share`},
+		{relativePath: `folder\..\outside`, fileName: `folder\..\outside`},
+		{relativePath: "folder/../outside:note", fileName: "outside:note"},
 		{relativePath: "../outside", fileName: "outside"},
 		{relativePath: "folder/../traversal", fileName: "traversal"},
 		{relativePath: "folder/./alias", fileName: "alias"},
@@ -115,19 +119,9 @@ func TestWorkspaceFileSearchRejectsMalformedAndUnscopedPaths(t *testing.T) {
 		{relativePath: "folder/", fileName: "folder"},
 		{relativePath: ".", fileName: "."},
 		{relativePath: "", fileName: ""},
-		{relativePath: " ", fileName: " "},
 		{relativePath: "folder/real", fileName: "claim"},
-		{relativePath: "folder/control\u0001", fileName: "control\u0001"},
-		{relativePath: "folder/tab\t", fileName: "tab\t"},
-		{relativePath: "folder/line\u2028break", fileName: "line\u2028break"},
-		{relativePath: "folder/bidi\u202e", fileName: "bidi\u202e"},
-		{relativePath: strings.Repeat("é", 2049), fileName: strings.Repeat("é", 2049)},
-	}
-	if runtime.GOOS != "windows" {
-		rejected = append(rejected, struct {
-			relativePath string
-			fileName     string
-		}{relativePath: "bad\\separator", fileName: "separator"})
+		{relativePath: "folder/bad:label", fileName: "claim"},
+		{relativePath: "folder/nul\x00", fileName: "nul\x00"},
 	}
 	for _, test := range rejected {
 		row := workspaceFileFixture{
@@ -152,6 +146,30 @@ func TestWorkspaceFileSearchRejectsMalformedAndUnscopedPaths(t *testing.T) {
 		if options, err := projectWorkspaceFiles(context.Background(), json.RawMessage(raw), workspace); err == nil || options != nil {
 			t.Fatalf("malformed search reply was accepted: %s", raw)
 		}
+	}
+}
+
+func TestWorkspaceFileSearchSkipsUnsupportedLocalNamesAndKeepsSiblings(t *testing.T) {
+	workspace := t.TempDir()
+	names := []string{"first.md", "line\u2028break.md", "direction\u202efile.md"}
+	if runtime.GOOS != "windows" {
+		names = append(names, "draft:note.md", "literal\\separator.md", "control\x01.md", "line\nbreak.md", "tab\t.md", " ")
+	}
+	names = append(names, "last.md")
+	rows := make([]workspaceFileFixture, 0, len(names)+1)
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(workspace, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, workspaceFileFixture{Root: workspace, Path: name, FileName: name, Type: "file"})
+	}
+	rows = append(rows, workspaceFileFixture{
+		Root: workspace, Path: strings.Repeat("folder/", 600) + "large.md", FileName: "large.md", Type: "file",
+	})
+	options, err := projectWorkspaceFiles(context.Background(), encodeWorkspaceFileFixture(t, rows), workspace)
+	if err != nil || len(options) != 2 || options[0].ID != "file-1" || options[0].Text != "first.md" ||
+		options[1].ID != "file-2" || options[1].Text != "last.md" {
+		t.Fatalf("unsupported local names affected valid siblings: %+v, %v", options, err)
 	}
 }
 

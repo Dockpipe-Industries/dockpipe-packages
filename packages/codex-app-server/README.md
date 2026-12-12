@@ -198,9 +198,12 @@ The optional `workspace_files` capability enables file-path lookup with
 of up to 256 UTF-8 bytes. Native fuzzy matching ranks filenames and paths.
 The request supplies the exact workspace as its only search root. Results
 contain IDs such as `file-1` and slash-separated paths relative to that root.
-Directory matches are skipped. This section accepts neither `thread` nor
-`cursor`. Only file metadata is queried. File contents and continuation
-claims remain unchanged. Results remain transient in the inspection client.
+Directory matches, stale entries, links, and filenames unsuitable for portable
+display are omitted while valid matches retain their rank. For example,
+a Unix filename with a colon, a literal backslash, or a control character is
+omitted. An unsafe path or malformed native response fails the lookup. This
+section accepts neither `thread` nor `cursor`. The adapter queries file
+metadata only. Results remain transient in the inspection client.
 
 ## Validation
 

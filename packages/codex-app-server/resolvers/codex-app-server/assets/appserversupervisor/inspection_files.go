@@ -89,26 +89,44 @@ func projectWorkspaceFileMatch(raw json.RawMessage, workspace string) (string, b
 		return "", false, errInspectionResponse
 	}
 	relativePath := filepath.ToSlash(match.Path)
-	if !validToolText(relativePath, maxInspectionFilePathBytes) || relativePath == "." || strings.TrimSpace(relativePath) == "" ||
-		!fs.ValidPath(relativePath) || !filepath.IsLocal(relativePath) || strings.ContainsAny(relativePath, "\\:\r\n\t\u2028\u2029") ||
-		path.Base(relativePath) != match.FileName {
+	if !validWorkspaceSearchPath(relativePath) || path.Base(relativePath) != match.FileName {
 		return "", false, errInspectionResponse
+	}
+	if match.Type != "file" && match.Type != "directory" {
+		return "", false, errInspectionResponse
+	}
+	if match.Type == "directory" || strings.TrimSpace(relativePath) == "" ||
+		!validToolText(relativePath, maxInspectionFilePathBytes) ||
+		strings.ContainsAny(relativePath, "\\:\r\n\t\u2028\u2029") {
+		// A scoped native name may be unsuitable for display as a portable
+		// path. Keep processing the ranked page without exposing that name.
+		return "", false, nil
+	}
+	return relativePath, true, nil
+}
+
+func validWorkspaceSearchPath(relativePath string) bool {
+	// Check both separator conventions for ambiguous traversal and roots.
+	// Unix backslashes remain literal in the basename check and projection.
+	portable := strings.ReplaceAll(relativePath, "\\", "/")
+	if portable == "." || !fs.ValidPath(portable) || strings.ContainsRune(relativePath, '\x00') ||
+		!filepath.IsLocal(relativePath) {
+		return false
+	}
+	if len(portable) >= 2 && portable[1] == ':' {
+		first := portable[0]
+		if first >= 'A' && first <= 'Z' || first >= 'a' && first <= 'z' {
+			return false
+		}
 	}
 	if runtime.GOOS == "windows" {
 		for _, part := range strings.Split(relativePath, "/") {
 			if strings.TrimRight(part, " .") != part {
-				return "", false, errInspectionResponse
+				return false
 			}
 		}
 	}
-	switch match.Type {
-	case "file":
-		return relativePath, true, nil
-	case "directory":
-		return relativePath, false, nil
-	default:
-		return "", false, errInspectionResponse
-	}
+	return true
 }
 
 // Check filesystem metadata with Lstat one component at a time and skip
