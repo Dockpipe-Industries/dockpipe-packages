@@ -1,6 +1,6 @@
 """Recover plain drafts only when every route is proven not to have launched."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 import sqlite3
 import sys
@@ -32,7 +32,7 @@ class UnsentDraftTests(unittest.TestCase):
             for name in ("first", "second")
         }
         self.backend = Backend(self.workspace, self.state, self.providers)
-        self.addCleanup(self.backend.close)
+        self.addCleanup(lambda: self.backend.close())
         self.cid = self.backend.create()
         self.held = {}
         self.releases = {}
@@ -154,13 +154,72 @@ class UnsentDraftTests(unittest.TestCase):
         self.assertEqual(self.backend.conversation(self.cid)["draft"], "draft B")
         self.assertFalse(self.backend._draft_recovery)
 
-    def test_outcome_storage_failure_discards_recovery_tracking(self):
+    def test_locked_outcome_retries_and_restores_the_draft_once(self):
         self.send_held()
-        self.backend.db.execute("""
-            CREATE TRIGGER reject_outcome BEFORE UPDATE OF status ON runs
-            WHEN NEW.status='failure'
-            BEGIN SELECT RAISE(ABORT, 'cannot save outcome'); END
-        """)
-        self.finish()
-        self.assertTrue(self.backend.storage_failure)
+        rid = self.backend.snapshot()["runs"][0]["id"]
+        with self.block_history_commit():
+            self.finish()
+            for _ in range(2):
+                snapshot = self.backend.snapshot()
+                self.assertEqual(snapshot["runs"][0]["status"], "running")
+                self.assertEqual(self.backend.conversation(self.cid)["draft"], "")
+            self.assertIn(rid, self.backend._prelaunch_outcomes)
+
+        for _ in range(2):
+            run = self.backend.snapshot()["runs"][0]
+            self.assertEqual(run["status"], "failure")
+            self.assertEqual(run["source"], "unsent_prompt")
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "draft B")
+        self.assertFalse(self.backend.preference("workspace_writer"))
+        self.assertFalse(self.backend._prelaunch_outcomes)
         self.assertFalse(self.backend._draft_recovery)
+        notices = [row["text"] for row in self.backend.messages(self.cid) if row["role"] == "system"]
+        self.assertEqual(notices.count("Cannot start provider."), 1)
+
+    def test_new_edit_after_terminal_commit_failure_wins_over_recovery(self):
+        for draft in ("new draft C", ""):
+            with self.subTest(draft=draft):
+                self.send_held()
+                rid = self.backend.snapshot()["runs"][0]["id"]
+                with self.block_history_commit():
+                    self.finish()
+                    self.assertIn(rid, self.backend._prelaunch_outcomes)
+
+                self.backend.edit(self.cid, draft=draft)
+                self.backend.snapshot()
+                self.assertEqual(self.backend.run(rid)["status"], "failure")
+                self.assertEqual(self.backend.conversation(self.cid)["draft"], draft)
+
+    def test_both_failed_routes_retry_before_restoring_broadcast_draft(self):
+        self.backend.edit(self.cid, both=True)
+        self.send_held(broadcast=True)
+        with self.block_history_commit():
+            self.finish("first")
+            self.finish("second")
+            self.assertEqual(len(self.backend._prelaunch_outcomes), 2)
+            self.assertEqual(self.backend.conversation(self.cid)["draft"], "")
+
+        snapshot = self.backend.snapshot()
+        self.assertEqual({run["status"] for run in snapshot["runs"]}, {"failure"})
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "draft B")
+        self.assertFalse(self.backend._prelaunch_outcomes)
+
+    def test_close_retries_before_reopen_can_mark_the_run_unknown(self):
+        self.send_held()
+        rid = self.backend.snapshot()["runs"][0]["id"]
+        with self.block_history_commit():
+            self.finish()
+            self.assertIn(rid, self.backend._prelaunch_outcomes)
+
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.assertEqual(self.backend.run(rid)["status"], "failure")
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "draft B")
+
+    @contextmanager
+    def block_history_commit(self):
+        self.backend.db.execute("PRAGMA busy_timeout=0")
+        with closing(sqlite3.connect(self.state / "history.sqlite3")) as observer:
+            observer.execute("BEGIN")
+            observer.execute("SELECT id FROM runs").fetchall()
+            yield

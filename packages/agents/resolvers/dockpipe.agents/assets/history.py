@@ -148,19 +148,33 @@ class History:
             if run_id and self.run(run_id)["conversation"] != cid:
                 raise ValueError("The task is no longer in this conversation.")
             self.set_preference("focus", cid + ":" + run_id)
+            self.set_preference("focus_id", uuid.uuid4().hex)
+
+    def _focus_request(self):
+        row = self.db.execute("""
+            SELECT value, (SELECT value FROM preferences WHERE key='focus_id')
+            FROM preferences WHERE key='focus'
+        """).fetchone()
+        return tuple(row) if row else ("", None)
 
     def take_focus(self, *, strict=False):
-        """Consume a queued dashboard link, optionally surfacing storage contention."""
+        """Consume the latest queued dashboard link.
+
+        For a manual switch, strict mode consumes only the link observed at the
+        start of the claim and lets storage contention block the switch.
+        """
         try:
             with self.lock, self.db:
-                if not self.preference("focus"):
+                observed = self._focus_request()
+                if not observed[0]:
                     return ""
                 self.db.execute("BEGIN IMMEDIATE")
-                target = self.preference("focus")
-                if not target:
+                current = self._focus_request()
+                if not current[0] or (strict and current != observed):
                     return ""
                 self.set_preference("focus", "")
-                return tuple(target.split(":", 1))
+                self.db.execute("DELETE FROM preferences WHERE key='focus_id'")
+                return tuple(current[0].split(":", 1))
         except sqlite3.OperationalError as error:
             message = str(error).lower()
             if not strict and ("locked" in message or "busy" in message):

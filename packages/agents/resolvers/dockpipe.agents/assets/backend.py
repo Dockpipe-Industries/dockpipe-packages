@@ -217,6 +217,7 @@ class Backend(History):
         self.seen_decisions = {}
         self.pending_receipts = {}
         self._draft_recovery = {}
+        self._prelaunch_outcomes = {}
         self.questions = {}
         self._terminal = TerminalOutput()
 
@@ -334,6 +335,7 @@ class Backend(History):
 
     def snapshot(self):
         with self.lock:
+            self._retry_prelaunch_outcomes()
             if self.storage_failure:
                 raise ValueError(self.storage_failure)
             conversations, runs = self.snapshot_rows()
@@ -880,26 +882,50 @@ class Backend(History):
         """, (key, f"Send a separate billable, read-only task to {provider.name}?\n{objective}", run["id"]))
 
     def _recover_unsent_draft(self, run, source):
-        """Restore only a wholly undispatched send with no subsequent draft edit."""
+        """Restore a wholly undispatched send and return the batch to retire on commit."""
         cid = run["conversation"]
         recovery = self._draft_recovery.get(cid)
         if recovery is None or run["id"] not in recovery.run_ids:
-            return
+            return None
         if source != "unsent_prompt":
             # Any launched or uncertain route consumes the broadcast draft.
-            self._draft_recovery.pop(cid, None)
-            return
+            return cid
         runs = [self.run(rid) for rid in recovery.run_ids]
         if any(row["status"] in LIVE for row in runs):
-            return
+            return None
         if all(row["source"] == "unsent_prompt" for row in runs):
             self.db.execute("""
                 UPDATE conversations SET draft=? WHERE id=? AND draft=''
             """, (recovery.prompt, cid))
-            # Settle the outcome and recovery together before forgetting this
-            # batch. A nonempty newer draft is also protected at the SQL boundary.
-            self.db.commit()
-        self._draft_recovery.pop(cid, None)
+        return cid
+
+    @staticmethod
+    def _ended_before_launch(turn, status):
+        return (
+            turn is not None
+            and (
+                status == "failure" and turn.launch_failed
+                or status == "cancelled" and turn.cancelled_before_launch
+            )
+        )
+
+    def _retry_prelaunch_outcomes(self):
+        if not self._prelaunch_outcomes:
+            return
+
+        # Snapshot polling runs on the UI thread. Retry without the normal
+        # connection's busy wait, leaving any blocked outcome for the next poll.
+        timeout = self.db.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.db.execute("PRAGMA busy_timeout=0")
+        try:
+            for rid, event in list(self._prelaunch_outcomes.items()):
+                try:
+                    self._event(rid, event)
+                except sqlite3.Error:
+                    continue
+                del self._prelaunch_outcomes[rid]
+        finally:
+            self.db.execute(f"PRAGMA busy_timeout={timeout:d}")
 
     def _record(self, rid, event):
         try:
@@ -908,6 +934,11 @@ class Backend(History):
             if event["type"] != "done":
                 raise ValueError("Could not record the provider event.") from error
             with self.lock:
+                if self._ended_before_launch(self.turns.get(rid), event["status"]):
+                    # The adapter never started. Preserve the terminal facts
+                    # and the original draft guard until this transaction saves.
+                    self._prelaunch_outcomes[rid] = dict(event)
+                    return
                 self.turns.pop(rid, None)
                 self.questions.pop(rid, None)
                 self.seen_decisions.pop(rid, None)
@@ -950,10 +981,7 @@ class Backend(History):
                 # Only the host can establish that no adapter process launched.
                 # Adapter failures and unknown outcomes may have consumed reports.
                 source = run["source"]
-                if (
-                    status == "failure" and turn.launch_failed
-                    or status == "cancelled" and turn.cancelled_before_launch
-                ):
+                if self._ended_before_launch(turn, status):
                     source = UNSENT_SOURCES.get(source, source)
                 self.db.execute("""
                     UPDATE runs SET status=?,source=?,approval_id='',approval_text='' WHERE id=?
@@ -962,7 +990,10 @@ class Backend(History):
                     self.append(rid, "system", event["text"])
                 if status == "success" and run["status"] == "running":
                     self._propose(run)
-                self._recover_unsent_draft(run, source)
+                settled_draft = self._recover_unsent_draft(run, source)
+                self.db.commit()
+                if settled_draft is not None:
+                    self._draft_recovery.pop(settled_draft, None)
                 self.turns.pop(rid, None)
                 self.questions.pop(rid, None)
                 self.seen_decisions.pop(rid, None)
@@ -1180,4 +1211,6 @@ class Backend(History):
             if turn.worker.is_alive():
                 turn.kill()
                 turn.worker.join()
-        self.db.close()
+        with self.lock:
+            self._retry_prelaunch_outcomes()
+            self.db.close()

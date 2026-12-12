@@ -301,7 +301,7 @@ class ConversationWindow(AgentsSurface):
         modal_open = QApplication.activeModalWidget() is not None
         try:
             if selected_chat is not None:
-                # Hold an older dashboard link until the manual selection succeeds.
+                # Hold the observed dashboard link until the manual selection succeeds.
                 focus = self.backend.take_focus(strict=True)
                 if focus:
                     self._pending_focus = focus

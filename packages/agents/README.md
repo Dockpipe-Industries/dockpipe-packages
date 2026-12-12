@@ -108,7 +108,10 @@ dashboard lists by default. Close views before uninstalling.
 
 A lead receives new prompts. If every selected adapter fails or stops before
 launch, Agents restores the unsent prompt text unless you edited the draft.
-An image must be reattached. Partial delivery never restores the message
+If history is busy, leave the chat open while Agents retries the save.
+Closing before the retry succeeds can leave the run marked unknown on
+reopen. The original prompt remains in the transcript. Reattach any images
+before resending. Partial delivery never restores the message
 automatically. Only one writable turn can run per workspace.
 Switching lead preserves separate native threads.
 
@@ -182,11 +185,13 @@ to 160 seconds including adapter startup, 1 MiB and 1,000 rows.
 For `threads` and `archived_threads`, the optional single-line `search`
 string filters titles in the workspace and is limited to 256 UTF-8 bytes. Each lookup
 returns up to 32 options with the native thread ID, a one-line title and
-an update timestamp on the next line. For `thread_messages`, supply the
+an update timestamp on the next line. Each native thread ID must match
+`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` in full. For `thread_messages`, supply the
 selected ID as `thread`. Providers must check the workspace and thread
 identity before returning any text. Return up to 64 recent user and
-assistant text messages in chronological order with unique IDs such as
-`user-1` and `assistant-2`. Each option allows at most 4096 UTF-8 bytes of
+assistant text messages in chronological order. Message IDs must be unique,
+at most 128 characters and match `(?:user|assistant)-[1-9][0-9]*` in full
+(e.g. `user-1` and `assistant-2`). Each option allows at most 4096 UTF-8 bytes of
 text. Neither inspection creates a continuation claim.
 
 Providers advertising `thread_pages` can include an opaque `next_cursor` on
@@ -232,7 +237,13 @@ out of its history and dashboard. The provider receives the answer and may
 retain or repeat it in its own output.
 
 The `question` event carries `id`, `text` and up to 16 `options` with opaque
-IDs, labels and optional descriptions. The `answer` control includes the same
+IDs, labels and optional descriptions. Question IDs, question text, option IDs
+and nonempty descriptions must be nonblank printable text of at most 512
+UTF-8 bytes each. Labels follow the same rules with a 128-byte limit. Agents
+uses Python’s `str.isprintable()`, which rejects tabs and newlines. Option IDs
+must be unique. Labels must also be unique after `strip().casefold()`.
+
+The `answer` control includes the same
 request ID and either a `choice` ID or, for an empty list, nonblank `text`
 up to 4096 UTF-8 bytes. The `answer_received` receipt confirms dispatch and must include the
 same question `id` as the answer.
