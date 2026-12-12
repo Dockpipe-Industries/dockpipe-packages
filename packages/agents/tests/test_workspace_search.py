@@ -98,7 +98,7 @@ class LocalHistorySearchTests(SearchFixture):
     def test_split_hit_is_ranked_by_ending_sequence_before_result_limit(self):
         split, split_run = self.add_chat("Split reply")
         other, other_run = self.add_chat("Other chat")
-        self.append(split_run, "assistant", "nee")
+        self.append(split_run, "assistant", "needle nee")
         for index in range(SEARCH_LIMIT + 1):
             self.append(other_run, "tool", f"needle {index}")
         self.append(split_run, "assistant", "dle")
@@ -107,6 +107,7 @@ class LocalHistorySearchTests(SearchFixture):
         self.assertTrue(result.limited)
         self.assertEqual(len(result.hits), SEARCH_LIMIT)
         self.assertEqual(result.hits[0].conversation, split)
+        self.assertEqual(result.hits[0].trailing_characters, 0)
         self.assertEqual(result.hits[1].conversation, other)
         self.assertIn(f"needle {SEARCH_LIMIT}", result.hits[1].excerpt)
         sequences = [hit.sequence for hit in result.hits]
@@ -134,8 +135,10 @@ class WorkspaceSearchTests(SearchFixture):
         window = ConversationWindow(self.history, current)
         self.addCleanup(window.close)
         window.composer.setPlainText("Private unsent work")
+        previews = []
 
         def check_preview(dialog):
+            previews.append(dialog)
             self.assertIsInstance(dialog, EarlierMessages)
             self.assertEqual(dialog.page.textCursor().selectedText(), "[café]")
             self.assertIn("Earlier line", dialog.page.toPlainText())
@@ -144,6 +147,7 @@ class WorkspaceSearchTests(SearchFixture):
 
         with patch.object(EarlierMessages, "exec", check_preview):
             self.assertEqual(window._open_message_match(hit), "")
+        self.assertEqual(len(previews), 1)
         self.assertEqual(window.conversation_id, old)
         self.assertEqual(self.history.conversation(current)["draft"], "Private unsent work")
         self.assertNotIn("Earlier line", window.transcript.toPlainText())
@@ -185,6 +189,7 @@ class WorkspaceSearchTests(SearchFixture):
 
         dialog = WorkspaceSearch(None, search, open_hit)
         self.addCleanup(dialog.reject)
+        dialog.show()
         dialog.query.setText("first")
         self.assertFalse(started.is_set())
         dialog.search_button.click()
@@ -202,9 +207,12 @@ class WorkspaceSearchTests(SearchFixture):
         self.assertEqual(opened, [])
         dialog.open_button.click()
         self.assertIn("database is locked", dialog.status.text())
+        self.assertTrue(dialog.isVisible())
         self.assertEqual(dialog.results.count(), 1)
         self.assertTrue(dialog.open_button.isEnabled())
         dialog.open_button.click()
+        self.assertFalse(dialog.isVisible())
+        self.assertEqual(dialog.result(), dialog.DialogCode.Accepted)
         self.assertEqual(opened[0].conversation, target)
         self.assertEqual(opened[1], opened[0])
 

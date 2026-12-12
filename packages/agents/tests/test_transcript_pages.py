@@ -63,6 +63,14 @@ class TranscriptPagesTests(unittest.TestCase):
         self.assertEqual(dialog.open_error, "")
         self.assertEqual(dialog.page.textCursor().selectedText(), "a\u2029b")
 
+    def test_search_match_includes_break_when_starting_with_second_half_of_crlf(self):
+        messages = [{"role": "assistant", "text": "A\r\nB", "last_sequence": 11, "run": "run"}]
+        hit = MessageSearchHit("chat", "Chat", False, "run", 11, 0, "\nB", "")
+        dialog = EarlierMessages(None, lambda *args, **kwargs: messages, "chat", 12, {}, match=hit)
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.open_error, "")
+        self.assertEqual(dialog.page.textCursor().selectedText(), "\u2029B")
+
     def test_search_preview_reports_failed_reads_separately_from_stale_results(self):
         hit = MessageSearchHit("chat", "Chat", False, "run", 11, 0, "needle", "")
 
@@ -98,4 +106,39 @@ class TranscriptPagesTests(unittest.TestCase):
         self.assertEqual(transcript.textCursor().selectedText(), "my passage")
         self.assertEqual(query.status.text(), "")
         query.find_next()
+        self.assertEqual(transcript.textCursor().selectedText(), "needle")
+
+    def test_find_selection_ownership_survives_append_until_query_clears(self):
+        transcript = Transcript()
+        self.addCleanup(transcript.close)
+        query = TranscriptSearch(transcript)
+        self.addCleanup(query.close)
+        transcript.update_messages("chat", [{"role": "assistant", "text": "needle"}], {}, set())
+        query.open_search()
+        query.query.setText("needle")
+
+        transcript.update_messages("chat", [{"role": "assistant", "text": "needle more"}], {}, set())
+        query.refresh_matches()
+        self.assertEqual(transcript.textCursor().selectedText(), "needle")
+        query.query.clear()
+        self.assertFalse(transcript.textCursor().hasSelection())
+
+    def test_streamed_lf_keeps_existing_break_and_selected_second_match(self):
+        transcript = Transcript()
+        self.addCleanup(transcript.close)
+        query = TranscriptSearch(transcript)
+        self.addCleanup(query.close)
+        original = "needle one needle\r"
+        transcript.update_messages("chat", [{"role": "assistant", "text": original}], {}, set())
+        query.open_search()
+        query.query.setText("needle")
+        first = transcript.textCursor().selectionStart()
+        query.find_next()
+        second = transcript.textCursor().selectionStart()
+        self.assertGreater(second, first)
+
+        transcript.update_messages("chat", [{"role": "assistant", "text": original + "\nmore"}], {}, set())
+        query.refresh_matches()
+        self.assertTrue(transcript.toPlainText().endswith("needle one needle\nmore"))
+        self.assertEqual(transcript.textCursor().selectionStart(), second)
         self.assertEqual(transcript.textCursor().selectedText(), "needle")

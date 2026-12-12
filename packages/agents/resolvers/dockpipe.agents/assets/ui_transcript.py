@@ -20,6 +20,7 @@ class Transcript(QTextBrowser):
         self._names = ()
         self._workers = set()
         self._last_text_start = 0
+        self.selection_generation = 0
         self._loader = None
         self.earlier_button = QPushButton("Transcript starts partway through history · View earlier text…", self)
         self.earlier_button.hide()
@@ -91,6 +92,7 @@ class Transcript(QTextBrowser):
         return True
 
     def _rebuild(self, messages, providers):
+        self.selection_generation += 1
         self.clear()
         cursor = QTextCursor(self.document())
         if messages:
@@ -138,11 +140,14 @@ class Transcript(QTextBrowser):
         new_text = message.get("text", "")
         body = cursor.charFormat()
         suffix = new_text[len(old_text):]
-        split_newline = old_text.endswith("\r") and suffix.startswith("\n")
-        if new_text.startswith(old_text) and not split_newline:
+        if new_text.startswith(old_text):
+            # The existing trailing CR already rendered the paragraph break.
+            if old_text.endswith("\r") and suffix.startswith("\n"):
+                suffix = suffix[1:]
             cursor.insertText(suffix, body)
             return True
 
+        self.selection_generation += 1
         cursor.setPosition(self._last_text_start, QTextCursor.MoveMode.KeepAnchor)
         cursor.insertText(new_text, body)
         return False
@@ -189,6 +194,9 @@ class Transcript(QTextBrowser):
             return False
 
         # QTextCursor offsets count UTF-16 units and Qt normalizes CRLF to one block break.
+        # A match can start on the LF half of a single rendered CRLF break.
+        if start and text[start - 1:start + 1] == "\r\n":
+            start -= 1
         start_position = self._last_text_start + self._document_length(text[:start])
         end_position = self._last_text_start + self._document_length(text[:end])
         cursor = QTextCursor(self.document())

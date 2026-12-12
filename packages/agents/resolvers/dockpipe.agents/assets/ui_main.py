@@ -602,6 +602,10 @@ class ConversationWindow(AgentsSurface):
             return
 
         models = conversation.get("models", {}).copy()
+        current_model = models.get(lead, "")
+        if current_model not in (dialog.current_model, model):
+            dialog.show_error("Model changed while browsing. Reopen the picker to review the saved model.")
+            return
         reasoning = conversation.get("reasoning", {}).copy()
         if model:
             models[lead] = model

@@ -14,6 +14,7 @@ from history import History, LIVE
 from turn import EFFORTS, Turn
 
 
+UNSENT_SOURCES = {"prompt": "unsent_prompt", "summary": "unsent_summary"}
 MAX_WORKERS = 4
 MAX_PROMPT = 100_000
 MAX_CHILDREN = 8
@@ -345,13 +346,11 @@ class Backend(History):
                     turn.worker.start()
                 except RuntimeError:
                     self._release_writer(rid)
-                    self.db.execute("""
-                        UPDATE runs SET status='failure',
-                            source=CASE WHEN source='summary' THEN 'unsent_summary' ELSE source END
-                        WHERE id=?
-                    """, (rid,))
+                    run = self.run(rid)
+                    source = UNSENT_SOURCES.get(run["source"], run["source"])
+                    self.db.execute("UPDATE runs SET status='failure', source=? WHERE id=?", (source, rid))
                     self.append(rid, "system", "Worker could not start.")
-                    failed.append(self.run(rid)["provider"])
+                    failed.append(run["provider"])
                 else:
                     self.turns[rid] = turn
                     staged.append(rid)
@@ -423,7 +422,7 @@ class Backend(History):
     def _parent(self, chat):
         row = self.db.execute("""
             SELECT * FROM runs WHERE conversation=? AND provider=? AND parent=''
-            AND source != 'unsent_summary'
+            AND source NOT IN ('unsent_prompt', 'unsent_summary')
             ORDER BY rowid DESC LIMIT 1
         """, (chat["id"], chat["lead"])).fetchone()
         if not row or row["status"] not in ("running", "success", "approval"):
@@ -606,8 +605,8 @@ class Backend(History):
                 # Only the host can establish that no adapter process launched.
                 # Adapter failures and unknown outcomes may have consumed reports.
                 source = run["source"]
-                if source == "summary" and status == "failure" and turn.launch_failed:
-                    source = "unsent_summary"
+                if status == "failure" and turn.launch_failed:
+                    source = UNSENT_SOURCES.get(source, source)
                 self.db.execute("""
                     UPDATE runs SET status=?,source=?,approval_id='',approval_text='' WHERE id=?
                 """, (status, source, rid))

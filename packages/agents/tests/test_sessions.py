@@ -237,6 +237,30 @@ class ConversationTests(unittest.TestCase):
             )
         self.assertFalse(self.backend.can_summarize(self.cid))
 
+    def test_restore_skips_only_proven_unsent_prompts(self):
+        self.backend.send(self.cid, "first sent", read_only=True)
+        self.wait("success")
+        with patch("turn.subprocess.Popen", side_effect=OSError("cannot launch")):
+            self.backend.send(self.cid, "no process", read_only=True)
+            self.wait("failure")
+        with patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
+            with self.assertRaises(ValueError):
+                self.backend.send(self.cid, "no thread", read_only=True)
+        failures = self.wait("failure", 2)
+        self.assertEqual([run["source"] for run in failures], ["unsent_prompt", "unsent_prompt"])
+        self.assertEqual(self.backend.last_prompt(self.cid), "first sent")
+        transcript = str(self.backend.messages(self.cid))
+        self.assertIn("no process", transcript)
+        self.assertIn("no thread", transcript)
+
+        with self.backend.lock, self.backend.db:
+            rid, turn = self.backend._schedule(
+                self.cid, self.providers["first"], "sent but failed", {"read_only": True}
+            )
+            self.backend.turns[rid] = turn
+            self.backend._event(rid, {"type": "done", "status": "failure", "launch_failed": True})
+        self.assertEqual(self.backend.last_prompt(self.cid), "sent but failed")
+
     def test_summary_launch_failure_preserves_reports_for_review(self):
         self.backend.send(self.cid, "lead")
         self.wait("success")

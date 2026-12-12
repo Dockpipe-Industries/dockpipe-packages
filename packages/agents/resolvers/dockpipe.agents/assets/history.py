@@ -197,7 +197,8 @@ class History:
         be contiguous in that conversation's transcript.
         """
         validate_search_query(query)
-        pattern = re.compile(re.escape(query), re.IGNORECASE)
+        # Searching in reverse finds the latest ending occurrence, including overlaps.
+        pattern = re.compile(re.escape(query[::-1]), re.IGNORECASE)
         deadline = time.monotonic() + SEARCH_SECONDS
         hits = []
         limited = False
@@ -238,16 +239,18 @@ class History:
 
                     fragment = row["text"]
                     candidate = fragment + "".join(part[1] for part in prefix)
-                    match = pattern.search(candidate)
-                    found = match is not None and match.start() < len(fragment)
+                    match = pattern.search(candidate[::-1])
+                    found = match is not None
                     if found:
-                        end = match.end()
+                        match_start = len(candidate) - match.end()
+                        match_end = len(candidate) - match.start()
+                        end = match_end
                         for sequence, part, full_length in ((row["sequence"], fragment, len(fragment)), *prefix):
                             if end <= len(part):
                                 hit = MessageSearchHit(
                                     cid, row["title"], bool(row["archived"]), row["run"],
-                                    sequence, full_length - end, match.group(),
-                                    _match_excerpt(candidate, match.start(), match.end()),
+                                    sequence, full_length - end, candidate[match_start:match_end],
+                                    _match_excerpt(candidate, match_start, match_end),
                                 )
                                 heappush(hits, (sequence, hit))
                                 if len(hits) > SEARCH_LIMIT:

@@ -683,6 +683,28 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.reasoning_actions[""].trigger()
         self.assertEqual(conversation["reasoning"], {})
 
+    def test_model_picker_rechecks_the_saved_model_before_applying(self):
+        conversation_id = self.backend.create()
+        self.backend.state["providers"][0]["inspect"] = ["models"]
+        self.backend.edit(conversation_id, models={"fake": "model-a"})
+        chat = self.show_view("chat", conversation_id)
+        chat.catalog_actions["models"].trigger()
+        self.backend.inspections[-1][2].set_result([
+            {"id": "model-a", "text": "Original"},
+            {"id": "model-b", "text": "Edited"},
+        ])
+        picker = chat._catalog
+        picker.poll_result()
+        self.backend.edit(conversation_id, models={"fake": "model-b"})
+        picker.apply.click()
+
+        self.assertIn("Model changed", picker.status.text())
+        self.assertIs(chat._catalog, picker)
+        self.assertEqual(self.backend.state["conversations"][0]["models"], {"fake": "model-b"})
+        picker.entries.setCurrentRow(2)
+        picker.apply.click()
+        self.assertIsNone(chat._catalog)
+
     def test_model_picker_does_not_replace_reasoning_changed_while_open(self):
         conversation_id = self.backend.create()
         provider = self.backend.state["providers"][0]
