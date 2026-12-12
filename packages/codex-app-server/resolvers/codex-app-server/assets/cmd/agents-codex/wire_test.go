@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -90,4 +91,29 @@ func readBoundedOutput(t *testing.T, output *bytes.Buffer) []outputMessage {
 		messages = append(messages, message)
 	}
 	return messages
+}
+
+func TestThreadPreviewFitsInspectionBudget(t *testing.T) {
+	var output bytes.Buffer
+	stream := newOutputStream(&output, nil)
+	text := strings.Repeat("<>&&", 1024)
+	for i := 1; i <= 64; i++ {
+		stream.write(outputMessage{Type: "option", ID: "user-" + strconv.Itoa(i), Text: text})
+	}
+	stream.write(terminal("success", ""))
+	if !stream.close() {
+		t.Fatal("preview output did not drain")
+	}
+	if output.Len() > 1<<20 {
+		t.Fatal("preview exceeded the Agents inspection budget")
+	}
+	messages := readBoundedOutput(t, &output)
+	if len(messages) != 65 || messages[64].Status != "success" {
+		t.Fatal("preview did not reach completion")
+	}
+	for _, message := range messages[:64] {
+		if message.Type != "option" || message.Text != text {
+			t.Fatal("preview message did not round trip")
+		}
+	}
 }

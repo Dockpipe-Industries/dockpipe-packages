@@ -113,6 +113,9 @@ untouched.
 | `skills` | Skill names and enabled state for the current workspace |
 | `mcp` | Configured server names and enabled state from Codex configuration |
 | `plugins` | Configured plugin names and enabled state from Codex configuration |
+| `threads` | Up to 32 current threads in the exact workspace, newest update first |
+| `archived_threads` | Up to 32 archived threads in the exact workspace, newest update first |
+| `thread_messages` | Up to 64 recent user and assistant text messages in chronological order |
 
 Inspection initializes a dedicated App Server and sends only the reads needed
 for the selected section. The bridge bounds response size, row count, and
@@ -120,6 +123,19 @@ request time. Account reads disable proactive token refresh. Usage uses the
 provider's authenticated rate-limit API. MCP connection health, tool and
 resource discovery, marketplace inventory, and interactive sign-in are outside
 this inspection interface. [Codex App Server protocol](https://developers.openai.com/codex/app-server)
+
+For `threads` and `archived_threads`, an optional `search` of up to 256 UTF-8
+bytes filters titles with the native substring search. Each option uses the
+native thread ID and displays a first-line title or short preview followed by
+an RFC3339 UTC timestamp. Lists use the native state database and check the
+returned workspace again.
+
+For `thread_messages`, set `thread` to the native thread ID. The adapter
+verifies the ID and workspace with a metadata-only read before requesting
+history and checks both again on the history reply. Message option IDs
+identify the role and position within the returned preview. Text longer
+than 4096 UTF-8 bytes is truncated with a marker inside that limit. Thread
+browsing uses read-only native requests and the ordinary 1 MiB reply limit.
 
 ## Validation
 

@@ -130,10 +130,20 @@ func TestInspectCancelsActiveNativeRead(t *testing.T) {
 
 func runFakeInspection() error {
 	mode := os.Getenv(fixtureInspectionMode)
+	if marker := os.Getenv(fixtureInspectionStartMarker); marker != "" {
+		if err := os.WriteFile(marker, nil, 0o600); err != nil {
+			return err
+		}
+	}
 	wantMethods := map[string][]string{
 		"models": {"model/list"}, "models-oversized": {"model/list"}, "auth-request": {"model/list"}, "cancel-wait": {"model/list"},
 		"account": {"account/read"}, "usage": {"account/read", "account/rateLimits/read"}, "usage-signed-out": {"account/read"},
 		"skills": {"skills/list"}, "mcp": {"config/read"}, "plugins": {"config/read"},
+		"threads": {"thread/list"}, "archived_threads": {"thread/list"}, "threads-malformed": {"thread/list"},
+		"thread_messages": {"thread/read", "thread/read"}, "thread-scope-outside": {"thread/read"},
+		"thread-scope-alias": {"thread/read"}, "thread-scope-changed": {"thread/read", "thread/read"},
+		"thread-cwd-changed":   {"thread/read", "thread/read"},
+		"thread-message-alias": {"thread/read", "thread/read"}, "thread-history-oversized": {"thread/read", "thread/read"},
 	}
 	sequence, ok := wantMethods[mode]
 	if !ok {
@@ -177,6 +187,11 @@ func runFakeInspection() error {
 		}
 	}
 	if err := decoder.Decode(&request); !errors.Is(err, io.EOF) {
+		if marker := os.Getenv(fixtureInspectionExtraRPC); marker != "" {
+			if writeErr := os.WriteFile(marker, nil, 0o600); writeErr != nil {
+				return writeErr
+			}
+		}
 		return errors.New("inspection dispatched an extra request")
 	}
 	return nil
@@ -184,6 +199,8 @@ func runFakeInspection() error {
 
 func fakeInspectionReply(request fakeRequest, mode, privateMarker string) (any, error) {
 	switch request.Method {
+	case "thread/list", "thread/read":
+		return fakeInspectionThreadReply(request, mode, privateMarker)
 	case "model/list":
 		var params struct {
 			Limit         int  `json:"limit"`

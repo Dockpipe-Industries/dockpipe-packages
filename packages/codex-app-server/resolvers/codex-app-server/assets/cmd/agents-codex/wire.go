@@ -32,6 +32,7 @@ type inputMessage struct {
 	Model          string          `json:"model"`
 	Reasoning      string          `json:"reasoning"`
 	Thread         string          `json:"thread"`
+	Search         json.RawMessage `json:"search,omitempty"`
 	ReadOnly       bool            `json:"read_only"`
 	TerminalOutput bool            `json:"terminal_output,omitempty"`
 	StateDir       string          `json:"state_dir"`
@@ -66,6 +67,24 @@ func (message inputMessage) inlineImage() (appserversupervisor.InlineImage, erro
 		return appserversupervisor.InlineImage{}, appserversupervisor.ErrInvalidInlineImage
 	}
 	return appserversupervisor.ParseInlineImage(dataURL)
+}
+
+func (message inputMessage) inspectionRequest() (appserversupervisor.InspectionRequest, error) {
+	request := appserversupervisor.InspectionRequest{
+		Section: appserversupervisor.InspectionSection(message.Section),
+		Thread:  message.Thread,
+	}
+	if message.Search != nil {
+		if request.Section != appserversupervisor.InspectThreads && request.Section != appserversupervisor.InspectArchivedThreads {
+			return request, errors.New("search requires a thread list section")
+		}
+		var search *string
+		if json.Unmarshal(message.Search, &search) != nil || search == nil {
+			return request, errors.New("search must be a string")
+		}
+		request.Search = *search
+	}
+	return request, request.Validate()
 }
 
 func validText(value string) bool {
@@ -150,11 +169,15 @@ func (s *outputStream) writeMessage(writer io.Writer, message outputMessage) boo
 }
 
 func (s *outputStream) writeFrame(writer io.Writer, message outputMessage) bool {
-	frame, err := json.Marshal(message)
-	if err != nil || len(frame)+1 > maxOutputLineBytes {
+	var encoded bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
+	// Inspection options are plain JSONL. HTML escaping can expand a
+	// 64-message source preview past the host's aggregate 1 MiB limit.
+	encoder.SetEscapeHTML(message.Type != "option")
+	if err := encoder.Encode(message); err != nil || encoded.Len() > maxOutputLineBytes {
 		return false
 	}
-	frame = append(frame, '\n')
+	frame := encoded.Bytes()
 	timer := time.AfterFunc(outputWriteDeadline, s.fail)
 	written, err := writer.Write(frame)
 	return timer.Stop() && err == nil && written == len(frame)
