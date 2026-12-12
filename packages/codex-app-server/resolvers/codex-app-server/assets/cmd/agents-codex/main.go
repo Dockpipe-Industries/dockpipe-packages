@@ -39,6 +39,7 @@ type turnPrompt struct {
 }
 
 type adapter struct {
+	review        bool
 	questionForms bool
 	start         promptDispatch
 	supervisor    *appserversupervisor.Supervisor
@@ -252,6 +253,7 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 		}
 	}
 	return &adapter{
+		review:        request.Review != nil,
 		supervisor:    supervisor,
 		policy:        policy,
 		output:        output,
@@ -491,11 +493,25 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 		case event.Summary == "turn_completed" || event.Summary == "turn_failed" || event.Summary == "turn_interrupted" || event.State == providersession.StateCancelled:
 			switch event.Summary {
 			case "turn_completed":
-				text, _ := a.supervisor.CompletedTurnText()
+				var text string
+				if prompt.review != nil {
+					var confirmed bool
+					text, confirmed = a.supervisor.CompletedTurnTextFor(event.Correlation)
+					if !confirmed || !validText(text) {
+						completed = terminal("failure", "Codex did not provide a confirmed review result.")
+						break
+					}
+				} else {
+					text, _ = a.supervisor.CompletedTurnText()
+				}
 				a.output.completeText(text)
 				completed = terminal("success", "")
 			case "turn_failed":
-				completed = terminal("failure", "Codex reported a failed turn.")
+				if prompt.review != nil {
+					completed = terminal("failure", "Codex could not complete the review.")
+				} else {
+					completed = terminal("failure", "Codex reported a failed turn.")
+				}
 			default:
 				completed = terminal("cancelled", "")
 			}
@@ -712,6 +728,11 @@ func (a *adapter) finishBy(active setupResult, completed outputMessage, knownIdl
 	})
 	if reservationErr != nil || !finalized {
 		return continuationLost(completed)
+	}
+	// The early thread event is provisional. Confirm the exact review
+	// binding only after the verified successor has been published.
+	if a.review && active.attempted && completed.Status == "success" {
+		completed.Thread = active.turn.Session.SessionID
 	}
 	return completed
 }

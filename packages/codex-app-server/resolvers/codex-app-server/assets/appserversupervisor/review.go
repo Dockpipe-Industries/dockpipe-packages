@@ -16,6 +16,10 @@ const (
 
 	reviewEnterItem = "enteredReviewMode"
 	reviewExitItem  = "exitedReviewMode"
+
+	// Codex 0.144.1 projects a missing review output as this text, even
+	// when the parent turn status is completed.
+	reviewMissingResult = "Reviewer failed to output a response."
 )
 
 var (
@@ -77,6 +81,11 @@ func validReviewInstructions(instructions string) bool {
 		}
 	}
 	return true
+}
+
+func hasReviewResult(text string) bool {
+	result := strings.TrimSpace(text)
+	return result != "" && result != reviewMissingResult
 }
 
 type reviewStage uint8

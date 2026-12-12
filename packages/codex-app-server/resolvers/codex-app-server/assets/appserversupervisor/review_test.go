@@ -60,7 +60,7 @@ func TestReviewTargetValidation(t *testing.T) {
 	}
 }
 
-func TestReviewUsesExactClaimAndStreamsOnlyAuthoritativeResult(t *testing.T) {
+func TestReviewUsesExactClaimAndCommitsOnlyAuthoritativeResult(t *testing.T) {
 	activity := make(chan TransientActivity, 4)
 	s, child, scanner, policy, thread := startReadOnlyReviewFixture(t, func(value TransientActivity) {
 		activity <- value
@@ -119,6 +119,13 @@ func TestReviewUsesExactClaimAndStreamsOnlyAuthoritativeResult(t *testing.T) {
 	requireReviewSummary(t, s, "item_started")
 	sendNotification(t, child, "item/agentMessage/delta", `{"threadId":"thread-1","turnId":"review-turn","itemId":"native-draft","delta":"private raw JSON draft"}`)
 	requireReviewSummary(t, s, "item_progress")
+	sendNotification(t, child, "item/started", `{"threadId":"thread-1","turnId":"review-turn","item":{"id":"inspect-command","type":"commandExecution","status":"inProgress"}}`)
+	requireReviewSummary(t, s, "item_started")
+	sendNotification(t, child, "item/completed", `{"threadId":"thread-1","turnId":"review-turn","item":{"id":"inspect-command","type":"commandExecution","status":"completed"}}`)
+	requireReviewSummary(t, s, "item_completed")
+	if len(activity) != 1 || (<-activity).Tool != "Command execution" {
+		t.Fatal("review draft blocked or leaked through the following command")
+	}
 
 	const resultText = "The final review"
 	reviewItem(t, child, "started", "review-exit", reviewExitItem, resultText)
@@ -136,11 +143,19 @@ func TestReviewUsesExactClaimAndStreamsOnlyAuthoritativeResult(t *testing.T) {
 	sendNotification(t, child, "turn/completed", `{"threadId":"thread-1","turn":{"id":"review-turn","status":"completed"}}`)
 	requireReviewSummary(t, s, "turn_completed")
 	requireReviewSummary(t, s, "thread_idle")
-	if len(activity) != 1 || (<-activity).Delta != resultText {
-		t.Fatal("expected only one authoritative review result in transient activity")
+	if len(activity) != 0 {
+		t.Fatal("the review result escaped through transient activity")
 	}
-	if text, ok := s.CompletedTurnText(); !ok || text != resultText {
+	other := result.turn.Correlation
+	other.InteractionID = "review-engine-turn"
+	if text, ok := s.CompletedTurnTextFor(other); ok || text != "" {
+		t.Fatal("the native interrupt ID retrieved the completed result")
+	}
+	if text, ok := s.CompletedTurnTextFor(result.turn.Correlation); !ok || text != resultText {
 		t.Fatalf("completed turn text = %q, %t", text, ok)
+	}
+	if text, ok := s.CompletedTurnTextFor(result.turn.Correlation); ok || text != "" {
+		t.Fatal("the completed review was available twice")
 	}
 
 	audit, err := s.audit.store.Load(context.Background(), s.audit.evidence)
@@ -151,6 +166,95 @@ func TestReviewUsesExactClaimAndStreamsOnlyAuthoritativeResult(t *testing.T) {
 		if strings.Contains(string(audit), private) {
 			t.Errorf("audit exposed %q", private)
 		}
+	}
+}
+
+func TestReviewDraftDoesNotPermitReplacingActiveTool(t *testing.T) {
+	s, child, scanner, policy, thread := startReadOnlyReviewFixture(t, nil)
+	startFixtureReview(t, s, child, scanner, policy, thread)
+	sendReviewEntry(t, s, child)
+	sendNotification(t, child, "item/started", `{"threadId":"thread-1","turnId":"review-turn","item":{"id":"inspect-command","type":"commandExecution","status":"inProgress"}}`)
+	requireReviewSummary(t, s, "item_started")
+	reviewItem(t, child, "started", "review-exit", reviewExitItem, "should not replace the tool")
+	requireReviewDisconnect(t, s, DisconnectEventOrdering)
+}
+
+func TestReviewWithoutNativeResultFailsEvenIfTurnCompletes(t *testing.T) {
+	for _, missing := range []string{reviewMissingResult, " \n"} {
+		s, child, scanner, policy, thread := startReadOnlyReviewFixture(t, nil)
+		turn := startFixtureReview(t, s, child, scanner, policy, thread)
+		sendReviewEntry(t, s, child)
+		reviewItem(t, child, "started", "review-exit", reviewExitItem, missing)
+		requireReviewSummary(t, s, "item_started")
+		reviewItem(t, child, "completed", "review-exit", reviewExitItem, missing)
+		requireReviewSummary(t, s, "item_completed")
+		sendNotification(t, child, "turn/completed", `{"threadId":"thread-1","turn":{"id":"review-turn","status":"completed","error":null}}`)
+		event := nextEvent(t, s)
+		if event.Summary != "turn_failed" || event.Correlation != turn.Correlation {
+			t.Fatalf("missing native review %q projected %+v", missing, event)
+		}
+		if text, ok := s.CompletedTurnTextFor(turn.Correlation); ok || text != "" {
+			t.Fatalf("missing native review projected private text %q", text)
+		}
+	}
+}
+
+func TestReviewTextIsUnavailableWhenCompletionCannotEnterQueue(t *testing.T) {
+	activity := make(chan TransientActivity, 1)
+	s, child, scanner, policy, thread := startReadOnlyReviewFixture(t, func(value TransientActivity) {
+		activity <- value
+	})
+	turn := startFixtureReview(t, s, child, scanner, policy, thread)
+	sendReviewEntry(t, s, child)
+	reviewItem(t, child, "started", "review-exit", reviewExitItem, "private final result")
+	requireReviewSummary(t, s, "item_started")
+	reviewItem(t, child, "completed", "review-exit", reviewExitItem, "private final result")
+	requireReviewSummary(t, s, "item_completed")
+	for len(s.events) < cap(s.events)-1 {
+		s.events <- providersession.Event{}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	published := make(chan DisconnectReason, 1)
+	go func() {
+		published <- s.handleNotificationContext(ctx, "turn/completed", json.RawMessage(
+			`{"threadId":"thread-1","turn":{"id":"review-turn","status":"completed"}}`,
+		))
+	}()
+	deadline := time.After(time.Second)
+	for {
+		s.mu.RLock()
+		finishedTurn := s.lifecycle.lastFinishedTurn
+		s.mu.RUnlock()
+		if finishedTurn == turn.Correlation.InteractionID {
+			break
+		}
+		select {
+		case reason := <-published:
+			t.Fatalf("completion returned before waiting for queue capacity: %s", reason)
+		case <-deadline:
+			t.Fatal("completion did not reach the full event queue")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if text, ok := s.CompletedTurnTextFor(turn.Correlation); ok || text != "" {
+		t.Fatalf("unpublished completion exposed %q", text)
+	}
+	cancel()
+	if reason := <-published; reason != DisconnectAuditFailure {
+		t.Fatalf("blocked completion returned %s", reason)
+	}
+
+	for index := 0; index < cap(s.events)-1; index++ {
+		<-s.events
+	}
+	requireReviewDisconnect(t, s, DisconnectAuditFailure)
+	if len(activity) != 0 {
+		t.Fatal("undeliverable review escaped through transient activity")
+	}
+	if text, ok := s.CompletedTurnTextFor(turn.Correlation); ok || text != "" {
+		t.Fatalf("failed publication exposed %q", text)
 	}
 }
 
@@ -178,7 +282,7 @@ func TestReviewCancelsNativeTurnWithoutPublishingPlaceholder(t *testing.T) {
 	if !reflect.DeepEqual(params, expected) {
 		t.Fatalf("interrupt was not scoped to the review: %#v", params)
 	}
-	const placeholder = "Reviewer failed to output a response."
+	const placeholder = reviewMissingResult
 	reviewItem(t, child, "started", "review-exit", reviewExitItem, placeholder)
 	requireReviewSummary(t, s, "item_started")
 	reviewItem(t, child, "completed", "review-exit", reviewExitItem, placeholder)

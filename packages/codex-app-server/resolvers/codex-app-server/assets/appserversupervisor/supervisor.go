@@ -256,7 +256,7 @@ type Supervisor struct {
 	activitySink           func(TransientActivity)
 	terminalSink           func(string)
 	completedTurnText      string
-	completedTurnTextReady bool
+	completedTurnTextRef   providersession.Correlation
 	waitDone               chan struct{}
 	record                 ShutdownRecord
 
@@ -410,6 +410,19 @@ func (s *Supervisor) publishOrdered(event providersession.Event, operation, outc
 }
 
 func (s *Supervisor) publishOrderedContext(parent context.Context, event providersession.Event, operation, outcome, lifecycle string, beforeDelivery func() DisconnectReason) DisconnectReason {
+	return s.publishOrderedEvent(parent, event, operation, outcome, lifecycle, beforeDelivery, nil)
+}
+
+// publishOrderedEvent carries completed text privately until the completion
+// can be queued. Auditing or reserving an event never exposes its text.
+func (s *Supervisor) publishOrderedEvent(parent context.Context,
+	event providersession.Event,
+	operation string,
+	outcome string,
+	lifecycle string,
+	beforeDelivery func() DisconnectReason,
+	completedText *string,
+) DisconnectReason {
 	ctx, cancel := context.WithTimeout(parent, s.deadlines.Request)
 	defer cancel()
 
@@ -453,10 +466,10 @@ func (s *Supervisor) publishOrderedContext(parent context.Context, event provide
 			return reason
 		}
 	}
-	return s.deliverOrdered(ctx, event)
+	return s.deliverOrdered(ctx, event, completedText)
 }
 
-func (s *Supervisor) deliverOrdered(ctx context.Context, event providersession.Event) DisconnectReason {
+func (s *Supervisor) deliverOrdered(ctx context.Context, event providersession.Event, completedText *string) DisconnectReason {
 	for {
 		s.publication.Lock()
 		if s.auditFailed {
@@ -499,6 +512,12 @@ func (s *Supervisor) deliverOrdered(ctx context.Context, event providersession.E
 					s.initializationInfo = *s.pendingInitialization
 					s.pendingInitialization = nil
 					s.initialized = true
+				}
+				if completedText != nil {
+					// A receiver can consume the text only after the
+					// corresponding completion entered the event queue.
+					s.completedTurnText = *completedText
+					s.completedTurnTextRef = event.Correlation
 				}
 				s.mu.Unlock()
 				s.advanceLocked(event.Sequence)
@@ -619,19 +638,33 @@ func (s *Supervisor) Initialization() InitializationInfo {
 	return s.initializationInfo
 }
 
-// CompletedTurnText returns the bounded final agent message only after an
-// exactly correlated completed terminal event. The text is transient: it is
-// never projected through provider-neutral events, audit, or recovery state,
-// and the first successful read consumes it, even after child exit.
+// CompletedTurnText returns the last available committed result once, even
+// after child exit. Use CompletedTurnTextFor to match a specific completion.
 func (s *Supervisor) CompletedTurnText() (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.completedTurnTextReady || s.lifecycle.active {
+	return s.consumeCompletedTurnTextLocked()
+}
+
+// CompletedTurnTextFor consumes the bounded final text only when correlation
+// identifies its committed completion event. Text stays out of audit, events,
+// and recovery records. A mismatch leaves the result available for its owner.
+func (s *Supervisor) CompletedTurnTextFor(correlation providersession.Correlation) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if correlation != s.completedTurnTextRef {
+		return "", false
+	}
+	return s.consumeCompletedTurnTextLocked()
+}
+
+func (s *Supervisor) consumeCompletedTurnTextLocked() (string, bool) {
+	if s.completedTurnTextRef == (providersession.Correlation{}) || s.lifecycle.active {
 		return "", false
 	}
 	text := s.completedTurnText
 	s.completedTurnText = ""
-	s.completedTurnTextReady = false
+	s.completedTurnTextRef = providersession.Correlation{}
 	return text, true
 }
 
@@ -1026,7 +1059,7 @@ func (s *Supervisor) clearPrivateStateLocked() {
 	}
 	s.lifecycle.clearReview()
 	s.lifecycle = lifecycleState{}
-	if !s.completedTurnTextReady {
+	if s.completedTurnTextRef == (providersession.Correlation{}) {
 		s.completedTurnText = ""
 	}
 }

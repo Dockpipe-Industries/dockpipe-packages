@@ -102,6 +102,9 @@ Review cannot include attachments, a terminal preview, steering or
 interactive decisions. Use `cancel` to interrupt. Only a reply naming the
 selected thread is accepted. The supervisor emits the completed review
 text once, ignoring the private draft and the repeated rollout message.
+The first `thread` event is provisional. A successful review repeats the ID
+on `done.thread` only after publishing a verified continuation. If the
+review fails or the confirmation is missing, do not create a new binding.
 Detached delivery is unsupported. Review launches request `turn/started`
 to correlate Codex's separate interrupt ID. An early Stop waits within
 the cancellation deadline for this ID. Only an acknowledged interruption
