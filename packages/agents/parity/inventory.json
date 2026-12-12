@@ -236,6 +236,14 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
           "literal": "class ProviderCatalogDialog"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"account/rateLimits/read\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"inspect\""
         }
       ],
       "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
@@ -250,6 +258,14 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
           "literal": "class ProviderCatalogDialog"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"account/read\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"inspect\""
         }
       ],
       "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
@@ -314,6 +330,14 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
           "literal": "class ProviderCatalogDialog"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"config/read\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"inspect\""
         }
       ],
       "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
@@ -472,6 +496,14 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
           "literal": "class ProviderCatalogDialog"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"model/list\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"inspect\""
         }
       ],
       "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
@@ -566,6 +598,14 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
           "literal": "class ProviderCatalogDialog"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"skills/list\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"inspect\""
         }
       ],
       "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
