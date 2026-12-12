@@ -18,10 +18,11 @@ import (
 )
 
 const (
-	fixtureImagePrompt     = "Describe the fixture image."
-	fixtureImageModalities = "AGENTS_CODEX_FIXTURE_IMAGE_MODALITIES"
-	fixtureImageDigest     = "AGENTS_CODEX_FIXTURE_IMAGE_DIGEST"
-	fixtureImageMarker     = "AGENTS_CODEX_FIXTURE_IMAGE_MARKER"
+	fixtureImagePrompt       = "Describe the fixture image."
+	fixtureImageModalities   = "AGENTS_CODEX_FIXTURE_IMAGE_MODALITIES"
+	fixtureImageDigest       = "AGENTS_CODEX_FIXTURE_IMAGE_DIGEST"
+	fixtureImageMarker       = "AGENTS_CODEX_FIXTURE_IMAGE_MARKER"
+	fixtureImageThreadMarker = "AGENTS_CODEX_FIXTURE_IMAGE_THREAD_MARKER"
 )
 
 type fixtureTurnInput struct {
@@ -70,6 +71,66 @@ func fixturePNGURL(t *testing.T, width, height int) string {
 		t.Fatal(err)
 	}
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buffer.Bytes())
+}
+
+func TestBridgeRejectsUnsupportedImagesBeforeCreatingNativeThread(t *testing.T) {
+	singleURL := fixturePNGURL(t, 2, 2)
+	secondURL := fixturePNGURL(t, 3, 2)
+	single, err := json.Marshal(singleURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	multiple, err := json.Marshal([]string{singleURL, secondURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name    string
+		request inputMessage
+		digests string
+	}{
+		{
+			name:    "single image",
+			request: inputMessage{Image: single},
+			digests: fmt.Sprintf("%x", sha256.Sum256([]byte(singleURL))),
+		},
+		{
+			name:    "multiple images",
+			request: inputMessage{Images: multiple},
+			digests: fmt.Sprintf("%x,%x", sha256.Sum256([]byte(singleURL)), sha256.Sum256([]byte(secondURL))),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, state := fakeEnvironment(t)
+			marker := filepath.Join(t.TempDir(), "native-thread-started")
+			t.Setenv(fixtureImageThreadMarker, marker)
+			t.Setenv(fixtureImageDigest, test.digests)
+			t.Setenv(fixtureImageModalities, "text")
+			request := test.request
+			request.Version = 1
+			request.Operation = "start"
+			request.Prompt = fixtureImagePrompt
+			request.StateDir = state
+			noControl := func(outputMessage) (*inputMessage, bool) { return nil, false }
+
+			rejected := scriptedTurn(t, request, noControl)
+			checkEvents(t, rejected, "failure", "done")
+			if !strings.Contains(rejected[0].Text, "has not advertised image input") {
+				t.Fatalf("image model preflight lacked its failure message: %+v", rejected)
+			}
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rejected image triggered native thread/start: %v", err)
+			}
+
+			t.Setenv(fixtureImageModalities, "text,image")
+			accepted := scriptedTurn(t, request, noControl)
+			checkEvents(t, accepted, "success", "thread", "delta", "done")
+			if _, err := os.Stat(marker); err != nil {
+				t.Fatalf("accepted image did not create a native thread: %v", err)
+			}
+		})
+	}
 }
 
 func TestBridgeDispatchesAnInlineImageAndRechecksTheResumedModel(t *testing.T) {

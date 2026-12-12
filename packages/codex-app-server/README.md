@@ -14,6 +14,10 @@ The adapter starts one direct Codex App Server stdio session for a turn. It
 streams text, validated tool activity, bounded plan and diff previews, token
 usage, and exact one-time approval requests. Agents can steer an active turn or cancel it. Closing input requests
 cancellation. A cancellation is confirmed by the matching terminal event.
+After a committed start, Stop allows up to three seconds for the exact native
+turn ID and setup to finish within the host's five-second shutdown window.
+An interrupt can follow a written steer before its reply arrives. If the
+turn ID or interruption cannot be confirmed, the outcome remains unknown.
 An interrupted transport with an unconfirmed outcome reports `unknown`.
 
 An Agents start request can name a model advertised by Codex, or use the

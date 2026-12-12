@@ -61,8 +61,8 @@ var (
 // lifecycleGate serializes operations that change provider lifecycle state.
 // Context-aware callers can leave the queue without interrupting its owner.
 type lifecycleGate struct {
-	once sync.Once
-	held chan struct{}
+	regular   lifecycleSlot
+	interrupt lifecycleSlot
 }
 
 func (g *lifecycleGate) Lock() {
@@ -70,6 +70,27 @@ func (g *lifecycleGate) Lock() {
 }
 
 func (g *lifecycleGate) LockContext(ctx context.Context) bool {
+	if !g.regular.LockContext(ctx) {
+		return false
+	}
+	if !g.interrupt.LockContext(ctx) {
+		g.regular.Unlock()
+		return false
+	}
+	return true
+}
+
+func (g *lifecycleGate) Unlock() {
+	g.interrupt.Unlock()
+	g.regular.Unlock()
+}
+
+type lifecycleSlot struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (g *lifecycleSlot) LockContext(ctx context.Context) bool {
 	g.once.Do(func() {
 		g.held = make(chan struct{}, 1)
 	})
@@ -85,7 +106,7 @@ func (g *lifecycleGate) LockContext(ctx context.Context) bool {
 	}
 }
 
-func (g *lifecycleGate) Unlock() {
+func (g *lifecycleSlot) Unlock() {
 	<-g.held
 }
 
@@ -358,6 +379,13 @@ func inputParam(input InputReference) []any {
 // StartThread performs the first provider thread lifecycle operation after the
 // CAS-04 initialization gate and returns only neutral references.
 func (s *Supervisor) StartThread(ctx context.Context, policy LifecyclePolicy) (LifecycleReference, error) {
+	return s.StartThreadForAttachments(ctx, policy, InlineImages{})
+}
+
+// StartThreadForAttachments requires the selected model to accept the prompt's
+// attachments before creating the thread. The attachments are sent only when
+// the caller starts the turn.
+func (s *Supervisor) StartThreadForAttachments(ctx context.Context, policy LifecyclePolicy, images InlineImages) (LifecycleReference, error) {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
 	defer cancel()
@@ -373,9 +401,13 @@ func (s *Supervisor) StartThread(ctx context.Context, policy LifecyclePolicy) (L
 	s.mu.RLock()
 	client := s.client
 	ready := s.ownsLifecycleClientLocked(client) && s.lifecycle.threadID == ""
+	acceptsImages := len(images.dataURLs) == 0 || s.supportsImageModelLocked(policy.Model)
 	s.mu.RUnlock()
 	if !ready {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
+	}
+	if !acceptsImages {
+		return LifecycleReference{}, ErrImageModelUnsupported
 	}
 	params := policy.params()
 	if s.initialization.StableWire {
@@ -635,7 +667,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		s.mu.Unlock()
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
 	}
-	if hasImage && (!s.initialization.StableWire || !s.imageModels[policy.Model]) {
+	if hasImage && !s.supportsImageModelLocked(policy.Model) {
 		s.mu.Unlock()
 		return LifecycleReference{}, ErrImageModelUnsupported
 	}
@@ -766,7 +798,16 @@ func (s *Supervisor) steerTurn(ctx context.Context, reference LifecycleReference
 	if !s.lifecycleMu.LockContext(ctx) {
 		return ErrLifecycleUnavailable
 	}
-	defer s.lifecycleMu.Unlock()
+	// A completed write fixes transport order. Once the steer is on the
+	// wire, an interrupt for this exact turn can follow without waiting
+	// for its response. Other lifecycle operations stay serialized.
+	defer s.lifecycleMu.regular.Unlock()
+	interruptHeld := true
+	defer func() {
+		if interruptHeld {
+			s.lifecycleMu.interrupt.Unlock()
+		}
+	}()
 	resolved, reason := s.resolveLifecyclePolicy(policy)
 	if reason != "" {
 		return s.rejectLifecycle(reason)
@@ -774,6 +815,13 @@ func (s *Supervisor) steerTurn(ctx context.Context, reference LifecycleReference
 	policy = resolved.policy
 	s.mu.RLock()
 	client := s.client
+	// Stop may have won the gate while a steer was still queued.
+	lastTurn := s.lifecycle.lastFinishedTurn
+	finished := !s.lifecycle.active && lastTurn != "" && reference == s.lifecycleReferenceLocked(lastTurn)
+	if finished || s.lifecycle.cancellation != nil {
+		s.mu.RUnlock()
+		return ErrLifecycleUnavailable
+	}
 	ready := s.ownsLifecycleClientLocked(client)
 	turnID, active, steerable := s.lifecycle.turnID, s.lifecycle.active, s.lifecycle.steerable
 	current, selectedPolicyKey := s.lifecycleReferenceLocked(turnID), s.lifecycle.selectedPolicyKey
@@ -789,7 +837,13 @@ func (s *Supervisor) steerTurn(ctx context.Context, reference LifecycleReference
 	if s.initialization.StableWire {
 		params = map[string]any{"threadId": current.Session.SessionID, "expectedTurnId": turnID, "input": input}
 	}
-	result, err := s.lifecycleRequest(ctx, client, "turn/steer", params)
+	releaseInterrupt := func() {
+		if s.initialization.StableWire {
+			interruptHeld = false
+			s.lifecycleMu.interrupt.Unlock()
+		}
+	}
+	result, err := client.requestWithWriteReceipt(ctx, "turn/steer", params, nil, releaseInterrupt)
 	if err != nil {
 		if errors.Is(err, ErrClaimRejected) {
 			return errors.Join(ErrLifecycleUnavailable, err)
