@@ -538,14 +538,21 @@ func retireClaimPredecessor(path string, claim idleClaim, syncDirectory func(str
 	if err != nil {
 		return err
 	}
+	// Keep the exact predecessor record until its evidence has been removed
+	// durably. If deletion or sync fails, the next owner can retry both.
+	if prior.Directory != "" {
+		attempt := evidenceDirectory(directory, prior.Directory)
+		if err := os.RemoveAll(attempt); err != nil {
+			return err
+		}
+		if err := syncDirectory(filepath.Dir(attempt)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	if err := os.Remove(path + "." + claim.Directory); err != nil {
 		return err
 	}
-	if err := syncDirectory(directory); err != nil {
-		return err
-	}
-	discardAttempt(directory, prior.Directory)
-	return nil
+	return syncDirectory(directory)
 }
 
 // publishIdle reports whether the rename installed the claim even if the

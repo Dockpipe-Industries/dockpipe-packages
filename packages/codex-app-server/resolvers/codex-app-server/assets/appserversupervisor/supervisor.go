@@ -271,6 +271,9 @@ type Supervisor struct {
 	shutdownOnce        sync.Once
 	shutdownDone        chan struct{}
 	shutdownErr         error
+	shutdownBudgetMu    sync.Mutex
+	shutdownBy          time.Time
+	shutdownWake        chan struct{}
 }
 
 // DurableIdentity supplies package-owned opaque references that remain unique
@@ -347,6 +350,7 @@ func newWithStoresAndIdentity(session providersession.SessionRef, launcher Launc
 		connectionRef:       identity.ConnectionID,
 		recoveryEvidence:    identity.RecoveryEvidence,
 		shutdownDone:        make(chan struct{}),
+		shutdownWake:        make(chan struct{}, 1),
 		disconnectPublished: make(chan struct{}),
 		advanced:            make(chan struct{}),
 	}, nil
@@ -860,10 +864,12 @@ func (s *Supervisor) childExitedWithinObservationWindow() bool {
 	}
 }
 
-// Shutdown immediately projects Disconnected, closes private stdin, then uses
-// the configured grace and kill deadlines. It never sends a provider request.
+// Shutdown immediately projects Disconnected and closes private stdin. A caller
+// deadline shortens grace and reap waits, including an already-running shutdown.
+// It never sends a provider request.
 func (s *Supervisor) Shutdown(ctx context.Context) error {
 	result := make(chan error, 1)
+	var accepted atomic.Bool
 	go func() {
 		s.mu.RLock()
 		started := s.started
@@ -872,16 +878,89 @@ func (s *Supervisor) Shutdown(ctx context.Context) error {
 			result <- ErrNotStarted
 			return
 		}
+		accepted.Store(true)
+		if ctx.Err() != nil {
+			s.limitShutdown(time.Now())
+		} else if deadline, ok := ctx.Deadline(); ok {
+			s.limitShutdown(deadline)
+		}
 		s.disconnect(DisconnectShutdown)
 		s.startShutdown()
 		<-s.shutdownDone
-		result <- s.shutdownErr
+		s.mu.RLock()
+		err := s.shutdownErr
+		s.mu.RUnlock()
+		result <- err
 	}()
 	select {
 	case err := <-result:
 		return err
 	case <-ctx.Done():
+		if accepted.Load() {
+			s.limitShutdown(time.Now())
+		}
 		return ctx.Err()
+	}
+}
+
+// limitShutdown only tightens the shared budget; later callers cannot extend a
+// previous Stop deadline. Wakeups do not depend on an active shutdown phase.
+func (s *Supervisor) limitShutdown(deadline time.Time) {
+	s.shutdownBudgetMu.Lock()
+	if !s.shutdownBy.IsZero() && !deadline.Before(s.shutdownBy) {
+		s.shutdownBudgetMu.Unlock()
+		return
+	}
+	s.shutdownBy = deadline
+	s.shutdownBudgetMu.Unlock()
+	select {
+	case s.shutdownWake <- struct{}{}:
+	default:
+	}
+}
+
+// awaitShutdownPhase returns true only for confirmed child exit. Grace uses at
+// most half of the remaining caller budget; reap reserves a small return margin.
+// Each phase deadline can only move earlier when another caller tightens Stop.
+func (s *Supervisor) awaitShutdownPhase(waitDone <-chan struct{}, duration time.Duration, grace bool) bool {
+	phaseBy := time.Now().Add(duration)
+	for {
+		select {
+		case <-waitDone:
+			return true
+		default:
+		}
+		s.shutdownBudgetMu.Lock()
+		budgetBy := s.shutdownBy
+		s.shutdownBudgetMu.Unlock()
+		if !budgetBy.IsZero() {
+			remaining := time.Until(budgetBy)
+			shortened := budgetBy
+			if grace {
+				shortened = time.Now().Add(remaining / 2)
+			} else if remaining > 0 {
+				margin := min(25*time.Millisecond, remaining/10)
+				shortened = budgetBy.Add(-margin)
+			}
+			if shortened.Before(phaseBy) {
+				phaseBy = shortened
+			}
+		}
+		timer := time.NewTimer(time.Until(phaseBy))
+		select {
+		case <-waitDone:
+			timer.Stop()
+			return true
+		case <-timer.C:
+			select {
+			case <-waitDone:
+				return true
+			default:
+				return false
+			}
+		case <-s.shutdownWake:
+			timer.Stop()
+		}
 	}
 }
 
@@ -1016,13 +1095,9 @@ func (s *Supervisor) startShutdown() {
 			if stdin != nil {
 				_ = stdin.Close()
 			}
-			grace := time.NewTimer(s.deadlines.Shutdown)
-			defer grace.Stop()
-			select {
-			case <-waitDone:
+			if s.awaitShutdownPhase(waitDone, s.deadlines.Shutdown, true) {
 				s.finishShutdown(nil)
 				return
-			case <-grace.C:
 			}
 
 			s.mu.Lock()
@@ -1031,12 +1106,9 @@ func (s *Supervisor) startShutdown() {
 			s.record.Forced = true
 			s.mu.Unlock()
 			_ = child.Kill()
-			kill := time.NewTimer(s.deadlines.Kill)
-			defer kill.Stop()
-			select {
-			case <-waitDone:
+			if s.awaitShutdownPhase(waitDone, s.deadlines.Kill, false) {
 				s.finishShutdown(nil)
-			case <-kill.C:
+			} else {
 				s.finishShutdown(ErrKillDeadline)
 			}
 		}()

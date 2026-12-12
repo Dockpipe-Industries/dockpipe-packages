@@ -6,6 +6,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"dockpipe.packages/codex-app-server/appserversupervisor"
+)
+
+const (
+	fixtureResumeActive       = "AGENTS_CODEX_FIXTURE_ACTIVE_RESUME"
+	fixtureResumePromptMarker = "AGENTS_CODEX_FIXTURE_RESUMED_TURN_START"
 )
 
 func TestStagedSuccessorRequiresExactConsumedClaim(t *testing.T) {
@@ -69,18 +76,31 @@ func TestStagedSuccessorRequiresExactConsumedClaim(t *testing.T) {
 }
 
 func TestPublishedSuccessorCannotReplayAfterConsumption(t *testing.T) {
-	for _, syncFailure := range []string{"after promotion", "after predecessor removal"} {
-		t.Run(syncFailure, func(t *testing.T) {
-			path, _, successor, owner := consumedClaimFixture(t)
+	failures := []struct {
+		name string
+		at   int
+	}{
+		{name: "after promotion", at: 1},
+		{name: "after evidence removal", at: 2},
+		{name: "after predecessor removal", at: 3},
+	}
+	for _, failure := range failures {
+		t.Run(failure.name, func(t *testing.T) {
+			path, prior, successor, owner := consumedClaimFixture(t)
+			root := filepath.Dir(path)
+			priorAttempt := evidenceDirectory(root, prior.Directory)
+			newAttempt := evidenceDirectory(root, successor.Directory)
+			writeAttemptEvidence(t, priorAttempt)
+			writeAttemptEvidence(t, newAttempt)
+
 			failed := errors.New("simulated directory sync failure")
 			syncs := 0
-			owner.syncDirectory = func(string) error {
+			owner.syncDirectory = func(directory string) error {
 				syncs++
-				if (syncFailure == "after promotion" && syncs == 1) ||
-					(syncFailure == "after predecessor removal" && syncs == 2) {
+				if syncs == failure.at {
 					return failed
 				}
-				return nil
+				return appserversupervisor.SyncDirectory(directory)
 			}
 			recoverable, err := publishSuccessor(path, successor, owner)
 			if !recoverable || !errors.Is(err, failed) {
@@ -89,6 +109,25 @@ func TestPublishedSuccessorCannotReplayAfterConsumption(t *testing.T) {
 			if err := owner.lock.Close(); err != nil {
 				t.Fatal(err)
 			}
+
+			switch failure.name {
+			case "after promotion":
+				if _, err := os.Stat(priorAttempt); err != nil {
+					t.Fatalf("predecessor evidence was removed before promotion synced: %v", err)
+				}
+			case "after evidence removal":
+				if _, err := os.Stat(owner.held); err != nil {
+					t.Fatalf("lost the cleanup reference before evidence removal synced: %v", err)
+				}
+				// An uncommitted removal can be reversed by a crash. Leave
+				// the old files visible so the next owner must clean them.
+				writeAttemptEvidence(t, priorAttempt)
+			case "after predecessor removal":
+				if _, err := os.Stat(priorAttempt); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("removed the cleanup reference before retiring prior evidence: %v", err)
+				}
+			}
+
 			reserved, err := reserveIdle(path, strings.Repeat("d", 48), inputMessage{})
 			if err != nil {
 				t.Fatal(err)
@@ -96,6 +135,14 @@ func TestPublishedSuccessorCannotReplayAfterConsumption(t *testing.T) {
 			if _, err := os.Stat(owner.held); !errors.Is(err, os.ErrNotExist) {
 				_ = reserved.finish(true)
 				t.Fatalf("old consumed claim was not retired before reuse: %v", err)
+			}
+			if _, err := os.Stat(priorAttempt); !errors.Is(err, os.ErrNotExist) {
+				_ = reserved.finish(true)
+				t.Fatalf("recovery left the predecessor evidence behind: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(newAttempt, "audit.json")); err != nil {
+				_ = reserved.finish(true)
+				t.Fatalf("cleanup removed the successor evidence: %v", err)
 			}
 			stale := reserved.claim
 			if err := reserved.prepare(); err != nil {
@@ -209,18 +256,37 @@ func TestBridgeRecoversStagedSuccessorAndRechecksNativeIdle(t *testing.T) {
 	if _, err := publishIdle(path+"."+next.Directory, prior); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("AGENTS_CODEX_FIXTURE_FAIL_RESUME", "on")
+	marker := filepath.Join(t.TempDir(), "resumed-prompt-sent")
+	t.Setenv(fixtureResumePromptMarker, marker)
+	t.Setenv(fixtureResumeActive, "on")
 	unavailable := scriptedTurn(t, start, noControl)
 	checkEvents(t, unavailable, "failure", "done")
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an active native thread received a new prompt: %v", err)
+	}
 	retained, err := readIdle(path)
 	if err != nil || retained != next {
-		t.Fatalf("native resume failure consumed the staged generation: %+v, %v", retained, err)
+		t.Fatalf("the active native reply consumed the staged generation: %+v, %v", retained, err)
 	}
-	t.Setenv("AGENTS_CODEX_FIXTURE_FAIL_RESUME", "")
+
+	t.Setenv(fixtureResumeActive, "")
 	resumed := scriptedTurn(t, start, noControl)
 	checkEvents(t, resumed, "success", "thread", "delta", "usage", "done")
 	if resumed[0].Thread != start.Thread || resumed[3].Text != "" {
 		t.Fatalf("stage recovery did not resume the exact idle thread: %+v", resumed)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("idle native thread did not receive the prompt: %v", err)
+	}
+}
+
+func writeAttemptEvidence(t *testing.T, directory string) {
+	t.Helper()
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, "audit.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 

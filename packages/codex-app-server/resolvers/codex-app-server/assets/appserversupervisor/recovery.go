@@ -338,7 +338,7 @@ func (s *Supervisor) recover(ctx context.Context, request providersession.Recove
 	}
 	s.lifecycle.threadStatus = "idle"
 	s.mu.Unlock()
-	if !s.emit(providersession.StateReady, "recovered_idle", "recovery", "completed") {
+	if !s.emitContext(ctx, providersession.StateReady, "recovered_idle", "recovery", "completed") {
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
 	}
 	return s.lifecycleReference(""), effective, nil

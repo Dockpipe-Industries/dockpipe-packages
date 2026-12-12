@@ -383,6 +383,13 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			approvalAnswered = true
 		}
 	}
+	finishDecision := func(err error) {
+		decision = nil
+		if pendingDecision != "" && err == nil {
+			a.output.write(outputMessage{Type: "decision_received", ID: pendingDecision})
+		}
+		pendingDecision = ""
+	}
 	answerHandoffPending := func() bool {
 		return answer != nil || awaitingAnswerResolution.RequestID != ""
 	}
@@ -570,11 +577,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			pending = nil
 			pendingOperation = ""
 		case err := <-decision:
-			decision = nil
-			if pendingDecision != "" && err == nil {
-				a.output.write(outputMessage{Type: "decision_received", ID: pendingDecision})
-			}
-			pendingDecision = ""
+			finishDecision(err)
 		case err := <-answer:
 			finishAnswerDelivery(err)
 		case event := <-events:
@@ -588,10 +591,14 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			drainStopHandoff(events, handleEvent, answer, finishAnswerDelivery)
 			select {
 			case err := <-decision:
-				if pendingDecision != "" && err == nil {
-					a.output.write(outputMessage{Type: "decision_received", ID: pendingDecision})
+				if err == nil {
+					finishDecision(err)
 				}
 			default:
+			}
+			if setup != nil {
+				stopSetup()
+				return a.finishStoppedSetup(setup, completed, knownIdle, shutdownDeadline)
 			}
 			if completed.Type == "" {
 				switch {
@@ -604,10 +611,6 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				default:
 					completed = terminal("unknown", "Codex did not confirm interruption before the Stop deadline.")
 				}
-			}
-			if setup != nil {
-				// Setup owns the dispatch claim until its result is received.
-				stopSetup()
 			}
 			pendingDecision = ""
 			answer = nil
