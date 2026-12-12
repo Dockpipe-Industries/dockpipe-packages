@@ -84,6 +84,7 @@ type outputStream struct {
 	mutex    sync.Mutex
 	queue    chan outputMessage
 	drained  chan struct{}
+	stalled  chan struct{}
 	stop     func()
 	streamed bool
 	closed   bool
@@ -91,7 +92,10 @@ type outputStream struct {
 }
 
 func newOutputStream(writer io.Writer, stop func()) *outputStream {
-	stream := &outputStream{queue: make(chan outputMessage, maxOutputQueue), drained: make(chan struct{}), stop: stop}
+	stream := &outputStream{
+		queue: make(chan outputMessage, maxOutputQueue), drained: make(chan struct{}),
+		stalled: make(chan struct{}), stop: stop,
+	}
 	go stream.encode(writer)
 	return stream
 }
@@ -110,13 +114,16 @@ func (s *outputStream) encode(writer io.Writer) {
 }
 
 func (s *outputStream) fail() {
-	if s.failed.CompareAndSwap(false, true) && s.stop != nil {
-		s.stop()
+	if s.failed.CompareAndSwap(false, true) {
+		close(s.stalled)
+		if s.stop != nil {
+			s.stop()
+		}
 	}
 }
 
-// close waits briefly for the encoder to flush. A blocked stdout never delays
-// child cleanup, and the CLI can exit even if the inherited writer is stuck.
+// close flushes the bounded queue while each write meets its deadline. The
+// encoder signals a stall independently so a blocked writer cannot hold exit.
 func (s *outputStream) close() {
 	s.mutex.Lock()
 	if !s.closed {
@@ -124,12 +131,9 @@ func (s *outputStream) close() {
 		close(s.queue)
 	}
 	s.mutex.Unlock()
-	timer := time.NewTimer(outputWriteDeadline)
-	defer timer.Stop()
 	select {
 	case <-s.drained:
-	case <-timer.C:
-		s.fail()
+	case <-s.stalled:
 	}
 }
 

@@ -108,7 +108,7 @@ func (f FileAuditStore) Save(ctx context.Context, evidence string, data []byte) 
 	if err != nil {
 		return err
 	}
-	if err := makeStoreDirectory(filepath.Dir(path)); err != nil {
+	if err := MakeStoreDirectory(filepath.Dir(path)); err != nil {
 		return err
 	}
 	temporary := path + fmt.Sprintf(".tmp-%d", auditTemporaryFiles.Add(1))
@@ -216,29 +216,16 @@ func (j *auditJournal) append(ctx context.Context, record AuditRecord) error {
 	}
 	if len(updated.Segments) == 0 || len(updated.Segments[len(updated.Segments)-1].Records) == maxAuditRecords {
 		updated.Segments = append(updated.Segments, auditSegment{FirstSequence: record.Sequence})
-		if len(updated.Segments) > maxAuditSegments {
-			updated.retireFirstSegment()
-		}
 	}
 	segment := &updated.Segments[len(updated.Segments)-1]
 	segment.Records = append(segment.Records, record)
 	segment.LastSequence = record.Sequence
 	encoded, err := json.Marshal(updated)
-	for err == nil && len(encoded) > maxAuditBytes {
-		if len(updated.Segments) == 1 {
-			// Close the former segment before dropping it so there is always
-			// at least one record retained at the current cursor.
-			previous := &updated.Segments[0]
-			if len(previous.Records) == 1 {
-				return errors.New("audit journal rotation is not bounded")
-			}
-			previous.Records = previous.Records[:len(previous.Records)-1]
-			previous.LastSequence = record.Sequence - 1
-			updated.Segments = append(updated.Segments, auditSegment{
-				FirstSequence: record.Sequence, LastSequence: record.Sequence, Records: []AuditRecord{record},
-			})
+	protectedIdle := updated.recoverableIdleCursor()
+	for err == nil && (len(encoded) > maxAuditBytes || len(updated.Segments) > maxAuditSegments) {
+		if !updated.retireOldestRecord(protectedIdle) {
+			return errors.New("audit retention cannot preserve idle continuation evidence")
 		}
-		updated.retireFirstSegment()
 		encoded, err = json.Marshal(updated)
 	}
 	if err != nil || len(encoded) == 0 {
@@ -251,13 +238,61 @@ func (j *auditJournal) append(ctx context.Context, record AuditRecord) error {
 	return nil
 }
 
-func (d *auditDocument) retireFirstSegment() {
-	for _, retired := range d.Segments[0].Records {
-		if retired.EventSequence != 0 {
-			d.PriorEvent = retired.EventSequence
+// recoverableIdleCursor pins the idle event while persistence and shutdown
+// records are appended. A later non-shutdown event invalidates that continuation.
+func (d auditDocument) recoverableIdleCursor() uint64 {
+	cursor := d.LastEvent
+	var final *AuditRecord
+	for segmentIndex := range d.Segments {
+		for recordIndex := range d.Segments[segmentIndex].Records {
+			record := &d.Segments[segmentIndex].Records[recordIndex]
+			if record.EventSequence == cursor {
+				final = record
+			}
 		}
 	}
-	d.Segments = slices.Clone(d.Segments[1:])
+	if final == nil {
+		return 0
+	}
+	if final.Summary == string(DisconnectShutdown) && final.Operation == "disconnect" && cursor > 1 {
+		cursor--
+	} else if final.Summary != "thread_idle" {
+		return 0
+	}
+	for _, segment := range d.Segments {
+		for _, record := range segment.Records {
+			if record.EventSequence == cursor && record.Summary == "thread_idle" && record.Correlation.ProcessIncarnationID != "" && record.Correlation.ConnectionID != "" {
+				return cursor
+			}
+		}
+	}
+	return 0
+}
+
+// retireOldestRecord trims only the safe prefix, even when idle shares a segment
+// with older records. Gaps after the protected idle event are never introduced.
+func (d *auditDocument) retireOldestRecord(protectedIdle uint64) bool {
+	if len(d.Segments) == 0 {
+		return false
+	}
+	segment := &d.Segments[0]
+	record := segment.Records[0]
+	if protectedIdle != 0 && record.EventSequence == protectedIdle {
+		return false
+	}
+	if len(d.Segments) == 1 && len(segment.Records) == 1 {
+		return false
+	}
+	if record.EventSequence != 0 {
+		d.PriorEvent = record.EventSequence
+	}
+	if len(segment.Records) == 1 {
+		d.Segments = slices.Clone(d.Segments[1:])
+	} else {
+		segment.Records = slices.Clone(segment.Records[1:])
+		segment.FirstSequence = segment.Records[0].Sequence
+	}
+	return true
 }
 
 func (j *auditJournal) loadLocked(ctx context.Context) error {
@@ -382,8 +417,8 @@ func (d auditDocument) validateRecoveryIncarnation(session providersession.Sessi
 	return errors.New("audit recovery idle evidence is missing")
 }
 
-// makeStoreDirectory durably installs any missing directory entries before writes.
-func makeStoreDirectory(directory string) error {
+// MakeStoreDirectory durably installs any missing directory entries before writes.
+func MakeStoreDirectory(directory string) error {
 	var missing []string
 	current := filepath.Clean(directory)
 	for {

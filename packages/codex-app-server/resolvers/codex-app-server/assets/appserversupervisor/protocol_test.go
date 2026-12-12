@@ -215,22 +215,27 @@ func TestProviderSessionContractContainsNoProtocolLeak(t *testing.T) {
 
 func TestPipeonIntegrationContainsNoProtocolLeak(t *testing.T) {
 	pipeonRoot := os.Getenv("DORKPIPE_TEST_PIPEON_SOURCE")
-	if pipeonRoot == "" {
-		t.Skip("cross-repository lane requires DORKPIPE_TEST_PIPEON_SOURCE")
-	}
-	if !filepath.IsAbs(pipeonRoot) {
-		t.Fatal("DORKPIPE_TEST_PIPEON_SOURCE must be absolute")
-	}
 	editorRoot := os.Getenv("DORKPIPE_TEST_PIPEON_EDITOR_SOURCE")
-	if editorRoot == "" {
-		t.Skip("cross-repository lane requires DORKPIPE_TEST_PIPEON_EDITOR_SOURCE")
+	if pipeonRoot == "" && editorRoot == "" {
+		t.Skip("cross-repository lane requires Pipeon sources")
 	}
-	if !filepath.IsAbs(editorRoot) {
-		t.Fatal("DORKPIPE_TEST_PIPEON_EDITOR_SOURCE must be absolute")
-	}
-	adapterPath := filepath.Clean(filepath.Join(editorRoot, "src", "extension.ts"))
 	paths := []string{}
-	for _, root := range []string{pipeonRoot, editorRoot} {
+	adapterPath := ""
+	visitedAdapter := false
+	for _, configured := range []string{pipeonRoot, editorRoot} {
+		if configured == "" {
+			continue
+		}
+		if !filepath.IsAbs(configured) {
+			t.Fatal("Pipeon source must be absolute")
+		}
+		root, err := filepath.EvalSymlinks(configured)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if configured == editorRoot {
+			adapterPath = filepath.Join(root, "src", "extension.ts")
+		}
 		if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -243,14 +248,17 @@ func TestPipeonIntegrationContainsNoProtocolLeak(t *testing.T) {
 			}
 			if strings.HasSuffix(path, ".go") || strings.HasSuffix(path, ".ts") {
 				paths = append(paths, path)
+				if path == adapterPath {
+					visitedAdapter = true
+				}
 			}
 			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := os.Stat(adapterPath); err != nil {
-		t.Fatal(err)
+	if editorRoot != "" && !visitedAdapter {
+		t.Fatal("editor walk omitted src/extension.ts")
 	}
 	for _, path := range paths {
 		contents, err := os.ReadFile(path)
@@ -302,5 +310,55 @@ func TestRejectInvalidDeclaredJSONRPCVersion(t *testing.T) {
 		if <-done == nil || nextEvent(t, s).Summary != string(DisconnectMalformedEnvelope) {
 			t.Fatalf("version %s was not rejected at the envelope", version)
 		}
+	}
+}
+
+func TestInitializeAcceptsEscapedJSONRPCVersion(t *testing.T) {
+	child := newFakeChild()
+	s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, testDeadlines())
+	done, id := beginInitialize(t, s, child)
+	frame := response(id, `{"userAgent":"codex/0.144.1","codexHome":"C:/codex","platformFamily":"windows","platformOs":"windows"}`)
+	frame = strings.Replace(frame, `"2.0"`, `"2\u002e0"`, 1)
+	if _, err := child.stdoutW.Write([]byte(frame)); err != nil {
+		t.Fatal(err)
+	}
+	if !bufio.NewScanner(child.stdinR).Scan() {
+		t.Fatal("expected initialized notification")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	child.exit(nil)
+}
+
+func TestClaimRequiresWriterOwnership(t *testing.T) {
+	child := newFakeChild()
+	client := newProtocolClient(child.stdinW, child.stdoutR, time.Second, func(DisconnectReason) {})
+	defer child.stdoutW.Close()
+	client.writer <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	defer func() { <-client.writer }()
+	called := false
+	err := client.write(ctx, map[string]any{"method": "turn/start"}, func() error {
+		called = true
+		return nil
+	})
+	if err == nil || called {
+		t.Fatal("cancelled turn consumed the continuation before writer ownership")
+	}
+}
+
+func TestClaimRefusalNeverWrites(t *testing.T) {
+	child := newFakeChild()
+	client := newProtocolClient(child.stdinW, child.stdoutR, time.Second, func(DisconnectReason) {})
+	defer child.stdoutW.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := client.write(ctx, map[string]any{"method": "turn/start"}, func() error {
+		return context.Canceled
+	})
+	if err != context.Canceled || len(client.writer) != 0 {
+		t.Fatal("refused claim must return immediately and release the writer")
 	}
 }

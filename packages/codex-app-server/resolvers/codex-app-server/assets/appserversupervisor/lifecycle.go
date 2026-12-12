@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -56,6 +57,37 @@ var (
 	ErrLifecycleRejected    = errors.New("app server lifecycle request was rejected")
 	identifierPattern       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 )
+
+// lifecycleGate serializes operations that change provider lifecycle state.
+// Context-aware callers can leave the queue without interrupting its owner.
+type lifecycleGate struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (g *lifecycleGate) Lock() {
+	g.LockContext(context.Background())
+}
+
+func (g *lifecycleGate) LockContext(ctx context.Context) bool {
+	g.once.Do(func() {
+		g.held = make(chan struct{}, 1)
+	})
+	select {
+	case g.held <- struct{}{}:
+		if ctx.Err() == nil {
+			return true
+		}
+		g.Unlock()
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (g *lifecycleGate) Unlock() {
+	<-g.held
+}
 
 type lifecycleState struct {
 	threadID               string
@@ -325,10 +357,12 @@ func inputParam(input InputReference) []any {
 // CAS-04 initialization gate and returns only neutral references.
 func (s *Supervisor) StartThread(ctx context.Context, policy LifecyclePolicy) (LifecycleReference, error) {
 	started := time.Now()
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
 	defer cancel()
+	if !s.lifecycleMu.LockContext(ctx) {
+		return LifecycleReference{}, ErrLifecycleUnavailable
+	}
+	defer s.lifecycleMu.Unlock()
 	resolved, reason := s.resolveLifecyclePolicy(policy)
 	if reason != "" {
 		return LifecycleReference{}, s.rejectLifecycle(reason)
@@ -402,10 +436,12 @@ func (s *Supervisor) ResumeThread(ctx context.Context, reference LifecycleRefere
 
 func (s *Supervisor) threadOperation(ctx context.Context, method string, reference LifecycleReference, policy LifecyclePolicy) (LifecycleReference, error) {
 	started := time.Now()
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
 	defer cancel()
+	if !s.lifecycleMu.LockContext(ctx) {
+		return LifecycleReference{}, ErrLifecycleUnavailable
+	}
+	defer s.lifecycleMu.Unlock()
 	resolved, reason := s.resolveLifecyclePolicy(policy)
 	if reason != "" {
 		return LifecycleReference{}, s.rejectLifecycle(reason)
@@ -463,27 +499,45 @@ func (s *Supervisor) StartTurn(ctx context.Context, reference LifecycleReference
 	if err := validateInputReference(input); err != nil {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
-	return s.startTurn(ctx, reference, policy, inputParam(input))
+	return s.startTurn(ctx, reference, policy, inputParam(input), nil)
 }
 
 // StartPromptTurn is the first-consumer input seam. It transmits one bounded
 // prompt directly to the private App Server transport and never retains it in
 // supervisor state, provider-neutral events, audit, or recovery records.
 func (s *Supervisor) StartPromptTurn(ctx context.Context, reference LifecycleReference, policy LifecyclePolicy, prompt string) (LifecycleReference, error) {
+	return s.StartPromptTurnWithClaim(ctx, reference, policy, prompt, nil)
+}
+
+// StartPromptTurnWithClaim invokes beforeWrite once immediately before the
+// provider transport writes the request. A rejected claim prevents dispatch.
+func (s *Supervisor) StartPromptTurnWithClaim(ctx context.Context,
+	reference LifecycleReference,
+	policy LifecyclePolicy,
+	prompt string,
+	beforeWrite func() error,
+) (LifecycleReference, error) {
 	if strings.TrimSpace(prompt) == "" || len(prompt) > maxTransientPromptBytes || !utf8.ValidString(prompt) || strings.ContainsRune(prompt, '\x00') {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
-	return s.startTurn(ctx, reference, policy, []any{map[string]any{"type": "text", "text": prompt}})
+	return s.startTurn(ctx, reference, policy, []any{map[string]any{"type": "text", "text": prompt}}, beforeWrite)
 }
 
 // startTurn keeps the private provider input inside the supervisor package.
 // The public lifecycle surface remains limited to opaque InputReference values.
-func (s *Supervisor) startTurn(ctx context.Context, reference LifecycleReference, policy LifecyclePolicy, input []any) (LifecycleReference, error) {
+func (s *Supervisor) startTurn(ctx context.Context,
+	reference LifecycleReference,
+	policy LifecyclePolicy,
+	input []any,
+	beforeWrite func() error,
+) (LifecycleReference, error) {
 	started := time.Now()
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
 	defer cancel()
+	if !s.lifecycleMu.LockContext(ctx) {
+		return LifecycleReference{}, ErrLifecycleUnavailable
+	}
+	defer s.lifecycleMu.Unlock()
 	resolved, reason := s.resolveLifecyclePolicy(policy)
 	if reason != "" {
 		return LifecycleReference{}, s.rejectLifecycle(reason)
@@ -515,7 +569,11 @@ func (s *Supervisor) startTurn(ctx context.Context, reference LifecycleReference
 	params["input"] = input
 	applied := make(chan struct{})
 	defer close(applied)
-	result, err := s.lifecycleRequestOrdered(ctx, client, "turn/start", params, applied)
+	var writeHooks []func() error
+	if beforeWrite != nil {
+		writeHooks = append(writeHooks, beforeWrite)
+	}
+	result, err := s.lifecycleRequestOrdered(ctx, client, "turn/start", params, applied, writeHooks...)
 	if err != nil {
 		s.mu.Lock()
 		if s.ownsLifecycleClientLocked(client) {
@@ -540,13 +598,25 @@ func (s *Supervisor) startTurn(ctx context.Context, reference LifecycleReference
 	s.lifecycle.turnID, s.lifecycle.itemID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.startPending = turnID, "", true, steerable, false
 	s.lifecycle.turnNotified, s.lifecycle.warningNotified, s.lifecycle.errorCount, s.lifecycle.tokenTotal = false, false, 0, 0
 	resultReference := s.lifecycleReferenceLocked(turnID)
-	state := s.state
+	s.sequence++
+	event := providersession.Event{
+		ContractVersion: providersession.ContractVersion,
+		Sequence:        s.sequence,
+		OccurredAt:      nowUTC(),
+		Session:         s.session,
+		Summary:         "turn_started",
+	}
+	operation, outcome := "event", "completed"
+	if s.state == providersession.StateRunning {
+		event.Kind, event.Correlation = providersession.EventProgress, resultReference.Correlation
+	} else {
+		s.state = providersession.StateRunning
+		event.Kind, event.State = providersession.EventStateChanged, s.state
+		operation, outcome = "lifecycle", "accepted"
+	}
 	s.mu.Unlock()
-	if state == providersession.StateReady {
-		if !s.emit(providersession.StateRunning, "turn_started", "lifecycle", "accepted") {
-			return LifecycleReference{}, ErrLifecycleUnavailable
-		}
-	} else if !s.emitProgress("turn_started", resultReference.Correlation) {
+	if reason := s.publishOrderedContext(ctx, event, operation, outcome, "running", nil); reason != "" {
+		s.fail(reason)
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
 	if !s.auditOperationContext(ctx, "lifecycle", "accepted", "running", "turn_started", resultReference.Correlation, started) || !s.ownsLifecycleClient(client) {
@@ -583,10 +653,12 @@ func (s *Supervisor) SteerPromptTurn(ctx context.Context, reference LifecycleRef
 
 func (s *Supervisor) steerTurn(ctx context.Context, reference LifecycleReference, policy LifecyclePolicy, input []any) error {
 	started := time.Now()
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
 	defer cancel()
+	if !s.lifecycleMu.LockContext(ctx) {
+		return ErrLifecycleUnavailable
+	}
+	defer s.lifecycleMu.Unlock()
 	resolved, reason := s.resolveLifecyclePolicy(policy)
 	if reason != "" {
 		return s.rejectLifecycle(reason)
@@ -643,10 +715,16 @@ func (s *Supervisor) lifecycleRequest(parent context.Context, client *protocolCl
 	return s.lifecycleRequestOrdered(parent, client, method, params, nil)
 }
 
-func (s *Supervisor) lifecycleRequestOrdered(parent context.Context, client *protocolClient, method string, params map[string]any, applied <-chan struct{}) (json.RawMessage, error) {
+func (s *Supervisor) lifecycleRequestOrdered(parent context.Context,
+	client *protocolClient,
+	method string,
+	params map[string]any,
+	applied <-chan struct{},
+	beforeWrite ...func() error,
+) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(parent, s.deadlines.Request)
 	defer cancel()
-	return client.requestOrdered(ctx, method, params, applied)
+	return client.requestOrdered(ctx, method, params, applied, beforeWrite...)
 }
 
 type threadResponse struct {

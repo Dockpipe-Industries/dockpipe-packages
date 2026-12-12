@@ -2,8 +2,6 @@ package providersession
 
 import (
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -235,6 +233,31 @@ func TestCancellationReasonsAreNeutralAndBounded(t *testing.T) {
 	}
 }
 
+func TestCancellationEventRequiresMatchingSession(t *testing.T) {
+	session := SessionRef{Provider: "example", SessionID: "session"}
+	intent := CancellationIntent{Session: session, Correlation: decisionCorrelation(), Reason: CancellationReasonUserRequested}
+	event := Event{
+		ContractVersion: ContractVersion,
+		Sequence:        1,
+		OccurredAt:      time.Now(),
+		Session:         session,
+		Kind:            EventCancellationRequested,
+		Cancellation:    &intent,
+	}
+	if err := event.Validate(); err != nil {
+		t.Fatalf("valid cancellation event: %v", err)
+	}
+	intent.Session.SessionID = "other-session"
+	intent.Correlation.SessionID = "other-session"
+	if err := event.Validate(); err == nil {
+		t.Fatal("accepted a cancellation intent for another session")
+	}
+	intent.Session = session
+	if err := event.Validate(); err == nil {
+		t.Fatal("accepted cancellation correlation for another session")
+	}
+}
+
 func TestRecoveryRequestRequiresExactBoundedEvidence(t *testing.T) {
 	request := RecoveryRequest{Session: SessionRef{Provider: "example", SessionID: "session"}, RecoveryEvidence: "recovery-safe_1"}
 	if err := request.Validate(); err != nil {
@@ -249,11 +272,7 @@ func TestRecoveryRequestRequiresExactBoundedEvidence(t *testing.T) {
 }
 
 func TestContractSourceDoesNotLeakProviderProtocolTypes(t *testing.T) {
-	_, source, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("contract source location unavailable")
-	}
-	data, err := os.ReadFile(filepath.Join(filepath.Dir(source), "contract.go"))
+	data, err := os.ReadFile("contract.go")
 	if err != nil {
 		t.Fatal(err)
 	}

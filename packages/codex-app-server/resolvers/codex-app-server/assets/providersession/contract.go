@@ -531,6 +531,9 @@ func (e Event) Validate() error {
 		if e.Cancellation == nil {
 			return errors.New("cancellation intent is required")
 		}
+		if e.Cancellation.Session != e.Session || e.Cancellation.Correlation.SessionID != e.Session.SessionID {
+			return errors.New("cancellation intent must identify the event session")
+		}
 		return e.Cancellation.Validate()
 	case EventProgress, EventRecoveryRequired:
 		return nil

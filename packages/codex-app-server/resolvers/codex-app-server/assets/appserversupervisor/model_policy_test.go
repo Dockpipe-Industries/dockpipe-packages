@@ -240,6 +240,46 @@ func TestCAS14SelectionPinsOneExactCombination(t *testing.T) {
 	}
 }
 
+func TestPolicySelectionsRejectClosedTransportBeforeDisconnectProjection(t *testing.T) {
+	operations := map[string]func(*Supervisor, string, string, string) error{
+		"model": func(s *Supervisor, modelCatalog, _, _ string) error {
+			_, err := s.SelectModelReasoning(providersession.ModelReasoningSelection{
+				CatalogRef: modelCatalog, ModelRef: PinnedModel, ReasoningRef: PinnedReasoningEffort,
+			})
+			return err
+		},
+		"native": func(s *Supervisor, _, nativeCatalog, _ string) error {
+			_, err := s.SelectNativePolicies(NativePolicySelection{
+				CatalogRef: nativeCatalog, ApprovalRef: humanReviewPolicyRef, SandboxRef: workspaceWritePolicyRef,
+			})
+			return err
+		},
+		"capability": func(s *Supervisor, _, _, capabilityCatalog string) error {
+			_, err := s.SelectCapabilities(CapabilitySelection{CatalogRef: capabilityCatalog})
+			return err
+		},
+	}
+	for name, operation := range operations {
+		t.Run(name, func(t *testing.T) {
+			s, _, _, _ := initializedUnselectedLifecycle(t)
+			t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+			_ = selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})
+			s.mu.Lock()
+			modelRef, nativeRef, capabilityRef := s.modelCatalog.CatalogRef, s.nativePolicyCatalog.CatalogRef, s.capabilityCatalog.CatalogRef
+			done := make(chan struct{})
+			close(done)
+			// Simulate the interval between transport closure and the
+			// callback that clears the supervisor's client pointer.
+			s.client = &protocolClient{done: done}
+			s.mu.Unlock()
+			if err := operation(s, modelRef, nativeRef, capabilityRef); !errors.Is(err, ErrModelPolicyRejected) {
+				t.Fatalf("closed client selection error = %v", err)
+			}
+			requireDisconnected(t, s, DisconnectLifecycleRejected)
+		})
+	}
+}
+
 func TestReadOnlySelectionRejectsDispatchInAnotherWorkspace(t *testing.T) {
 	s, child, scanner := initializedStableLifecycle(t)
 	policy, err := AgentLifecyclePolicy(t.TempDir(), PinnedModel, PinnedReasoningEffort, true)

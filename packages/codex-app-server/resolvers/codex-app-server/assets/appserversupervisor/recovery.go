@@ -71,7 +71,7 @@ func (f FileSnapshotStore) Save(ctx context.Context, evidence string, data []byt
 	if err != nil {
 		return err
 	}
-	if err := makeStoreDirectory(filepath.Dir(path)); err != nil {
+	if err := MakeStoreDirectory(filepath.Dir(path)); err != nil {
 		return err
 	}
 	temporary := path + fmt.Sprintf(".tmp-%d", snapshotTemporaryFiles.Add(1))
@@ -123,39 +123,62 @@ type recoverySnapshot struct {
 }
 
 func (s *Supervisor) persistIdle(eventCursor uint64) DisconnectReason {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	if s.store == nil {
+		s.mu.RUnlock()
 		return ""
 	}
 	if s.lifecycle.threadStatus == "idle" && (s.lifecycle.active || s.lifecycle.turnID != "" || s.lifecycle.itemID != "" || s.lifecycle.pending != nil || s.lifecycle.cancellation != nil) {
+		s.mu.RUnlock()
 		return ""
 	}
-	if s.state == providersession.StateDisconnected || s.lifecycle.threadStatus != "idle" || s.lifecycle.active || s.lifecycle.turnID != "" || s.lifecycle.itemID != "" || s.lifecycle.pending != nil || s.lifecycle.cancellation != nil || s.lifecycle.policyKey == [sha256.Size]byte{} || eventCursor == 0 || eventCursor != s.sequence {
+	if !s.idleSnapshotEligibleLocked(eventCursor) {
+		s.mu.RUnlock()
 		return DisconnectPersistenceFailure
 	}
-	snapshot := recoverySnapshot{Version: snapshotVersion, Evidence: s.recoveryEvidence, Session: s.session, Policy: hex.EncodeToString(s.lifecycle.policyKey[:]), Lifecycle: "idle", Process: s.processRef, Connection: s.connectionRef, EventCursor: eventCursor, NextCursor: eventCursor + 1, SafeSummary: "thread_idle"}
+	policyKey := s.lifecycle.policyKey
+	snapshot := recoverySnapshot{Version: snapshotVersion, Evidence: s.recoveryEvidence, Session: s.session, Policy: hex.EncodeToString(policyKey[:]), Lifecycle: "idle", Process: s.processRef, Connection: s.connectionRef, EventCursor: eventCursor, NextCursor: eventCursor + 1, SafeSummary: "thread_idle"}
+	store, journal, requestTimeout := s.store, s.audit, s.deadlines.Request
+	s.mu.RUnlock()
+
 	data, err := json.Marshal(snapshot)
 	if err != nil || len(data) == 0 || len(data) > maxSnapshotBytes {
 		return DisconnectPersistenceFailure
 	}
-	if s.audit == nil {
+	if journal == nil {
 		return DisconnectAuditFailure
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s.deadlines.Request)
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	defer cancel()
-	record := AuditRecord{Version: auditSchemaVersion, Operation: "persistence", Outcome: "accepted", Lifecycle: "idle", Summary: "thread_idle", Session: s.session, Progress: auditProgress(s.sequence), Latency: "none"}
-	if err := s.audit.append(ctx, record); err != nil {
+	record := AuditRecord{Version: auditSchemaVersion, Operation: "persistence", Outcome: "accepted", Lifecycle: "idle", Summary: "thread_idle", Session: snapshot.Session, Progress: auditProgress(eventCursor), Latency: "none"}
+	if err := journal.append(ctx, record); err != nil {
 		return DisconnectAuditFailure
 	}
-	if err := s.store.Save(ctx, snapshot.Evidence, data); err != nil {
+	if err := store.Save(ctx, snapshot.Evidence, data); err != nil {
+		return DisconnectPersistenceFailure
+	}
+	if !s.ownsIdleSnapshot(snapshot, policyKey) {
 		return DisconnectPersistenceFailure
 	}
 	record.Outcome = "completed"
-	if err := s.audit.append(ctx, record); err != nil {
+	if err := journal.append(ctx, record); err != nil {
 		return DisconnectAuditFailure
 	}
+	if !s.ownsIdleSnapshot(snapshot, policyKey) {
+		return DisconnectPersistenceFailure
+	}
 	return ""
+}
+
+// idleSnapshotEligibleLocked requires the state lock and performs no storage I/O.
+func (s *Supervisor) idleSnapshotEligibleLocked(cursor uint64) bool {
+	return s.state != providersession.StateDisconnected && s.lifecycle.threadStatus == "idle" && !s.lifecycle.active && s.lifecycle.turnID == "" && s.lifecycle.itemID == "" && s.lifecycle.pending == nil && s.lifecycle.cancellation == nil && s.lifecycle.policyKey != [sha256.Size]byte{} && cursor != 0 && cursor == s.sequence
+}
+
+func (s *Supervisor) ownsIdleSnapshot(snapshot recoverySnapshot, policyKey [sha256.Size]byte) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.idleSnapshotEligibleLocked(snapshot.EventCursor) && s.recoveryEvidence == snapshot.Evidence && s.session == snapshot.Session && s.processRef == snapshot.Process && s.connectionRef == snapshot.Connection && s.lifecycle.policyKey == policyKey
 }
 
 func parseSnapshot(data []byte, evidence string) (recoverySnapshot, error) {
@@ -386,7 +409,7 @@ func (s *Supervisor) VerifyIdleContinuation(ctx context.Context) error {
 	store, journal := s.store, s.audit
 	evidence, session := s.recoveryEvidence, s.session
 	process, connection := s.processRef, s.connectionRef
-	orderly := s.state == providersession.StateDisconnected && s.shutdownErr == nil && !s.record.Forced && !s.record.RequestedAt.IsZero()
+	orderly := s.state == providersession.StateDisconnected && s.shutdownErr == nil && !s.record.Forced && s.record.ExitSuccessful && !s.record.RequestedAt.IsZero() && !s.record.ExitedAt.IsZero() && !s.record.ExitedAt.Before(s.record.RequestedAt)
 	s.mu.RUnlock()
 	if !orderly || store == nil || journal == nil {
 		return errors.New("idle continuation shutdown is not confirmed")

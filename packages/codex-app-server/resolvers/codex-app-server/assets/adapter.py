@@ -21,16 +21,24 @@ def tool_cache():
     if not cache.is_absolute():
         raise ValueError("the user cache path must be absolute")
     path = cache / "dockpipe" / "codex-app-server" / "bin"
+    workspace = Path.cwd().resolve()
+    if path.is_relative_to(workspace) or path.resolve().is_relative_to(workspace):
+        raise ValueError("the resolver cache must be outside the workspace")
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.is_symlink() or (os.name == "posix" and path.stat().st_mode & 0o022):
         raise ValueError("the resolver cache must be writable only by its owner")
-    return path
+    if os.name == "posix" and path.stat().st_uid != os.geteuid():
+        raise ValueError("the resolver cache must belong to the current user")
+    return path.resolve()
 
 
 def safe_binary(binary):
     if not binary.is_file() or binary.is_symlink():
         return False
-    return os.name != "posix" or binary.stat().st_mode & 0o022 == 0
+    if os.name != "posix":
+        return True
+    metadata = binary.stat()
+    return metadata.st_uid == os.geteuid() and metadata.st_mode & 0o022 == 0
 
 
 def bridge_binary(source, go, environment):

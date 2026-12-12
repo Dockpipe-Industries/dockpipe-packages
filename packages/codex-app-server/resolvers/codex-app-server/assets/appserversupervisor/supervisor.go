@@ -201,6 +201,7 @@ type ShutdownRecord struct {
 	KillRequestedAt time.Time
 	ExitedAt        time.Time
 	Forced          bool
+	ExitSuccessful  bool
 }
 
 type launchResult struct {
@@ -220,7 +221,7 @@ type Supervisor struct {
 	audit          *auditJournal
 
 	mu                     sync.RWMutex
-	lifecycleMu            sync.Mutex
+	lifecycleMu            lifecycleGate
 	started                bool
 	initialized            bool
 	state                  providersession.State
@@ -249,7 +250,8 @@ type Supervisor struct {
 	record                 ShutdownRecord
 
 	published      atomic.Uint64
-	publication    *sync.Cond
+	publication    sync.Mutex
+	advanced       chan struct{}
 	auditFailed    bool
 	disconnectOnce sync.Once
 	shutdownOnce   sync.Once
@@ -331,7 +333,7 @@ func newWithStoresAndIdentity(session providersession.SessionRef, launcher Launc
 		connectionRef:    identity.ConnectionID,
 		recoveryEvidence: identity.RecoveryEvidence,
 		shutdownDone:     make(chan struct{}),
-		publication:      sync.NewCond(&sync.Mutex{}),
+		advanced:         make(chan struct{}),
 	}, nil
 }
 
@@ -359,24 +361,41 @@ func (s *Supervisor) auditOperationContext(parent context.Context, operation, ou
 // Sequencing is reserved while holding mu. Wait for earlier reservations
 // without holding the state lock during persistence or delivery.
 func (s *Supervisor) publishOrdered(event providersession.Event, operation, outcome, lifecycle string, beforeDelivery func() DisconnectReason) DisconnectReason {
-	s.publication.L.Lock()
-	defer s.publication.L.Unlock()
-	for event.Sequence > s.published.Load()+1 {
-		s.publication.Wait()
+	return s.publishOrderedContext(context.Background(), event, operation, outcome, lifecycle, beforeDelivery)
+}
+
+func (s *Supervisor) publishOrderedContext(parent context.Context, event providersession.Event, operation, outcome, lifecycle string, beforeDelivery func() DisconnectReason) DisconnectReason {
+	ctx, cancel := context.WithTimeout(parent, s.deadlines.Request)
+	defer cancel()
+
+	// Only the owner of the next sequence may persist. Leave the delivery
+	// gate available for terminal failures while waiting on external I/O.
+	s.publication.Lock()
+	for !s.auditFailed && event.Sequence > s.published.Load()+1 {
+		advanced := s.advanced
+		s.publication.Unlock()
+		select {
+		case <-advanced:
+		case <-ctx.Done():
+			s.auditFailure()
+			return DisconnectAuditFailure
+		}
+		s.publication.Lock()
 	}
-	if event.Sequence <= s.published.Load() {
+	abandoned := s.auditFailed || event.Sequence <= s.published.Load()
+	s.publication.Unlock()
+	if abandoned {
 		return DisconnectAuditFailure
 	}
-	defer func() {
-		s.published.Store(event.Sequence)
-		s.publication.Broadcast()
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), s.deadlines.Request)
-	defer cancel()
 	record := AuditRecord{Version: auditSchemaVersion, EventSequence: event.Sequence, Operation: operation, Outcome: outcome, Lifecycle: lifecycle, Summary: event.Summary, Session: event.Session, Correlation: event.Correlation, Progress: auditProgress(event.Sequence), Latency: "none"}
-	if s.audit == nil || s.audit.append(ctx, record) != nil {
+	if s.audit == nil || s.audit.append(ctx, record) != nil || ctx.Err() != nil {
 		if event.Kind == providersession.EventRecoveryRequired {
-			s.deliverTerminal(event)
+			s.publication.Lock()
+			if !s.auditFailed {
+				s.deliverTerminal(event)
+				s.advanceLocked(event.Sequence)
+			}
+			s.publication.Unlock()
 		} else {
 			s.auditFailure()
 		}
@@ -384,20 +403,47 @@ func (s *Supervisor) publishOrdered(event providersession.Event, operation, outc
 	}
 	if beforeDelivery != nil {
 		if reason := beforeDelivery(); reason != "" {
+			s.publication.Lock()
+			if !s.auditFailed {
+				s.advanceLocked(event.Sequence)
+			}
+			s.publication.Unlock()
 			return reason
 		}
 	}
-	if event.State == providersession.StateDisconnected || event.Kind == providersession.EventRecoveryRequired {
-		s.deliverTerminal(event)
+	for {
+		s.publication.Lock()
+		if s.auditFailed {
+			s.publication.Unlock()
+			return DisconnectAuditFailure
+		}
+		if event.State == providersession.StateDisconnected || event.Kind == providersession.EventRecoveryRequired {
+			s.deliverTerminal(event)
+		} else {
+			select {
+			case s.events <- event:
+			default:
+				// A full queue must not keep an audit failure from closing delivery.
+				s.publication.Unlock()
+				select {
+				case <-ctx.Done():
+					s.auditFailure()
+					return DisconnectAuditFailure
+				case <-time.After(time.Millisecond):
+					continue
+				}
+			}
+		}
+		s.advanceLocked(event.Sequence)
+		s.publication.Unlock()
 		return ""
 	}
-	select {
-	case s.events <- event:
-		return ""
-	case <-ctx.Done():
-		s.auditFailure()
-		return DisconnectAuditFailure
-	}
+}
+
+func (s *Supervisor) advanceLocked(sequence uint64) {
+	s.published.Store(sequence)
+	close(s.advanced)
+	s.advanced = make(chan struct{})
 }
 
 // A stalled consumer must never prevent cleanup. Retain terminal evidence
@@ -422,18 +468,20 @@ func (s *Supervisor) publish(event providersession.Event, operation, outcome, li
 }
 
 func (s *Supervisor) auditFailure() {
-	s.mu.Lock()
+	s.publication.Lock()
+	defer s.publication.Unlock()
 	if s.auditFailed {
-		s.mu.Unlock()
 		return
 	}
 	s.auditFailed = true
+	s.mu.Lock()
 	s.state = providersession.StateDisconnected
 	s.clearPrivateStateLocked()
 	event := providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.published.Load() + 1, OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventStateChanged, State: providersession.StateDisconnected, Summary: string(DisconnectAuditFailure)}
 	s.mu.Unlock()
 	s.startShutdown()
 	s.deliverTerminal(event)
+	s.advanceLocked(event.Sequence)
 }
 
 // Events contains state projections only. It carries no raw child data.
@@ -590,8 +638,9 @@ func reapChild(child Child) {
 }
 
 func (s *Supervisor) waitForChild(child Child, waitDone chan struct{}, readDone <-chan struct{}) {
-	_ = child.Wait()
+	waitErr := child.Wait()
 	s.mu.Lock()
+	s.record.ExitSuccessful = waitErr == nil
 	if s.record.ExitedAt.IsZero() {
 		s.record.ExitedAt = time.Now().UTC()
 	}
@@ -635,28 +684,23 @@ func (s *Supervisor) childExitedWithinObservationWindow() bool {
 // Shutdown immediately projects Disconnected, closes private stdin, then uses
 // the configured grace and kill deadlines. It never sends a provider request.
 func (s *Supervisor) Shutdown(ctx context.Context) error {
-	s.mu.RLock()
-	started := s.started
-	s.mu.RUnlock()
-	if !started {
-		return ErrNotStarted
-	}
-	projected := make(chan struct{})
+	result := make(chan error, 1)
 	go func() {
+		s.mu.RLock()
+		started := s.started
+		s.mu.RUnlock()
+		if !started {
+			result <- ErrNotStarted
+			return
+		}
 		s.disconnect(DisconnectShutdown)
 		s.startShutdown()
-		close(projected)
+		<-s.shutdownDone
+		result <- s.shutdownErr
 	}()
 	select {
-	case <-projected:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	select {
-	case <-s.shutdownDone:
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		return s.shutdownErr
+	case err := <-result:
+		return err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -665,6 +709,9 @@ func (s *Supervisor) Shutdown(ctx context.Context) error {
 func (s *Supervisor) disconnect(reason DisconnectReason) {
 	s.disconnectOnce.Do(func() {
 		s.mu.Lock()
+		if s.child != nil && s.record.RequestedAt.IsZero() {
+			s.record.RequestedAt = time.Now().UTC()
+		}
 		stdin, stdout := s.stdin, s.stdout
 		s.stdin, s.stdout = nil, nil
 		s.client = nil
@@ -753,7 +800,9 @@ func (s *Supervisor) startShutdown() {
 				close(s.shutdownDone)
 				return
 			}
-			s.record.RequestedAt = time.Now().UTC()
+			if s.record.RequestedAt.IsZero() {
+				s.record.RequestedAt = time.Now().UTC()
+			}
 			s.mu.Unlock()
 
 			if stdin != nil {

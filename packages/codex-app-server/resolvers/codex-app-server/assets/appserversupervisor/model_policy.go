@@ -134,7 +134,11 @@ type CapabilitySelection struct {
 // and reasoning combinations. The safe projection is pinned to this supervisor
 // so a later selection cannot be checked against a substituted catalog.
 func (s *Supervisor) Catalog(ctx context.Context) (providersession.ModelReasoningCatalog, error) {
-	s.lifecycleMu.Lock()
+	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
+	defer cancel()
+	if !s.lifecycleMu.LockContext(ctx) {
+		return providersession.ModelReasoningCatalog{}, ErrModelPolicyUnavailable
+	}
 	defer s.lifecycleMu.Unlock()
 
 	s.mu.RLock()
@@ -165,7 +169,7 @@ func (s *Supervisor) Catalog(ctx context.Context) (providersession.ModelReasonin
 	}
 
 	s.mu.Lock()
-	if !s.ownsLifecycleClientLocked(client) || s.lifecycle.threadID != "" || s.lifecycle.startPending {
+	if !s.policySelectionReadyLocked(client) {
 		s.mu.Unlock()
 		return providersession.ModelReasoningCatalog{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
 	}
@@ -176,6 +180,13 @@ func (s *Supervisor) Catalog(ctx context.Context) (providersession.ModelReasonin
 	return cloneModelReasoningCatalog(catalog), nil
 }
 
+// policySelectionReadyLocked verifies that the same live child may still
+// establish policy. The caller must hold s.mu.
+func (s *Supervisor) policySelectionReadyLocked(client *protocolClient) bool {
+	return s.ownsLifecycleClientLocked(client) && s.state == providersession.StateReady &&
+		s.lifecycle.threadID == "" && !s.lifecycle.startPending
+}
+
 // SelectModelReasoning validates and pins one exact combination from Catalog.
 // The returned snapshot keeps the existing human-review/workspace-write policy;
 // native policy and capability selection require separate seams.
@@ -184,7 +195,8 @@ func (s *Supervisor) SelectModelReasoning(selection providersession.ModelReasoni
 	defer s.lifecycleMu.Unlock()
 
 	s.mu.RLock()
-	ready := s.started && s.initialized && s.state == providersession.StateReady && s.client != nil && s.lifecycle.threadID == "" && !s.lifecycle.startPending
+	client := s.client
+	ready := s.policySelectionReadyLocked(client)
 	if !ready || s.modelCatalog == nil {
 		s.mu.RUnlock()
 		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
@@ -221,7 +233,7 @@ func (s *Supervisor) SelectModelReasoning(selection providersession.ModelReasoni
 	}
 
 	s.mu.Lock()
-	if s.state == providersession.StateDisconnected || s.lifecycle.threadID != "" || s.lifecycle.startPending {
+	if !s.policySelectionReadyLocked(client) {
 		s.mu.Unlock()
 		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
 	}
@@ -244,7 +256,7 @@ func (s *Supervisor) ProjectNativePolicies(advertisement NativePolicyAdvertiseme
 	}
 
 	s.mu.Lock()
-	ready := s.started && s.initialized && s.state == providersession.StateReady && s.client != nil && s.lifecycle.threadID == "" && !s.lifecycle.startPending && s.modelCatalog != nil && s.effectivePolicy != nil
+	ready := s.policySelectionReadyLocked(s.client) && s.modelCatalog != nil && s.effectivePolicy != nil
 	if !ready {
 		s.mu.Unlock()
 		return NativePolicyCatalog{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
@@ -272,7 +284,8 @@ func (s *Supervisor) SelectNativePolicies(selection NativePolicySelection) (prov
 	defer s.lifecycleMu.Unlock()
 
 	s.mu.RLock()
-	ready := s.started && s.initialized && s.state == providersession.StateReady && s.client != nil && s.lifecycle.threadID == "" && !s.lifecycle.startPending && s.modelCatalog != nil && s.nativePolicyCatalog != nil && s.effectivePolicy != nil
+	client := s.client
+	ready := s.policySelectionReadyLocked(client) && s.modelCatalog != nil && s.nativePolicyCatalog != nil && s.effectivePolicy != nil
 	if !ready {
 		s.mu.RUnlock()
 		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
@@ -303,7 +316,7 @@ func (s *Supervisor) SelectNativePolicies(selection NativePolicySelection) (prov
 	}
 
 	s.mu.Lock()
-	if s.state == providersession.StateDisconnected || s.lifecycle.threadID != "" || s.lifecycle.startPending {
+	if !s.policySelectionReadyLocked(client) {
 		s.mu.Unlock()
 		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
 	}
@@ -327,7 +340,7 @@ func (s *Supervisor) ProjectCapabilities(advertisement CapabilityAdvertisement) 
 	}
 
 	s.mu.Lock()
-	ready := s.started && s.initialized && s.state == providersession.StateReady && s.client != nil && s.lifecycle.threadID == "" && !s.lifecycle.startPending && s.modelCatalog != nil && s.nativePolicyCatalog != nil && s.effectivePolicy != nil && s.nativePoliciesSelected
+	ready := s.policySelectionReadyLocked(s.client) && s.modelCatalog != nil && s.nativePolicyCatalog != nil && s.effectivePolicy != nil && s.nativePoliciesSelected
 	if !ready {
 		s.mu.Unlock()
 		return CapabilityCatalog{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
@@ -357,7 +370,8 @@ func (s *Supervisor) SelectCapabilities(selection CapabilitySelection) (provider
 	defer s.lifecycleMu.Unlock()
 
 	s.mu.RLock()
-	ready := s.started && s.initialized && s.state == providersession.StateReady && s.client != nil && s.lifecycle.threadID == "" && !s.lifecycle.startPending && s.modelCatalog != nil && s.capabilityCatalog != nil && s.effectivePolicy != nil && s.nativePoliciesSelected
+	client := s.client
+	ready := s.policySelectionReadyLocked(client) && s.modelCatalog != nil && s.capabilityCatalog != nil && s.effectivePolicy != nil && s.nativePoliciesSelected
 	if !ready {
 		s.mu.RUnlock()
 		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
@@ -408,7 +422,7 @@ func (s *Supervisor) SelectCapabilities(selection CapabilitySelection) (provider
 	}
 
 	s.mu.Lock()
-	if s.state == providersession.StateDisconnected || s.lifecycle.threadID != "" || s.lifecycle.startPending {
+	if !s.policySelectionReadyLocked(client) {
 		s.mu.Unlock()
 		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
 	}
@@ -569,6 +583,9 @@ func (s *Supervisor) PreferredModelReasoning(ctx context.Context, requested, eff
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if !s.ownsLifecycleClientLocked(s.client) {
+		return "", "", ErrModelPolicyUnavailable
+	}
 	model := requested
 	if model == "" {
 		model = s.defaultModel

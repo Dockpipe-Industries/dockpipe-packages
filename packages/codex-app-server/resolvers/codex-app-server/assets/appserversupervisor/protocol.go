@@ -93,7 +93,7 @@ type protocolClient struct {
 	reason        DisconnectReason
 	done          chan struct{}
 	failOnce      sync.Once
-	writeMu       sync.Mutex
+	writer        chan struct{}
 	activity      chan struct{}
 	eventNotify   func(string, json.RawMessage) DisconnectReason
 	requestNotify func(uint64, string, json.RawMessage) DisconnectReason
@@ -108,7 +108,7 @@ func newProtocolClientWithNotifications(stdin io.WriteCloser, stdout io.ReadClos
 }
 
 func newProtocolClientWithHandlers(stdin io.WriteCloser, stdout io.ReadCloser, liveness time.Duration, failFunc func(DisconnectReason), notify func(string, json.RawMessage) DisconnectReason, requestNotify func(uint64, string, json.RawMessage) DisconnectReason, stableWire bool) *protocolClient {
-	c := &protocolClient{stableWire: stableWire, readDone: make(chan struct{}), stdin: stdin, failFunc: failFunc, liveness: liveness, pending: map[uint64]pendingRPC{}, done: make(chan struct{}), activity: make(chan struct{}, 1), eventNotify: notify, requestNotify: requestNotify}
+	c := &protocolClient{writer: make(chan struct{}, 1), stableWire: stableWire, readDone: make(chan struct{}), stdin: stdin, failFunc: failFunc, liveness: liveness, pending: map[uint64]pendingRPC{}, done: make(chan struct{}), activity: make(chan struct{}, 1), eventNotify: notify, requestNotify: requestNotify}
 	go c.read(stdout)
 	go c.watchLiveness()
 	return c
@@ -156,7 +156,7 @@ func (c *protocolClient) request(ctx context.Context, method string, params map[
 
 // requestOrdered lets the lifecycle caller install correlation from the reply
 // before the protocol reader validates the next notification.
-func (c *protocolClient) requestOrdered(ctx context.Context, method string, params map[string]any, applied <-chan struct{}) (json.RawMessage, error) {
+func (c *protocolClient) requestOrdered(ctx context.Context, method string, params map[string]any, applied <-chan struct{}, beforeWrite ...func() error) (json.RawMessage, error) {
 	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
@@ -168,7 +168,7 @@ func (c *protocolClient) requestOrdered(ctx context.Context, method string, para
 		delete(c.pending, id)
 		c.mu.Unlock()
 	}()
-	if err := c.write(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
+	if err := c.write(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}, beforeWrite...); err != nil {
 		return nil, err
 	}
 	select {
@@ -186,26 +186,34 @@ func (c *protocolClient) notify(ctx context.Context, method string, params map[s
 	return c.write(ctx, map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
 }
 
-func (c *protocolClient) write(ctx context.Context, value map[string]any) error {
+func (c *protocolClient) write(ctx context.Context, value map[string]any, beforeWrite ...func() error) error {
 	data, err := json.Marshal(value)
 	if err != nil {
 		c.fail(DisconnectInitializationRejected)
 		return err
 	}
+	select {
+	case c.writer <- struct{}{}:
+	case <-c.done:
+		return errors.New("transport failed")
+	case <-ctx.Done():
+		c.fail(DisconnectRequestDeadline)
+		return ctx.Err()
+	}
+	// Claim consumption is synchronous. Once it succeeds, dispatch is
+	// possible even if the transport closes before Write reports its result.
+	if err := c.prepareWrite(ctx, beforeWrite); err != nil {
+		<-c.writer
+		return err
+	}
 	result := make(chan error, 1)
 	go func() {
-		c.writeMu.Lock()
-		defer c.writeMu.Unlock()
-		if err := ctx.Err(); err != nil {
-			result <- err
-			return
+		defer func() { <-c.writer }()
+		frame := append(data, '\n')
+		written, err := c.stdin.Write(frame)
+		if err == nil && written != len(frame) {
+			err = io.ErrShortWrite
 		}
-		select {
-		case <-c.done:
-			return
-		default:
-		}
-		_, err := c.stdin.Write(append(data, '\n'))
 		result <- err
 	}()
 	select {
@@ -220,6 +228,27 @@ func (c *protocolClient) write(ctx context.Context, value map[string]any) error 
 		c.fail(DisconnectRequestDeadline)
 		return ctx.Err()
 	}
+}
+
+func (c *protocolClient) prepareWrite(ctx context.Context, beforeWrite []func() error) error {
+	select {
+	case <-c.done:
+		return errors.New("transport failed")
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, claim := range beforeWrite {
+		if claim != nil {
+			if err := claim(); err != nil {
+				return err
+			}
+		}
+	}
+	// After a successful claim the only remaining step is the write.
+	// Rechecking cancellation here could strand an unsent continuation.
+	return nil
 }
 
 func (c *protocolClient) read(stdout io.ReadCloser) {
@@ -262,7 +291,9 @@ func (c *protocolClient) handle(frame []byte) bool {
 	}
 	omitted := len(envelope.JSONRPC) == 0
 	result := envelope.ID != nil && envelope.Method == nil && len(envelope.Result) != 0
-	if (omitted && !result && !c.stableWire) || (!omitted && string(envelope.JSONRPC) != `"2.0"`) {
+	var version string
+	invalidVersion := !omitted && (json.Unmarshal(envelope.JSONRPC, &version) != nil || version != "2.0")
+	if (omitted && !result && !c.stableWire) || invalidVersion {
 		c.fail(DisconnectMalformedEnvelope)
 		return false
 	}

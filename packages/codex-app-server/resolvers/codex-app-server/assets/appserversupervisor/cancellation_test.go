@@ -158,7 +158,7 @@ func TestCancellationRejectsDuplicateStaleReorderedAndCrossCorrelatedMessages(t 
 	}
 }
 
-func TestCancellationRejectsInterruptMismatchAndNonInterruptedTerminal(t *testing.T) {
+func TestCancellationDistinguishesInterruptMismatchFromNormalCompletion(t *testing.T) {
 	t.Run("response_mismatch", func(t *testing.T) {
 		s, child, scanner, _, turn := startEventTurn(t)
 		done := beginCancellation(t, s, scanner, cancellationIntent(turn))
@@ -170,15 +170,15 @@ func TestCancellationRejectsInterruptMismatchAndNonInterruptedTerminal(t *testin
 			t.Fatalf("mismatch event = %+v", event)
 		}
 	})
-	t.Run("non_interrupted_terminal", func(t *testing.T) {
+	t.Run("normal_completion_wins", func(t *testing.T) {
 		s, child, scanner, _, turn := startEventTurn(t)
 		done := beginCancellation(t, s, scanner, cancellationIntent(turn))
-		acknowledgeInterrupt(t, child, 4, `{"thread":{"id":"thread-1"},"turn":{"id":"turn-1","status":"inProgress"}}`)
+		acknowledgeInterrupt(t, child, 4, `{}`)
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
 		sendNotification(t, child, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`)
-		if event := nextEvent(t, s); event.State != providersession.StateDisconnected || event.Summary != string(DisconnectCancellationRejected) {
+		if event := nextEvent(t, s); event.State == providersession.StateCancelled || event.Summary != "turn_completed" {
 			t.Fatalf("non-interrupted event = %+v", event)
 		}
 	})
