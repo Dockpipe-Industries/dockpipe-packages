@@ -1167,6 +1167,58 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(self.backend.state["conversations"][0]["draft"], "Edit for the first chat only")
         self.assertEqual(self.backend.state["conversations"][1]["draft"], "Draft for the second chat")
 
+    def test_committed_delete_clears_editor_even_when_snapshot_fails(self):
+        deleted = self.backend.create()
+        remaining = self.backend.create()
+        self.backend.edit(remaining, draft="Draft to keep")
+        self.backend.history[deleted] = [{"role": "assistant", "text": "Deleted transcript"}]
+        chat = self.show_view("chat", deleted)
+        chat.composer.setPlainText("Draft to delete")
+
+        with (
+            patch.object(chat, "_confirm", return_value=True),
+            patch.object(self.backend, "snapshot", side_effect=sqlite3.OperationalError("database is locked")),
+            patch.object(self.backend, "edit", wraps=self.backend.edit) as edit,
+        ):
+            chat.delete.trigger()
+            self.assertIsNone(chat.conversation_id)
+            self.assertFalse(chat.composer.isEnabled())
+            self.assertFalse(chat.model.isEnabled())
+            self.assertFalse(chat.send.isEnabled())
+            self.assertEqual(chat.composer.toPlainText(), "")
+            self.assertNotIn("Deleted transcript", chat.transcript.toPlainText())
+            self.assertFalse(chat._draft_pending)
+            self.assertFalse(chat._draft_timer.isActive())
+            self.assertIn("database is locked", chat.flash.text())
+            self.assertTrue(chat._save_draft())
+            edit.assert_not_called()
+
+        chat.refresh()
+        self.assertEqual(chat.conversation_id, remaining)
+        self.assertTrue(chat.composer.isEnabled())
+        self.assertEqual(chat.composer.toPlainText(), "Draft to keep")
+        self.assertEqual([item["id"] for item in self.backend.state["conversations"]], [remaining])
+
+    def test_failed_delete_keeps_chat_and_unsaved_draft_editable(self):
+        conversation_id = self.backend.create()
+        self.backend.edit(conversation_id, draft="Previously saved")
+        chat = self.show_view("chat", conversation_id)
+        chat.composer.setPlainText("Unsaved edit")
+
+        with (
+            patch.object(chat, "_confirm", return_value=True),
+            patch.object(self.backend, "delete", side_effect=sqlite3.OperationalError("database is busy")),
+        ):
+            chat.delete.trigger()
+
+        self.assertEqual(chat.conversation_id, conversation_id)
+        self.assertTrue(chat.composer.isEnabled())
+        self.assertTrue(chat._draft_pending)
+        self.assertEqual(chat.composer.toPlainText(), "Unsaved edit")
+        self.assertIn("database is busy", chat.flash.text())
+        self.assertTrue(chat._save_draft())
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Unsaved edit")
+
     def test_successful_manual_selection_clears_an_older_pending_dashboard_link(self):
         original = self.backend.create()
         pending = self.backend.create()

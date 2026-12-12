@@ -324,6 +324,10 @@ class ConversationWindow(AgentsSurface):
         if self.conversation_id not in self._conversations:
             self._select(self._latest_thread())
 
+        self._render_chat(run_to_focus)
+        return selected_chat is None or selected
+
+    def _render_chat(self, run_to_focus=""):
         workspace = self._snapshot.get("workspace", "")
         self.workspace.setText(Path(workspace).name or workspace)
         self.workspace.setToolTip(workspace)
@@ -377,7 +381,6 @@ class ConversationWindow(AgentsSurface):
         if new_request or linked_run:
             self.show_activity.setChecked(True)
         self._refresh_actions(conversation, can_summarize)
-        return selected_chat is None or selected
 
     def _select_pending_focus(self):
         if self._pending_focus is None:
@@ -1227,6 +1230,9 @@ class ConversationWindow(AgentsSurface):
             self._edit_thread(archived=not archived)
 
     def _delete_thread(self):
+        identity = self.conversation_id
+        if identity is None:
+            return
         confirmed = self._confirm(
             "Delete local conversation",
             "Delete the local transcript, draft, and session references? Provider records are managed separately.",
@@ -1234,9 +1240,12 @@ class ConversationWindow(AgentsSurface):
         )
         if not confirmed:
             return
+        if self.conversation_id != identity:
+            self._show_error("The selected conversation changed. Review the deletion again.")
+            return
 
         try:
-            self.backend.delete(self.conversation_id)
+            self.backend.delete(identity)
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
@@ -1244,7 +1253,14 @@ class ConversationWindow(AgentsSurface):
         self._draft_timer.stop()
         self._draft_pending = False
         self._model_dirty = False
+        self._close_catalog()
+        self.conversation_id = None
+        self._linked_run = None
+        if self._pending_focus is not None and self._pending_focus[0] == identity:
+            self._pending_focus = None
+        self._conversations.pop(identity, None)
         self.flash.hide()
+        self._render_chat()
         self.refresh()
 
     def _toggle_dual(self):

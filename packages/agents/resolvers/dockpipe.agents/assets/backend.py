@@ -833,8 +833,14 @@ class Backend(History):
         if run["parent"] or not self.owner:
             return
         chat = self.conversation(run["conversation"])
-        if run["provider"] != chat["lead"] or self.turns[run["id"]].request["read_only"]:
+        turn = self.turns.get(run["id"])
+        if turn is None or run["provider"] != chat["lead"] or turn.request["read_only"]:
             return
+        with turn.lock:
+            # Stop is host intent even when saving cancelling rolled back.
+            # Suppress follow-up work without changing the observed outcome.
+            if turn.stopping:
+                return
         answer = self._final_answer_line(run["id"])
         if not answer:
             return
