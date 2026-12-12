@@ -8,7 +8,8 @@ import json
 from pathlib import Path
 import sys
 
-SCHEMA_FILES = (
+RESPONSE_FILES = ("v2/ModelListResponse.json", "v2/ThreadStartResponse.json")
+SCHEMA_FILES = RESPONSE_FILES + (
     "ClientRequest.json",
     "ServerRequest.json",
     "ClientNotification.json",
@@ -32,6 +33,11 @@ class SchemaSnapshot:
         methods = {}
         for filename in SCHEMA_FILES:
             document = json.loads((directory / filename).read_text(encoding="utf-8"))
+            canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            digests[filename] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if filename in RESPONSE_FILES:
+                methods[filename] = ()
+                continue
             branches = document.get("oneOf")
             if not isinstance(branches, list) or not branches:
                 raise ValueError(f"Missing method union in {filename}")
@@ -44,8 +50,6 @@ class SchemaSnapshot:
                 names.append(values[0])
             if len(names) != len(set(names)):
                 raise ValueError(f"Duplicate methods in {filename}")
-            canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-            digests[filename] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
             methods[filename] = tuple(sorted(names))
         return cls(digests, methods)
 

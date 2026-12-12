@@ -30,6 +30,7 @@ class ParityTests(unittest.TestCase):
                 "oneOf": branches,
                 "definitions": {"Example": {"type": definition_type}},
             }
+            (directory / filename).parent.mkdir(exist_ok=True)
             (directory / filename).write_text(json.dumps(document), encoding="utf-8")
 
     def baseline(self, snapshot):
@@ -78,13 +79,23 @@ class ParityTests(unittest.TestCase):
             self.assertEqual(len(changes), len(parity.SCHEMA_FILES))
             self.assertTrue(all("schema structure changed" in change for change in changes))
 
+    def test_response_only_change_is_detected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            self.make_schema(directory)
+            baseline = self.baseline(parity.SchemaSnapshot.read(directory))
+            filename = parity.RESPONSE_FILES[0]
+            (directory / filename).write_text('{"type":"integer"}')
+            changes = parity.compare_schema(parity.SchemaSnapshot.read(directory), baseline, "fixture-1")
+            self.assertEqual(changes, [f"{filename}: schema structure changed"])
+
     def test_duplicate_and_malformed_methods_are_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             self.make_schema(directory, extra_method="initialize")
             with self.assertRaisesRegex(ValueError, "Duplicate methods"):
                 parity.SchemaSnapshot.read(directory)
-            (directory / parity.SCHEMA_FILES[0]).write_text(json.dumps({"oneOf": []}))
+            (directory / "ClientRequest.json").write_text(json.dumps({"oneOf": []}))
             with self.assertRaisesRegex(ValueError, "Missing method union"):
                 parity.SchemaSnapshot.read(directory)
 

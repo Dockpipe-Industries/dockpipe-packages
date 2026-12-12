@@ -11,12 +11,34 @@ def emit(kind, **values):
 
 
 request = json.loads(sys.stdin.readline())
+if request.get("op") == "inspect":
+    assert set(request) == {"v", "op", "section"}
+    if request["section"] == "account":
+        assert json.loads(sys.stdin.readline())["op"] == "cancel"
+        emit("done", status="cancelled")
+    else:
+        emit("option", id="sample", text="Sample model", efforts=["high"])
+        emit("done", status="success")
+    sys.exit()
+
 thread = request.get("thread", uuid.uuid4().hex)
 root = Path(request["state_dir"])
 (root / (uuid.uuid4().hex + ".json")).write_text(json.dumps(request))
 prompt = request["prompt"].splitlines()[0]
+if prompt == "leak":
+    import subprocess
+    subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(4)"],
+        stdin=subprocess.DEVNULL,
+    )
+    emit("done", status="success")
+    sys.exit()
+
 if prompt == "broken":
     print("not a provider event")
+    sys.exit()
+if prompt == "unlinked":
+    emit("done", status="success")
     sys.exit()
 if prompt == "mismatch":
     thread = "someone-else"
@@ -36,6 +58,7 @@ elif prompt == "approve":
     if decision != {"op": "decision", "id": "a", "allow": True}:
         emit("done", status="failure")
         sys.exit()
+    emit("decision_received", id="a")
 elif prompt == "split":
     emit("delta", text=json.dumps({"delegate": "second", "objective": "Inspect only this."}))
 else:

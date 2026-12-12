@@ -1,9 +1,13 @@
 """Shared Qt controls and presentation for the Agents surfaces."""
 
+import sqlite3
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QLabel, QWidget
 
+
+BACKEND_ERRORS = (OSError, ValueError, sqlite3.Error)
 
 LIVE_STATUSES = frozenset({"running", "cancelling", "approval"})
 STATUS_LABELS = {

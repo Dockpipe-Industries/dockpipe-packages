@@ -59,6 +59,15 @@ class History:
             CREATE INDEX IF NOT EXISTS run_messages ON messages(run);
             CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT);
         """)
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(runs)")}
+            if "source" not in columns:
+                self.db.execute("ALTER TABLE runs ADD COLUMN source TEXT DEFAULT 'legacy'")
+                self.db.execute("UPDATE runs SET source='worker' WHERE parent!=''")
+            if "read_only" not in columns:
+                self.db.execute("ALTER TABLE runs ADD COLUMN read_only INTEGER DEFAULT 1")
+
         if owner:
             with self.db:
                 self.db.execute("""
@@ -93,20 +102,42 @@ class History:
             self.set_preference("focus", cid + ":" + run_id)
 
     def take_focus(self):
-        with self.lock, self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            target = self.preference("focus")
-            if not target:
+        try:
+            with self.lock, self.db:
+                if not self.preference("focus"):
+                    return ""
+                self.db.execute("BEGIN IMMEDIATE")
+                target = self.preference("focus")
+                if not target:
+                    return ""
+                self.set_preference("focus", "")
+                return tuple(target.split(":", 1))
+        except sqlite3.OperationalError as error:
+            if "locked" in str(error).lower() or "busy" in str(error).lower():
                 return ""
-            self.set_preference("focus", "")
-            return tuple(target.split(":", 1))
+            raise
 
-    def add_run(self, cid, provider, prompt, parent=""):
+    def selected_run(self, cid, run_id):
+        with self.lock:
+            run = self.run(run_id)
+            if run["conversation"] != cid:
+                raise ValueError("The task is no longer in this conversation.")
+            return dict(run)
+
+    def last_prompt(self, cid):
+        with self.lock:
+            row = self.db.execute("""
+                SELECT objective FROM runs WHERE conversation=? AND source='prompt'
+                ORDER BY rowid DESC LIMIT 1
+            """, (cid,)).fetchone()
+            return row[0] if row else ""
+
+    def add_run(self, cid, provider, prompt, parent="", source="prompt", read_only=False):
         rid = uuid.uuid4().hex
         self.db.execute("""
-            INSERT INTO runs (id,conversation,provider,status,parent,objective)
-            VALUES (?,?,?,'running',?,?)
-        """, (rid, cid, provider, parent, prompt))
+            INSERT INTO runs (id,conversation,provider,status,parent,objective,source,read_only)
+            VALUES (?,?,?,'running',?,?,?,?)
+        """, (rid, cid, provider, parent, prompt, source, read_only))
         self.db.execute("UPDATE conversations SET updated=? WHERE id=?", (time.time(), cid))
         self.append(rid, "user", prompt)
         return rid
@@ -120,7 +151,7 @@ class History:
     def messages(self, cid):
         with self.lock:
             rows = self.db.execute("""
-                SELECT role, provider, text, run FROM messages JOIN runs ON runs.id=messages.run
+                SELECT role, provider, text, run, parent, source FROM messages JOIN runs ON runs.id=messages.run
                 WHERE conversation=? ORDER BY sequence DESC LIMIT 4000
             """, (cid,))
             result = []

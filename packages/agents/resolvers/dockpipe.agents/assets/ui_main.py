@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (
 )
 
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
-from ui_common import AgentsSurface, LIVE_STATUSES, plain_label, provider_name
+from ui_catalog import CATALOG_EFFORT_LABELS, CATALOG_SECTIONS, EFFORT_LABELS, ProviderCatalogDialog
+from ui_common import BACKEND_ERRORS, AgentsSurface, LIVE_STATUSES, plain_label, provider_name
 from ui_composer import Composer, confirm_text
 from ui_find import TranscriptSearch
 from ui_run_panel import RunPanel
@@ -40,9 +41,13 @@ class ConversationWindow(AgentsSurface):
         self._providers = {}
         self._messages = []
         self._runs = []
+        self._linked_run = None
+        self._last_prompt = ""
         self._draft_pending = False
         self._model_dirty = False
         self._lead_shown = None
+        self._catalog = None
+        self._catalog_target = None
         self.setWindowTitle("Agents")
         self.resize(1000, 690)
 
@@ -129,20 +134,19 @@ class ConversationWindow(AgentsSurface):
         reasoning_group = QActionGroup(self.reasoning_menu)
         reasoning_group.setExclusive(True)
         reasoning_group.triggered.connect(self._select_reasoning)
-        levels = (
-            ("", "Provider default"),
-            ("low", "Low"),
-            ("medium", "Medium"),
-            ("high", "High"),
-            ("xhigh", "Extra high"),
-        )
         self.reasoning_actions = {}
-        for value, label in levels:
+        for value, label in EFFORT_LABELS.items():
             action = self.reasoning_menu.addAction(label)
             action.setCheckable(True)
             action.setData(value)
             reasoning_group.addAction(action)
             self.reasoning_actions[value] = action
+        self.catalog_menu = menu.addMenu("Provider catalog")
+        self.catalog_actions = {}
+        for section, label in CATALOG_SECTIONS.items():
+            action = self.catalog_menu.addAction(label)
+            action.triggered.connect(lambda checked=False, selected=section: self._open_catalog(selected))
+            self.catalog_actions[section] = action
         self.retry = menu.addAction("Restore last prompt", self._restore_prompt)
         self.summarize = menu.addAction("Summarize worker results…", self._summarize)
         self.thread_options.setMenu(menu)
@@ -184,6 +188,10 @@ class ConversationWindow(AgentsSurface):
         self.model.textEdited.connect(self._mark_model_dirty)
         self.model.editingFinished.connect(self._save_model)
         routing.addWidget(self.model, 1)
+
+        self.browse_models = QPushButton("Browse models…")
+        self.browse_models.clicked.connect(lambda: self._open_catalog("models"))
+        routing.addWidget(self.browse_models)
         layout.addLayout(routing)
 
         self.composer = Composer()
@@ -233,6 +241,7 @@ class ConversationWindow(AgentsSurface):
 
     def hideEvent(self, event):
         self._poll.stop()
+        self._close_catalog()
         self._save_model()
         self._save_draft()
         super().hideEvent(event)
@@ -242,7 +251,7 @@ class ConversationWindow(AgentsSurface):
         try:
             self._snapshot = self.backend.snapshot()
             focus = "" if QApplication.activeModalWidget() else self.backend.take_focus()
-        except (OSError, ValueError) as error:
+        except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
 
@@ -250,9 +259,12 @@ class ConversationWindow(AgentsSurface):
         self._providers = {item["id"]: item for item in self._snapshot.get("providers", [])}
         run_to_focus = ""
         if focus:
-            requested, run_to_focus = focus
-            if requested in self._conversations:
-                self._select(requested)
+            requested, run_id = focus
+            if requested not in self._conversations:
+                self._show_error("The requested conversation was deleted.")
+            elif self._select(requested) and run_id:
+                run_to_focus = run_id
+                self._linked_run = run_id
 
         if self.conversation_id not in self._conversations:
             self._select(self._latest_thread())
@@ -269,25 +281,59 @@ class ConversationWindow(AgentsSurface):
         self.sidebar.set_threads(self._conversations.values(), self._providers, self.conversation_id)
         self._refresh_setup(conversation, provider)
         self._refresh_route(conversation, provider)
+        self._refresh_catalog(conversation, provider)
         if not self._draft_pending:
             self._load_draft(conversation.get("draft") or "")
 
-        try:
-            self._messages = self.backend.messages(self.conversation_id) if conversation else []
-        except (OSError, ValueError) as error:
-            self._messages = []
-            self._show_error(str(error))
+        self._messages = []
+        self._last_prompt = ""
+        can_delegate = False
+        if conversation:
+            try:
+                self._messages = self.backend.messages(self.conversation_id)
+                self._last_prompt = self.backend.last_prompt(self.conversation_id)
+                can_delegate = self.backend.can_delegate(self.conversation_id)
+            except BACKEND_ERRORS as error:
+                self._show_error(str(error))
 
         self._runs = [run for run in self._snapshot.get("runs", [])
                       if run["conversation"] == self.conversation_id]
+        link_resolved = self._include_linked_run(verify=bool(run_to_focus))
         workers = {run["id"] for run in self._runs if run.get("parent")}
-        self.transcript.update_messages(self.conversation_id, self._messages, self._providers, workers)
+        if self.transcript.update_messages(self.conversation_id, self._messages, self._providers, workers):
+            self.transcript_search.refresh_matches()
 
-        new_approval = self.run_panel.update_runs(conversation, self._runs, self._providers)
-        linked_run = bool(run_to_focus) and self.run_panel.select_run(run_to_focus)
+        new_approval = self.run_panel.update_runs(conversation, self._runs, self._providers, can_delegate)
+        linked_run = bool(run_to_focus) and link_resolved and self.run_panel.select_run(run_to_focus)
         if new_approval or linked_run:
             self.show_activity.setChecked(True)
         self._refresh_actions(conversation)
+
+    def _include_linked_run(self, verify):
+        if self._linked_run is None:
+            return False
+
+        index = next((index for index, run in enumerate(self._runs) if run["id"] == self._linked_run), None)
+        if index is not None and not verify:
+            return True
+
+        try:
+            run = self.backend.selected_run(self.conversation_id, self._linked_run)
+        except ValueError:
+            self._linked_run = None
+            if index is not None:
+                del self._runs[index]
+            self._show_error("The requested run was deleted.")
+            return False
+        except BACKEND_ERRORS as error:
+            self._show_error(f"The requested run could not be loaded · {error}")
+            return False
+
+        if index is None:
+            self._runs.append(run)
+        else:
+            self._runs[index] = run
+        return True
 
     def _refresh_setup(self, conversation, provider):
         ready = self._ready_providers()
@@ -345,15 +391,122 @@ class ConversationWindow(AgentsSurface):
         self.reasoning_menu.menuAction().setVisible(reasoning_available)
         self.reasoning_menu.setEnabled(not conversation.get("archived"))
         selected_effort = conversation.get("reasoning", {}).get(lead, "")
-        action = self.reasoning_actions.get(selected_effort, self.reasoning_actions[""])
-        action.setChecked(True)
-        self.reasoning_menu.setTitle(f"Reasoning effort · {action.text()}")
+        for value, action in self.reasoning_actions.items():
+            action.setChecked(value == selected_effort)
+        effort_label = CATALOG_EFFORT_LABELS.get(selected_effort, EFFORT_LABELS[""])
+        self.reasoning_menu.setTitle(f"Reasoning effort · {effort_label}")
         if lead != self._lead_shown or not self._model_dirty:
             model = conversation.get("models", {}).get(lead) or ""
             if self.model.text() != model:
                 self.model.setText(model)
             self._model_dirty = False
         self._lead_shown = lead
+
+    def _refresh_catalog(self, conversation, provider):
+        advertised = self._catalog_sections(conversation, provider)
+        self.catalog_menu.menuAction().setVisible(bool(advertised))
+        for section, action in self.catalog_actions.items():
+            action.setVisible(section in advertised)
+        self.browse_models.setVisible("models" in advertised)
+        if self._catalog_target is not None:
+            identity, lead, section = self._catalog_target
+            if identity != conversation.get("id") or lead != conversation.get("lead") or section not in advertised:
+                self._close_catalog()
+
+    @staticmethod
+    def _catalog_sections(conversation, provider):
+        if not conversation or not provider or provider.get("error"):
+            return set()
+
+        advertised = set(provider.get("inspect", ())).intersection(CATALOG_SECTIONS)
+        if conversation.get("archived") or "model" not in provider.get("capabilities", ()):
+            advertised.discard("models")
+        return advertised
+
+    def _open_catalog(self, section):
+        conversation = self._conversation()
+        lead = conversation.get("lead")
+        provider = self._providers.get(lead, {})
+        if section not in self._catalog_sections(conversation, provider):
+            return
+
+        self._close_catalog()
+        try:
+            future = self.backend.inspect(lead, section)
+        except BACKEND_ERRORS:
+            self._show_error("Could not load provider information. Check the provider setup and sign-in.")
+            return
+
+        dialog = ProviderCatalogDialog(
+            provider_name(self._providers, lead),
+            section,
+            future,
+            conversation.get("models", {}).get(lead, ""),
+            conversation.get("reasoning", {}).get(lead, ""),
+            "reasoning" in provider.get("capabilities", ()),
+            self,
+        )
+        self._catalog = dialog
+        self._catalog_target = (conversation["id"], lead, section)
+        dialog.finished.connect(lambda _: self._catalog_finished(dialog))
+        dialog.apply_model.connect(lambda model, effort: self._apply_catalog_model(dialog, model, effort))
+        dialog.show()
+
+    def _apply_catalog_model(self, dialog, model, effort):
+        if dialog is not self._catalog:
+            return
+
+        try:
+            snapshot = self.backend.snapshot()
+        except BACKEND_ERRORS:
+            dialog.show_error("The conversation settings could not be checked.")
+            return
+
+        conversation = next(
+            (item for item in snapshot.get("conversations", []) if item["id"] == self.conversation_id),
+            {},
+        )
+        lead = conversation.get("lead")
+        provider = next((item for item in snapshot.get("providers", []) if item["id"] == lead), {})
+        if (
+            self._catalog_target != (self.conversation_id, lead, "models")
+            or "models" not in self._catalog_sections(conversation, provider)
+            or (effort and "reasoning" not in provider.get("capabilities", []))
+        ):
+            self._close_catalog()
+            return
+
+        models = conversation.get("models", {}).copy()
+        reasoning = conversation.get("reasoning", {}).copy()
+        if model:
+            models[lead] = model
+        else:
+            models.pop(lead, None)
+        if effort:
+            reasoning[lead] = effort
+        else:
+            reasoning.pop(lead, None)
+
+        try:
+            self.backend.edit(self.conversation_id, models=models, reasoning=reasoning)
+        except BACKEND_ERRORS:
+            dialog.show_error("The provider settings could not be saved.")
+            return
+
+        self._model_dirty = False
+        dialog.accept()
+        self.flash.hide()
+        self.refresh()
+
+    def _catalog_finished(self, dialog):
+        if dialog is self._catalog:
+            self._catalog = None
+            self._catalog_target = None
+        dialog.deleteLater()
+
+    def _close_catalog(self):
+        if self._catalog is not None:
+            self._catalog.reject()
 
     def _refresh_actions(self, conversation):
         pending = [run for run in self._runs if run["status"] == "approval"]
@@ -381,7 +534,7 @@ class ConversationWindow(AgentsSurface):
         self.dual.setEnabled(
             editable and not live and (conversation.get("both") or len(self._ready_providers()) == 2)
         )
-        self.retry.setEnabled(editable and not live and any(msg.get("role") == "user" for msg in self._messages))
+        self.retry.setEnabled(editable and not live and bool(self._last_prompt))
         self.summarize.setEnabled(
             editable and not live and any(run.get("parent") for run in self._runs)
         )
@@ -403,22 +556,28 @@ class ConversationWindow(AgentsSurface):
 
     def _select(self, identity):
         if self.conversation_id == identity:
-            return
+            return True
+        if not self._save_draft():
+            return False
 
-        self._save_draft()
+        self._close_catalog()
         self._save_model()
         self.conversation_id = identity
-        self._draft_pending = False
+        self._linked_run = None
         self._model_dirty = False
+        return True
 
     def _open_thread(self, identity):
         self._select(identity)
         self.refresh()
 
     def _create_thread(self):
+        if not self._save_draft():
+            return
+
         try:
             identity = self.backend.create()
-        except (OSError, ValueError) as error:
+        except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
 
@@ -452,15 +611,19 @@ class ConversationWindow(AgentsSurface):
 
     def _save_draft(self):
         if not self._draft_pending or not self.conversation_id:
-            return
+            return True
 
         self._draft_timer.stop()
         try:
             self.backend.edit(self.conversation_id, draft=self.composer.toPlainText())
-        except (OSError, ValueError) as error:
+        except BACKEND_ERRORS as error:
             self._show_error(f"Draft could not be saved · {error}")
-            return
+            return False
+
         self._draft_pending = False
+        if self.flash.text().startswith("Draft could not be saved"):
+            self.flash.hide()
+        return True
 
     def _mark_model_dirty(self, _):
         self._model_dirty = True
@@ -476,7 +639,7 @@ class ConversationWindow(AgentsSurface):
         choices[lead] = self.model.text().strip()
         try:
             self.backend.edit(self.conversation_id, models=choices)
-        except (OSError, ValueError) as error:
+        except BACKEND_ERRORS as error:
             self._show_error(f"Model could not be saved · {error}")
             return
         self._model_dirty = False
@@ -536,7 +699,7 @@ class ConversationWindow(AgentsSurface):
         self._save_model()
         try:
             self.backend.send(conversation_id, prompt, model=model, broadcast=broadcast)
-        except (OSError, ValueError) as error:
+        except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
 
@@ -556,7 +719,7 @@ class ConversationWindow(AgentsSurface):
     def _perform(self, action, *args, **values):
         try:
             action(*args, **values)
-        except (OSError, ValueError) as error:
+        except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return False
 
@@ -576,15 +739,18 @@ class ConversationWindow(AgentsSurface):
         if not confirm_text(self, "Review context for new draft", description, selection, "Create draft"):
             return
 
+        if not self._save_draft():
+            return
+
         identity = None
         try:
             identity = self.backend.create()
             self.backend.edit(identity, draft=selection)
-        except (OSError, ValueError) as error:
+        except BACKEND_ERRORS as error:
             if identity:
                 try:
                     self.backend.delete(identity)
-                except (OSError, ValueError):
+                except BACKEND_ERRORS:
                     self._show_error(f"The new chat was created without its draft · {error}")
                     return
             self._show_error(str(error))
@@ -608,7 +774,7 @@ class ConversationWindow(AgentsSurface):
 
         try:
             candidates = self.backend.preview_retention(days)
-        except (OSError, ValueError) as error:
+        except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
         if not candidates:
@@ -680,8 +846,8 @@ class ConversationWindow(AgentsSurface):
 
     def _toggle_archive(self):
         archived = bool(self._conversation().get("archived"))
-        self._save_draft()
-        self._edit_thread(archived=not archived)
+        if self._save_draft():
+            self._edit_thread(archived=not archived)
 
     def _delete_thread(self):
         confirmed = self._confirm(
@@ -694,7 +860,7 @@ class ConversationWindow(AgentsSurface):
 
         try:
             self.backend.delete(self.conversation_id)
-        except (OSError, ValueError) as error:
+        except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
 
@@ -717,7 +883,7 @@ class ConversationWindow(AgentsSurface):
             self._edit_thread(both=True)
 
     def _restore_prompt(self):
-        last_prompt = next((item["text"] for item in reversed(self._messages) if item.get("role") == "user"), "")
+        last_prompt = self._last_prompt
         if not last_prompt:
             return
 
@@ -794,7 +960,7 @@ class ConversationWindow(AgentsSurface):
         lead_id = self._conversation().get("lead")
         try:
             preview = self.backend.preview_summary(conversation_id)
-        except (OSError, ValueError) as error:
+        except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
 

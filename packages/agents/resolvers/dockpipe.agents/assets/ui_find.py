@@ -52,6 +52,17 @@ class TranscriptSearch(QWidget):
         self.query.setFocus()
         self.query.selectAll()
 
+    def refresh_matches(self):
+        """Recheck a visible query after streaming without leaving a valid match."""
+        query = self.query.text()
+        if not self.isVisible() or not query:
+            return
+
+        current = self.transcript.textCursor()
+        match = current.selectedText().casefold() == query.casefold()
+        if self.status.text() or not match:
+            self._query_changed()
+
     def find_next(self):
         """Select the next match after the current cursor."""
         self._find(backward=False)

@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ui_common import AgentsSurface, LIVE_STATUSES, plain_label, provider_name, status_label, usage_label
+from ui_common import BACKEND_ERRORS, AgentsSurface, LIVE_STATUSES, plain_label, provider_name, status_label, usage_label
 
 
 ITEM_DATA = Qt.ItemDataRole.UserRole
@@ -125,7 +125,7 @@ class DashboardWidget(AgentsSurface):
         """Refresh only local activity data. Opening a widget never starts a run."""
         try:
             snapshot = self.backend.snapshot()
-        except (OSError, ValueError) as error:
+        except BACKEND_ERRORS as error:
             self.status.setText(f"Activity unavailable · {error}")
             self.status.show()
             self.activity.replace_rows([])
@@ -210,7 +210,7 @@ class DashboardWidget(AgentsSurface):
         conversation_id, run_id = item.data(0, ITEM_DATA)
         try:
             self.backend.focus(conversation_id, run_id)
-        except (OSError, ValueError) as error:
+        except BACKEND_ERRORS as error:
             self._link_error = str(error)
             self.refresh()
         else:

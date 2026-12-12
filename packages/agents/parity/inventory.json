@@ -195,6 +195,14 @@
         "windows/worldWritableWarning",
         "windowsSandbox/setupCompleted"
       ]
+    },
+    "v2/ModelListResponse.json": {
+      "sha256": "489cc4a0e0be1875865b029c99adb4938f1a9e064a5cf0535d4a54ebd690f80c",
+      "methods": []
+    },
+    "v2/ThreadStartResponse.json": {
+      "sha256": "185c3a50c61ae83bc8ac9556e06c2bb759be5a7182017e1121d5992d7c2d2eca",
+      "methods": []
     }
   },
   "protocol": [
@@ -221,12 +229,30 @@
     {
       "id": "ClientRequest:account/rateLimits/read",
       "schema_file": "ClientRequest.json",
-      "operation": "account/rateLimits/read"
+      "operation": "account/rateLimits/read",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "class ProviderCatalogDialog"
+        }
+      ],
+      "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
     },
     {
       "id": "ClientRequest:account/read",
       "schema_file": "ClientRequest.json",
-      "operation": "account/read"
+      "operation": "account/read",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "class ProviderCatalogDialog"
+        }
+      ],
+      "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
     },
     {
       "id": "ClientRequest:account/sendAddCreditsNudgeEmail",
@@ -281,7 +307,16 @@
     {
       "id": "ClientRequest:config/read",
       "schema_file": "ClientRequest.json",
-      "operation": "config/read"
+      "operation": "config/read",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "class ProviderCatalogDialog"
+        }
+      ],
+      "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
     },
     {
       "id": "ClientRequest:config/value/write",
@@ -430,7 +465,16 @@
     {
       "id": "ClientRequest:model/list",
       "schema_file": "ClientRequest.json",
-      "operation": "model/list"
+      "operation": "model/list",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "class ProviderCatalogDialog"
+        }
+      ],
+      "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
     },
     {
       "id": "ClientRequest:modelProvider/capabilities/read",
@@ -515,7 +559,16 @@
     {
       "id": "ClientRequest:skills/list",
       "schema_file": "ClientRequest.json",
-      "operation": "skills/list"
+      "operation": "skills/list",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "class ProviderCatalogDialog"
+        }
+      ],
+      "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
     },
     {
       "id": "ClientRequest:thread/approveGuardianDeniedAction",
@@ -1236,7 +1289,7 @@
     {
       "id": "desktop:accounts",
       "operation": "account/read + account/login/start + account/logout",
-      "ui": "No account control",
+      "ui": "Account status (read only)",
       "test": "README.md native matrix: accounts",
       "supported_route": "account/read + account/login/start + account/logout",
       "limitation": "Provider-owned terminal login required; no account switcher or UI auth refresh."
@@ -1244,7 +1297,7 @@
     {
       "id": "desktop:models-reasoning",
       "operation": "model/list + turn/start effort",
-      "ui": "Model text input; Chat options > Reasoning effort",
+      "ui": "Model field > Browse",
       "test": "README.md native matrix: models-reasoning",
       "anchors": [
         {
@@ -1253,7 +1306,8 @@
         }
       ],
       "supported_route": "model/list + turn/start effort",
-      "limitation": "Model text input and capability-gated reasoning effort menu are present; the adapter validates effective choices against the live catalog. An enumerated model selector and native interaction evidence remain missing."
+      "limitation": "Only the advertised models and supported reasoning values are selectable. Live-provider evidence pending.",
+      "status": "implemented"
     },
     {
       "id": "desktop:projects",
@@ -1394,15 +1448,15 @@
     {
       "id": "desktop:skills",
       "operation": "skills/list + skills/config/write",
-      "ui": "No skills control",
+      "ui": "Skills list",
       "test": "README.md native matrix: skills",
       "supported_route": "skills/list + skills/config/write",
-      "limitation": "Need listing, configuration and selection with capability checks."
+      "limitation": "Configuration and selection remain unavailable."
     },
     {
       "id": "desktop:plugins",
       "operation": "plugin/list + plugin/install + marketplace/add",
-      "ui": "No plugin control",
+      "ui": "Configured names and status only",
       "test": "README.md native matrix: plugins",
       "supported_route": "plugin/list + plugin/install + marketplace/add",
       "limitation": "No plugin/marketplace lifecycle or status surface."
@@ -1410,7 +1464,7 @@
     {
       "id": "desktop:mcp",
       "operation": "mcpServerStatus/list + mcpServer/oauth/login",
-      "ui": "No MCP management control",
+      "ui": "Configured names and status only",
       "test": "README.md native matrix: mcp",
       "supported_route": "mcpServerStatus/list + mcpServer/oauth/login",
       "limitation": "Tool labels do not supply MCP server status, authentication or elicitation support."

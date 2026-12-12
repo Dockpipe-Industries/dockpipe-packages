@@ -30,6 +30,7 @@ class ConversationTests(unittest.TestCase):
             self.providers[name] = Provider(
                 name, name.title(), ("model", "resume", "approval", "read_only", "steer"),
                 Path(__file__).resolve().with_name("worker.py"),
+                inspection=("models", "account"),
             )
         self.backend = Backend(self.workspace, self.state, self.providers)
         self.addCleanup(lambda: self.backend.close())
@@ -47,6 +48,29 @@ class ConversationTests(unittest.TestCase):
                 return selected
             time.sleep(0.01)
         self.fail(f"Did not reach {status}: {runs}")
+
+    def test_inspect_is_opt_in_cancellable_and_transient(self):
+        with self.assertRaises(ValueError):
+            self.backend.inspect("first", "plugins")
+        future = self.backend.inspect("first", "models")
+        self.assertEqual(future.result(timeout=5)[0]["efforts"], ["high"])
+        self.assertTrue(self.backend.inspect("first", "account").cancel())
+        self.assertFalse(self.backend.snapshot()["runs"])
+        self.assertFalse(self.requests("first"))
+
+    def test_missing_thread_evidence_cannot_confirm_success(self):
+        self.backend.send(self.cid, "unlinked")
+        self.wait("unknown")
+        self.assertIn("native thread", self.backend.messages(self.cid)[-1]["text"])
+
+    def test_unclosed_provider_stream_is_unknown(self):
+        self.backend.send(self.cid, "leak")
+        self.wait("unknown")
+
+    def test_only_one_writer_across_conversations(self):
+        self.backend.send(self.cid, "hold")
+        with self.assertRaisesRegex(ValueError, "workspace"):
+            self.backend.send(self.backend.create(), "conflict")
 
     def test_resume_and_separate_read_only_conversations(self):
         self.backend.send(self.cid, "private", model="one")
@@ -67,7 +91,39 @@ class ConversationTests(unittest.TestCase):
         first = {r["prompt"].splitlines()[0]: r for r in self.requests("first")}
         self.assertEqual(first["private"]["model"], "one")
         self.assertNotIn("thread", first["shared"])
-        self.assertIn("thread", first["continue"])
+        threads = dict(self.backend.db.execute(
+            "SELECT read_only,thread FROM threads WHERE provider='first'"
+        ))
+        self.assertNotEqual(threads[0], threads[1])
+        self.assertEqual(first["continue"]["thread"], threads[0])
+
+    def test_worker_summary_inherits_read_only_and_limits_report(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "compare", broadcast=True)
+        self.wait("success", 2)
+        self.backend.delegate(self.cid, "second", "inspect")
+        worker = next(run for run in self.wait("success", 3) if run["parent"])
+        with self.backend.db:
+            self.backend.append(worker["id"], "assistant", "large" * 25000)
+        preview = self.backend.preview_summary(self.cid)
+        self.assertIn("[truncated]", preview)
+        self.backend.summarize(self.cid, preview)
+        self.wait("success", 4)
+        self.assertTrue(all(request["read_only"] for request in self.requests("first")))
+        self.assertEqual(self.backend.last_prompt(self.cid), "compare")
+
+    def test_failed_worker_does_not_leave_a_running_task(self):
+        with patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
+            with self.assertRaises(ValueError):
+                self.backend.send(self.cid, "start")
+        self.wait("failure")
+        self.assertFalse(self.backend.turns)
+
+    def test_invalid_model_and_invalid_utf8_are_rejected(self):
+        with self.assertRaises(ValueError):
+            self.backend.edit(self.cid, models={"codex": "bad model"})
+        with self.assertRaises(ValueError):
+            decode(b'{"type":"done","status":"success","text":"\\ud800"}\n')
 
     def test_delegate_requires_confirmation_and_guards_summary(self):
         self.backend.edit(self.cid, both=True)
@@ -113,6 +169,7 @@ class ConversationTests(unittest.TestCase):
             self.backend.decide(run["id"], "invalid", True)
         self.backend.decide(run["id"], "a", True)
         self.wait("success")
+        self.assertTrue(any("Adapter sent Allow" in row["text"] for row in self.backend.messages(self.cid)))
         self.backend.send(self.cid, "mismatch")
         self.wait("unknown")
         self.assertEqual(len(self.requests("first")), 2)

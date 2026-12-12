@@ -71,6 +71,7 @@ class Composer(QPlainTextEdit):
 def confirm_text(parent, title, description, content, action):
     """Show the exact reviewed text and make cancellation the default action."""
     dialog = QDialog(parent)
+    dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
     dialog.setWindowTitle(title)
     dialog.resize(560, 400)
     layout = QVBoxLayout(dialog)

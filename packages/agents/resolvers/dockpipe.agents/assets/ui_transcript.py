@@ -22,14 +22,14 @@ class Transcript(QTextBrowser):
         self._last_text_start = 0
 
     def update_messages(self, conversation, messages, providers, workers):
-        """Apply appended messages and streaming deltas to the same document."""
+        """Apply streaming updates and report whether the content changed."""
         names = tuple(sorted((provider_id, provider.get("name", ""))
                              for provider_id, provider in providers.items()))
         previous_workers = self._workers
         self._workers = workers
         same_view = conversation == self._conversation and self._names == names and workers == previous_workers
         if same_view and self._messages == messages:
-            return
+            return False
 
         self._conversation = conversation
         scroll = self.verticalScrollBar()
@@ -55,6 +55,7 @@ class Transcript(QTextBrowser):
         self._messages = [message.copy() for message in messages]
         self._names = names
         scroll.setValue(scroll.maximum() if follow or not same_view else position)
+        return True
 
     def _rebuild(self, messages, providers):
         self.clear()
@@ -101,8 +102,10 @@ class Transcript(QTextBrowser):
         old_text = previous.get("text", "")
         new_text = message.get("text", "")
         body = cursor.charFormat()
-        if new_text.startswith(old_text):
-            cursor.insertText(new_text[len(old_text):], body)
+        suffix = new_text[len(old_text):]
+        split_newline = old_text.endswith("\r") and suffix.startswith("\n")
+        if new_text.startswith(old_text) and not split_newline:
+            cursor.insertText(suffix, body)
             return
 
         cursor.setPosition(self._last_text_start, QTextCursor.MoveMode.KeepAnchor)
@@ -117,7 +120,7 @@ class Transcript(QTextBrowser):
         role = message.get("role")
         provider_id = message.get("provider")
         name = provider_name(providers, provider_id)
-        is_worker = message.get("run") in self._workers
+        is_worker = bool(message.get("parent")) or message.get("run") in self._workers
         if role == "user":
             if is_worker:
                 return f"Worker objective · {name}"

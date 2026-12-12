@@ -31,7 +31,10 @@ Opening a page does not start either provider.
 
 The **Agents** entry uses the existing package surface. Choose **Open chat**,
 then **New**. Select a lead and optionally enter its model. Use **Chat options**
-for reasoning effort when supported. Send with Ctrl+Enter, search the current
+for reasoning effort when supported. **Browse models** lists models and their reasoning
+options when the lead advertises discovery. Account, rate limit, skill and
+configured plugin and MCP views are read-only. Each lookup launches the selected
+provider on request and can contact its service. Results are transient. Send with Ctrl+Enter, search the current
 transcript with Ctrl+F and search thread names with Ctrl+Shift+F. Reviewing a
 text attachment or a selected passage lets you put it into an unsent draft.
 The selected Dockpipe workspace determines the working directory and history.
@@ -53,7 +56,7 @@ dashboard lists by default. Close views before uninstalling.
 
 ## Routing and permissions
 
-A lead receives new prompts. Switching lead preserves separate native threads.
+A lead receives new prompts. Only one writable turn can run per workspace. Switching lead preserves separate native threads.
 **Enable multiple providers** permits a worker from the other provider. **Send
 to both** starts two billable read-only turns after a preview. Each provider
 has a separate read-only thread so it cannot inherit a writable conversation.
@@ -67,7 +70,8 @@ dispatch. A child cannot delegate again or inherit an approval. There are four
 concurrent slots and at most eight children per lead turn. Stop a worker, its
 running parent tree or all tasks in the conversation. **Summarize worker results**
 sends the reviewed reports to the lead only after checking that the preview is
-current. A provider's own account, context files, model billing and policies
+current. The summary inherits the lead turn's access mode. Very long objectives
+and reports are explicitly truncated in the review. A provider's own account, context files, model billing and policies
 still apply. Read-only capabilities differ between resolvers.
 
 The user's Dockpipe package scope for `dockpipe.agents` holds SQLite history,
@@ -85,12 +89,20 @@ Dockpipe catalog discovery filters `agents.chat` resolvers. Each exports
 Agents resolves the assets through Dockpipe and runs the fixed adapter with the
 current Python interpreter. No shell command is accepted from the descriptor.
 
+An optional `inspect` list advertises one or more of `models`, `account`, `usage`,
+`skills`, `mcp` and `plugins`. A separate process receives a single
+`{"v":1,"op":"inspect","section":"models"}` request and emits `option` records
+with `id`, `text` and optional `efforts`, followed by `done`. Lookups are limited
+to 30 seconds, 1 MiB and 1,000 rows.
+
 One process handles one turn. The first UTF-8 JSON line contains `v: 1`,
 `op: "start"`, `prompt`, `read_only` and the private `state_dir`. Optional
 fields are `model`, `reasoning` and the exact native `thread`. Keep stdin open.
 Controls use `op` values `cancel`, `steer` with `text`, or `decision` with
 `id` and boolean `allow`. Events use `type` values `thread`, `delta`,
-`tool`, `usage`, `approval` and a single terminal `done`. The terminal status
+`tool`, `usage`, `approval`, optional `decision_received` with the matching request
+ID and a single terminal `done`. A receipt confirms that the adapter sent the
+decision. The provider can still reject the action. The terminal status
 is `success`, `failure`, `cancelled` or `unknown`. The client limits output
 to 256 KiB per line, 8 MiB and 50,000 events per turn. Timeout is 30 minutes
 with a five-second cancellation grace period. Providers may impose lower limits.

@@ -43,16 +43,16 @@ The largest current differences are:
   chat retention cleanup are also local features; they do not implement native
   provider fork, thread listing, archive or global search.
 - Model text input and capability-gated reasoning choices are validated by the
-  adapter against the provider catalog. An enumerated model picker remains missing.
+  adapter against the provider catalog. The picker lists models and their effort options on demand.
 - Context and file attachment copy reviewed UTF-8 text; images and audio are absent.
 - Tool labels, bounded plan/diff text previews and token summaries omit terminal
   output, interactive diff/plan actions, review flows, cache accounting, costs
-  and account quotas.
+  and detailed usage. Rate limits are available for supported accounts.
 - Approval decisions have a source route, but complete action/scope rendering,
   richer permission requests, questions and MCP elicitation need work.
 - Package-owned readonly workers are separate provider calls; they do not establish
   provider-native subagent parity.
-- Accounts, skills, plugins, MCP management, automation scheduling, remote work and
+- Account switching, skills configuration, plugin installation, MCP management, automation scheduling, remote work and
   full provider settings require dedicated capability-gated routes.
 
 ## Repeatable offline checks
@@ -79,7 +79,7 @@ python3 -B packages/agents/parity/check.py \
 Both schema arguments are required together. The checker never starts a model,
 reads authentication, modifies configuration or updates pins. It fails on version
 changes, added/removed methods and any canonical schema structure change, including
-parameter/response definitions. JSON object key/whitespace changes alone do not
+method definitions and separately pinned model-list and thread-start responses. JSON object key/whitespace changes alone do not
 change the digest. Synthetic tests exercise additions, removals, parameter drift,
 version changes, malformed unions and missing source anchors.
 

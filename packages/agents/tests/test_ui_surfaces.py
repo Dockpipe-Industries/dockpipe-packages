@@ -2,10 +2,12 @@
 
 import copy
 import os
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from textwrap import dedent
 
@@ -23,6 +25,7 @@ except ModuleNotFoundError as error:
 
 from backend import Backend
 from providers import Provider
+from ui_activity import ITEM_DATA
 from ui_main import create_window
 
 
@@ -30,6 +33,7 @@ class FakeBackend:
     def __init__(self):
         self.focused = None
         self.calls = []
+        self.inspections = []
         self.state = {
             "workspace": "/workspaces/sample",
             "providers": [
@@ -55,6 +59,27 @@ class FakeBackend:
 
     def messages(self, conversation_id):
         return copy.deepcopy(self.history.get(conversation_id, []))
+
+    def last_prompt(self, conversation_id):
+        return next(
+            (row["text"] for row in reversed(self.history.get(conversation_id, []))
+             if row.get("role") == "user" and row.get("source", "prompt") == "prompt"),
+            "",
+        )
+
+    def can_delegate(self, conversation_id):
+        conversation = next(item for item in self.state["conversations"] if item["id"] == conversation_id)
+        matching = [
+            run for run in self.state["runs"]
+            if run["conversation"] == conversation_id and run["provider"] == conversation["lead"] and not run["parent"]
+        ]
+        return bool(matching and matching[-1]["status"] in {"running", "success", "approval"})
+
+    def selected_run(self, conversation_id, run_id):
+        for run in self.state["runs"]:
+            if run["id"] == run_id and run["conversation"] == conversation_id:
+                return copy.deepcopy(run)
+        raise ValueError("Run was deleted.")
 
     def create(self):
         conversation_id = "chat-" + str(len(self.state["conversations"]) + 1)
@@ -98,6 +123,11 @@ class FakeBackend:
         self.calls.append(("purge", days, expected))
         for chat in expected:
             self.delete(chat["id"])
+
+    def inspect(self, provider, section):
+        future = Future()
+        self.inspections.append((provider, section, future))
+        return future
 
     def set_default_lead(self, provider):
         self.state["default_lead"] = provider
@@ -275,6 +305,111 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.reasoning_actions[""].trigger()
         self.assertEqual(self.backend.state["conversations"][0]["reasoning"], {"peer": "low"})
 
+    def test_model_catalog_loads_only_on_explicit_action_and_applies_listed_options(self):
+        conversation_id = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["inspect"] = ["models", "skills"]
+        provider["capabilities"].append("reasoning")
+        self.backend.edit(conversation_id, models={"peer": "peer-model"}, reasoning={"peer": "low"})
+        chat = self.show_view("chat", conversation_id)
+
+        chat.refresh()
+        self.assertEqual(self.backend.inspections, [])
+        self.assertTrue(chat.catalog_actions["models"].isVisible())
+        self.assertTrue(chat.catalog_actions["skills"].isVisible())
+        self.assertFalse(chat.catalog_actions["mcp"].isVisible())
+        QTest.mouseClick(chat.browse_models, Qt.MouseButton.LeftButton)
+        provider_id, section, future = self.backend.inspections[0]
+        self.assertEqual((provider_id, section), ("fake", "models"))
+        catalog = chat._catalog
+        self.assertFalse(catalog.apply.isEnabled())
+        catalog.poll_result()
+        self.assertFalse(future.done())
+
+        future.set_result([
+            {
+                "id": "new-model",
+                "text": "A listed model",
+                "efforts": ["none", "minimal", "medium", "high", "high", "max", "ultra", "unknown-effort"],
+            },
+        ])
+        catalog.poll_result()
+        catalog.entries.setCurrentRow(1)
+        self.assertEqual(catalog.details.toPlainText(), "A listed model")
+        efforts = [catalog.effort.itemData(i) for i in range(catalog.effort.count())]
+        self.assertEqual(efforts, ["", "none", "minimal", "medium", "high", "max", "ultra"])
+        self.assertNotIn("none", chat.reasoning_actions)
+        self.assertNotIn("minimal", chat.reasoning_actions)
+        self.assertEqual(self.backend.state["conversations"][0]["models"], {"peer": "peer-model"})
+        catalog.effort.setCurrentIndex(catalog.effort.findData("high"))
+        QTest.mouseClick(catalog.apply, Qt.MouseButton.LeftButton)
+        chat.refresh()
+
+        current = self.backend.state["conversations"][0]
+        self.assertEqual(current["models"], {"peer": "peer-model", "fake": "new-model"})
+        self.assertEqual(current["reasoning"], {"peer": "low", "fake": "high"})
+        self.assertEqual(chat.model.text(), "new-model")
+        self.assertIsNone(chat._catalog)
+
+    def test_catalog_close_and_switch_cancel_pending_work_and_ignore_late_results(self):
+        first = self.backend.create()
+        second = self.backend.create()
+        self.backend.state["providers"][0]["inspect"] = ["account", "plugins"]
+        chat = self.show_view("chat", first)
+
+        chat.catalog_actions["account"].trigger()
+        pending = self.backend.inspections[-1][2]
+        chat._catalog.close()
+        self.assertTrue(pending.cancelled())
+        self.assertIsNone(chat._catalog)
+
+        chat.catalog_actions["plugins"].trigger()
+        running = self.backend.inspections[-1][2]
+        self.assertTrue(running.set_running_or_notify_cancel())
+        old_dialog = chat._catalog
+        with patch.object(running, "cancel", wraps=running.cancel) as cancel:
+            chat._open_thread(second)
+        cancel.assert_called_once()
+        running.set_result([{"id": "late-plugin", "text": "Late result"}])
+        old_dialog.poll_result()
+        self.assertIsNone(chat._catalog)
+        self.assertEqual(old_dialog.entries.count(), 0)
+        self.assertEqual(chat.conversation_id, second)
+
+    def test_catalog_uses_fresh_lead_before_applying_model(self):
+        conversation_id = self.backend.create()
+        self.backend.state["providers"][0]["inspect"] = ["models"]
+        chat = self.show_view("chat", conversation_id)
+        chat.catalog_actions["models"].trigger()
+        self.backend.inspections[-1][2].set_result([{"id": "model", "text": "New model"}])
+        catalog = chat._catalog
+        catalog.poll_result()
+        catalog.entries.setCurrentRow(1)
+
+        self.backend.edit(conversation_id, lead="peer")
+        QTest.mouseClick(catalog.apply, Qt.MouseButton.LeftButton)
+        self.assertIsNone(chat._catalog)
+        self.assertEqual(self.backend.state["conversations"][0]["models"], {})
+
+    def test_catalog_read_only_and_errors_do_not_print_raw_diagnostics(self):
+        conversation_id = self.backend.create()
+        self.backend.state["providers"][0]["inspect"] = ["account", "usage"]
+        chat = self.show_view("chat", conversation_id)
+        chat.catalog_actions["account"].trigger()
+        self.backend.inspections[-1][2].set_result([{"id": "Account", "text": "Signed in <literal>"}])
+        account = chat._catalog
+        account.poll_result()
+        self.assertIsNone(account.apply)
+        self.assertTrue(account.details.isReadOnly())
+        self.assertEqual(account.details.toPlainText(), "Signed in <literal>")
+
+        chat.catalog_actions["usage"].trigger()
+        self.backend.inspections[-1][2].set_exception(ValueError("potentially sensitive backend diagnostics"))
+        usage = chat._catalog
+        usage.poll_result()
+        self.assertIn("Could not load", usage.status.text())
+        self.assertNotIn("sensitive", usage.status.text())
+
     def test_widgets_open_exact_worker_and_preserve_usage_states(self):
         conversation_id = self.backend.create()
         parent = self.backend.add_run(conversation_id)
@@ -297,9 +432,11 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertNotIn("New conversation", recent.activity.topLevelItem(0).text(0))
         recent.show_titles.setChecked(True)
         self.assertEqual(recent.activity.topLevelItem(0).text(0), "New conversation")
+        self.assertTrue(chat.run_panel.select_run(parent["id"]))
         QTest.mouseClick(attention.open_button, Qt.MouseButton.LeftButton)
         self.assertEqual(self.backend.focused, (conversation_id, worker["id"]))
         chat.refresh()
+        self.assertEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), worker["id"])
         self.assertTrue(chat.show_activity.isChecked())
         self.assertTrue(chat.run_panel.review.isVisible())
         self.assertEqual(self.backend.calls, [])
@@ -309,6 +446,101 @@ class AgentsSurfaceTests(unittest.TestCase):
         attention.refresh()
         self.assertFalse(chat.run_panel.review.isVisible())
         self.assertEqual(attention.activity.topLevelItemCount(), 0)
+
+    def test_failed_draft_save_blocks_switch_until_retry_succeeds(self):
+        original = self.backend.create()
+        other = self.backend.create()
+        self.backend.edit(other, draft="Saved draft in another chat")
+        chat = self.show_view("chat", original)
+        chat.composer.setPlainText("Unsaved local draft")
+
+        with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("database is busy")):
+            chat._open_thread(other)
+            self.assertEqual(chat.conversation_id, original)
+            self.assertEqual(chat.composer.toPlainText(), "Unsaved local draft")
+            self.assertIn("Draft could not be saved", chat.flash.text())
+
+        chat._open_thread(other)
+        self.assertEqual(chat.conversation_id, other)
+        self.assertEqual(chat.composer.toPlainText(), "Saved draft in another chat")
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Unsaved local draft")
+
+    def test_dashboard_link_resolves_missing_snapshot_row_and_reports_deleted_run(self):
+        conversation_id = self.backend.create()
+        parent = self.backend.add_run(conversation_id)
+        older = self.backend.add_run(conversation_id, status="success", parent=parent["id"])
+        chat = self.show_view("chat", conversation_id)
+        snapshot = self.backend.snapshot()
+        snapshot["runs"] = [parent.copy()]
+
+        self.backend.focus(conversation_id, older["id"])
+        with patch.object(self.backend, "snapshot", return_value=snapshot):
+            chat.refresh()
+            self.assertEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), older["id"])
+            chat.refresh()
+            self.assertEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), older["id"])
+
+            self.backend.state["runs"].remove(older)
+            self.backend.focus(conversation_id, older["id"])
+            chat.refresh()
+        self.assertIn("requested run was deleted", chat.flash.text())
+        self.assertEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), parent["id"])
+
+    def test_transcript_stream_updates_search_and_keeps_current_match(self):
+        conversation_id = self.backend.create()
+        history = [{"role": "assistant", "text": "First part\r"}]
+        self.backend.history[conversation_id] = history
+        chat = self.show_view("chat", conversation_id)
+        chat._focus_transcript_search()
+        search = chat.transcript_search
+        search.query.setText("streamed")
+        self.assertEqual(search.status.text(), "No matches")
+
+        history[-1]["text"] += "\nstreamed later"
+        chat.refresh()
+        self.assertTrue(chat.transcript.toPlainText().endswith("First part\nstreamed later"))
+        self.assertEqual(chat.transcript.textCursor().selectedText(), "streamed")
+        self.assertEqual(search.status.text(), "")
+
+        history[-1]["text"] += "\nstreamed twice"
+        chat.refresh()
+        search.find_next()
+        selection_start = chat.transcript.textCursor().selectionStart()
+        history[-1]["text"] += " now"
+        chat.refresh()
+        self.assertEqual(chat.transcript.textCursor().selectionStart(), selection_start)
+
+    def test_retry_restores_user_prompt_after_worker_objective(self):
+        conversation_id = self.backend.create()
+        self.backend.history[conversation_id] = [
+            {"role": "user", "source": "prompt", "text": "Reviewed chat prompt"},
+            {"role": "user", "source": "worker", "text": "Do not restore worker objective"},
+        ]
+        chat = self.show_view("chat", conversation_id)
+        self.assertTrue(chat.retry.isEnabled())
+        chat.retry.trigger()
+        self.assertEqual(chat.composer.toPlainText(), "Reviewed chat prompt")
+
+    def test_new_run_reusing_approval_id_reopens_activity(self):
+        conversation_id = self.backend.create()
+        self.backend.add_run(conversation_id, status="approval", approval_id="reused")
+        chat = self.show_view("chat", conversation_id)
+        chat.show_activity.setChecked(False)
+
+        first_run = self.backend.state["runs"][0]
+        first_run["status"] = "success"
+        current = self.backend.add_run(conversation_id, status="approval", approval_id="reused")
+        chat.refresh()
+        self.assertTrue(chat.show_activity.isChecked())
+        self.assertEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), current["id"])
+
+    def test_delegate_checks_latest_lead_run(self):
+        conversation_id = self.backend.create()
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        self.backend.add_run(conversation_id, status="success")
+        self.backend.add_run(conversation_id, status="failure")
+        chat = self.show_view("chat", conversation_id)
+        self.assertFalse(chat.run_panel.delegate_button.isEnabled())
 
     def test_provider_removal_keeps_lead_and_draft(self):
         conversation_id = self.backend.create()
@@ -359,6 +591,11 @@ class AgentsSurfaceTests(unittest.TestCase):
                 print(json.dumps(event), flush=True)
 
             start = json.loads(sys.stdin.readline())
+            if start["read_only"]:
+                emit(type="delta", text="Working on an isolated task.")
+                control = json.loads(sys.stdin.readline())
+                emit(type="done", status="cancelled" if control["op"] == "cancel" else "success")
+                sys.exit()
             emit(type="thread", thread="fake-thread")
             emit(type="delta", text="Received: " + start["prompt"])
             emit(type="approval", id="decision-one", text="Inspect the selected text file.")
@@ -367,7 +604,7 @@ class AgentsSurfaceTests(unittest.TestCase):
             emit(type="usage", input=0, output=24)
             emit(type="done", status="success")
         """), encoding="utf-8")
-        provider = Provider("fake", "Fake provider", ("approval", "cancel", "resume"), adapter)
+        provider = Provider("fake", "Fake provider", ("approval", "cancel", "resume", "read_only"), adapter)
         self.backend = Backend(workspace, root / "state", {"fake": provider})
         self.addCleanup(self.backend.close)
         observer = Backend(workspace, root / "state", {"fake": provider}, owner=False)
@@ -413,6 +650,21 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("Denied.", chat.transcript.toPlainText())
         chat.run_panel.execute.emit("decide", (run["id"], run["approval_id"], True))
         self.assertIn("expired", chat.flash.text())
+
+        self.backend.delegate(conversation_id, "fake", "Check the isolated case")
+        worker = self._wait_for_status("running")
+        self.assertEqual(worker["parent"], run["id"])
+        active = create_window(observer, "active")
+        self.widgets.append(active)
+        active.show()
+        self.assertEqual(active.activity.topLevelItemCount(), 1)
+        chat.refresh()
+        self.assertTrue(chat.run_panel.select_run(run["id"]))
+        QTest.mouseClick(active.open_button, Qt.MouseButton.LeftButton)
+        chat.refresh()
+        self.assertEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), worker["id"])
+        self.backend.cancel(worker["id"])
+        self._wait_for_status("cancelled")
 
     def _wait_for_status(self, status):
         for _ in range(200):

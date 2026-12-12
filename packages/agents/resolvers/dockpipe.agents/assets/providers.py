@@ -42,6 +42,7 @@ class Provider:
     capabilities: tuple[str, ...]
     adapter: Path
     error: str = ""
+    inspection: tuple[str, ...] = ()
 
     def describe(self):
         return {
@@ -49,6 +50,7 @@ class Provider:
             "name": self.name,
             "capabilities": list(self.capabilities),
             "error": self.error,
+            "inspect": list(self.inspection),
         }
 
     def command(self):
@@ -89,12 +91,17 @@ def load_provider(assets):
         ):
             raise ValueError("Invalid provider requirements.")
 
+    sections = document.get("inspect", [])
+    allowed = ("models", "account", "usage", "skills", "mcp", "plugins")
+    if not isinstance(sections, list) or any(section not in allowed for section in sections):
+        raise ValueError("Invalid inspection capabilities.")
+
     missing = [
         tool for tool in document["requires"]
         if tool != "python3" and not shutil.which(tool)
     ]
     error = "Missing tools: " + ", ".join(missing) if missing else ""
-    return Provider(identifier, name, tuple(document["capabilities"]), adapter, error)
+    return Provider(identifier, name, tuple(document["capabilities"]), adapter, error, tuple(sections))
 
 
 def discover():
@@ -108,7 +115,7 @@ def discover():
         try:
             assets = Path(dockpipe("scope", "resolver", name, "assets-dir"))
             provider = load_provider(assets)
-        except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError):
+        except (KeyError, ValueError, TypeError, OSError, RecursionError, subprocess.SubprocessError):
             provider = Provider(name, name, (), Path(), "Invalid or unavailable provider package.")
 
         if provider.id in providers:

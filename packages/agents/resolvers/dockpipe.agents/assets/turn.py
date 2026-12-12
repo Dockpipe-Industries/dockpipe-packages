@@ -7,6 +7,7 @@ import queue
 import signal
 import subprocess
 import threading
+import time
 
 
 MAX_LINE = 256 * 1024
@@ -15,7 +16,10 @@ MAX_SECONDS = 30 * 60
 TERMINAL = {"success", "failure", "cancelled", "unknown"}
 
 
-def decode(line):
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+
+
+def decode(line, inspection=False):
     if not line.endswith(b"\n") or len(line) > MAX_LINE:
         raise ValueError("Incomplete or oversized provider event.")
 
@@ -24,16 +28,29 @@ def decode(line):
         raise ValueError("Expected a provider event.")
 
     kind = event.get("type")
-    if not isinstance(kind, str) or kind not in ("thread", "delta", "tool", "approval", "usage", "done"):
+    allowed = ("thread", "delta", "tool", "approval", "decision_received", "usage", "done")
+    if inspection:
+        allowed = ("option", "done")
+    if not isinstance(kind, str) or kind not in allowed:
         raise ValueError("Unsupported provider event.")
 
     for key in ("id", "thread", "text"):
         if key in event and not isinstance(event[key], str):
             raise ValueError("Invalid event field.")
+        if key in event:
+            event[key].encode("utf-8")
+
+    if kind == "option":
+        efforts = event.get("efforts", [])
+        if not isinstance(efforts, list) or any(item not in EFFORTS for item in efforts):
+            raise ValueError("Invalid reasoning options.")
+        if not 0 < len(event.get("id", "")) <= 256 or not 0 < len(event.get("text", "")) <= 4096:
+            raise ValueError("Invalid provider option.")
+        return {"type": "option", "id": event["id"], "text": event["text"], "efforts": efforts}
 
     if kind == "thread" and not 0 < len(event.get("thread", "")) <= 1024:
         raise ValueError("Expected a thread identity.")
-    if kind == "approval" and not 0 < len(event.get("id", "")) <= 512:
+    if kind in ("approval", "decision_received") and not 0 < len(event.get("id", "")) <= 512:
         raise ValueError("Expected an approval identity.")
     if kind in ("approval", "tool", "delta") and not event.get("text"):
         raise ValueError("Empty provider message.")
@@ -52,10 +69,16 @@ class Turn:
         self.workspace = workspace
         self.command = provider.command()
         self.request = request
+        self.received_thread = False
+        self.inspection = request.get("op") == "inspect"
         self.callback = callback
         self.process = None
         self.lock = threading.Lock()
         self.stopping = False
+        self.cancelled_at = None
+        self.finished = threading.Event()
+        self.lines = queue.Queue(maxsize=8)
+        self.reader = threading.Thread(target=self._pump, daemon=True)
         self.commands = queue.Queue(maxsize=16)
         self.commands.put(request)
         self.writer = threading.Thread(target=self._write, daemon=True)
@@ -92,6 +115,7 @@ class Turn:
             if self.stopping:
                 return
             self.stopping = True
+            self.cancelled_at = time.monotonic()
             if not self.process or self.process.poll() is not None:
                 return
             try:
@@ -116,21 +140,58 @@ class Turn:
         except ProcessLookupError:
             pass
 
+    def _pump(self):
+        # A descendant may keep stdout open even after the adapter exits.
+        with self.process.stdout as stream:
+            while not self.finished.is_set():
+                try:
+                    line = stream.readline(MAX_LINE + 1)
+                except OSError:
+                    line = None
+                while not self.finished.is_set():
+                    try:
+                        self.lines.put(line, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+                if not line:
+                    return
+
+    def _line(self):
+        exited_at = None
+        while True:
+            try:
+                line = self.lines.get(timeout=0.2)
+                if line is None:
+                    raise ValueError("Provider stream failed.")
+                return line
+            except queue.Empty:
+                now = time.monotonic()
+                if self.process.poll() is not None:
+                    exited_at = exited_at or now
+                    if now - exited_at >= 1:
+                        raise ValueError("Provider stream did not close.")
+                if self.cancelled_at and now - self.cancelled_at >= 6:
+                    raise ValueError("Provider ignored cancellation.")
+
     def _read(self):
         size = 0
-        for _ in range(50000):
-            line = self.process.stdout.readline(MAX_LINE + 1)
+        limit = 1024 * 1024 if self.inspection else MAX_OUTPUT
+        for _ in range(1001 if self.inspection else 50000):
+            line = self._line()
             size += len(line)
-            if size > MAX_OUTPUT:
+            if size > limit:
                 raise ValueError("Turn exceeded output budget.")
-            event = decode(line)
+            event = decode(line, self.inspection)
+            if event["type"] == "thread":
+                self.received_thread = True
             if event["type"] == "done":
                 return event
             self.callback(event)
         raise ValueError("Too many events.")
 
     def _run(self):
-        deadline = threading.Timer(MAX_SECONDS, self.cancel)
+        deadline = threading.Timer(30 if self.inspection else MAX_SECONDS, self.cancel)
         deadline.daemon = True
         terminal = {
             "type": "done",
@@ -151,23 +212,27 @@ class Turn:
                     start_new_session=os.name == "posix",
                 )
             deadline.start()
+            self.reader.start()
             self.writer.start()
             result = self._read()
             with self.lock:
                 self.stopping = True
             self.commands.put(None, timeout=1)
             code = self.process.wait(timeout=5)
-            if not self.process.stdout.read(1) and (code == 0 or result["status"] != "success"):
+            if not self._line() and (code == 0 or result["status"] != "success"):
                 terminal = result
         except (ValueError, OSError, subprocess.SubprocessError, RecursionError, queue.Full):
             if self.process is None:
                 terminal = {"type": "done", "status": "failure", "text": "Cannot start provider."}
         finally:
+            self.finished.set()
             deadline.cancel()
             self.kill()
             if self.process:
-                self.process.wait()
-                self.process.stdout.close()
+                try:
+                    self.process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
                 if self.writer.is_alive():
                     try:
                         self.commands.put_nowait(None)

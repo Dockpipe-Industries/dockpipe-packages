@@ -28,7 +28,7 @@ class RunPanel(QWidget):
         self._runs = {}
         self._conversation = None
         self._conversation_lead = None
-        self._approval_id = None
+        self._approval_key = None
         self._title = ""
 
         layout = QVBoxLayout(self)
@@ -65,7 +65,7 @@ class RunPanel(QWidget):
         layout.addLayout(actions)
         self._update_actions()
 
-    def update_runs(self, conversation, runs, providers):
+    def update_runs(self, conversation, runs, providers, can_delegate):
         """Refresh available actions and return whether a new approval arrived."""
         self._conversation = conversation.get("id")
         self._conversation_lead = conversation.get("lead")
@@ -84,14 +84,8 @@ class RunPanel(QWidget):
             rows.append((run["id"], values))
         self.runs.replace_rows(rows)
         self.delegate_button.setEnabled(
-            bool(self._conversation)
+            can_delegate
             and not conversation.get("archived")
-            and any(
-                not run.get("parent")
-                and run["provider"] == self._conversation_lead
-                and run["status"] in {"running", "success", "approval"}
-                for run in runs
-            )
             and any(
                 "read_only" in provider.get("capabilities", []) and not provider.get("error")
                 for provider in providers.values()
@@ -101,9 +95,9 @@ class RunPanel(QWidget):
         self._update_actions()
 
         request = next((run for run in runs if run.get("approval_id") and run["status"] == "approval"), None)
-        approval_id = request.get("approval_id") if request else None
-        changed = approval_id != self._approval_id
-        self._approval_id = approval_id
+        approval_key = (request["id"], request["approval_id"]) if request else None
+        changed = approval_key != self._approval_key
+        self._approval_key = approval_key
         if changed and request:
             self.select_run(request["id"])
             return True
@@ -148,6 +142,7 @@ class RunPanel(QWidget):
 
         name = provider_name(self._providers, run.get("provider"))
         dialog = QDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.setWindowTitle("Review agent request")
         dialog.resize(550, 400)
         layout = QVBoxLayout(dialog)
