@@ -16,6 +16,8 @@ on:
         required: false
   push:
     branches: [master, staging, dev]
+  merge_group:
+    types: [checks_requested]
   pull_request:
     branches: [master, staging, dev]
 permissions:
