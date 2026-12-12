@@ -1,14 +1,17 @@
 """Portable protocol and process ownership tests using a fake installed CLI."""
 
+import errno
 import importlib.util
 import json
 import os
+import queue
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -22,7 +25,7 @@ spec.loader.exec_module(adapter)
 
 
 class AdapterTests(unittest.TestCase):
-    def run_adapter(self, scenario="success", request=None, cancel=False, close_input=False):
+    def run_adapter(self, scenario="success", request=None, cancel=False, close_input=False, extra_environment=None):
         """Keep host input open until completion, as required by the cancel protocol."""
         with tempfile.TemporaryDirectory() as directory:
             capture = Path(directory) / "capture.json"
@@ -31,6 +34,7 @@ class AdapterTests(unittest.TestCase):
                 "FAKE_CLAUDE_SCENARIO": scenario,
                 "FAKE_CLAUDE_CAPTURE": str(capture),
                 "PYTHONDONTWRITEBYTECODE": "1",
+                **(extra_environment or {}),
             }
             command = [sys.executable, str(Path(__file__).with_name("launch_fixture.py"))]
             if scenario == "missing":
@@ -137,6 +141,349 @@ class AdapterTests(unittest.TestCase):
             self.assert_exited(int(pid_file.read_text()))
             self.assert_exited(int(pid_file.with_suffix(".child").read_text()))
 
+    def test_dependency_probes_do_not_consume_the_shared_turn_budget(self):
+        events, _ = self.run_adapter(
+            "slow_probes", extra_environment={"FAKE_CLAUDE_TURN_SECONDS": "0.5"},
+        )
+        self.assertEqual(events[-1]["status"], "success")
+
+    def test_host_delivery_uses_the_same_started_deadline(self):
+        deadline = adapter.TurnDeadline()
+        with mock.patch.object(adapter.os, "write", side_effect=lambda _fd, frame: len(frame)):
+            with mock.patch.object(adapter.sys, "stdout") as output:
+                output.fileno.return_value = 1
+                writer = adapter.HostWriter(threading.Event(), deadline)
+                self.assertIs(writer.deadline, deadline)
+                deadline.expires = time.monotonic() - 1
+                with self.assertRaisesRegex(adapter.AdapterError, "turn timed out"):
+                    writer.emit("delta", text="late")
+                writer.finish("failure", "Turn timed out")
+
+    def test_thread_start_failures_reap_and_close_successfully_spawned_children(self):
+        original_popen = subprocess.Popen
+        original_start = threading.Thread.start
+        for operation, failed_start in (("probe", 1), ("turn", 1), ("turn", 2)):
+            with self.subTest(operation=operation, failed_start=failed_start):
+                processes = []
+                starts = 0
+
+                def record_process(*args, **kwargs):
+                    process = original_popen(*args, **kwargs)
+                    processes.append(process)
+                    return process
+
+                def start_or_fail(worker):
+                    nonlocal starts
+                    starts += 1
+                    if starts == failed_start:
+                        raise RuntimeError("injected thread startup failure")
+                    original_start(worker)
+
+                command = [sys.executable, "-c", "import time; time.sleep(30)"]
+                with mock.patch.object(adapter.subprocess, "Popen", side_effect=record_process):
+                    with mock.patch.object(threading.Thread, "start", autospec=True, side_effect=start_or_fail):
+                        with self.assertRaisesRegex(RuntimeError, "injected thread startup"):
+                            if operation == "probe":
+                                adapter.probe(command, [], threading.Event())
+                            else:
+                                adapter.run_turn(command, adapter.StartRequest("test"), threading.Event(), mock.Mock())
+                self.assertEqual(len(processes), 1)
+                self.assertIsNotNone(processes[0].poll())
+                self.assertTrue(processes[0].stdout.closed)
+                if processes[0].stdin is not None:
+                    self.assertTrue(processes[0].stdin.closed)
+
+    def test_buffered_records_after_child_exit_are_drained_before_success(self):
+        original_reader = adapter.read_events
+
+        def delayed_reader(stream, events, cancelled):
+            class DelayedStream:
+                def __init__(self):
+                    self.after_result = False
+
+                def readline(self, maximum):
+                    if self.after_result:
+                        time.sleep(0.3)
+                    line = stream.readline(maximum)
+                    try:
+                        self.after_result = json.loads(line).get("type") == "result"
+                    except (ValueError, AttributeError):
+                        self.after_result = False
+                    return line
+
+            original_reader(DelayedStream(), events, cancelled)
+
+        for scenario in ("trailing_malformed", "trailing_duplicate", "trailing_conflict"):
+            with self.subTest(scenario=scenario):
+                with mock.patch.dict(os.environ, {"FAKE_CLAUDE_SCENARIO": scenario}):
+                    with mock.patch.object(adapter, "read_events", side_effect=delayed_reader):
+                        with self.assertRaises((adapter.AdapterError, ValueError)):
+                            adapter.run_turn(
+                                [sys.executable, str(FAKE)], adapter.StartRequest("test"),
+                                threading.Event(), mock.Mock(),
+                            )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX inherited pipe cleanup")
+    def test_descendant_held_stdout_is_unknown_and_cleaned_up(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "pid"
+            environment = {"FAKE_CLAUDE_SCENARIO": "held_stdout", "FAKE_CLAUDE_PID": str(pid_file)}
+            with mock.patch.dict(os.environ, environment):
+                with mock.patch.object(adapter, "STREAM_EOF_SECONDS", 0.2):
+                    status, text = adapter.run_turn(
+                        [sys.executable, str(FAKE)], adapter.StartRequest("test"),
+                        threading.Event(), mock.Mock(),
+                    )
+            self.assertEqual(status, "unknown")
+            self.assertIn("completion could not be confirmed", text)
+            self.assert_exited(int(pid_file.read_text()))
+            self.assert_exited(int(pid_file.with_suffix(".child").read_text()))
+
+    def test_invalid_prompt_unicode_fails_before_any_cli_launch(self):
+        with mock.patch.object(adapter.subprocess, "Popen") as launch:
+            with self.assertRaisesRegex(adapter.AdapterError, "valid UTF-8"):
+                adapter.StartRequest("invalid surrogate: \ud800")
+        launch.assert_not_called()
+        events, captured = self.run_adapter(request={"v": 1, "op": "start", "prompt": "\ud800"})
+        self.assertEqual(events[-1]["status"], "failure")
+        self.assertIsNone(captured)
+
+    def test_reader_exception_cannot_confirm_success(self):
+        original_reader = adapter.read_events
+
+        def faulting_reader(stream, events, cancelled):
+            class FaultingStream:
+                def __init__(self):
+                    self.after_result = False
+
+                def readline(self, maximum):
+                    if self.after_result:
+                        raise OSError("injected read fault")
+                    line = stream.readline(maximum)
+                    self.after_result = json.loads(line).get("type") == "result"
+                    return line
+
+            original_reader(FaultingStream(), events, cancelled)
+
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_SCENARIO": "success"}):
+            with mock.patch.object(adapter, "read_events", side_effect=faulting_reader):
+                status, text = adapter.run_turn(
+                    [sys.executable, str(FAKE)], adapter.StartRequest("test"),
+                    threading.Event(), mock.Mock(),
+                )
+        self.assertEqual(status, "unknown")
+        self.assertIn("stream read failed", text)
+
+    def test_cancel_after_stdout_eof_is_honored_while_waiting_for_exit(self):
+        cancelled = threading.Event()
+        original_wait = adapter.wait_for_exit
+        entered = threading.Event()
+
+        def cancel_on_exit_wait(process, control, expires):
+            entered.set()
+            control.set()
+            return original_wait(process, control, expires)
+
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_SCENARIO": "closed_stdout_wait"}):
+            with mock.patch.object(adapter, "wait_for_exit", side_effect=cancel_on_exit_wait):
+                status, _ = adapter.run_turn(
+                    [sys.executable, str(FAKE)], adapter.StartRequest("test"), cancelled, mock.Mock(),
+                )
+        self.assertTrue(entered.is_set())
+        self.assertEqual(status, "cancelled")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX inherited stdout lifetime")
+    def test_exit_eof_deadline_expires_even_with_continuous_descendant_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "pid"
+            environment = {"FAKE_CLAUDE_SCENARIO": "flood_after_exit", "FAKE_CLAUDE_PID": str(pid_file)}
+            started = time.monotonic()
+            with mock.patch.dict(os.environ, environment):
+                with mock.patch.object(adapter, "STREAM_EOF_SECONDS", 0.15):
+                    status, _ = adapter.run_turn(
+                        [sys.executable, str(FAKE)], adapter.StartRequest("test"),
+                        threading.Event(), mock.Mock(),
+                    )
+            self.assertEqual(status, "unknown")
+            self.assertLess(time.monotonic() - started, 2)
+            self.assert_exited(int(pid_file.read_text()))
+            self.assert_exited(int(pid_file.with_suffix(".child").read_text()))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX group signal ordering")
+    def test_group_signals_precede_reaping_with_and_without_wnowait(self):
+        original_signal = os.killpg
+        original_wait = subprocess.Popen.wait
+        original_waitid = getattr(os, "waitid", None)
+        for nonreaping in (True, False):
+            if nonreaping and not adapter.supports_nonreaping_wait():
+                continue
+            with self.subTest(nonreaping=nonreaping):
+                operations = []
+
+                def signal_group(pid, signal_number):
+                    operations.append(("signal", signal_number))
+                    return original_signal(pid, signal_number)
+
+                def reap(process, *args, **kwargs):
+                    result = original_wait(process, *args, **kwargs)
+                    operations.append(("reap", process.pid))
+                    return result
+
+                def observe(*args):
+                    self.assertTrue(args[2] & os.WNOWAIT)
+                    operations.append(("observe", args[1]))
+                    return original_waitid(*args)
+
+                process = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True,
+                )
+                try:
+                    with mock.patch.object(adapter, "supports_nonreaping_wait", return_value=nonreaping):
+                        with mock.patch.object(adapter.os, "killpg", side_effect=signal_group):
+                            with mock.patch.object(subprocess.Popen, "wait", autospec=True, side_effect=reap):
+                                if nonreaping:
+                                    with mock.patch.object(adapter.os, "waitid", side_effect=observe):
+                                        adapter.prepare_exit_observer(process)
+                                        adapter.stop_process(process)
+                                else:
+                                    adapter.stop_process(process)
+                    kinds = [operation[0] for operation in operations]
+                    self.assertIn("signal", kinds)
+                    self.assertEqual(kinds[-1], "reap")
+                    self.assertEqual(kinds.count("reap"), 1)
+                    self.assertTrue(all(kind != "reap" for kind in kinds[:-1]))
+                    self.assert_exited(process.pid)
+                    # Repeated cleanup cannot signal a recycled numeric group ID.
+                    with mock.patch.object(adapter.os, "killpg") as signals:
+                        adapter.stop_process(process)
+                    signals.assert_not_called()
+                finally:
+                    if process.returncode is None:
+                        process.kill()
+                        process.wait()
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "waitid"), "POSIX waitid fallback")
+    def test_unimplemented_observation_allows_natural_probe_exit_without_signals(self):
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(0.15)"], start_new_session=True,
+        )
+        try:
+            with mock.patch.object(adapter, "supports_nonreaping_wait", return_value=False):
+                adapter.prepare_exit_observer(process)
+                with mock.patch.object(adapter.os, "killpg") as signals:
+                    status = adapter.wait_for_exit(process, threading.Event(), time.monotonic() + 2)
+                    adapter.stop_process(process)
+            self.assertEqual(status, 0)
+            signals.assert_not_called()
+            self.assert_exited(process.pid)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                process.wait()
+
+    def test_reader_observed_eof_preserves_buffered_validation_after_eof_budget(self):
+        observed = []
+
+        def slow_emit(kind, **fields):
+            observed.append(kind)
+            time.sleep(0.08)
+
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_SCENARIO": "success"}):
+            with mock.patch.object(adapter, "STREAM_EOF_SECONDS", 0.05):
+                status, _ = adapter.run_turn(
+                    [sys.executable, str(FAKE)], adapter.StartRequest("test"),
+                    threading.Event(), slow_emit,
+                )
+        self.assertEqual(status, "success")
+        self.assertIn("usage", observed)
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "waitid"), "POSIX kqueue emulation")
+    def test_kqueue_registration_precedes_reader_and_observes_natural_exit(self):
+        original_reader = adapter.read_events
+        original_waitid = os.waitid
+        operations = []
+        timeouts = []
+
+        class FakeKqueue:
+            def __init__(self):
+                self.pid = None
+
+            def control(self, changes, maximum, timeout):
+                if changes:
+                    self.pid = changes[0].ident
+                    operations.append("registered")
+                    return []
+                timeouts.append(timeout)
+                result = original_waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if result is not None:
+                    return [SimpleNamespace(ident=self.pid, filter=1, fflags=8)]
+                if timeout:
+                    time.sleep(timeout)
+                return []
+
+            def close(self):
+                operations.append("closed")
+
+        def reader(*args):
+            operations.append("reader")
+            original_reader(*args)
+
+        def kevent(ident, **fields):
+            return SimpleNamespace(ident=ident, **fields)
+
+        replacements = {
+            "kqueue": FakeKqueue, "kevent": kevent, "KQ_FILTER_PROC": 1,
+            "KQ_NOTE_EXIT": 8, "KQ_EV_ADD": 2, "KQ_EV_ONESHOT": 4,
+        }
+        for scenario in ("closed_stdout_wait", "held_stdout"):
+            with self.subTest(scenario=scenario):
+                operations.clear()
+                timeouts.clear()
+                with mock.patch.multiple(adapter.select, create=True, **replacements):
+                    with mock.patch.object(adapter, "supports_nonreaping_wait", return_value=False):
+                        with mock.patch.object(adapter, "read_events", side_effect=reader):
+                            with mock.patch.dict(os.environ, {"FAKE_CLAUDE_SCENARIO": scenario}):
+                                with mock.patch.object(adapter, "STREAM_EOF_SECONDS", 0.2):
+                                    status, _ = adapter.run_turn(
+                                        [sys.executable, str(FAKE)], adapter.StartRequest("test"),
+                                        threading.Event(), mock.Mock(),
+                                    )
+                self.assertEqual(status, "success" if scenario == "closed_stdout_wait" else "unknown")
+                self.assertLess(operations.index("registered"), operations.index("reader"))
+                self.assertIn("closed", operations)
+                self.assertLess(len(timeouts), 100)
+                if scenario == "closed_stdout_wait":
+                    self.assertTrue(any(timeout > 0 for timeout in timeouts))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX observer refusal")
+    def test_unsupported_observation_rejects_turn_before_prompt_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory) / "capture.json"
+            with mock.patch.dict(os.environ, {"FAKE_CLAUDE_CAPTURE": str(capture)}):
+                with mock.patch.object(adapter, "ExitObserver", side_effect=adapter.AdapterError("unsupported")):
+                    with self.assertRaisesRegex(adapter.AdapterError, "cannot safely observe"):
+                        adapter.run_turn(
+                            [sys.executable, str(FAKE)], adapter.StartRequest("must not dispatch"),
+                            threading.Event(), mock.Mock(),
+                        )
+            # The fixture opens its capture before waiting on stdin; an empty
+            # file confirms that no prompt was supplied to the refused child.
+            if capture.exists():
+                self.assertEqual(capture.read_bytes(), b"")
+
+    def test_terminal_delivery_has_its_own_absolute_bound(self):
+        writer = object.__new__(adapter.HostWriter)
+        writer.frames = queue.Queue(maxsize=1)
+        writer.frames.put(b"queued data")
+        writer.progress = time.monotonic()
+        writer.worker = mock.Mock()
+        writer.worker.is_alive.return_value = True
+        started = time.monotonic()
+        with mock.patch.object(adapter, "TERMINAL_DELIVERY_SECONDS", 0.05):
+            delivered = writer.finish("failure", "Turn timed out")
+        self.assertFalse(delivered)
+        self.assertLess(time.monotonic() - started, 0.5)
+
     def assert_exited(self, pid):
         for _ in range(100):
             try:
@@ -148,6 +495,36 @@ class AdapterTests(unittest.TestCase):
                 return
             time.sleep(0.02)
         self.fail(f"Fixture process {pid} survived cleanup")
+
+    def test_untrusted_working_directory_is_excluded_from_lookup(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            name = "claude.exe" if os.name == "nt" else "claude"
+            fake = Path(workspace) / name
+            fake.touch(mode=0o700)
+            with mock.patch.object(Path, "cwd", return_value=Path(workspace)):
+                with mock.patch.dict(os.environ, {"PATH": workspace, "CLAUDE_CLI_BIN": ""}):
+                    with self.assertRaises(adapter.AdapterError):
+                        adapter.installed_cli()
+
+    def test_slow_progress_preserves_complete_frames(self):
+        received = bytearray()
+
+        def slow_write(_fd, contents):
+            time.sleep(0.025)
+            received.extend(contents)
+            return len(contents)
+
+        with mock.patch.object(adapter, "OUTPUT_IDLE_SECONDS", 0.2):
+            with mock.patch.object(adapter.os, "write", side_effect=slow_write):
+                with mock.patch.object(adapter.sys, "stdout") as output:
+                    output.fileno.return_value = 1
+                    writer = adapter.HostWriter(threading.Event())
+                    writer.emit("delta", text="d" * 65536)
+                    writer.finish("success", "")
+
+        events = [json.loads(frame) for frame in received.splitlines()]
+        self.assertEqual(events[0]["text"], "d" * 65536)
+        self.assertEqual(events[1]["status"], "success")
 
     def test_nested_json_is_a_protocol_error(self):
         nested = "[" * 2000 + "0" + "]" * 2000
@@ -176,7 +553,7 @@ class AdapterTests(unittest.TestCase):
                         time.sleep(0.02)
                     process.stdin.write(b'{"op":"cancel"}\n')
                     process.stdin.flush()
-                    self.assertEqual(process.wait(timeout=6), 0)
+                    self.assertNotEqual(process.wait(timeout=6), 0)
                     self.assert_exited(int(pid.read_text()))
                 finally:
                     if process.poll() is None:

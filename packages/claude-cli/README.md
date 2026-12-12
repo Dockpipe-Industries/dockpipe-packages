@@ -9,7 +9,7 @@ Install and sign in to Claude Code separately in a terminal. The adapter checks
 `claude --version`, required options in `claude --help`, and the JSON result from
 `claude auth status` before each turn. It accepts 2.x versions with the required
 options and rejects missing or incompatible dependencies before sending a prompt.
-`CLAUDE_CLI_BIN` may explicitly name another installed executable. Authentication,
+`CLAUDE_CLI_BIN` may select an absolute installed executable outside the workspace. Authentication,
 settings, native conversation storage and credentials remain owned by Claude Code;
 this package never copies or emits credentials. Revocation during a turn produces
 a failed turn. CLI stderr is deliberately excluded from the host event stream.
@@ -43,8 +43,26 @@ are outside this version's host contract. An exit without a provider result is
 Malformed frames and frames larger than one MiB fail without forwarding their
 contents. A bounded queue applies output backpressure. If the host stops
 reading, the adapter stops the child and abandons stalled delivery after a
-bounded wait. Terminal delivery requires an open, draining host. Turns have a five-minute
-limit; metadata probes each have a five-second limit.
+bounded period without write progress. Terminal delivery requires an open, draining
+host. Turn processing and ordinary event enqueueing share one five-minute deadline
+that starts after dependency probes complete; each metadata probe has a separate
+five-second limit. Cleanup and final delivery can extend beyond the turn deadline.
+Final delivery has its own two-second absolute budget, including queued events.
+If final delivery is truncated or the host stops consuming output, the adapter
+exits nonzero after child cleanup; a partial transcript is not a successful
+transport result.
+The host write-idle limit remains independent of both budgets.
+A successful direct-child exit is insufficient to confirm completion: the adapter
+drains the reader through stdout EOF, including buffered trailing records. The
+reader timestamps clean EOF independently of queue consumption: when EOF was
+observed within its budget, buffered records continue validation under the turn
+deadline even if host delivery is slower. If an
+inherited pipe prevents EOF for two seconds after child exit, the outcome is
+`unknown` and the owned process group is cleaned up. This EOF deadline applies
+even when a descendant continues producing records. A reader fault also yields
+`unknown`; it is never treated as clean EOF. Cancellation remains active while
+waiting for the child to exit after EOF. Prompts must encode as strict UTF-8
+before any probe or turn process starts.
 
 Permissions remain in Claude Code. The adapter explicitly uses `--permission-mode
 default`, without bypass flags or auto-approved tool lists. Existing provider and
@@ -56,8 +74,16 @@ MCP tools. This is a tool prohibition, not an operating-system
 sandbox: installed CLI customizations, hooks and existing provider configuration
 still belong to the user and may run. Do not use it to contain an untrusted CLI.
 
-POSIX cancellation terminates the owned process group, then escalates to SIGKILL
-and reaps the child. Windows terminates the direct CLI child; descendant process
+POSIX exit checks use `waitid(WNOWAIT)` where supported. On macOS runtimes
+without it, a `kqueue` `EVFILT_PROC/NOTE_EXIT` observer registers immediately after
+launch, before readers or prompt dispatch. The leader remains unreaped while
+stdout is drained. Cleanup sends TERM and KILL before reaping the leader, so the
+numeric process-group identity remains reserved during both signals. If neither
+observer can be established, the turn is refused before its prompt is sent.
+Metadata probes may use a bounded natural-exit wait without an observer; a
+successfully reaped child is never group-signalled afterward. Failure to confirm
+natural turn exit yields `unknown`, rather than using cleanup's exit status as
+completion evidence. Windows terminates the direct CLI child; descendant process
 cleanup and native Windows execution still need qualification. No live model
 calls are made by the package tests.
 
@@ -73,7 +99,15 @@ DOCKPIPE_BIN=/absolute/path/to/dockpipe
 The fake installed CLI covers streaming, native resume arguments, model selection,
 usage, tool labels, permission refusal, signed-out and revoked authentication,
 malformed and oversized output, missing executable, unsupported capabilities,
-cancellation, EOF, turn timeout and POSIX process reaping. Fixture success is not
+cancellation, EOF, shared post-probe deadlines, reader/writer startup failures,
+buffered malformed/duplicate/conflicting records after child exit, descendant-held
+stdout, continuous descendant output, reader faults, cancellation after stdout
+EOF, invalid Unicode prompts, final delivery bounds, turn timeout and POSIX
+signal-before-reap ordering, natural metadata exit without an observer,
+observer refusal before prompt dispatch, reader-observed EOF with buffered
+records, and emulated macOS kqueue registration and bounded waits. Kqueue
+emulation is portable control-flow evidence; native macOS qualification remains
+pending. Fixture success is not
 live provider qualification. Authorized live Claude-only chat, interruption,
 resume, supported installed versions, macOS/Windows execution and distribution
 remain acceptance work; no live credentials or model calls were used here.
