@@ -15,6 +15,8 @@ import threading
 import time
 
 MAX_LINE_BYTES = 1024 * 1024
+MAX_STREAM_BYTES = 8 * 1024 * 1024
+MAX_STREAM_FRAMES = 50000
 PREFLIGHT_SECONDS = 5
 TURN_SECONDS = 300
 OUTPUT_IDLE_SECONDS = 2
@@ -22,6 +24,7 @@ STREAM_EOF_SECONDS = 2
 TERMINAL_DELIVERY_SECONDS = 2
 CLEAN_EOF = object()
 READER_FAILURE = object()
+STREAM_LIMIT = object()
 
 
 class AdapterError(Exception):
@@ -137,7 +140,11 @@ class HostWriter:
 
     def emit(self, event_type, **fields):
         frame = json.dumps({"type": event_type, **fields}, ensure_ascii=False)
-        self._enqueue((frame + "\n").encode("utf-8"))
+        try:
+            self._enqueue((frame + "\n").encode("utf-8"))
+        except AdapterError:
+            self.delivery_failed = True
+            raise
 
     def finish(self, status, text):
         frame = json.dumps({"type": "done", "status": status, "text": text})
@@ -200,6 +207,8 @@ class ExitObserver:
         self.kqueue = None
         self.exited = False
         self.status = None
+        self.exit_at = None
+        self.last_alive_at = getattr(process, "launched_at", time.monotonic())
         self.waitid = supports_nonreaping_wait()
         if self.waitid:
             try:
@@ -228,13 +237,17 @@ class ExitObserver:
         """Return exit evidence; kqueue waits block for the requested bounded interval."""
         if self.exited:
             return True
+        checked_at = time.monotonic()
         if self.waitid:
             result = os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             if result is not None:
                 self.exited = True
+                self.exit_at = self.last_alive_at
                 self.status = result.si_status if result.si_code == os.CLD_EXITED else -result.si_status
-            elif timeout:
-                time.sleep(timeout)
+            else:
+                self.last_alive_at = checked_at
+                if timeout:
+                    time.sleep(timeout)
             return self.exited
         events = self.kqueue.control(None, 1, timeout)
         self.exited = any(
@@ -242,6 +255,10 @@ class ExitObserver:
             and event.fflags & select.KQ_NOTE_EXIT
             for event in events
         )
+        if self.exited:
+            self.exit_at = self.last_alive_at
+        else:
+            self.last_alive_at = checked_at
         return self.exited
 
     def close(self):
@@ -252,6 +269,8 @@ class ExitObserver:
 
 def prepare_exit_observer(process):
     """Register before output readers or prompt dispatch; probes may use bounded waits."""
+    if not hasattr(process, "cleanup_lock"):
+        process.cleanup_lock = threading.Lock()
     if os.name != "posix" or hasattr(process, "exit_observer"):
         return
     process.exit_observer = None
@@ -275,7 +294,15 @@ def process_exit(process):
 
 
 def stop_process(process):
-    """Retain group identity through signalling; never signal after a successful wait."""
+    """Serialize containment while retaining the leader's identity until signalling ends."""
+    if not hasattr(process, "cleanup_lock"):
+        process.cleanup_lock = threading.Lock()
+    with process.cleanup_lock:
+        _stop_process_locked(process)
+
+
+def _stop_process_locked(process):
+    """Contain aborted groups before waiting; never signal an already reaped leader."""
     observer = getattr(process, "exit_observer", None)
     try:
         if process.returncode is not None:
@@ -289,14 +316,6 @@ def stop_process(process):
                 process.kill()
                 process.wait(timeout=2)
             return
-        if observer is None:
-            # No nonreaping observation: allow natural exit first. A successful
-            # timed wait consumes the leader and permanently forbids group signals.
-            try:
-                process.wait(timeout=1)
-                return
-            except subprocess.TimeoutExpired:
-                pass
         try:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -347,8 +366,12 @@ def wait_for_exit(process, cancelled, expires):
                 # Natural exit has been observed while retaining the group. Clean
                 # descendants before the final wait obtains the exact exit status.
                 stop_process(process)
+                if cancelled.is_set():
+                    raise AdapterError("Turn cancelled while awaiting Claude CLI exit")
                 return process.returncode
         elif process.poll() is not None:
+            if cancelled.is_set():
+                raise AdapterError("Turn cancelled while awaiting Claude CLI exit")
             return process.returncode
         else:
             cancelled.wait(timeout=min(0.05, remaining))
@@ -364,6 +387,9 @@ def close_owned_stream(worker, stream):
 
 def probe(executable: list[str], arguments: list[str], cancelled):
     """Run a bounded metadata probe without exposing its output or credentials."""
+    if cancelled.is_set():
+        raise AdapterError("Turn cancelled before Claude CLI dependency check")
+    launched_at = time.monotonic()
     process = subprocess.Popen(
         [*executable, *arguments],
         stdin=subprocess.DEVNULL,
@@ -371,6 +397,7 @@ def probe(executable: list[str], arguments: list[str], cancelled):
         stderr=subprocess.DEVNULL,
         start_new_session=os.name == "posix",
     )
+    process.launched_at = launched_at
     output = queue.Queue(maxsize=1)
 
     def collect():
@@ -518,17 +545,88 @@ def watch_control(cancelled):
         return
 
 
+class StreamLimitError(AdapterError):
+    """The bounded whole-turn frame budget was exhausted."""
+
+
 class StreamQueue(queue.Queue):
-    """Bounded frames plus the reader's independently observed clean EOF time."""
+    """A whole-turn byte/frame budget decouples pipe reads from host delivery."""
 
     def __init__(self):
-        super().__init__(maxsize=32)
+        super().__init__()
+        self.total_bytes = 0
+        self.total_frames = 0
         self.eof_at = None
         self.eof_observed = threading.Event()
 
+    def put(self, item, block=True, timeout=None):
+        if isinstance(item, bytes):
+            if self.total_bytes + len(item) > MAX_STREAM_BYTES or self.total_frames >= MAX_STREAM_FRAMES:
+                raise StreamLimitError("Claude CLI stream exceeded its total budget")
+            self.total_bytes += len(item)
+            self.total_frames += 1
+        return super().put(item, block=block, timeout=timeout)
+
     def confirm_eof(self):
+        """Timestamp clean EOF without waiting for the host to consume buffered frames."""
         self.eof_at = time.monotonic()
         self.eof_observed.set()
+
+
+class TurnMonitor:
+    """Observe exit and contain an inherited pipe independently of host delivery."""
+
+    def __init__(self, process, events):
+        self.process = process
+        self.events = events
+        self.exit_at = None
+        self.expired = threading.Event()
+        self.finished = threading.Event()
+        self.stop = threading.Event()
+        self.worker = threading.Thread(target=self._watch, daemon=True)
+
+    def start(self):
+        self.worker.start()
+
+    def timely_eof(self):
+        """Require EOF within the exit budget, including when its marker is buffered."""
+        return self.events.eof_observed.is_set() and (
+            self.exit_at is None or self.events.eof_at <= self.exit_at + STREAM_EOF_SECONDS
+        )
+
+    def _watch(self):
+        try:
+            observer = getattr(self.process, "exit_observer", None)
+            while not self.stop.is_set():
+                if observer is not None:
+                    exited = observer.poll(timeout=0.01)
+                else:
+                    exited = process_exit(self.process) is not None
+                    if not exited:
+                        self.stop.wait(timeout=0.01)
+                if exited:
+                    self.exit_at = observer.exit_at if observer is not None else time.monotonic()
+                    break
+            while not self.stop.is_set() and self.exit_at is not None:
+                if self.timely_eof():
+                    return
+                remaining = self.exit_at + STREAM_EOF_SECONDS - time.monotonic()
+                if remaining <= 0:
+                    self.expired.set()
+                    stop_process(self.process)
+                    return
+                self.stop.wait(timeout=min(0.01, remaining))
+        except Exception:
+            self.expired.set()
+            stop_process(self.process)
+        finally:
+            self.finished.set()
+
+    def close(self):
+        """Stop observation before the main thread performs ordinary cleanup."""
+        self.stop.set()
+        if self.worker.ident is not None:
+            self.worker.join(timeout=2.5)
 
 
 def read_events(stream, events, cancelled):
@@ -550,6 +648,8 @@ def read_events(stream, events, cancelled):
                     continue
             if line is None:
                 break
+    except StreamLimitError:
+        completion = STREAM_LIMIT
     except Exception:
         # The worker is an ownership boundary: any read fault leaves completion unknown.
         completion = READER_FAILURE
@@ -566,6 +666,8 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
     """Own one Claude process and return one terminal status after cleanup."""
     deadline = deadline if deadline is not None else TurnDeadline()
     deadline.start()
+    if cancelled.is_set():
+        return "cancelled", "Turn cancelled"
     arguments = [
         *executable, "--print", "--input-format", "text", "--output-format", "stream-json",
         "--verbose", "--include-partial-messages", "--permission-mode", "default",
@@ -577,6 +679,7 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
         arguments.extend(["--model", request.model])
     if request.thread:
         arguments.extend(["--resume", request.thread])
+    launched_at = time.monotonic()
     process = subprocess.Popen(
         arguments,
         stdin=subprocess.PIPE,
@@ -584,19 +687,22 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
         stderr=subprocess.DEVNULL,
         start_new_session=os.name == "posix",
     )
+    process.launched_at = launched_at
     reader = None
     writer = None
+    monitor = None
     try:
         prepare_exit_observer(process)
         if os.name == "posix" and process.exit_observer is None:
             raise AdapterError("This runtime cannot safely observe Claude turn completion")
         events = StreamQueue()
+        monitor = TurnMonitor(process, events)
+        monitor.start()
         reader = threading.Thread(
             target=read_events, args=(process.stdout, events, cancelled), daemon=True,
         )
         reader.start()
         normalized = ClaudeEvents(emit, request.thread)
-        eof_deadline = None
 
         def write_prompt():
             try:
@@ -612,29 +718,34 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
                 return "cancelled", "Turn cancelled"
             if deadline.expired():
                 return "failure", "Claude CLI turn timed out"
-            if eof_deadline is None and process_exit(process) is not None:
-                eof_deadline = time.monotonic() + STREAM_EOF_SECONDS
-            if eof_deadline is not None and time.monotonic() >= eof_deadline:
-                timely_eof = events.eof_observed.is_set() and events.eof_at <= eof_deadline
-                if not timely_eof:
-                    return "unknown", "Claude CLI stream completion could not be confirmed"
+            if monitor.expired.is_set():
+                return "unknown", "Claude CLI stream completion could not be confirmed"
             try:
                 line = events.get(timeout=0.1)
             except queue.Empty:
                 continue
             if line is None:
                 raise AdapterError("Claude CLI event exceeded the frame limit")
+            if line is STREAM_LIMIT:
+                raise AdapterError("Claude CLI stream exceeded its total budget")
             if line is READER_FAILURE:
                 return "unknown", "Claude CLI stream read failed before completion was confirmed"
             if line is CLEAN_EOF:
+                if monitor.expired.is_set() or not monitor.timely_eof():
+                    return "unknown", "Claude CLI stream completion could not be confirmed"
                 break
             normalized.accept(json.loads(line))
+        monitor.close()
         try:
             returncode = wait_for_exit(process, cancelled, min(time.monotonic() + 2, deadline.expires))
         except (AdapterError, OSError):
             if cancelled.is_set():
                 return "cancelled", "Turn cancelled"
             return "unknown", "Claude CLI natural exit could not be confirmed"
+        observer = getattr(process, "exit_observer", None)
+        exit_at = monitor.exit_at if monitor.exit_at is not None else getattr(observer, "exit_at", None)
+        if exit_at is not None and events.eof_at > exit_at + STREAM_EOF_SECONDS:
+            return "unknown", "Claude CLI stream completion could not be confirmed"
         if not normalized.result or not normalized.reported_thread:
             return "unknown", "Claude CLI exited without session or terminal evidence"
         if cancelled.is_set():
@@ -648,6 +759,8 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
         return "success", ""
     finally:
         cancelled.set()
+        if monitor is not None:
+            monitor.close()
         try:
             stop_process(process)
         finally:

@@ -162,7 +162,7 @@ class AdapterTests(unittest.TestCase):
     def test_thread_start_failures_reap_and_close_successfully_spawned_children(self):
         original_popen = subprocess.Popen
         original_start = threading.Thread.start
-        for operation, failed_start in (("probe", 1), ("turn", 1), ("turn", 2)):
+        for operation, failed_start in (("probe", 1), ("turn", 1), ("turn", 2), ("turn", 3)):
             with self.subTest(operation=operation, failed_start=failed_start):
                 processes = []
                 starts = 0
@@ -362,14 +362,15 @@ class AdapterTests(unittest.TestCase):
                         process.kill()
                         process.wait()
 
-    @unittest.skipUnless(os.name == "posix" and hasattr(os, "waitid"), "POSIX waitid fallback")
+    @unittest.skipUnless(os.name == "posix", "POSIX process-group fallback")
     def test_unimplemented_observation_allows_natural_probe_exit_without_signals(self):
         process = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(0.15)"], start_new_session=True,
         )
         try:
-            with mock.patch.object(adapter, "supports_nonreaping_wait", return_value=False):
+            with mock.patch.object(adapter, "ExitObserver", side_effect=adapter.AdapterError("unavailable")):
                 adapter.prepare_exit_observer(process)
+                self.assertIsNone(process.exit_observer)
                 with mock.patch.object(adapter.os, "killpg") as signals:
                     status = adapter.wait_for_exit(process, threading.Event(), time.monotonic() + 2)
                     adapter.stop_process(process)
@@ -470,6 +471,142 @@ class AdapterTests(unittest.TestCase):
             # file confirms that no prompt was supplied to the refused child.
             if capture.exists():
                 self.assertEqual(capture.read_bytes(), b"")
+
+    def test_dropped_event_remains_a_transport_failure_after_final_delivery(self):
+        writer = object.__new__(adapter.HostWriter)
+        writer.delivery_failed = False
+        writer.worker = mock.Mock()
+        writer.worker.is_alive.return_value = False
+        writer._enqueue = mock.Mock(side_effect=[adapter.AdapterError("stalled host"), None, None])
+        with self.assertRaises(adapter.AdapterError):
+            writer.emit("delta", text="dropped")
+        self.assertFalse(writer.finish("failure", "host recovered"))
+        self.assertEqual(writer._enqueue.call_count, 3)
+
+    def test_cancellation_during_blocking_exit_observation_wins_for_all_statuses(self):
+        for status in (0, 1):
+            with self.subTest(status=status):
+                entered = threading.Event()
+                release = threading.Event()
+                cancelled = threading.Event()
+
+                def poll(timeout):
+                    entered.set()
+                    self.assertTrue(release.wait(timeout=1))
+                    return True
+
+                observer = SimpleNamespace(poll=poll)
+                process = SimpleNamespace(exit_observer=observer, returncode=None)
+
+                def cancel_during_poll():
+                    if entered.wait(timeout=1):
+                        cancelled.set()
+                        release.set()
+
+                worker = threading.Thread(target=cancel_during_poll)
+                worker.start()
+                try:
+                    with mock.patch.object(adapter, "stop_process", side_effect=lambda child: setattr(child, "returncode", status)):
+                        with self.assertRaisesRegex(adapter.AdapterError, "Turn cancelled"):
+                            adapter.wait_for_exit(process, cancelled, time.monotonic() + 2)
+                finally:
+                    release.set()
+                    worker.join(timeout=1)
+
+    def test_large_buffered_stream_is_not_mistaken_for_an_inherited_pipe(self):
+        received = []
+
+        def slow_emit(kind, **fields):
+            received.append(kind)
+            time.sleep(0.01)
+
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_SCENARIO": "burst"}):
+            with mock.patch.object(adapter, "STREAM_EOF_SECONDS", 0.05):
+                status, _ = adapter.run_turn(
+                    [sys.executable, str(FAKE)], adapter.StartRequest("test"),
+                    threading.Event(), slow_emit,
+                )
+        self.assertEqual(status, "success")
+        self.assertGreater(received.count("delta"), 32)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX containment independent of host delivery")
+    def test_exit_monitor_contains_descendant_while_host_emission_is_blocked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "pid"
+            checked = False
+
+            def slow_emit(kind, **fields):
+                nonlocal checked
+                if checked:
+                    return
+                checked = True
+                child_file = pid_file.with_suffix(".child")
+                for _ in range(100):
+                    if child_file.exists() and child_file.stat().st_size:
+                        break
+                    time.sleep(0.01)
+                time.sleep(0.15)
+                self.assert_exited(int(child_file.read_text()))
+
+            environment = {"FAKE_CLAUDE_SCENARIO": "held_stdout", "FAKE_CLAUDE_PID": str(pid_file)}
+            with mock.patch.dict(os.environ, environment):
+                with mock.patch.object(adapter, "STREAM_EOF_SECONDS", 0.05):
+                    status, _ = adapter.run_turn(
+                        [sys.executable, str(FAKE)], adapter.StartRequest("test"),
+                        threading.Event(), slow_emit,
+                    )
+            self.assertTrue(checked)
+            self.assertEqual(status, "unknown")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX aborted probe process group")
+    def test_aborted_unobserved_probe_contains_startup_descendants_before_reaping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            child_pid = Path(directory) / "child"
+            code = (
+                "import pathlib,subprocess,sys\n"
+                "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'])\n"
+                "pathlib.Path(sys.argv[1]).write_text(str(child.pid))\n"
+                "print('metadata',flush=True)\n"
+            )
+            with mock.patch.object(adapter, "ExitObserver", side_effect=adapter.AdapterError("unavailable")):
+                with mock.patch.object(adapter, "PREFLIGHT_SECONDS", 0.1):
+                    with self.assertRaises(adapter.AdapterError):
+                        adapter.probe([sys.executable, "-c", code, str(child_pid)], [], threading.Event())
+            self.assert_exited(int(child_pid.read_text()))
+
+    def test_whole_stream_budget_is_explicit_and_bounded(self):
+        frames = adapter.StreamQueue()
+        with mock.patch.object(adapter, "MAX_STREAM_BYTES", 8):
+            frames.put(b"12345678")
+            with self.assertRaises(adapter.StreamLimitError):
+                frames.put(b"9")
+        self.assertEqual(frames.total_bytes, 8)
+        self.assertEqual(frames.qsize(), 1)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX refused turn startup containment")
+    def test_refused_turn_contains_descendants_started_before_prompt_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            child_pid = Path(directory) / "child"
+            code = (
+                "import pathlib,subprocess,sys\n"
+                "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'])\n"
+                "pathlib.Path(sys.argv[1]).write_text(str(child.pid))\n"
+            )
+
+            def unavailable(process):
+                for _ in range(100):
+                    if child_pid.exists() and child_pid.stat().st_size:
+                        break
+                    time.sleep(0.01)
+                raise adapter.AdapterError("observer unavailable")
+
+            with mock.patch.object(adapter, "ExitObserver", side_effect=unavailable):
+                with self.assertRaisesRegex(adapter.AdapterError, "cannot safely observe"):
+                    adapter.run_turn(
+                        [sys.executable, "-c", code, str(child_pid)], adapter.StartRequest("never sent"),
+                        threading.Event(), mock.Mock(),
+                    )
+            self.assert_exited(int(child_pid.read_text()))
 
     def test_terminal_delivery_has_its_own_absolute_bound(self):
         writer = object.__new__(adapter.HostWriter)

@@ -41,20 +41,28 @@ the tool name, excluding inputs and outputs. Token counts use the final Claude
 are outside this version's host contract. An exit without a provider result is
 `unknown`, never successful. A provider error or permission denial fails clearly.
 Malformed frames and frames larger than one MiB fail without forwarding their
-contents. A bounded queue applies output backpressure. If the host stops
+contents. Pipe reads use a whole-turn buffer bounded to 8 MiB and 50,000 frames;
+exceeding either limit fails explicitly. The reader does not wait for host
+delivery to free frame slots, so a slow host cannot prevent clean EOF observation.
+The separate host writer applies output backpressure. If the host stops
 reading, the adapter stops the child and abandons stalled delivery after a
 bounded period without write progress. Terminal delivery requires an open, draining
 host. Turn processing and ordinary event enqueueing share one five-minute deadline
 that starts after dependency probes complete; each metadata probe has a separate
 five-second limit. Cleanup and final delivery can extend beyond the turn deadline.
 Final delivery has its own two-second absolute budget, including queued events.
-If final delivery is truncated or the host stops consuming output, the adapter
+If any event is dropped, final delivery is truncated, or the host stops consuming
+output, the adapter
 exits nonzero after child cleanup; a partial transcript is not a successful
 transport result.
 The host write-idle limit remains independent of both budgets.
 A successful direct-child exit is insufficient to confirm completion: the adapter
 drains the reader through stdout EOF, including buffered trailing records. The
-reader timestamps clean EOF independently of queue consumption: when EOF was
+reader timestamps clean EOF independently of queue consumption. A dedicated
+process observer runs independently of host event delivery and owns the
+inherited-pipe containment deadline. Its exit timestamp is conservatively
+anchored to the last confirmed-alive observation, rather than a later host-loop
+poll; a timing boundary may therefore fail closed slightly early. When EOF was
 observed within its budget, buffered records continue validation under the turn
 deadline even if host delivery is slower. If an
 inherited pipe prevents EOF for two seconds after child exit, the outcome is
@@ -80,8 +88,10 @@ launch, before readers or prompt dispatch. The leader remains unreaped while
 stdout is drained. Cleanup sends TERM and KILL before reaping the leader, so the
 numeric process-group identity remains reserved during both signals. If neither
 observer can be established, the turn is refused before its prompt is sent.
-Metadata probes may use a bounded natural-exit wait without an observer; a
-successfully reaped child is never group-signalled afterward. Failure to confirm
+Successful metadata probes may use a bounded natural-exit wait without an
+observer; a successfully reaped child is never group-signalled afterward.
+Aborted probes and refused turns instead contain the launched group before any
+wait can reap its leader, including descendants started before prompt dispatch. Failure to confirm
 natural turn exit yields `unknown`, rather than using cleanup's exit status as
 completion evidence. Windows terminates the direct CLI child; descendant process
 cleanup and native Windows execution still need qualification. No live model
@@ -107,8 +117,11 @@ signal-before-reap ordering, natural metadata exit without an observer,
 observer refusal before prompt dispatch, reader-observed EOF with buffered
 records, and emulated macOS kqueue registration and bounded waits. Kqueue
 emulation is portable control-flow evidence; native macOS qualification remains
-pending. Fixture success is not
-live provider qualification. Authorized live Claude-only chat, interruption,
+pending. Regression tests also cover more than 32 buffered records with slow
+delivery, independent containment during a blocked emit, aborted unobserved
+startup descendants, cancellation arriving during a blocking exit poll, and
+sticky failure after an event is dropped. Fixture success is not live provider
+qualification. Authorized live Claude-only chat, interruption,
 resume, supported installed versions, macOS/Windows execution and distribution
 remain acceptance work; no live credentials or model calls were used here.
 
