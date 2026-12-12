@@ -149,6 +149,36 @@ class AdapterTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f"Fixture process {pid} survived cleanup")
 
+    def test_untrusted_working_directory_is_excluded_from_lookup(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            name = "claude.exe" if os.name == "nt" else "claude"
+            fake = Path(workspace) / name
+            fake.touch(mode=0o700)
+            with mock.patch.object(Path, "cwd", return_value=Path(workspace)):
+                with mock.patch.dict(os.environ, {"PATH": workspace, "CLAUDE_CLI_BIN": ""}):
+                    with self.assertRaises(adapter.AdapterError):
+                        adapter.installed_cli()
+
+    def test_slow_progress_preserves_complete_frames(self):
+        received = bytearray()
+
+        def slow_write(_fd, contents):
+            time.sleep(0.025)
+            received.extend(contents)
+            return len(contents)
+
+        with mock.patch.object(adapter, "OUTPUT_IDLE_SECONDS", 0.2):
+            with mock.patch.object(adapter.os, "write", side_effect=slow_write):
+                with mock.patch.object(adapter.sys, "stdout") as output:
+                    output.fileno.return_value = 1
+                    writer = adapter.HostWriter(threading.Event())
+                    writer.emit("delta", text="d" * 65536)
+                    writer.finish("success", "")
+
+        events = [json.loads(frame) for frame in received.splitlines()]
+        self.assertEqual(events[0]["text"], "d" * 65536)
+        self.assertEqual(events[1]["status"], "success")
+
     def test_nested_json_is_a_protocol_error(self):
         nested = "[" * 2000 + "0" + "]" * 2000
         payload = '{"v":1,"op":"start","prompt":"test","state_dir":' + nested + '}\n'

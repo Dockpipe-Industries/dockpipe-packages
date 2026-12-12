@@ -3,9 +3,9 @@
 from dataclasses import dataclass
 import json
 import os
+from pathlib import Path
 import queue
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -15,6 +15,7 @@ import time
 MAX_LINE_BYTES = 1024 * 1024
 PREFLIGHT_SECONDS = 5
 TURN_SECONDS = 300
+OUTPUT_IDLE_SECONDS = 2
 
 
 class AdapterError(Exception):
@@ -61,6 +62,8 @@ class HostWriter:
     def __init__(self, cancelled):
         self.cancelled = cancelled
         self.frames = queue.Queue(maxsize=8)
+        self.progress = time.monotonic()
+        self.deadline = time.monotonic() + TURN_SECONDS
         self.worker = threading.Thread(target=self._write, daemon=True)
         self.worker.start()
 
@@ -72,27 +75,77 @@ class HostWriter:
                     return
                 remaining = memoryview(frame)
                 while remaining:
-                    count = os.write(sys.stdout.fileno(), remaining)
+                    count = os.write(sys.stdout.fileno(), remaining[:4096])
                     if not count:
                         raise BrokenPipeError
                     remaining = remaining[count:]
+                    self.progress = time.monotonic()
         except OSError:
             self.cancelled.set()
 
+    def _enqueue(self, frame, final=False):
+        started = time.monotonic()
+        while self.worker.is_alive():
+            now = time.monotonic()
+            if not final:
+                if self.cancelled.is_set():
+                    raise AdapterError("Turn cancelled during delivery")
+                if now >= self.deadline:
+                    raise AdapterError("Claude CLI turn timed out")
+            if now - max(started, self.progress) >= OUTPUT_IDLE_SECONDS:
+                break
+            try:
+                self.frames.put(frame, timeout=0.05)
+                return
+            except queue.Full:
+                continue
+        raise AdapterError("Host stopped consuming provider events")
+
     def emit(self, event_type, **fields):
         frame = json.dumps({"type": event_type, **fields}, ensure_ascii=False)
-        try:
-            self.frames.put((frame + "\n").encode("utf-8"), timeout=0.5)
-        except queue.Full as error:
-            raise AdapterError("Host stopped consuming provider events") from error
+        self._enqueue((frame + "\n").encode("utf-8"))
 
     def finish(self, status, text):
+        frame = json.dumps({"type": "done", "status": status, "text": text})
         try:
-            self.emit("done", status=status, text=text)
-            self.frames.put(None, timeout=0.5)
-        except (AdapterError, queue.Full):
+            self._enqueue((frame + "\n").encode("utf-8"), final=True)
+            self._enqueue(None, final=True)
+        except AdapterError:
             return
-        self.worker.join(timeout=1)
+        started = time.monotonic()
+        while self.worker.is_alive():
+            if time.monotonic() - max(started, self.progress) >= OUTPUT_IDLE_SECONDS:
+                return
+            self.worker.join(timeout=0.05)
+
+
+def installed_cli():
+    """Only search absolute PATH entries outside the selected workspace."""
+    override = os.environ.get("CLAUDE_CLI_BIN")
+    if override:
+        location = Path(override)
+        if not location.is_absolute():
+            raise AdapterError("CLAUDE_CLI_BIN must be an absolute executable path")
+        candidates = [location]
+    else:
+        filename = "claude.exe" if os.name == "nt" else "claude"
+        candidates = [
+            Path(folder) / filename
+            for folder in os.get_exec_path()
+            if Path(folder).is_absolute()
+        ]
+
+    workspace = Path.cwd().resolve()
+    for candidate in candidates:
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(workspace) or candidate.is_relative_to(workspace):
+            continue
+        if os.name == "nt" and resolved.suffix.lower() != ".exe":
+            continue
+        return str(candidate)
+    raise AdapterError("Claude CLI executable missing; install Claude Code separately")
 
 
 def stop_process(process):
@@ -344,6 +397,9 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit):
             try:
                 line = events.get(timeout=0.1)
             except queue.Empty:
+                if normalized.result is not None and process.poll() is not None:
+                    # A descendant can outlive a completed CLI and retain stdout.
+                    break
                 continue
             if line is None:
                 raise AdapterError("Claude CLI event exceeded the frame limit")
@@ -389,10 +445,7 @@ def main(command=None):
         request = StartRequest.parse(raw)
         threading.Thread(target=watch_control, args=(cancelled,), daemon=True).start()
         if command is None:
-            executable = shutil.which(os.environ.get("CLAUDE_CLI_BIN", "claude"))
-            if not executable:
-                raise AdapterError("Claude CLI executable missing; install Claude Code separately")
-            command = [executable]
+            command = [installed_cli()]
         validate_cli(command, cancelled, request.read_only)
         if cancelled.is_set():
             status, text = "cancelled", "Turn cancelled"

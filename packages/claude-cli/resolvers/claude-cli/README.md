@@ -9,7 +9,7 @@ Install and sign in to Claude Code separately in a terminal. The adapter checks
 `claude --version`, required options in `claude --help`, and the JSON result from
 `claude auth status` before each turn. It accepts 2.x versions with the required
 options and rejects missing or incompatible dependencies before sending a prompt.
-`CLAUDE_CLI_BIN` may explicitly name another installed executable. Authentication,
+`CLAUDE_CLI_BIN` may select an absolute installed executable outside the workspace. Authentication,
 settings, native conversation storage and credentials remain owned by Claude Code;
 this package never copies or emits credentials. Revocation during a turn produces
 a failed turn. CLI stderr is deliberately excluded from the host event stream.
@@ -43,7 +43,7 @@ are outside this version's host contract. An exit without a provider result is
 Malformed frames and frames larger than one MiB fail without forwarding their
 contents. A bounded queue applies output backpressure. If the host stops
 reading, the adapter stops the child and abandons stalled delivery after a
-bounded wait. Terminal delivery requires an open, draining host. Turns have a five-minute
+bounded period without write progress. Terminal delivery requires an open, draining host. Turns have a five-minute
 limit; metadata probes each have a five-second limit.
 
 Permissions remain in Claude Code. The adapter explicitly uses `--permission-mode
