@@ -147,7 +147,7 @@ func runFakeInspection() error {
 	wantMethods := map[string][]string{
 		"models": {"model/list"}, "models-oversized": {"model/list"}, "auth-request": {"model/list"}, "cancel-wait": {"model/list"},
 		"account": {"account/read"}, "usage": {"account/read", "account/rateLimits/read"}, "usage-signed-out": {"account/read"},
-		"skills": {"skills/list"}, "mcp": {"config/read"}, "plugins": {"config/read"},
+		"skill_choices": {"skills/list"}, "skills": {"skills/list"}, "mcp": {"config/read"}, "plugins": {"config/read"},
 		"threads": {"thread/list"}, "archived_threads": {"thread/list"}, "threads-malformed": {"thread/list"},
 		"threads-malformed-cursor": {"thread/list"}, "threads-repeated-cursor": {"thread/list"},
 		"thread_messages": {"thread/read", "thread/read"}, "thread-scope-outside": {"thread/read"},
@@ -248,6 +248,9 @@ func fakeInspectionReply(request fakeRequest, mode, privateMarker string) (any, 
 			"limitName": privateMarker, "primary": map[string]int{"usedPercent": 25, "windowDurationMins": 300}, "secondary": map[string]int{"usedPercent": 91},
 		}}, nil
 	case "skills/list":
+		if mode == "skill_choices" {
+			return fixtureSkillReply(request)
+		}
 		var params struct {
 			Cwds        []string `json:"cwds"`
 			ForceReload bool     `json:"forceReload"`

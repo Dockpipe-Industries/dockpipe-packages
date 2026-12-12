@@ -813,6 +813,12 @@ func runFakeCodex() error {
 			}
 			thread := map[string]any{"id": threadID, "cwd": params.Cwd, "status": status}
 			response(map[string]any{"thread": thread, "cwd": params.Cwd, "approvalPolicy": params.Approval, "approvalsReviewer": params.Reviewer, "sandbox": sandbox, "model": params.Model, "modelProvider": params.Provider})
+		case "skills/list":
+			choices, err := fixtureSkillReply(request)
+			if err != nil {
+				return err
+			}
+			response(choices)
 		case "review/start":
 			if !readOnly {
 				return errors.New("review needs read-only policy")
@@ -847,7 +853,12 @@ func runFakeCodex() error {
 			if strings.HasPrefix(prompt, fixtureQuestionForm+"\n\n[Agents] Optional:") {
 				prompt = fixtureQuestionForm
 			}
-			if prompt == fixtureImagePrompt {
+			if prompt == fixtureSkillPrompt {
+				want := fixtureTurnInput{Type: "skill", Name: fixtureSkillName, Path: fixtureSkillPath(workspace)}
+				if len(params.Input) != 2 || params.Input[0] != (fixtureTurnInput{Type: "text", Text: prompt}) || params.Input[1] != want {
+					return errors.New("native skill item did not match the selected entry")
+				}
+			} else if prompt == fixtureImagePrompt {
 				if err := verifyFixtureImageInput(params.Input); err != nil {
 					return err
 				}
@@ -888,6 +899,11 @@ func runFakeCodex() error {
 			}
 			notice("thread/status/changed", map[string]any{"threadId": threadID, "status": map[string]string{"type": "active"}})
 			switch prompt {
+			case fixtureSkillPrompt:
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", "skill received")
+				terminalNotice("completed")
+				continue
 			case fixtureImagePrompt:
 				itemNotice("item/started", "agentMessage", "", "")
 				itemNotice("item/completed", "agentMessage", "", "image received")

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -19,7 +18,7 @@ func decodeReview(line []byte, request inputMessage) (appserversupervisor.Review
 	if !request.ReadOnly || request.Operation != "start" {
 		return target, errReviewRequest
 	}
-	fields, err := reviewFields(line)
+	fields, err := uniqueRequestFields(line)
 	if err != nil {
 		return target, err
 	}
@@ -30,7 +29,7 @@ func decodeReview(line []byte, request inputMessage) (appserversupervisor.Review
 			return target, errReviewRequest
 		}
 	}
-	scope, err := reviewFields(request.Review)
+	scope, err := uniqueRequestFields(request.Review)
 	if err != nil {
 		return target, err
 	}
@@ -47,27 +46,6 @@ func decodeReview(line []byte, request inputMessage) (appserversupervisor.Review
 		}
 	}
 	return target, target.Validate()
-}
-
-func reviewFields(raw []byte) (map[string]json.RawMessage, error) {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
-		return nil, errReviewRequest
-	}
-	fields := make(map[string]json.RawMessage)
-	for decoder.More() {
-		token, err := decoder.Token()
-		key, ok := token.(string)
-		if err != nil || !ok || fields[key] != nil {
-			return nil, errReviewRequest
-		}
-		var value json.RawMessage
-		if decoder.Decode(&value) != nil || bytes.Equal(value, []byte("null")) {
-			return nil, errReviewRequest
-		}
-		fields[key] = value
-	}
-	return fields, nil
 }
 
 // A branch comparison outside a checkout can receive a review/start reply

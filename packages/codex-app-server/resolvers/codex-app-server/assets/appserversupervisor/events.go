@@ -103,6 +103,24 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		}
 		return ""
 	}
+	if s.initialization.StableWire && method == "thread/goal/cleared" {
+		// Codex 0.144.1 may send this after thread/resume even with goals
+		// disabled. It carries no lifecycle transition or turn evidence.
+		fields, ok := objectFields(raw, "threadId")
+		var threadID string
+		if !ok || json.Unmarshal(fields["threadId"], &threadID) != nil || !validID(threadID) {
+			return DisconnectMalformedEnvelope
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if !s.started || !s.initialized || s.state == providersession.StateDisconnected || s.lifecycle.threadID == "" {
+			return DisconnectLifecycleRejected
+		}
+		if threadID != s.lifecycle.threadID {
+			return DisconnectCorrelationMismatch
+		}
+		return ""
+	}
 	if !notificationShapeAllowed(method, raw) {
 		return DisconnectUnsupportedEvent
 	}

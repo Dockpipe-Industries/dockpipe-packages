@@ -24,7 +24,10 @@ const (
 
 var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
+var skillIdentifier = regexp.MustCompile(`^skill-[0-9a-f]{64}$`)
+
 type inputMessage struct {
+	SkillID        json.RawMessage `json:"skill_id,omitempty"`
 	Review         json.RawMessage `json:"review,omitempty"`
 	Version        int             `json:"v"`
 	Operation      string          `json:"op"`
@@ -65,9 +68,30 @@ func decodeMessage(line []byte) (inputMessage, error) {
 }
 
 func (message inputMessage) invalidControlPayload() bool {
-	return message.Review != nil || message.Image != nil || message.Images != nil || message.TerminalOutput ||
+	return message.SkillID != nil || message.Review != nil || message.Image != nil || message.Images != nil || message.TerminalOutput ||
 		message.Search != nil || message.Cursor != nil || message.Thread != "" ||
 		message.QuestionForms || (message.Answers != nil && message.Operation != "answer")
+}
+
+// A skill selection belongs to exactly one ordinary text turn. Accept only
+// the reviewed opaque ID and reject duplicate keys and case-folded aliases.
+func (message inputMessage) selectedSkill(line []byte) (string, error) {
+	fields, err := uniqueRequestFields(line)
+	if err != nil {
+		return "", err
+	}
+	for key := range fields {
+		switch key {
+		case "v", "op", "prompt", "read_only", "model", "reasoning", "state_dir", "thread", "question_forms", "skill_id":
+		default:
+			return "", errors.New("unexpected skill request field")
+		}
+	}
+	var id string
+	if message.Operation != "start" || json.Unmarshal(message.SkillID, &id) != nil || !skillIdentifier.MatchString(id) {
+		return "", errors.New("invalid skill selection")
+	}
+	return id, nil
 }
 
 func (message inputMessage) inlineImages() (appserversupervisor.InlineImages, error) {
@@ -335,4 +359,27 @@ func (s *outputStream) completeText(text string) {
 
 func terminal(status, text string) outputMessage {
 	return outputMessage{Type: "done", Status: status, Text: text}
+}
+
+var errRequestFields = errors.New("invalid or duplicate request field")
+
+func uniqueRequestFields(raw []byte) (map[string]json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return nil, errRequestFields
+	}
+	fields := make(map[string]json.RawMessage)
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || fields[key] != nil {
+			return nil, errRequestFields
+		}
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil || bytes.Equal(value, []byte("null")) {
+			return nil, errRequestFields
+		}
+		fields[key] = value
+	}
+	return fields, nil
 }
