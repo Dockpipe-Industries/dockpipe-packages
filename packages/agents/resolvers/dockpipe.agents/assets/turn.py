@@ -408,6 +408,36 @@ class Turn:
             self.process = process
             return not self._inspection_stopped_locked()
 
+    def _launch_chat(self):
+        with self.lock:
+            if self.stopping:
+                self.cancelled_before_launch = True
+                return False
+
+        # The OS may block in process creation. Stop must be able to record
+        # cancellation even before there is a process handle to signal.
+        process = self._spawn()
+        with self.lock:
+            self.process = process
+            if self.stopping:
+                # The initial writer has never run. Finalization owns the late
+                # process and must reap it before reporting the unsent prompt.
+                self.cancelled_before_launch = True
+                return False
+            self.deadline_at = time.monotonic() + MAX_SECONDS
+            return True
+
+    def _late_session_drained(self):
+        """Verify a cancelled, unsent adapter has no remaining session members."""
+        if not self.owns_group or sys.platform != "linux":
+            return False
+        try:
+            # Leave the process unreaped so the session ID stays pinned.
+            os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOWAIT)
+        except OSError:
+            return False
+        return session_drained(self.process.pid)
+
     def _run(self):
         if self.start_gate is not None and not self.start_gate():
             return
@@ -430,13 +460,9 @@ class Turn:
             else:
                 deadline = threading.Timer(MAX_SECONDS, self.cancel)
                 deadline.daemon = True
-                with self.lock:
-                    if self.stopping:
-                        self.cancelled_before_launch = True
-                        terminal = {"type": "done", "status": "cancelled"}
-                        return
-                    self.process = self._spawn()
-                    self.deadline_at = time.monotonic() + MAX_SECONDS
+                if not self._launch_chat():
+                    terminal = {"type": "done", "status": "cancelled"}
+                    return
                 deadline.start()
             self.reader.start()
             self.writer.start()
@@ -450,8 +476,13 @@ class Turn:
                 terminal = result
         except (ValueError, OSError, subprocess.SubprocessError, RecursionError, queue.Full):
             if self.process is None:
-                self.launch_failed = True
-                terminal = {"type": "done", "status": "failure", "text": "Cannot start provider."}
+                with self.lock:
+                    self.cancelled_before_launch = self.stopping
+                    self.launch_failed = not self.stopping
+                if self.cancelled_before_launch:
+                    terminal = {"type": "done", "status": "cancelled"}
+                else:
+                    terminal = {"type": "done", "status": "failure", "text": "Cannot start provider."}
         finally:
             self._stop_writer()
             self.finished.set()
@@ -461,16 +492,20 @@ class Turn:
                 deadline.cancel()
             self.kill()
             if self.process:
+                late_chat = not self.inspection and self.cancelled_before_launch
+                drained = late_chat and self._late_session_drained()
                 while True:
                     try:
                         with self.reap_lock:
                             self.process.wait(timeout=1)
                     except subprocess.TimeoutExpired:
-                        if not self.inspection:
+                        if not self.inspection and not late_chat:
                             break
-                        # The inspection worker owns its slot until the
-                        # child is reaped, even after the result expires.
+                        # Keep the inspection slot or undispatched chat
+                        # reservation while the late child is still alive.
                     else:
+                        if late_chat:
+                            self.writer_stopped = drained
                         break
                 if self.reader.ident is None:
                     self.process.stdout.close()

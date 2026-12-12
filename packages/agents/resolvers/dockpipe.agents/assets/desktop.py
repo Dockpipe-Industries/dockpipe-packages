@@ -47,6 +47,9 @@ def main(view):
             return application.exec()
     finally:
         backend.close()
+        # The event loop is over. A replacement chat must not reconcile runs
+        # while this owner is still saving a late cancellation.
+        backend.wait_closed()
         lock.unlock()
 
 

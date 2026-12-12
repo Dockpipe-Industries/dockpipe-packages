@@ -124,6 +124,13 @@ before resending. Partial delivery never restores the message
 automatically. Only one writable turn can run per workspace.
 Switching lead preserves separate native threads.
 
+If you choose Stop while an adapter is starting, Agents records the request
+without waiting for the operating system to finish launching it. A process
+that arrives after cancellation is terminated before receiving your prompt.
+The workspace stays reserved during cleanup. If you close the window during
+startup, the desktop process can remain in the background until cleanup
+finishes and the unsent draft is saved.
+
 If a writable provider exits without confirming shutdown, Agents reserves the
 workspace across restarts. Read-only work remains available. Check the provider
 session and its processes. Once you know the previous writer has stopped, use

@@ -380,5 +380,5 @@ class ProviderThreadsDialog(QDialog):
         title, timestamp, excerpt = lines
         excerpt = " ".join(excerpt.split())
         if len(excerpt) > MAX_LIST_EXCERPT:
-            excerpt = excerpt[:MAX_LIST_EXCERPT - 1] + "…"
+            excerpt = excerpt[:MAX_LIST_EXCERPT] + "…"
         return f"{title}\n{timestamp}\n{excerpt}"

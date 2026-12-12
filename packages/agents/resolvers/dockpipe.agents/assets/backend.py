@@ -33,6 +33,7 @@ CONVERSATION_EDITS = {
 UNSENT_SOURCES = {"prompt": "unsent_prompt", "summary": "unsent_summary"}
 MAX_WORKERS = 4
 INSPECTION_CLOSE_SECONDS = 7
+CHAT_CLOSE_SECONDS = 7
 MAX_PROMPT = 100_000
 MAX_IMAGE_BYTES = 512 * 1024
 MAX_IMAGES = 4
@@ -234,6 +235,8 @@ class Backend(History):
         self.providers = providers
         self.turns = {}
         self.inspections = {}
+        self._closing_worker = None
+        self._closing = False
         self.proposals = {}
         self.owner = owner
         self.storage_failure = ""
@@ -1286,6 +1289,9 @@ class Backend(History):
 
     def close(self):
         with self.lock:
+            if self._closing:
+                return
+            self._closing = True
             self.owner = False
             self._terminal = TerminalOutput()
             inspections = list(self.inspections.items())
@@ -1305,16 +1311,40 @@ class Backend(History):
                 # Reconciliation on reopen marks interrupted approvals unknown.
                 self.storage_failure = "Unable to record pending cancellations."
             self.proposals.clear()
-        inspection_deadline = time.monotonic() + INSPECTION_CLOSE_SECONDS
+        started = time.monotonic()
+        inspection_deadline = started + INSPECTION_CLOSE_SECONDS
         for _, turn in inspections:
             # A spawn still blocked at this deadline remains tracked by its
             # worker, which checks cancellation before sending the request.
             turn.worker.join(timeout=max(0, inspection_deadline - time.monotonic()))
+        chat_deadline = started + CHAT_CLOSE_SECONDS
         for _, turn in active:
-            turn.worker.join(timeout=7)
-            if turn.worker.is_alive():
-                turn.kill()
-                turn.worker.join()
+            turn.worker.join(timeout=max(0, chat_deadline - time.monotonic()))
+        pending = [turn for _, turn in active if turn.worker.is_alive()]
+        if not pending:
+            self._finish_close([])
+            return
+
+        # A late launch still owns its history transaction and writer slot.
+        # Keep SQLite available to the worker without stalling window close.
+        cleanup = threading.Thread(target=self._finish_close, args=(pending,), daemon=False)
+        try:
+            cleanup.start()
+        except RuntimeError:
+            self._finish_close(pending)
+        else:
+            self._closing_worker = cleanup
+
+    def _finish_close(self, pending):
+        for turn in pending:
+            turn.kill()
+        for turn in pending:
+            turn.worker.join()
         with self.lock:
             self._retry_prelaunch_outcomes()
             self.db.close()
+
+    def wait_closed(self):
+        """Retain exclusive ownership until any late history callbacks finish."""
+        if self._closing_worker is not None:
+            self._closing_worker.join()

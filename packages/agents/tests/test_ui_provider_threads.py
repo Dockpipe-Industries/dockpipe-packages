@@ -377,3 +377,12 @@ class ProviderThreadsTests(unittest.TestCase):
         self.assertFalse(browser.preview.extraSelections())
         self.finish_page(browser, [{"id": "assistant-1", "text": body}])
         self.assertFalse(browser.preview.extraSelections())
+
+    def test_excerpt_keeps_a_complete_match_at_the_display_boundary(self):
+        browser = self.message_search_browser()
+        query = "x" * 256
+        browser.query.setText(query)
+        browser.search_button.click()
+        excerpt = "p" * 104 + query + "z"
+        self.finish_page(browser, [{"id": "t1", "text": "Title\nTimestamp\n" + excerpt}])
+        self.assertTrue(browser.threads.currentItem().text().endswith(query + "…"))
