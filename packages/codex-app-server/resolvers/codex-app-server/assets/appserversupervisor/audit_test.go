@@ -219,3 +219,63 @@ func TestFileAuditStoreCreatesNestedDurableRoot(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditRetentionPreservesIdleAcrossPersistenceByteRotation(t *testing.T) {
+	session := providersession.SessionRef{Provider: "test", SessionID: "thread-1"}
+	store := &memoryAuditStore{}
+	journal := newAuditJournal(session, "retained-idle", store)
+	correlation := providersession.Correlation{
+		ProcessIncarnationID: strings.Repeat("p", 90), ConnectionID: strings.Repeat("c", 90),
+		SessionID: session.SessionID, InteractionID: strings.Repeat("t", 90),
+	}
+	sequence := uint64(0)
+	for sequence < 100 {
+		sequence++
+		record := auditTestRecord(session, sequence)
+		record.Correlation = correlation
+		if err := journal.append(context.Background(), record); err != nil {
+			t.Fatal(err)
+		}
+		data, err := store.Load(context.Background(), "retained-idle")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(data) > maxAuditBytes-700 {
+			break
+		}
+	}
+	idleCursor := sequence + 1
+	idle := auditTestRecord(session, idleCursor)
+	idle.Summary, idle.Lifecycle, idle.Correlation = "thread_idle", "idle", correlation
+	if err := journal.append(context.Background(), idle); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := store.Load(context.Background(), "retained-idle")
+	attempted := AuditRecord{Version: auditSchemaVersion, Operation: "persistence", Outcome: "accepted", Lifecycle: "idle", Summary: "thread_idle", Session: session, Progress: "low", Latency: "none"}
+	completion := attempted
+	completion.Outcome = "completed"
+	attemptBytes, _ := json.Marshal(attempted)
+	completionBytes, _ := json.Marshal(completion)
+	if len(before)+len(attemptBytes)+len(completionBytes) <= maxAuditBytes {
+		t.Fatal("fixture did not cross the byte budget during persistence")
+	}
+	for _, record := range []AuditRecord{attempted, completion} {
+		if err := journal.append(context.Background(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shutdown := auditTestRecord(session, idleCursor+1)
+	shutdown.Operation, shutdown.Outcome, shutdown.Lifecycle, shutdown.Summary = "disconnect", "failed", "disconnected", string(DisconnectShutdown)
+	if err := journal.append(context.Background(), shutdown); err != nil {
+		t.Fatal(err)
+	}
+	recovered := newAuditJournal(session, "fresh-evidence", store)
+	cursor, err := recovered.recoverCursorAfterIdleShutdown(context.Background(), "retained-idle", session, idleCursor, correlation)
+	if err != nil || cursor != idleCursor+1 {
+		t.Fatalf("idle evidence or shutdown suffix retired: cursor=%d err=%v", cursor, err)
+	}
+	data, _ := store.Load(context.Background(), "retained-idle")
+	if len(data) > maxAuditBytes {
+		t.Fatal("protected idle evidence exceeded retention bound")
+	}
+}

@@ -25,7 +25,7 @@ func TestInspectProjectsOnlyAllowedMetadata(t *testing.T) {
 		{section: "account", labels: []string{"Signed in to ChatGPT (Plus)"}},
 		{section: "usage", labels: []string{"Primary window (300 min) · 75% remaining", "Secondary window · 9% remaining"}},
 		{section: "skills", labels: []string{"fixture-skill · Enabled"}},
-		{section: "mcp", labels: []string{"fixture-server · Enabled", "fixture-unavailable · Disabled"}},
+		{section: "mcp", labels: []string{"-fixture-server · Enabled", "_fixture-unavailable · Disabled"}},
 		{section: "plugins", labels: []string{"fixture-plugin · Enabled"}},
 	}
 	for _, test := range cases {
@@ -237,7 +237,7 @@ func fakeInspectionReply(request fakeRequest, mode, privateMarker string) (any, 
 		}
 		return map[string]any{"config": map[string]any{
 			"mcp_servers": map[string]any{
-				"fixture-server": map[string]any{"url": privateMarker}, "fixture-unavailable": map[string]any{"enabled": false, "command": privateMarker},
+				"-fixture-server": map[string]any{"url": privateMarker}, "_fixture-unavailable": map[string]any{"enabled": false, "command": privateMarker},
 			},
 			"plugins": map[string]any{"fixture-plugin@fixture-private-marketplace": map[string]any{"enabled": true, "path": privateMarker}},
 		}}, nil

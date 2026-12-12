@@ -30,7 +30,11 @@ type pendingCancellation struct {
 // correlated interrupted terminal notification is received.
 func (s *Supervisor) Cancel(parent context.Context, intent providersession.CancellationIntent) error {
 	started := time.Now()
-	s.lifecycleMu.Lock()
+	parent, cancel := context.WithTimeout(parent, s.deadlines.Request)
+	defer cancel()
+	if !s.lifecycleMu.LockContext(parent) {
+		return parent.Err()
+	}
 	defer s.lifecycleMu.Unlock()
 	if err := intent.Validate(); err != nil {
 		return s.rejectCancellation(DisconnectCancellationRejected)
@@ -193,7 +197,7 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 	if !validTurnTerminal(status) {
 		return providersession.Event{}, DisconnectUnsupportedLifecycle
 	}
-	if !s.lifecycle.turnNotified || (s.lifecycle.itemID != "" && s.lifecycle.cancellation == nil) {
+	if !s.lifecycle.turnNotified || (s.lifecycle.itemID != "" && (s.lifecycle.cancellation == nil || status != "interrupted")) {
 		return providersession.Event{}, DisconnectEventOrdering
 	}
 	turnID := s.lifecycle.turnID
@@ -212,18 +216,18 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 		if !pending.interruptAcknowledged {
 			return providersession.Event{}, DisconnectEventOrdering
 		}
-		if status != "interrupted" {
-			return providersession.Event{}, DisconnectCancellationRejected
-		}
 		if pending.timer != nil {
 			pending.timer.Stop()
 		}
-		s.lifecycle.turnID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.turnNotified, s.lifecycle.itemID, s.lifecycle.cancellation = "", false, false, false, "", nil
-		s.completedTurnText = ""
-		s.completedTurnTextReady = false
-		s.state = providersession.StateCancelled
-		s.sequence++
-		return providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.sequence, OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventStateChanged, State: providersession.StateCancelled, Correlation: pending.intent.Correlation, Summary: "cancelled"}, ""
+		s.lifecycle.cancellation = nil
+		if status == "interrupted" {
+			s.lifecycle.turnID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.turnNotified, s.lifecycle.itemID = "", false, false, false, ""
+			s.completedTurnText = ""
+			s.completedTurnTextReady = false
+			s.state = providersession.StateCancelled
+			s.sequence++
+			return providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.sequence, OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventStateChanged, State: providersession.StateCancelled, Correlation: pending.intent.Correlation, Summary: "cancelled"}, ""
+		}
 	}
 	s.lifecycle.turnID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.turnNotified = "", false, false, false
 	s.completedTurnTextReady = status == "completed"

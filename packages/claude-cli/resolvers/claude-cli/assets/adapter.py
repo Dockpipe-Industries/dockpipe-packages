@@ -1,11 +1,13 @@
 """Translate installed Claude Code streaming output into Agents provider JSONL."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import errno
 import json
 import os
+from pathlib import Path
 import queue
 import re
-import shutil
+import select
 import signal
 import subprocess
 import sys
@@ -15,6 +17,11 @@ import time
 MAX_LINE_BYTES = 1024 * 1024
 PREFLIGHT_SECONDS = 5
 TURN_SECONDS = 300
+OUTPUT_IDLE_SECONDS = 2
+STREAM_EOF_SECONDS = 2
+TERMINAL_DELIVERY_SECONDS = 2
+CLEAN_EOF = object()
+READER_FAILURE = object()
 
 
 class AdapterError(Exception):
@@ -27,6 +34,15 @@ class StartRequest:
     model: str | None = None
     thread: str | None = None
     read_only: bool = False
+    prompt_bytes: bytes = field(init=False, repr=False)
+
+    def __post_init__(self):
+        """Reject invalid Unicode before any probe or turn process is launched."""
+        try:
+            encoded = self.prompt.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise AdapterError("Prompt must be valid UTF-8 text") from None
+        object.__setattr__(self, "prompt_bytes", encoded)
 
     @classmethod
     def parse(cls, raw: str):
@@ -55,12 +71,30 @@ class StartRequest:
         return cls(prompt, value.get("model"), value.get("thread"), value.get("read_only", False))
 
 
+@dataclass
+class TurnDeadline:
+    """One wall-clock budget shared by turn processing and host delivery."""
+
+    expires: float | None = None
+
+    def start(self):
+        """Start once, after dependency probes have completed."""
+        if self.expires is None:
+            self.expires = time.monotonic() + TURN_SECONDS
+
+    def expired(self):
+        return self.expires is not None and time.monotonic() >= self.expires
+
+
 class HostWriter:
     """Bound delivery without making child cleanup depend on a draining host."""
 
-    def __init__(self, cancelled):
+    def __init__(self, cancelled, deadline=None):
         self.cancelled = cancelled
         self.frames = queue.Queue(maxsize=8)
+        self.progress = time.monotonic()
+        self.delivery_failed = False
+        self.deadline = deadline if deadline is not None else TurnDeadline()
         self.worker = threading.Thread(target=self._write, daemon=True)
         self.worker.start()
 
@@ -72,51 +106,260 @@ class HostWriter:
                     return
                 remaining = memoryview(frame)
                 while remaining:
-                    count = os.write(sys.stdout.fileno(), remaining)
+                    count = os.write(sys.stdout.fileno(), remaining[:4096])
                     if not count:
                         raise BrokenPipeError
                     remaining = remaining[count:]
+                    self.progress = time.monotonic()
         except OSError:
+            self.delivery_failed = True
             self.cancelled.set()
+
+    def _enqueue(self, frame, final=False, final_deadline=None):
+        started = time.monotonic()
+        while self.worker.is_alive():
+            now = time.monotonic()
+            if final_deadline is not None and now >= final_deadline:
+                raise AdapterError("Terminal delivery timed out")
+            if not final:
+                if self.cancelled.is_set():
+                    raise AdapterError("Turn cancelled during delivery")
+                if self.deadline.expired():
+                    raise AdapterError("Claude CLI turn timed out")
+            if now - max(started, self.progress) >= OUTPUT_IDLE_SECONDS:
+                break
+            try:
+                self.frames.put(frame, timeout=0.05)
+                return
+            except queue.Full:
+                continue
+        raise AdapterError("Host stopped consuming provider events")
 
     def emit(self, event_type, **fields):
         frame = json.dumps({"type": event_type, **fields}, ensure_ascii=False)
-        try:
-            self.frames.put((frame + "\n").encode("utf-8"), timeout=0.5)
-        except queue.Full as error:
-            raise AdapterError("Host stopped consuming provider events") from error
+        self._enqueue((frame + "\n").encode("utf-8"))
 
     def finish(self, status, text):
+        frame = json.dumps({"type": "done", "status": status, "text": text})
+        final_deadline = time.monotonic() + TERMINAL_DELIVERY_SECONDS
         try:
-            self.emit("done", status=status, text=text)
-            self.frames.put(None, timeout=0.5)
-        except (AdapterError, queue.Full):
-            return
-        self.worker.join(timeout=1)
+            self._enqueue((frame + "\n").encode("utf-8"), final=True, final_deadline=final_deadline)
+            self._enqueue(None, final=True, final_deadline=final_deadline)
+        except AdapterError:
+            return False
+        started = time.monotonic()
+        while self.worker.is_alive():
+            if time.monotonic() >= final_deadline:
+                return False
+            if time.monotonic() - max(started, self.progress) >= OUTPUT_IDLE_SECONDS:
+                return False
+            self.worker.join(timeout=0.05)
+
+        return not self.delivery_failed
+
+
+def installed_cli():
+    """Only search absolute PATH entries outside the selected workspace."""
+    override = os.environ.get("CLAUDE_CLI_BIN")
+    if override:
+        location = Path(override)
+        if not location.is_absolute():
+            raise AdapterError("CLAUDE_CLI_BIN must be an absolute executable path")
+        candidates = [location]
+    else:
+        filename = "claude.exe" if os.name == "nt" else "claude"
+        candidates = [
+            Path(folder) / filename
+            for folder in os.get_exec_path()
+            if Path(folder).is_absolute()
+        ]
+
+    workspace = Path.cwd().resolve()
+    for candidate in candidates:
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(workspace) or candidate.is_relative_to(workspace):
+            continue
+        if os.name == "nt" and resolved.suffix.lower() != ".exe":
+            continue
+        return str(candidate)
+    raise AdapterError("Claude CLI executable missing; install Claude Code separately")
+
+
+def supports_nonreaping_wait():
+    """Whether this platform can observe a child exit while reserving its PID."""
+    return all(hasattr(os, name) for name in ("waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT", "CLD_EXITED"))
+
+
+class ExitObserver:
+    """Observe an owned POSIX child without reaping its group leader."""
+
+    def __init__(self, process):
+        self.process = process
+        self.kqueue = None
+        self.exited = False
+        self.status = None
+        self.waitid = supports_nonreaping_wait()
+        if self.waitid:
+            try:
+                self.poll()
+                return
+            except OSError as error:
+                if error.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EINVAL):
+                    raise
+                self.waitid = False
+        names = ("kqueue", "kevent", "KQ_FILTER_PROC", "KQ_NOTE_EXIT", "KQ_EV_ADD", "KQ_EV_ONESHOT")
+        if not all(hasattr(select, name) for name in names):
+            raise AdapterError("This runtime lacks nonreaping Claude process-exit observation")
+        observer = select.kqueue()
+        try:
+            registration = select.kevent(
+                process.pid, filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT,
+            )
+            observer.control([registration], 0, 0)
+        except Exception:
+            observer.close()
+            raise AdapterError("Could not register Claude process-exit observation") from None
+        self.kqueue = observer
+
+    def poll(self, timeout=0):
+        """Return exit evidence; kqueue waits block for the requested bounded interval."""
+        if self.exited:
+            return True
+        if self.waitid:
+            result = os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if result is not None:
+                self.exited = True
+                self.status = result.si_status if result.si_code == os.CLD_EXITED else -result.si_status
+            elif timeout:
+                time.sleep(timeout)
+            return self.exited
+        events = self.kqueue.control(None, 1, timeout)
+        self.exited = any(
+            event.ident == self.process.pid and event.filter == select.KQ_FILTER_PROC
+            and event.fflags & select.KQ_NOTE_EXIT
+            for event in events
+        )
+        return self.exited
+
+    def close(self):
+        if self.kqueue is not None:
+            self.kqueue.close()
+            self.kqueue = None
+
+
+def prepare_exit_observer(process):
+    """Register before output readers or prompt dispatch; probes may use bounded waits."""
+    if os.name != "posix" or hasattr(process, "exit_observer"):
+        return
+    process.exit_observer = None
+    try:
+        process.exit_observer = ExitObserver(process)
+    except AdapterError:
+        pass
+
+
+def process_exit(process):
+    """Observe exit without releasing the POSIX process-group identity."""
+    if process.returncode is not None:
+        return process.returncode
+    if os.name != "posix":
+        return process.poll()
+    observer = getattr(process, "exit_observer", None)
+    if observer is not None and observer.poll():
+        # Kqueue confirms exit; its raw wait status is obtained only after cleanup.
+        return observer.status if observer.status is not None else 0
+    return None
 
 
 def stop_process(process):
-    """Terminate and reap the owned CLI process group, escalating after a grace period."""
+    """Retain group identity through signalling; never signal after a successful wait."""
+    observer = getattr(process, "exit_observer", None)
     try:
-        if os.name == "posix":
-            os.killpg(process.pid, signal.SIGTERM)
-        elif process.poll() is None:
-            process.terminate()
-    except ProcessLookupError:
-        pass
-    try:
-        process.wait(timeout=1)
-    except subprocess.TimeoutExpired:
+        if process.returncode is not None:
+            return
         if os.name != "posix":
-            process.kill()
-    finally:
-        # A leader can exit before its descendants; close the entire owned group.
-        if os.name == "posix":
+            if process.poll() is None:
+                process.terminate()
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+            return
+        if observer is None:
+            # No nonreaping observation: allow natural exit first. A successful
+            # timed wait consumes the leader and permanently forbids group signals.
+            try:
+                process.wait(timeout=1)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        try:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-        process.wait(timeout=2)
+            grace = time.monotonic() + 1
+            while time.monotonic() < grace:
+                remaining = max(0, grace - time.monotonic())
+                if observer is not None:
+                    if observer.poll(timeout=min(0.05, remaining)):
+                        break
+                else:
+                    time.sleep(min(0.05, remaining))
+        finally:
+            try:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            finally:
+                process.wait(timeout=2)
+    finally:
+        if observer is not None:
+            observer.close()
+
+
+def wait_for_exit(process, cancelled, expires):
+    """Allow bounded natural exit, checking cancellation without cleanup-as-success."""
+    observer = getattr(process, "exit_observer", None)
+    while True:
+        if cancelled.is_set():
+            raise AdapterError("Turn cancelled while awaiting Claude CLI exit")
+        remaining = expires - time.monotonic()
+        if remaining <= 0:
+            raise AdapterError("Claude CLI did not exit before its deadline")
+        if os.name == "posix" and observer is None:
+            try:
+                # This fallback is used by metadata probes only. A reaped child
+                # cannot be group-signalled later, even if descendants survived.
+                status = process.wait(timeout=min(0.05, remaining))
+                if cancelled.is_set():
+                    raise AdapterError("Turn cancelled while awaiting Claude CLI exit")
+                return status
+            except subprocess.TimeoutExpired:
+                continue
+        if observer is not None:
+            if observer.poll(timeout=min(0.05, remaining)):
+                # Natural exit has been observed while retaining the group. Clean
+                # descendants before the final wait obtains the exact exit status.
+                stop_process(process)
+                return process.returncode
+        elif process.poll() is not None:
+            return process.returncode
+        else:
+            cancelled.wait(timeout=min(0.05, remaining))
+
+
+def close_owned_stream(worker, stream):
+    """Close only when no started worker can still hold the buffered stream lock."""
+    if worker is not None and worker.ident is not None:
+        worker.join(timeout=0.5)
+    if worker is None or not worker.is_alive():
+        stream.close()
 
 
 def probe(executable: list[str], arguments: list[str], cancelled):
@@ -133,9 +376,11 @@ def probe(executable: list[str], arguments: list[str], cancelled):
     def collect():
         output.put(process.stdout.read(MAX_LINE_BYTES + 1))
 
-    collector = threading.Thread(target=collect, daemon=True)
-    collector.start()
+    collector = None
     try:
+        prepare_exit_observer(process)
+        collector = threading.Thread(target=collect, daemon=True)
+        collector.start()
         deadline = time.monotonic() + PREFLIGHT_SECONDS
         while True:
             if cancelled.is_set():
@@ -147,17 +392,17 @@ def probe(executable: list[str], arguments: list[str], cancelled):
                 break
             except queue.Empty:
                 continue
-        process.wait(timeout=max(0.1, deadline - time.monotonic()))
-        if len(data) > MAX_LINE_BYTES or process.returncode:
+        returncode = wait_for_exit(process, cancelled, deadline)
+        if len(data) > MAX_LINE_BYTES or returncode:
             raise AdapterError("Claude CLI dependency or authentication check failed")
         return data.decode("utf-8", errors="strict")
     except (queue.Empty, subprocess.TimeoutExpired):
         raise AdapterError("Claude CLI dependency check timed out") from None
     finally:
-        stop_process(process)
-        collector.join(timeout=0.5)
-        if not collector.is_alive():
-            process.stdout.close()
+        try:
+            stop_process(process)
+        finally:
+            close_owned_stream(collector, process.stdout)
 
 
 def validate_cli(executable: list[str], cancelled, read_only):
@@ -273,12 +518,27 @@ def watch_control(cancelled):
         return
 
 
+class StreamQueue(queue.Queue):
+    """Bounded frames plus the reader's independently observed clean EOF time."""
+
+    def __init__(self):
+        super().__init__(maxsize=32)
+        self.eof_at = None
+        self.eof_observed = threading.Event()
+
+    def confirm_eof(self):
+        self.eof_at = time.monotonic()
+        self.eof_observed.set()
+
+
 def read_events(stream, events, cancelled):
     """Bound each CLI frame and use backpressure instead of an unbounded event queue."""
+    completion = CLEAN_EOF
     try:
         while not cancelled.is_set():
             line = stream.readline(MAX_LINE_BYTES + 1)
             if not line:
+                events.confirm_eof()
                 break
             if len(line) > MAX_LINE_BYTES:
                 line = None
@@ -290,17 +550,22 @@ def read_events(stream, events, cancelled):
                     continue
             if line is None:
                 break
+    except Exception:
+        # The worker is an ownership boundary: any read fault leaves completion unknown.
+        completion = READER_FAILURE
     finally:
         while not cancelled.is_set():
             try:
-                events.put(b"", timeout=0.1)
+                events.put(completion, timeout=0.1)
                 break
             except queue.Full:
                 continue
 
 
-def run_turn(executable: list[str], request: StartRequest, cancelled, emit):
+def run_turn(executable: list[str], request: StartRequest, cancelled, emit, deadline=None):
     """Own one Claude process and return one terminal status after cleanup."""
+    deadline = deadline if deadline is not None else TurnDeadline()
+    deadline.start()
     arguments = [
         *executable, "--print", "--input-format", "text", "--output-format", "stream-json",
         "--verbose", "--include-partial-messages", "--permission-mode", "default",
@@ -319,17 +584,23 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit):
         stderr=subprocess.DEVNULL,
         start_new_session=os.name == "posix",
     )
-    events = queue.Queue(maxsize=32)
-    reader = threading.Thread(
-        target=read_events, args=(process.stdout, events, cancelled), daemon=True,
-    )
-    reader.start()
-    normalized = ClaudeEvents(emit, request.thread)
-    deadline = time.monotonic() + TURN_SECONDS
+    reader = None
+    writer = None
     try:
+        prepare_exit_observer(process)
+        if os.name == "posix" and process.exit_observer is None:
+            raise AdapterError("This runtime cannot safely observe Claude turn completion")
+        events = StreamQueue()
+        reader = threading.Thread(
+            target=read_events, args=(process.stdout, events, cancelled), daemon=True,
+        )
+        reader.start()
+        normalized = ClaudeEvents(emit, request.thread)
+        eof_deadline = None
+
         def write_prompt():
             try:
-                process.stdin.write(request.prompt.encode("utf-8"))
+                process.stdin.write(request.prompt_bytes)
                 process.stdin.close()
             except (BrokenPipeError, OSError):
                 pass
@@ -339,23 +610,35 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit):
         while True:
             if cancelled.is_set():
                 return "cancelled", "Turn cancelled"
-            if time.monotonic() >= deadline:
+            if deadline.expired():
                 return "failure", "Claude CLI turn timed out"
+            if eof_deadline is None and process_exit(process) is not None:
+                eof_deadline = time.monotonic() + STREAM_EOF_SECONDS
+            if eof_deadline is not None and time.monotonic() >= eof_deadline:
+                timely_eof = events.eof_observed.is_set() and events.eof_at <= eof_deadline
+                if not timely_eof:
+                    return "unknown", "Claude CLI stream completion could not be confirmed"
             try:
                 line = events.get(timeout=0.1)
             except queue.Empty:
                 continue
             if line is None:
                 raise AdapterError("Claude CLI event exceeded the frame limit")
-            if not line:
+            if line is READER_FAILURE:
+                return "unknown", "Claude CLI stream read failed before completion was confirmed"
+            if line is CLEAN_EOF:
                 break
             normalized.accept(json.loads(line))
         try:
-            returncode = process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            raise AdapterError("Claude CLI did not exit after its stream closed") from None
+            returncode = wait_for_exit(process, cancelled, min(time.monotonic() + 2, deadline.expires))
+        except (AdapterError, OSError):
+            if cancelled.is_set():
+                return "cancelled", "Turn cancelled"
+            return "unknown", "Claude CLI natural exit could not be confirmed"
         if not normalized.result or not normalized.reported_thread:
             return "unknown", "Claude CLI exited without session or terminal evidence"
+        if cancelled.is_set():
+            return "cancelled", "Turn cancelled"
         if returncode or normalized.result.get("is_error") is True:
             return "failure", "Claude CLI failed; check provider authentication and permissions"
         if normalized.result.get("permission_denials"):
@@ -365,21 +648,20 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit):
         return "success", ""
     finally:
         cancelled.set()
-        stop_process(process)
-        # A descendant can retain an inherited pipe. Never acquire a buffered
-        # stream lock from the main thread while the owning thread is blocked.
-        reader.join(timeout=0.5)
-        writer.join(timeout=0.5)
-        if not reader.is_alive():
-            process.stdout.close()
-        if not writer.is_alive() and not process.stdin.closed:
-            process.stdin.close()
+        try:
+            stop_process(process)
+        finally:
+            # A descendant can retain an inherited pipe. Never acquire a buffered
+            # stream lock from the main thread while the owning thread is blocked.
+            close_owned_stream(reader, process.stdout)
+            close_owned_stream(writer, process.stdin)
 
 
 def main(command=None):
     """Serve one Agents v1 turn without invoking a shell or handling credentials."""
     cancelled = threading.Event()
-    output = HostWriter(cancelled)
+    deadline = TurnDeadline()
+    output = HostWriter(cancelled, deadline)
     for signal_name in ("SIGTERM", "SIGINT"):
         signal.signal(getattr(signal, signal_name), lambda *_: cancelled.set())
     try:
@@ -389,23 +671,20 @@ def main(command=None):
         request = StartRequest.parse(raw)
         threading.Thread(target=watch_control, args=(cancelled,), daemon=True).start()
         if command is None:
-            executable = shutil.which(os.environ.get("CLAUDE_CLI_BIN", "claude"))
-            if not executable:
-                raise AdapterError("Claude CLI executable missing; install Claude Code separately")
-            command = [executable]
+            command = [installed_cli()]
         validate_cli(command, cancelled, request.read_only)
         if cancelled.is_set():
             status, text = "cancelled", "Turn cancelled"
         else:
-            status, text = run_turn(command, request, cancelled, output.emit)
+            status, text = run_turn(command, request, cancelled, output.emit, deadline)
     except AdapterError as error:
         status, text = "failure", str(error)
-    except (ValueError, RecursionError, OSError, TypeError, AttributeError, subprocess.TimeoutExpired):
+    except (ValueError, RecursionError, OSError, TypeError, AttributeError, RuntimeError, subprocess.TimeoutExpired):
         status, text = "failure", "Claude CLI protocol or process failure"
     if cancelled.is_set() and status == "failure" and text.startswith("Turn cancelled"):
         status, text = "cancelled", "Turn cancelled"
-    output.finish(status, text)
+    return 0 if output.finish(status, text) else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

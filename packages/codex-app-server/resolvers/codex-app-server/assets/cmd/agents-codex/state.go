@@ -38,7 +38,7 @@ func sessionDirectory(requested, workspace string) (string, error) {
 	if insideWorkspace(workspace, filepath.Clean(requested)) {
 		return "", errors.New("state must be outside the workspace")
 	}
-	if err := os.MkdirAll(requested, 0o700); err != nil {
+	if err := appserversupervisor.MakeStoreDirectory(requested); err != nil {
 		return "", err
 	}
 	resolved, err := filepath.EvalSymlinks(requested)
@@ -74,34 +74,40 @@ func claimPath(root, workspace, thread string) string {
 }
 
 type idleReservation struct {
-	path  string
-	held  string
-	claim idleClaim
+	path     string
+	held     string
+	claim    idleClaim
+	lock     *os.File
+	consumed bool
 }
 
-// reserveIdle checks policy before taking ownership of the exact claim file.
-// The second read covers an adapter publishing a newer claim during the race
-// between the original read and rename.
+// reserveIdle locks the thread without moving its durable claim. A process
+// that exits during preflight releases the lock and leaves the claim usable.
 func reserveIdle(path, privateRef string, request inputMessage) (*idleReservation, error) {
-	claim, err := readIdle(path)
+	lock, err := acquireClaimLock(path + ".lock")
 	if err != nil {
 		return nil, err
 	}
-	if !claim.matches(request) {
-		return nil, errors.New("idle claim policy does not match")
+	claim, err := readIdle(path)
+	if err != nil || !claim.matches(request) {
+		_ = lock.Close()
+		return nil, errors.Join(errors.New("idle claim policy does not match"), err)
 	}
-	reservation := &idleReservation{path: path, held: path + "." + privateRef}
-	if err := os.Rename(path, reservation.held); err != nil {
-		return nil, err
+	return &idleReservation{path: path, held: path + "." + privateRef, claim: claim, lock: lock}, nil
+}
+
+// consume runs at the transport's last pre-write boundary. Once the rename is
+// durable, a crash must leave the old claim unavailable because a prompt may
+// already have reached Codex. A returned error prevents the write entirely.
+func (reservation *idleReservation) consume() error {
+	if reservation == nil {
+		return nil
 	}
-	if err := appserversupervisor.SyncDirectory(filepath.Dir(path)); err != nil {
-		return nil, errors.Join(err, reservation.finish(true))
+	if err := os.Rename(reservation.path, reservation.held); err != nil {
+		return err
 	}
-	reservation.claim, err = readIdle(reservation.held)
-	if err != nil || !reservation.claim.matches(request) {
-		return nil, errors.Join(errors.New("idle claim changed during reservation"), err, reservation.finish(true))
-	}
-	return reservation, nil
+	reservation.consumed = true
+	return appserversupervisor.SyncDirectory(filepath.Dir(reservation.path))
 }
 
 func (claim idleClaim) matches(request inputMessage) bool {
@@ -114,12 +120,15 @@ func (reservation *idleReservation) finish(restore bool) error {
 		return nil
 	}
 	var err error
-	if restore {
-		err = os.Rename(reservation.held, reservation.path)
-	} else {
-		err = os.Remove(reservation.held)
+	if reservation.consumed {
+		if restore {
+			err = os.Rename(reservation.held, reservation.path)
+		} else {
+			err = os.Remove(reservation.held)
+		}
+		err = errors.Join(err, appserversupervisor.SyncDirectory(filepath.Dir(reservation.path)))
 	}
-	return errors.Join(err, appserversupervisor.SyncDirectory(filepath.Dir(reservation.path)))
+	return errors.Join(err, reservation.lock.Close())
 }
 
 func readIdle(path string) (idleClaim, error) {

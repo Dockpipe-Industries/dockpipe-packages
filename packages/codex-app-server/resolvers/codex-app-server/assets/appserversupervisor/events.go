@@ -309,7 +309,7 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 		if !valid || total == 0 || total > maxSafeEventCounter {
 			return DisconnectUnsupportedEvent
 		}
-		if total <= s.lifecycle.tokenTotal {
+		if total < s.lifecycle.tokenTotal {
 			return DisconnectEventOrdering
 		}
 		s.lifecycle.tokenTotal = total
@@ -566,6 +566,8 @@ func validItemShape(raw json.RawMessage) bool {
 		return nestedObjectFields(raw, "appContext", "arguments", "durationMs", "error", "id", "mcpAppResourceUri", "pluginId", "result", "server", "status", "tool", "type", "text")
 	case "plan":
 		return nestedObjectFields(raw, "id", "text", "type", "status")
+	case "contextCompaction":
+		return nestedObjectFields(raw, "id", "type")
 	default:
 		return false
 	}
@@ -823,19 +825,19 @@ func validItemStarted(kind, status string) bool {
 	if kind == "userMessage" && status == "completed" {
 		return true
 	}
-	return status == "" && (kind == "userMessage" || kind == "agentMessage" || kind == "reasoning" || kind == "plan")
+	return status == "" && (kind == "userMessage" || kind == "agentMessage" || kind == "reasoning" || kind == "plan" || kind == "contextCompaction")
 }
 
 func validItemCompleted(kind, status string) bool {
 	if status == "completed" || status == "failed" {
 		return true
 	}
-	return status == "" && (kind == "userMessage" || kind == "agentMessage" || kind == "reasoning" || kind == "plan")
+	return status == "" && (kind == "userMessage" || kind == "agentMessage" || kind == "reasoning" || kind == "plan" || kind == "contextCompaction")
 }
 
 func validItemType(kind string) bool {
 	switch kind {
-	case "userMessage", "agentMessage", "reasoning", "commandExecution", "fileChange", "mcpToolCall", "plan":
+	case "userMessage", "agentMessage", "reasoning", "commandExecution", "fileChange", "mcpToolCall", "plan", "contextCompaction":
 		return true
 	default:
 		return false

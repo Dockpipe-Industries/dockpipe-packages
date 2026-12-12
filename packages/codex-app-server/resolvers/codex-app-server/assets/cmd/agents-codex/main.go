@@ -219,11 +219,21 @@ func (a *adapter) setup(ctx context.Context, prompt string) setupResult {
 	if err := ctx.Err(); err != nil {
 		return setupResult{err: err}
 	}
-	turn, err := a.supervisor.StartPromptTurn(ctx, thread, a.policy, prompt)
+	attempted := false
+	turn, err := a.supervisor.StartPromptTurnWithClaim(ctx, thread, a.policy, prompt, func() error {
+		if err := a.reservation.consume(); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		attempted = true
+		return nil
+	})
 	if turn.Session.SessionID == "" {
 		turn.Session = thread.Session
 	}
-	return setupResult{turn: turn, attempted: true, err: err}
+	return setupResult{turn: turn, attempted: attempted, err: err}
 }
 
 func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-chan inputMessage) outputMessage {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,12 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if len(os.Args) == 5 && os.Args[1] == "hold-claim-fixture" {
+		if err := holdClaimFixture(os.Args[2], os.Args[3], os.Args[4]); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "app-server" {
 		fakeServer := runFakeCodex
 		if os.Getenv(fixtureInspectionMode) != "" {
@@ -225,6 +232,44 @@ func TestBridgeOutputStallCancelsTheOwner(t *testing.T) {
 	}
 	_ = reader.Close()
 	stream.close()
+}
+
+func TestBridgeFlushesTerminalFrameWhileReaderMakesProgress(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	stream := newOutputStream(writer, nil)
+	stream.write(outputMessage{Type: "delta", Text: "answer"})
+	stream.write(terminal("success", ""))
+	flushed := make(chan struct{})
+	go func() {
+		defer close(flushed)
+		stream.close()
+	}()
+
+	scanner := bufio.NewScanner(reader)
+	for _, want := range []string{"delta", "done"} {
+		// Each individual frame completes within its write deadline, but
+		// the combined drain takes longer than a single deadline.
+		time.Sleep(outputWriteDeadline * 3 / 5)
+		select {
+		case <-flushed:
+			t.Fatal("flush exited before a progressing reader reached the terminal frame")
+		default:
+		}
+		if !scanner.Scan() {
+			t.Fatal("expected output frame")
+		}
+		var message outputMessage
+		if err := json.Unmarshal(scanner.Bytes(), &message); err != nil || message.Type != want {
+			t.Fatalf("frame = %+v, err = %v", message, err)
+		}
+	}
+	select {
+	case <-flushed:
+	case <-time.After(outputWriteDeadline):
+		t.Fatal("flush did not finish after the terminal frame")
+	}
 }
 
 func TestBridgeCancelsWithoutWaitingForSteerReply(t *testing.T) {

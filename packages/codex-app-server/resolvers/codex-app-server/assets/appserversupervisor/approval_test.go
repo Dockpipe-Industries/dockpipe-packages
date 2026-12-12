@@ -453,6 +453,20 @@ func TestCAS14UserInputPromptLookupMismatchAndExpiryFailClosed(t *testing.T) {
 			t.Fatal("expired normalized prompt remained in private state")
 		}
 	})
+
+	t.Run("expiry_claimed_before_disconnect", func(t *testing.T) {
+		s, _, _, request, _ := startUserInputRequest(t)
+		s.mu.Lock()
+		s.lifecycle.pending.timer.Stop()
+		s.lifecycle.pending.expired = true
+		s.mu.Unlock()
+		if _, err := s.UserInputPrompt(context.Background(), request); !errors.Is(err, ErrUserInputPromptUnavailable) {
+			t.Fatalf("expiry-in-progress lookup error = %v", err)
+		}
+		if s.State() != providersession.StateWaitingForUserInput {
+			t.Fatal("lookup overrode the expiry owner's terminal transition")
+		}
+	})
 }
 
 func TestCAS14UserInputResponseDeliversExactChoiceOnceAndRetainsNoAnswer(t *testing.T) {

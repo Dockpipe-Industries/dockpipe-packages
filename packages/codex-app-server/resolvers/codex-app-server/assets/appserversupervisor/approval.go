@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -431,6 +432,10 @@ func (s *Supervisor) UserInputPrompt(ctx context.Context, request providersessio
 	}
 	s.mu.RLock()
 	pending := s.lifecycle.pending
+	if pending != nil && pending.expired {
+		s.mu.RUnlock()
+		return providersession.UserInputPrompt{}, ErrUserInputPromptUnavailable
+	}
 	ready := s.started && s.initialized && s.state == providersession.StateWaitingForUserInput && pending != nil && pending.kind == pendingUserInput
 	if !ready {
 		s.mu.RUnlock()
@@ -820,7 +825,7 @@ func presentFileChanges(changes []providerFileChange, roots map[string]bool) str
 }
 
 func changePathAllowed(path string, roots map[string]bool) bool {
-	if path == "" || !validToolText(path, maxLocalPathBytes) || strings.ContainsAny(path, "\r\n\t") {
+	if path == "" || filepath.Clean(path) != path || !validToolText(path, maxLocalPathBytes) || strings.ContainsAny(path, "\r\n\t") {
 		return false
 	}
 	for root := range roots {
@@ -831,14 +836,31 @@ func changePathAllowed(path string, roots map[string]bool) bool {
 		if candidate == root || !containedPath(root, candidate) {
 			continue
 		}
-		if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
-			return containedPath(root, resolved)
-		}
-		parent := filepath.Dir(candidate)
-		canonical, err := filepath.EvalSymlinks(parent)
-		if err == nil && canonical == parent {
+		if existingAncestorWithin(root, candidate) {
 			return true
 		}
 	}
 	return false
+}
+
+// existingAncestorWithin checks the live filesystem boundary for a patch
+// target, including additions whose parent directories do not yet exist.
+func existingAncestorWithin(root, candidate string) bool {
+	for path := candidate; ; path = filepath.Dir(path) {
+		_, err := os.Lstat(path)
+		if err == nil {
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil || !containedPath(root, resolved) {
+				return false
+			}
+			if path == candidate {
+				return true
+			}
+			info, err := os.Stat(resolved)
+			return err == nil && info.IsDir()
+		}
+		if !errors.Is(err, os.ErrNotExist) || path == root {
+			return false
+		}
+	}
 }

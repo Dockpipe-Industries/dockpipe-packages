@@ -95,3 +95,64 @@ func TestPublicationWaitsForEarlierReservedEvent(t *testing.T) {
 		t.Fatal("events delivered out of order")
 	}
 }
+
+func TestAuditFailureClosesReservedDelivery(t *testing.T) {
+	s := newTestSupervisor(t, fakeLauncher{}, testDeadlines())
+	s.sequence = 2
+	reserved := providersession.Event{
+		ContractVersion: providersession.ContractVersion, Sequence: 2, OccurredAt: nowUTC(),
+		Session: s.session, Kind: providersession.EventStateChanged, State: providersession.StateReady, Summary: "initialized",
+	}
+	result := make(chan bool, 1)
+	go func() {
+		result <- s.publish(reserved, "initialization", "completed", "ready")
+	}()
+	s.auditFailure()
+	if <-result {
+		t.Fatal("reserved event published after terminal failure")
+	}
+	event := nextEvent(t, s)
+	if event.Sequence != 1 || event.Summary != string(DisconnectAuditFailure) || len(s.events) != 0 {
+		t.Fatalf("unexpected failure sequence: %+v", event)
+	}
+}
+
+func TestShutdownDeadlineIncludesStateLock(t *testing.T) {
+	s := newTestSupervisor(t, fakeLauncher{}, testDeadlines())
+	s.started = true
+	s.mu.Lock()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- s.Shutdown(ctx) }()
+	select {
+	case err := <-result:
+		s.mu.Unlock()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdown returned %v", err)
+		}
+	case <-time.After(time.Second):
+		s.mu.Unlock()
+		t.Fatal("shutdown deadline ignored")
+	}
+	select {
+	case <-s.shutdownDone:
+	case <-time.After(time.Second):
+		t.Fatal("cleanup abandoned")
+	}
+}
+
+func TestWaitRecordsExitStatusBeforeSignalling(t *testing.T) {
+	for _, failure := range []error{nil, errors.New("private provider detail")} {
+		child := newFakeChild()
+		s := newTestSupervisor(t, fakeLauncher{}, testDeadlines())
+		done := make(chan struct{})
+		go s.waitForChild(child, done, nil)
+		child.exit(failure)
+		<-done
+		record := s.ShutdownRecord()
+		if record.ExitSuccessful != (failure == nil) || record.ExitedAt.IsZero() {
+			t.Fatalf("child exit not recorded: %+v", record)
+		}
+	}
+}

@@ -239,6 +239,118 @@ func startStableFixtureThread(t *testing.T, s *Supervisor, child *fakeChild, sca
 	return <-started
 }
 
+func TestTurnStartPublishesRunningAfterCancellation(t *testing.T) {
+	tests := []struct {
+		state providersession.State
+		kind  providersession.EventKind
+	}{
+		{providersession.StateCancelled, providersession.EventStateChanged},
+		{providersession.StateRunning, providersession.EventProgress},
+	}
+	for _, test := range tests {
+		t.Run(string(test.state), func(t *testing.T) {
+			s, child, scanner, policy := initializedSelectedLifecycle(t)
+			t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+			thread := startThreadForTest(t, s, child, scanner, policy)
+			if event := nextEvent(t, s); event.State != providersession.StateReady {
+				t.Fatal(event)
+			}
+
+			s.mu.Lock()
+			s.state = test.state
+			s.mu.Unlock()
+			turn := startDriftFixtureTurn(t, s, child, scanner, thread, policy)
+			event := nextEvent(t, s)
+			if event.Kind != test.kind || event.Summary != "turn_started" || s.State() != providersession.StateRunning {
+				t.Fatalf("turn start after %s = %+v, supervisor state %s", test.state, event, s.State())
+			}
+			if test.kind == providersession.EventStateChanged && event.State != providersession.StateRunning {
+				t.Fatalf("running transition = %+v", event)
+			}
+			if test.kind == providersession.EventProgress && event.Correlation != turn.Correlation {
+				t.Fatalf("turn progress = %+v", event)
+			}
+		})
+	}
+}
+
+func TestWaitingForLifecycleLaneHonorsCallerDeadline(t *testing.T) {
+	s, _, _, policy := initializedSelectedLifecycle(t)
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
+	client, _ := s.lifecycleReady()
+	before := protocolRequestID(client)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.StartThread(ctx, policy)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrLifecycleUnavailable) {
+			t.Fatalf("queued turn start error = %v", err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("the lifecycle waiter did not return by its deadline")
+	}
+	if after := protocolRequestID(client); after != before {
+		t.Fatalf("cancelled waiter sent a request: %d -> %d", before, after)
+	}
+	if s.State() != providersession.StateReady {
+		t.Fatalf("cancelled waiter disconnected the lane owner: %s", s.State())
+	}
+}
+
+func TestTurnStartedDeliveryObservesCallerCancellation(t *testing.T) {
+	s, child, scanner, policy := initializedSelectedLifecycle(t)
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	thread := startThreadForTest(t, s, child, scanner, policy)
+	// Fill the queue without an event consumer, so accepting the transport
+	// reply can reach the publication boundary but cannot deliver its event.
+	for len(s.events) < cap(s.events) {
+		s.events <- providersession.Event{}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		turn, err := s.StartTurn(ctx, thread, policy, "turn-input-1")
+		if turn != (LifecycleReference{}) {
+			err = errors.New("undelivered turn start returned a reference")
+		}
+		done <- err
+	}()
+	_ = lifecycleRequest(t, scanner, "turn/start", 3)
+	_, _ = child.stdoutW.Write([]byte(response(3, `{"turn":{"id":"turn-1","status":"inProgress"}}`)))
+	deadline := time.After(500 * time.Millisecond)
+	for s.State() != providersession.StateRunning {
+		select {
+		case <-deadline:
+			t.Fatal("turn start did not reach publication")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrLifecycleUnavailable) {
+			t.Fatalf("blocked turn start error = %v", err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("blocked publication ignored caller cancellation")
+	}
+	if s.State() != providersession.StateDisconnected {
+		t.Fatalf("undelivered turn state = %s", s.State())
+	}
+}
+
 func TestStableResumeUsesVerifiedPolicyAndReadUsesMetadataOnly(t *testing.T) {
 	s, child, scanner := initializedStableLifecycle(t)
 	policy := selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})

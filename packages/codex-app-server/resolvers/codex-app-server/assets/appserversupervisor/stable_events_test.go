@@ -2,6 +2,7 @@ package appserversupervisor
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -66,8 +67,51 @@ func TestNativeFileChangePresentationRequiresBoundedWorkspaceChanges(t *testing.
 	if !strings.Contains(text, change.Path) || !strings.Contains(text, change.Diff) {
 		t.Fatalf("file review omitted a required detail: %q", text)
 	}
+	change.Path = filepath.Join(root, "docs", "new", "notes.txt")
+	if text := presentFileChanges([]providerFileChange{change}, roots); !strings.Contains(text, change.Path) {
+		t.Fatal("review rejected the addition in a nonexistent workspace directory")
+	}
 	change.Path = filepath.Join(root, "..", "outside.txt")
 	if text := presentFileChanges([]providerFileChange{change}, roots); text != "" {
 		t.Fatalf("out-of-workspace file was offered for approval: %q", text)
+	}
+	if err := os.Symlink(filepath.Join(root, "missing"), filepath.Join(root, "broken")); err == nil {
+		change.Path = filepath.Join(root, "broken", "notes.txt")
+		if text := presentFileChanges([]providerFileChange{change}, roots); text != "" {
+			t.Fatal("review accepted a broken symlink")
+		}
+	}
+}
+
+func TestNativeContextCompactionAcceptsEqualCumulativeTokenCounts(t *testing.T) {
+	s, child, _, _, _ := startEventTurn(t)
+	compaction := map[string]any{
+		"threadId": "thread-1", "turnId": "turn-1",
+		"item": map[string]string{"type": "contextCompaction", "id": "compaction-1"},
+	}
+	raw, err := json.Marshal(compaction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []string{"started", "completed"} {
+		sendNotification(t, child, "item/"+phase, string(raw))
+		if event := nextEvent(t, s); event.Summary != "item_"+phase || event.Correlation.ActivityID != "compaction-1" {
+			t.Fatalf("compaction %s event = %+v", phase, event)
+		}
+	}
+	for _, total := range []int{20, 20, 19} {
+		usage := map[string]any{"threadId": "thread-1", "turnId": "turn-1", "tokenUsage": map[string]int{"totalTokens": total}}
+		raw, err := json.Marshal(usage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sendNotification(t, child, "thread/tokenUsage/updated", string(raw))
+		event := nextEvent(t, s)
+		if total == 20 && event.Summary != "token_usage_total_20" {
+			t.Fatalf("repeated cumulative usage was rejected: %+v", event)
+		}
+		if total == 19 && event.Summary != string(DisconnectEventOrdering) {
+			t.Fatalf("decreasing cumulative usage was accepted: %+v", event)
+		}
 	}
 }

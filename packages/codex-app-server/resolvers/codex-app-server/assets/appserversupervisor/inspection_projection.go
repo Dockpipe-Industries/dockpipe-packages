@@ -235,13 +235,30 @@ func projectInspectionConfig(raw json.RawMessage, section InspectionSection) ([]
 		var entry struct {
 			Enabled *bool `json:"enabled"`
 		}
-		if !validID(name) || !uniqueJSONObjectKeys(entries[key]) || json.Unmarshal(entries[key], &entry) != nil {
+		validName := validMCPName(name)
+		if section == InspectPlugins {
+			validName = validID(name)
+		}
+		if !validName || !uniqueJSONObjectKeys(entries[key]) || json.Unmarshal(entries[key], &entry) != nil {
 			return nil, errInspectionResponse
 		}
 		enabled := entry.Enabled == nil || *entry.Enabled
 		options = append(options, InspectionOption{ID: id, Text: statusLabel(name, enabled)})
 	}
 	return options, nil
+}
+
+func validMCPName(name string) bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	for _, character := range name {
+		if (character < 'a' || character > 'z') && (character < 'A' || character > 'Z') &&
+			(character < '0' || character > '9') && character != '_' && character != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func statusLabel(name string, enabled bool) string {

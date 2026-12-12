@@ -14,6 +14,23 @@ import adapter
 
 
 class LauncherTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "XDG cache paths")
+    def test_cache_must_resolve_outside_project(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            project = root / "project"
+            project.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(project, target_is_directory=True)
+            with patch.object(Path, "cwd", return_value=project):
+                for directory in (project, alias):
+                    with patch.dict(os.environ, XDG_CACHE_HOME=str(directory)):
+                        with self.assertRaises(ValueError):
+                            adapter.tool_cache()
+                self.assertFalse((project / "dockpipe").exists())
+                with patch.dict(os.environ, XDG_CACHE_HOME=str(root / "private")):
+                    self.assertTrue(adapter.tool_cache().is_relative_to(root / "private"))
+
     def test_dependency_lookup_ignores_workspace_and_relative_paths(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch).resolve()

@@ -544,7 +544,7 @@ func TestRecoveryRequiredSurvivesRejectedAuditAndDisconnectedState(t *testing.T)
 }
 
 func TestIdleContinuationRequiresCurrentSnapshotAndCleanShutdownSuffix(t *testing.T) {
-	for _, scenario := range []string{"clean", "child_exit", "no_suffix", "forced", "missing_snapshot", "wrong_incarnation"} {
+	for _, scenario := range []string{"clean", "child_exit", "no_suffix", "forced", "missing_snapshot", "wrong_incarnation", "nonzero_exit", "exit_before_shutdown"} {
 		t.Run(scenario, func(t *testing.T) {
 			session := providersession.SessionRef{Provider: "test", SessionID: "thread-1"}
 			evidence := "continuation-evidence"
@@ -581,6 +581,11 @@ func TestIdleContinuationRequiresCurrentSnapshotAndCleanShutdownSuffix(t *testin
 			}
 			s.state = providersession.StateDisconnected
 			s.record.RequestedAt = time.Now()
+			s.record.ExitedAt = s.record.RequestedAt.Add(time.Millisecond)
+			s.record.ExitSuccessful = scenario != "nonzero_exit"
+			if scenario == "exit_before_shutdown" {
+				s.record.ExitedAt = s.record.RequestedAt.Add(-time.Millisecond)
+			}
 			s.record.Forced = scenario == "forced"
 			close(s.shutdownDone)
 			err = s.VerifyIdleContinuation(context.Background())
@@ -588,5 +593,52 @@ func TestIdleContinuationRequiresCurrentSnapshotAndCleanShutdownSuffix(t *testin
 				t.Fatalf("continuation verification = %v", err)
 			}
 		})
+	}
+}
+
+func TestIdleStorageDoesNotHoldSupervisorStateLockAndRejectsChangedCursor(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	store := &checkedSnapshotStore{}
+	s := idlePersistenceFixture(t, store)
+	store.check = func(context.Context) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	persisted := make(chan DisconnectReason, 1)
+	go func() { persisted <- s.persistIdle(1) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("snapshot save was not reached")
+	}
+	changed := make(chan struct{})
+	go func() {
+		s.mu.Lock()
+		s.sequence++
+		s.state = providersession.StateDisconnected
+		s.mu.Unlock()
+		close(changed)
+	}()
+	select {
+	case <-changed:
+	case <-time.After(time.Second):
+		close(release)
+		<-persisted
+		t.Fatal("snapshot storage retained supervisor lock")
+	}
+	close(release)
+	if reason := <-persisted; reason != DisconnectPersistenceFailure {
+		t.Fatalf("stale snapshot was reported current: %s", reason)
+	}
+	s.audit.mu.Lock()
+	defer s.audit.mu.Unlock()
+	for _, segment := range s.audit.document.Segments {
+		for _, record := range segment.Records {
+			if record.Operation == "persistence" && record.Outcome == "completed" {
+				t.Fatal("state change during save was reported current")
+			}
+		}
 	}
 }

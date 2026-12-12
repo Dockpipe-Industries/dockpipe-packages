@@ -19,8 +19,10 @@ advertised for the model, including `none` and `minimal` where available. With n
 explicit effort, the adapter requires the pinned `high` default to be
 advertised for the selected model. A native thread can be resumed for a new prompt
 when this adapter has verified its idle state in the same workspace and policy.
-A turn reserves that prior idle claim before startup. A refusal before prompt
-dispatch restores the original evidence. After dispatch, a successor claim
+A turn takes a per-thread operating-system lock before startup. The original
+claim remains available after a preflight failure or process exit. The bridge
+durably consumes the claim at the prompt write boundary and restores it only
+when the transport confirms no write could have occurred. After dispatch, a successor claim
 requires a terminal event, a correlated idle notification, and a durable clean
 child shutdown. A loss of continuation is reported alongside the confirmed
 turn outcome. Agents supplies a private
