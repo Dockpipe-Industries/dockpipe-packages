@@ -1,9 +1,11 @@
 """Verify reviewed native metadata changes remain separate from chat history."""
 
 from concurrent.futures import CancelledError
+from contextlib import closing
 from dataclasses import replace
 import json
 from pathlib import Path
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 import threading
@@ -35,8 +37,10 @@ class ThreadActionTests(unittest.TestCase):
         self.cancelled = self.root / "cancelled"
         self.release = self.root / "release"
         self.adapter = self.root / "adapter.py"
-        self.adapter.write_text('''import json
+        self.adapter.write_text('''from contextlib import closing
+import json
 from pathlib import Path
+import sqlite3
 import sys
 import time
 
@@ -46,6 +50,13 @@ request = json.loads(sys.stdin.readline())
 if request != fixture["request"]:
     print(json.dumps({"type": "done", "status": "failure"}), flush=True)
     sys.exit()
+if fixture.get("reservation_db"):
+    with closing(sqlite3.connect(fixture["reservation_db"])) as history:
+        row = history.execute("SELECT value FROM preferences WHERE key='native_thread_action'").fetchone()
+    assert row is not None
+    reservation = json.loads(row[0])
+    assert reservation["action"] == request["action"]
+    assert reservation["thread"] == request["thread"]
 (root / "entered").touch()
 if fixture["mode"] == "cancel":
     command = json.loads(sys.stdin.readline())
@@ -70,13 +81,16 @@ else:
         self.cid = self.backend.create()
         self.addCleanup(self.release.touch)
 
-    def configure(self, action="archive", *, mode="normal", events=None, **fields):
+    def configure(self, action="archive", *, mode="normal", events=None, verify_reservation=False, **fields):
         request = {"v": 1, "op": "thread_action", "action": action, "thread": "native", "expected": EXPECTED, **fields}
         if action == "archive":
             request["include_descendants"] = True
         if events is None:
             events = [{"type": "done", "status": "success", "thread": "native", "id": action}]
-        self.fixture.write_text(json.dumps({"request": request, "mode": mode, "events": events}), encoding="utf-8")
+        fixture = {"request": request, "mode": mode, "events": events}
+        if verify_reservation:
+            fixture["reservation_db"] = str(self.state / "history.sqlite3")
+        self.fixture.write_text(json.dumps(fixture), encoding="utf-8")
 
     def wait_file(self, path):
         deadline = time.monotonic() + 3
@@ -209,6 +223,144 @@ else:
         self.release.touch()
         self.assertIsNone(result.result(timeout=4))
         self.wait_cleanup(turn)
+        self.assertFalse(self.backend.snapshot()["runs"])
+
+    def test_interrupted_action_backup_requires_owner_reconciliation_without_replay(self):
+        for action in ("archive", "restore", "rename"):
+            with self.subTest(action=action):
+                for marker in (self.entered, self.cancelled, self.release):
+                    marker.unlink(missing_ok=True)
+                arguments = {}
+                if action == "archive":
+                    arguments["include_descendants"] = True
+                elif action == "rename":
+                    arguments["name"] = "Reviewed replacement title"
+                self.configure(action, mode="cancel", verify_reservation=True, **arguments)
+                result = self.backend.thread_action("fixture", action, "native", EXPECTED, **arguments)
+                self.wait_file(self.entered)
+                turn = self.backend.inspections[result]
+                self.assertTrue(turn.dispatch_started)
+                raw_reservation = self.backend.preference("native_thread_action")
+                reservation = json.loads(raw_reservation)
+                self.assertEqual(set(reservation), {"id", "provider", "action", "thread", "started", "include_descendants"})
+                self.assertTrue(reservation["id"])
+                self.assertEqual(reservation["provider"], "fixture")
+                self.assertEqual(reservation["action"], action)
+                self.assertEqual(reservation["thread"], "native")
+                self.assertIs(reservation["include_descendants"], action == "archive")
+                self.assertTrue(reservation["started"])
+                self.assertEqual(self.backend.snapshot()["uncertain_action"], {})
+                with self.assertRaises(ValueError):
+                    self.backend.confirm_action_stopped(reservation["id"])
+                self.assertEqual(self.backend.preference("native_thread_action"), raw_reservation)
+
+                backup_state = self.root / ("interrupted-" + action)
+                backup_state.mkdir(mode=0o700)
+                with self.backend.lock, closing(sqlite3.connect(backup_state / "history.sqlite3")) as destination:
+                    self.backend.db.backup(destination)
+                with patch("backend.Turn") as launch:
+                    observer = Backend(self.workspace, backup_state, self.providers, owner=False)
+                    try:
+                        self.assertEqual(observer.snapshot()["uncertain_action"], {})
+                        with self.assertRaises(ValueError):
+                            observer.confirm_action_stopped(reservation["id"])
+                        self.assertEqual(observer.preference("native_thread_action"), raw_reservation)
+                    finally:
+                        observer.close()
+                        observer.wait_closed()
+
+                    replacement = Backend(self.workspace, backup_state, self.providers)
+                    try:
+                        self.assertEqual(replacement.snapshot()["uncertain_action"], reservation)
+                        self.assertFalse(replacement.snapshot()["runs"])
+                        for read_only in (False, True):
+                            with self.subTest(read_only=read_only), self.assertRaises(ValueError):
+                                replacement.send(self.cid, "new prompt", read_only=read_only)
+                        with self.assertRaises(ValueError):
+                            replacement.thread_action("fixture", "restore", "other", EXPECTED)
+                        for stale_id in ("", "stale-action"):
+                            with self.subTest(stale_id=stale_id), self.assertRaises(ValueError):
+                                replacement.confirm_action_stopped(stale_id)
+                        self.assertEqual(replacement.snapshot()["uncertain_action"], reservation)
+                        replacement.confirm_action_stopped(reservation["id"])
+                        self.assertEqual(replacement.snapshot()["uncertain_action"], {})
+                        self.assertFalse(replacement.preference("native_thread_action"))
+                        self.assertFalse(replacement.snapshot()["runs"])
+                        self.assertEqual(replacement.messages(self.cid), [])
+                        with replacement.lock:
+                            replacement._reserve(1)
+                        with self.assertRaises(ValueError):
+                            replacement.confirm_action_stopped(reservation["id"])
+                        launch.assert_not_called()
+                    finally:
+                        replacement.close()
+                        replacement.wait_closed()
+                    reopened = Backend(self.workspace, backup_state, self.providers)
+                    try:
+                        self.assertEqual(reopened.snapshot()["uncertain_action"], {})
+                        self.assertFalse(reopened.preference("native_thread_action"))
+                        self.assertFalse(reopened.snapshot()["runs"])
+                        launch.assert_not_called()
+                    finally:
+                        reopened.close()
+                        reopened.wait_closed()
+                self.assertTrue(result.cancel())
+                self.wait_file(self.cancelled)
+                self.assertEqual(self.backend.preference("native_thread_action"), raw_reservation)
+                self.wait_cleanup(turn)
+                self.assertFalse(self.backend.preference("native_thread_action"))
+                self.assertEqual(self.backend.snapshot()["uncertain_action"], {})
+
+    def test_failure_to_persist_action_barrier_prevents_dispatch(self):
+        self.backend.db.execute("""
+            CREATE TRIGGER reject_action_reservation BEFORE INSERT ON preferences
+            WHEN NEW.key='native_thread_action'
+            BEGIN SELECT RAISE(ABORT, 'cannot save action barrier'); END
+        """)
+        try:
+            with patch("backend.Turn") as create_turn, patch("backend.threading.Timer") as create_timer:
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot save action barrier"):
+                    self.backend.thread_action("fixture", "archive", "native", EXPECTED, include_descendants=True)
+                create_turn.return_value.worker.start.assert_not_called()
+                create_timer.return_value.start.assert_not_called()
+            self.assertFalse(self.entered.exists())
+            self.assertFalse(self.backend.preference("native_thread_action"))
+            self.assertIsNone(self.backend._active_thread_action)
+            self.assertFalse(self.backend.inspections)
+        finally:
+            self.backend.db.execute("DROP TRIGGER reject_action_reservation")
+
+    def test_confirmed_action_survives_failed_barrier_cleanup_until_explicit_clear(self):
+        self.configure(mode="hold", verify_reservation=True)
+        result = self.backend.thread_action("fixture", "archive", "native", EXPECTED, include_descendants=True)
+        self.wait_file(self.entered)
+        turn = self.backend.inspections[result]
+        raw_reservation = self.backend.preference("native_thread_action")
+        reservation = json.loads(raw_reservation)
+        self.backend.db.execute("""
+            CREATE TRIGGER reject_action_cleanup BEFORE DELETE ON preferences
+            WHEN OLD.key='native_thread_action'
+            BEGIN SELECT RAISE(ABORT, 'cannot clear action barrier'); END
+        """)
+        try:
+            self.release.touch()
+            self.assertIsNone(result.result(timeout=4), "local cleanup failure changed the confirmed provider outcome")
+            self.wait_cleanup(turn)
+            self.assertEqual(self.backend.preference("native_thread_action"), raw_reservation)
+            self.assertEqual(self.backend.snapshot()["uncertain_action"], reservation)
+            for read_only in (False, True):
+                with self.subTest(read_only=read_only), self.assertRaises(ValueError):
+                    self.backend.send(self.cid, "new prompt", read_only=read_only)
+            with self.assertRaises(ValueError):
+                self.backend.thread_action("fixture", "restore", "other", EXPECTED)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot clear action barrier"):
+                self.backend.confirm_action_stopped(reservation["id"])
+            self.assertEqual(self.backend.preference("native_thread_action"), raw_reservation)
+        finally:
+            self.backend.db.execute("DROP TRIGGER reject_action_cleanup")
+        self.backend.confirm_action_stopped(reservation["id"])
+        self.assertFalse(self.backend.preference("native_thread_action"))
+        self.assertEqual(self.backend.snapshot()["uncertain_action"], {})
         self.assertFalse(self.backend.snapshot()["runs"])
 
     def test_success_must_match_identity_and_other_events_cannot_confirm_action(self):

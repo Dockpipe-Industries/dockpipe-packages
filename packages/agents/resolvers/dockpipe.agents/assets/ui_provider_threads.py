@@ -63,6 +63,7 @@ class ProviderThreadsDialog(QDialog):
         self._action_future = None
         self._pending_action = None
         self._action_notice = ""
+        self._actions_blocked = False
         self._direction = 0
         self._section = None
         self._preview_section = None
@@ -72,6 +73,10 @@ class ProviderThreadsDialog(QDialog):
         self.resize(850, 520)
         layout = QVBoxLayout(self)
         layout.addWidget(plain_label(title, "threadTitle"))
+        self.action_blocked_notice = plain_label("", "muted")
+        self.action_blocked_notice.setWordWrap(True)
+        self.action_blocked_notice.hide()
+        layout.addWidget(self.action_blocked_notice)
 
         filters = QHBoxLayout()
         self.search_mode = QComboBox()
@@ -217,6 +222,7 @@ class ProviderThreadsDialog(QDialog):
         item = self.threads.currentItem()
         if (
             self._closed or self._pending_action or self.future is not None or not self.thread_actions
+            or self._actions_blocked
             or self._searching_messages() or item is None
         ):
             return None
@@ -229,6 +235,13 @@ class ProviderThreadsDialog(QDialog):
             item.data(Qt.ItemDataRole.UserRole), expected, self.archived.isChecked(),
             self.query.text().strip(), self.thread_pages.current_cursor,
         )
+
+    def set_actions_blocked(self, reason):
+        """Pause mutations while retaining the current lookup and preview."""
+        self._actions_blocked = bool(reason)
+        self.action_blocked_notice.setText(reason)
+        self.action_blocked_notice.setVisible(self._actions_blocked)
+        self._update_action_buttons()
 
     def _update_action_buttons(self):
         visible = self.thread_actions and not self._searching_messages()

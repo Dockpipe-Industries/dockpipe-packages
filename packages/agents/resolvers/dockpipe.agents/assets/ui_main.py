@@ -48,6 +48,11 @@ from ui_terminal import TerminalDialog
 from ui_transcript import EarlierMessages, Transcript
 
 
+INTERRUPTED_ACTION_NOTICE = (
+    "New turns and provider thread changes are paused. Verify the interrupted provider action in Workspace settings."
+)
+
+
 class ConversationWindow(AgentsSurface):
     """Own the view state for one workspace-scoped conversation surface."""
 
@@ -127,6 +132,9 @@ class ConversationWindow(AgentsSurface):
         settings.addSeparator()
         self.default_action = settings.addAction("Set default lead…", self._set_default_lead)
         self.confirm_writer = settings.addAction("Confirm previous writer stopped…", self._confirm_writer_stopped)
+        self.confirm_action = settings.addAction(
+            "Confirm interrupted provider action stopped…", self._confirm_action_stopped,
+        )
         settings.addAction("Review archived chat cleanup…", self._review_retention)
         self.workspace_options.setMenu(settings)
         layout.addWidget(self.workspace_options)
@@ -408,7 +416,8 @@ class ConversationWindow(AgentsSurface):
                 self.transcript_search.refresh_matches()
 
         new_request = self.run_panel.update_runs(
-            conversation, self._runs, self._providers, can_delegate, worker_options, budget_reached,
+            conversation, self._runs, self._providers, can_delegate and not self._uncertain_action(),
+            worker_options, budget_reached,
         )
         linked_run = bool(run_to_focus) and link_resolved and self.run_panel.select_run(run_to_focus)
         if linked_run:
@@ -501,6 +510,8 @@ class ConversationWindow(AgentsSurface):
             notice = "Workspace writes are in use by another turn."
         if notice:
             message = f"{message}\n{notice}" if message else notice
+        if self._uncertain_action():
+            message = f"{message}\n{INTERRUPTED_ACTION_NOTICE}" if message else INTERRUPTED_ACTION_NOTICE
         recovery = self._snapshot.get("recovery_warning")
         if recovery:
             message = f"{message}\n{recovery}" if message else recovery
@@ -648,6 +659,8 @@ class ConversationWindow(AgentsSurface):
                 ))
             ):
                 self._close_catalog()
+            elif section == "threads":
+                self._catalog.set_actions_blocked(INTERRUPTED_ACTION_NOTICE if self._uncertain_action() else "")
 
     @staticmethod
     def _catalog_sections(conversation, provider):
@@ -677,11 +690,14 @@ class ConversationWindow(AgentsSurface):
             def change_thread(*args, **kwargs):
                 if not self.refresh() or self._catalog is not dialog:
                     raise ValueError("The active provider thread browser changed.")
+                if self._uncertain_action():
+                    raise ValueError(INTERRUPTED_ACTION_NOTICE)
                 return action(*args, **kwargs)
 
             dialog = ProviderThreadsDialog(
                 provider, self.backend.inspect, self, thread_action=change_thread if callable(action) else None,
             )
+            dialog.set_actions_blocked(INTERRUPTED_ACTION_NOTICE if self._uncertain_action() else "")
             self._show_catalog(dialog, conversation["id"], lead, section)
             return
         try:
@@ -803,6 +819,9 @@ class ConversationWindow(AgentsSurface):
         self.default_action.setText(f"Set default lead… · {default}")
         self.default_action.setEnabled(bool(self._ready_providers()))
         self.confirm_writer.setEnabled(bool(self._snapshot.get("uncertain_writer")))
+        self.confirm_action.setEnabled(
+            bool(self._uncertain_action().get("id")) and callable(getattr(self.backend, "confirm_action_stopped", None))
+        )
         self.rename.setEnabled(bool(conversation))
         self.archive.setText("Restore" if conversation.get("archived") else "Archive")
         self.archive.setEnabled(bool(conversation and not live))
@@ -823,7 +842,7 @@ class ConversationWindow(AgentsSurface):
         self.start_review.setVisible(supports_review)
         self.start_review.setEnabled(self._code_review_context() is not None)
         self.summarize.setEnabled(
-            editable and not live and summary is not None and not summary_blocked
+            editable and not live and summary is not None and not summary_blocked and not self._uncertain_action()
             and not self._unsupported_provider_settings(conversation, provider)
         )
         capture_target = None
@@ -915,6 +934,7 @@ class ConversationWindow(AgentsSurface):
         workspace = self._snapshot.get("workspace", "")
         if (
             not workspace or not conversation or conversation.get("archived") or self._conversation_has_live_runs(conversation)
+            or self._uncertain_action()
             or not self._provider_supports_review(provider) or self._unsupported_provider_settings(conversation, provider)
         ):
             return None
@@ -1131,6 +1151,7 @@ class ConversationWindow(AgentsSurface):
             and bool(lead)
             and not lead.get("error")
             and not live
+            and not self._uncertain_action()
             and not self._unsupported_provider_settings(conversation, lead)
         )
         writes_paused = bool(self._snapshot.get("uncertain_writer") or self._snapshot.get("active_writer"))
@@ -1172,6 +1193,8 @@ class ConversationWindow(AgentsSurface):
         description = f"{provider} will receive the text below in read-only mode. This starts a provider call."
         if not confirm_text(self, "Send to lead in read-only mode", description, outbound[2], "Send read-only"):
             return
+        if not self.refresh() or not self._check_new_turn_allowed():
+            return
 
         lead = self._providers.get(outbound[1], {})
         if (
@@ -1200,6 +1223,7 @@ class ConversationWindow(AgentsSurface):
             read_only = writes_paused
         if (
             not conversation
+            or snapshot.get("uncertain_action")
             or conversation.get("archived")
             or not draft.strip()
             or not provider
@@ -1331,7 +1355,7 @@ class ConversationWindow(AgentsSurface):
 
     def _submit(self, outbound, broadcast, read_only=False, *, image=None, images=None, expected_image_route=None):
         conversation_id, lead, prompt, model = outbound
-        if not self._save_model():
+        if not self._check_new_turn_allowed() or not self._save_model():
             return
 
         try:
@@ -1533,6 +1557,43 @@ class ConversationWindow(AgentsSurface):
         if self._confirm("Confirm previous writer stopped", description, "Release workspace writes"):
             self._perform(self.backend.confirm_writer_stopped, run_id)
 
+    def _uncertain_action(self):
+        return self._snapshot.get("uncertain_action") or {}
+
+    def _check_new_turn_allowed(self):
+        if not self._uncertain_action():
+            return True
+        self._show_error(INTERRUPTED_ACTION_NOTICE)
+        return False
+
+    def _confirm_action_stopped(self):
+        details = self._uncertain_action()
+        action_id = details.get("id")
+        confirm_action = getattr(self.backend, "confirm_action_stopped", None)
+        if not action_id or not callable(confirm_action):
+            return
+
+        provider = details.get("provider") or "Unavailable"
+        action = details.get("action") or "Unavailable"
+        thread = details.get("thread") or "Unavailable"
+        started = details.get("started") or "Unavailable"
+        description = (
+            "Verify that the provider action and the process handling it have stopped. "
+            "Refresh the provider thread list and check what changed before resuming workspace work.\n\n"
+            f"Action ID · {action_id}\nProvider ID · {provider}\nAction · {action}\n"
+            f"Native thread · {thread}\nStarted (UTC) · {started}"
+        )
+        if details.get("include_descendants"):
+            description += "\n\nThe archive may have affected descendants in other workspaces. Check them as well."
+        if not self._confirm("Confirm interrupted provider action stopped", description, "Confirm stopped and refreshed"):
+            return
+        if not self.refresh():
+            return
+        if self._uncertain_action().get("id") != action_id:
+            self._show_error("The interrupted provider action changed. Check its status again.")
+            return
+        self._perform(confirm_action, action_id)
+
     def _set_default_lead(self):
         provider = self._pick_provider("Workspace default lead", self._ready_providers())
         if provider:
@@ -1704,7 +1765,7 @@ class ConversationWindow(AgentsSurface):
         return run["status"] == "question" and run.get("question_id") == question_id
 
     def _delegate(self):
-        if not self._save_model():
+        if not self._check_new_turn_allowed() or not self._save_model():
             return
         conversation_id = self.conversation_id
         try:
@@ -1722,7 +1783,7 @@ class ConversationWindow(AgentsSurface):
         if not objective:
             return
 
-        if not self.refresh():
+        if not self.refresh() or not self._check_new_turn_allowed():
             return
         if self.conversation_id != conversation_id:
             self._show_error("The active conversation changed. Review the worker request again.")
@@ -1748,7 +1809,7 @@ class ConversationWindow(AgentsSurface):
         if not confirm_text(self, "Review worker task", description, objective, "Start worker"):
             return
 
-        if not self.refresh():
+        if not self.refresh() or not self._check_new_turn_allowed():
             return
         if self.conversation_id != conversation_id or self._model_dirty:
             self._show_error("The conversation settings changed. Review the worker request again.")
@@ -1773,7 +1834,7 @@ class ConversationWindow(AgentsSurface):
             dialog.deleteLater()
 
     def _summarize(self):
-        if not self._save_model() or self._model_dirty:
+        if not self._check_new_turn_allowed() or not self._save_model() or self._model_dirty:
             return
 
         conversation_id = self.conversation_id
@@ -1793,6 +1854,8 @@ class ConversationWindow(AgentsSurface):
         mode = "in read-only mode" if summary.read_only else "with workspace write access"
         description = f"{lead} will receive the worker reports below {mode}. This starts another provider call."
         if not confirm_text(self, "Review worker reports", description, preview, "Ask lead to summarize"):
+            return
+        if not self.refresh() or not self._check_new_turn_allowed():
             return
 
         if self.conversation_id != conversation_id or self._conversation().get("lead") != lead_id or self._model_dirty:

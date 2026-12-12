@@ -182,6 +182,13 @@ the compiled archives.
    see A's matches. No search term or excerpt should appear in local history.
 8. Switch to a provider without the thread browsing capability. Confirm
    the browser action disappears and no lookup starts on its own.
+9. In an isolated workspace, have a fixture pause after reading a rename.
+   End only the fixture chat owner abruptly and open a replacement. Verify
+   that thread browsing still works while new turns and mutations are
+   blocked. Let the fixture finish and check its final title. Cancel the
+   recovery dialog once and check the reservation remains. Confirm the
+   matching change in Workspace settings, reopen and verify that no extra
+   rename or turn was dispatched. Repeat with archive and restore fixtures.
 
 The current browser reads the provider index. It does not scan the filesystem
 to repair missing records or resume a thread. A history response of 1 MiB or

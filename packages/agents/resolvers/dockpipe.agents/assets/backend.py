@@ -510,6 +510,36 @@ class Backend(History):
                 raise ValueError("Could not start the provider lookup.") from error
             return future
 
+    def _uncertain_action(self):
+        if not self.owner or self._active_thread_action is not None:
+            return {}
+        value = self.preference("native_thread_action")
+        return json.loads(value) if value else {}
+
+    def confirm_action_stopped(self, action_id):
+        """Release only the interrupted change whose provider the user checked."""
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if not action_id or self._uncertain_action().get("id") != action_id:
+                raise ValueError("The previous native thread change is still active or has changed.")
+            self.db.execute("DELETE FROM preferences WHERE key='native_thread_action'")
+
+    def _finish_thread_action(self, future, reservation):
+        """Called under the host lock after cleanup or a definite failure to launch."""
+        self.inspections.pop(future, None)
+        if self._active_thread_action is not future:
+            return
+        self._active_thread_action = None
+        try:
+            with self.event_transaction(True):
+                self.db.execute("""
+                    DELETE FROM preferences WHERE key='native_thread_action' AND value=?
+                """, (reservation,))
+        except sqlite3.Error:
+            # Keep the durable barrier visible in Workspace settings. The
+            # provider outcome is independent of this local cleanup failure.
+            pass
+
     def thread_action(self,
         provider_id,
         action,
@@ -574,9 +604,7 @@ class Backend(History):
             if event["type"] != "done":
                 raise ValueError("Unexpected native thread action response.")
             with self.lock:
-                self.inspections.pop(future, None)
-                if self._active_thread_action is future:
-                    self._active_thread_action = None
+                self._finish_thread_action(future, reservation)
             timer.cancel()
             if time.monotonic() >= deadline:
                 expire()
@@ -614,6 +642,8 @@ class Backend(History):
             self._prune_reaping_turns()
             if self.turns or self._reaping_turns or busy or self._uncertain_writer() or self._active_thread_action is not None:
                 raise ValueError("Wait for current work and native cleanup before changing a thread.")
+            if self.preference("native_thread_action"):
+                raise ValueError("Verify the previous native thread change in Workspace settings.")
             if len(self.inspections) >= 4:
                 raise ValueError("No free metadata operation slots.")
             if action == "archive":
@@ -643,6 +673,22 @@ class Backend(History):
             turn = Turn(self.workspace, provider, request, receive, inspection_deadline=deadline)
             timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
             timer.daemon = True
+            # Commit before starting either thread. Never persist the reviewed
+            # title, replacement name, search text or cursor, and never replay.
+            reservation = json.dumps({
+                "id": uuid.uuid4().hex,
+                "provider": provider_id,
+                "thread": thread,
+                "action": action,
+                "include_descendants": include_descendants,
+                "started": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+            })
+            with self.db:
+                inserted = self.db.execute("""
+                    INSERT OR IGNORE INTO preferences(key,value) VALUES ('native_thread_action',?)
+                """, (reservation,))
+                if not inserted.rowcount:
+                    raise ValueError("Verify the previous native thread change in Workspace settings.")
             self.inspections[future] = turn
             self._active_thread_action = future
             future.add_done_callback(cancel_action)
@@ -653,8 +699,7 @@ class Backend(History):
                 timer.cancel()
                 turn.cancel()
                 if turn.worker.ident is None:
-                    self.inspections.pop(future, None)
-                    self._active_thread_action = None
+                    self._finish_thread_action(future, reservation)
                     raise ValueError("Could not start the native thread change.") from error
                 if claim_completion():
                     future.set_exception(ValueError("Thread change startup was not confirmed. Refresh before making another change."))
@@ -742,6 +787,7 @@ class Backend(History):
             return {
                 "workspace": str(self.workspace),
                 "recovery_warning": warning,
+                "uncertain_action": self._uncertain_action(),
                 "uncertain_writer": self._uncertain_writer(),
                 "active_writer": next(
                     (rid for rid, turn in self.turns.items() if not turn.request["read_only"]), ""
@@ -886,6 +932,8 @@ class Backend(History):
         self._prune_reaping_turns()
         if self._active_thread_action is not None:
             raise ValueError("Wait for the native thread change and cleanup before starting a turn.")
+        if self.preference("native_thread_action"):
+            raise ValueError("Verify the previous native thread change in Workspace settings.")
         if self.storage_failure:
             raise ValueError(self.storage_failure)
         if not self.owner or len(self.turns) + len(self._reaping_turns) + count > MAX_WORKERS:

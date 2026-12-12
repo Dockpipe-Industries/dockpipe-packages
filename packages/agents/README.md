@@ -202,8 +202,19 @@ that arrives after cancellation is terminated before receiving your prompt.
 The workspace stays reserved during cleanup. If you close the window during
 startup, the desktop process can remain in the background until cleanup
 finishes and the unsent draft is saved. A pending provider thread change
-also retains workspace ownership until its worker exits. While stopping,
-Agents continues to record output when storage is available. If SQLite is
+also retains workspace ownership until its worker exits.
+
+Before launching a rename, archive or restore, Agents saves its operation ID,
+provider, thread ID, action, descendant scope and start time in local history.
+The reviewed title, proposed name and search text stay out of this record.
+If Agents exits unexpectedly or cannot save cleanup, the next owner blocks
+new turns and native changes. Check that the provider has stopped and refresh
+the active and archived lists, including affected descendants. Confirm the
+specific change using **Workspace settings → Confirm interrupted provider
+action stopped…** only after verifying its outcome. This clears the
+reservation without repeating or undoing the action.
+
+While stopping, Agents continues to record output when storage is available. If SQLite is
 busy, Agents reports a storage failure without waiting for the lock.
 
 If a writable provider exits without confirming shutdown, Agents reserves the
