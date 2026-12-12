@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -144,10 +145,13 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(self.backend.last_prompt(self.cid), "compare")
 
     def test_failed_worker_does_not_leave_a_running_task(self):
+        self.backend.edit(self.cid, draft="retain unsent text")
         with patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
             with self.assertRaises(ValueError):
                 self.backend.send(self.cid, "start")
         self.wait("failure")
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "retain unsent text")
+        self.assertFalse(self.backend.snapshot()["uncertain_writer"])
         self.assertFalse(self.backend.turns)
 
     def test_invalid_model_and_invalid_utf8_are_rejected(self):
@@ -204,6 +208,53 @@ class ConversationTests(unittest.TestCase):
         self.backend.send(self.cid, "mismatch")
         self.wait("unknown")
         self.assertEqual(len(self.requests("first")), 2)
+
+    def test_unknown_writer_blocks_new_writes_across_restart(self):
+        self.backend.send(self.cid, "broken")
+        run = self.wait("unknown")[0]
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.assertEqual(self.backend.snapshot()["uncertain_writer"], run["id"])
+        other = self.backend.create()
+        with self.assertRaisesRegex(ValueError, "workspace"):
+            self.backend.send(other, "unsafe")
+        with self.assertRaises(ValueError):
+            self.backend.confirm_writer_stopped("another-run")
+        self.backend.send(other, "safe", read_only=True)
+        self.wait("success")
+        self.backend.confirm_writer_stopped(run["id"])
+        self.backend.send(other, "new turn")
+        self.wait("success", 2)
+
+    def test_history_failure_cannot_dispatch_approval(self):
+        self.backend.send(self.cid, "approve")
+        run = self.wait("approval")[0]
+        turn = self.backend.turns[run["id"]]
+        with patch.object(turn, "control") as dispatch:
+            with patch.object(self.backend, "append", side_effect=sqlite3.OperationalError("busy")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.backend.decide(run["id"], "a", True)
+            dispatch.assert_not_called()
+        self.assertEqual(self.backend.run(run["id"])["status"], "approval")
+        self.backend.decide(run["id"], "a", True)
+        self.wait("success")
+
+    def test_terminal_closes_outstanding_receipts(self):
+        self.backend.send(self.cid, "approve")
+        run = self.wait("approval")[0]
+        self.backend.decide(run["id"], "a", False)
+        self.wait("failure")
+        self.assertTrue(any("No adapter receipt arrived" in row["text"]
+                            for row in self.backend.messages(self.cid)))
+
+    def test_output_during_cancellation_is_retained(self):
+        self.backend.send(self.cid, "hold")
+        run = self.wait("running")[0]
+        with self.backend.lock:
+            self.backend.cancel(run["id"])
+            self.backend._event(run["id"], {"type": "delta", "text": "final output"})
+        self.wait("cancelled")
+        self.assertTrue(any(row["text"] == "final output" for row in self.backend.messages(self.cid)))
 
     def test_recovery_does_not_replay(self):
         with self.backend.db:

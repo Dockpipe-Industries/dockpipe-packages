@@ -1,8 +1,10 @@
 """Deterministic one-turn peer. Record exactly what was disclosed."""
 
 import json
+import os
 from pathlib import Path
 import sys
+import time
 import uuid
 
 
@@ -17,6 +19,8 @@ if request.get("op") == "inspect":
         assert json.loads(sys.stdin.readline())["op"] == "cancel"
         emit("done", status="cancelled")
     else:
+        if os.environ.get("DOCKPIPE_TEST_COLD_INSPECTION"):
+            time.sleep(0.55)
         emit("option", id="sample", text="Sample model", efforts=["high"])
         emit("done", status="success")
     sys.exit()
@@ -31,15 +35,6 @@ if prompt == "thread after cancel":
     emit("done", status="cancelled")
     sys.exit()
 
-if prompt == "leak":
-    import subprocess
-    subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(4)"],
-        stdin=subprocess.DEVNULL,
-    )
-    emit("done", status="success")
-    sys.exit()
-
 if prompt == "broken":
     print("not a provider event")
     sys.exit()
@@ -50,6 +45,16 @@ if prompt == "mismatch":
     thread = "someone-else"
 
 emit("thread", thread=thread)
+if prompt in ("leak", "clean eof"):
+    if prompt == "leak":
+        import subprocess
+        subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(4)"],
+            stdin=subprocess.DEVNULL,
+        )
+    emit("done", status="success")
+    sys.exit()
+
 if prompt == "hold":
     while True:
         command = json.loads(sys.stdin.readline())

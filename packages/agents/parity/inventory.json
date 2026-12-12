@@ -1713,13 +1713,17 @@
       "surface": "desktop",
       "status": "implemented",
       "operation": "turn/plan/updated",
-      "ui": "Transcript > tool update text",
-      "test": "README.md native matrix: plan-preview",
+      "ui": "Chat options > Review plans and diffs",
+      "test": "packages/agents/tests/test_ui_activity_preview.py",
       "limitation": "Bounded readonly preview only, not full interactive workflow parity. Native evidence pending.",
       "anchors": [
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
           "literal": "\"turn/plan/updated\""
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_activity_preview.py",
+          "literal": "def activity_previews("
         }
       ]
     },
@@ -1728,13 +1732,17 @@
       "surface": "desktop",
       "status": "implemented",
       "operation": "turn/diff/updated",
-      "ui": "Transcript > tool update text",
-      "test": "README.md native matrix: diff-preview",
+      "ui": "Chat options > Review plans and diffs",
+      "test": "packages/agents/tests/test_ui_activity_preview.py",
       "limitation": "Bounded readonly preview only, not full interactive workflow parity. Native evidence pending.",
       "anchors": [
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
           "literal": "\"turn/diff/updated\""
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_activity_preview.py",
+          "literal": "def activity_previews("
         }
       ]
     }

@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
+from ui_activity_preview import ActivityPreviewDialog, activity_previews
 from ui_catalog import CATALOG_EFFORT_LABELS, CATALOG_SECTIONS, EFFORT_LABELS, ProviderCatalogDialog
 from ui_common import BACKEND_ERRORS, AgentsSurface, LIVE_STATUSES, plain_label, provider_name
 from ui_composer import Composer, confirm_text
@@ -40,6 +41,7 @@ class ConversationWindow(AgentsSurface):
         self._conversations = {}
         self._providers = {}
         self._messages = []
+        self._activity_previews = []
         self._runs = []
         self._linked_run = None
         self._pending_focus = None
@@ -100,6 +102,7 @@ class ConversationWindow(AgentsSurface):
         self.workspace_options = QPushButton("Workspace settings")
         settings = QMenu(self.workspace_options)
         self.default_action = settings.addAction("Set default lead…", self._set_default_lead)
+        self.confirm_writer = settings.addAction("Confirm previous writer stopped…", self._confirm_writer_stopped)
         settings.addAction("Review archived chat cleanup…", self._review_retention)
         self.workspace_options.setMenu(settings)
         layout.addWidget(self.workspace_options)
@@ -125,6 +128,7 @@ class ConversationWindow(AgentsSurface):
         self.find_transcript = menu.addAction("Find in transcript", self._focus_transcript_search)
         self.find_transcript.setShortcut(QKeySequence.StandardKey.Find)
         self.fork = menu.addAction("Fork selected text into new draft…", self._fork_selection)
+        self.review_updates = menu.addAction("Review plans and diffs…", self._open_activity_previews)
         menu.addSeparator()
         self.rename = menu.addAction("Rename…", self._rename_thread)
         self.archive = menu.addAction("Archive", self._toggle_archive)
@@ -239,6 +243,19 @@ class ConversationWindow(AgentsSurface):
         self.refresh()
         self._poll.start()
 
+    def closeEvent(self, event):
+        if not self._save_draft():
+            if not self._confirm(
+                "Discard unsaved draft?",
+                "The draft could not be saved. Keep the chat open to correct the draft or try saving again.",
+                "Discard and close",
+            ):
+                event.ignore()
+                return
+            self._draft_pending = False
+
+        super().closeEvent(event)
+
     def hideEvent(self, event):
         self._poll.stop()
         self._close_catalog()
@@ -297,6 +314,7 @@ class ConversationWindow(AgentsSurface):
         link_resolved = self._include_linked_run(run_to_focus)
         workers = {run["id"] for run in self._runs if run.get("parent")}
         if self.transcript.update_messages(self.conversation_id, self._messages, self._providers, workers):
+            self._activity_previews = activity_previews(self._messages, self._providers)
             self.transcript_search.refresh_matches()
 
         new_approval = self.run_panel.update_runs(conversation, self._runs, self._providers, can_delegate)
@@ -377,6 +395,9 @@ class ConversationWindow(AgentsSurface):
         elif self._model_bound(conversation):
             message = self._bound_model_guidance(conversation)
 
+        if self._snapshot.get("uncertain_writer"):
+            notice = "Workspace writes are paused. Use Workspace settings after verifying the previous writer stopped."
+            message = f"{message}\n{notice}" if message else notice
         self.setup.setText(message)
         self.setup.setVisible(bool(message))
 
@@ -567,12 +588,14 @@ class ConversationWindow(AgentsSurface):
         self.stop.setVisible(any(self._can_cancel(run) for run in self._runs))
         self.thread_options.setEnabled(bool(conversation))
         self.find_transcript.setEnabled(bool(conversation))
+        self.review_updates.setEnabled(bool(self._activity_previews))
         if not conversation:
             self.transcript_search.hide()
         self._refresh_fork_action()
         default = provider_name(self._providers, self._snapshot.get("default_lead"))
         self.default_action.setText(f"Set default lead… · {default}")
         self.default_action.setEnabled(bool(self._ready_providers()))
+        self.confirm_writer.setEnabled(bool(self._snapshot.get("uncertain_writer")))
         self.rename.setEnabled(bool(conversation))
         self.archive.setText("Restore" if conversation.get("archived") else "Archive")
         self.archive.setEnabled(bool(conversation and not live))
@@ -632,6 +655,10 @@ class ConversationWindow(AgentsSurface):
         self._open_thread(identity)
         self.composer.setFocus()
 
+    def _open_activity_previews(self):
+        if self._activity_previews:
+            ActivityPreviewDialog(self._activity_previews, self).exec()
+
     def _focus_transcript_search(self):
         if self.conversation_id:
             self.transcript_search.open_search()
@@ -681,18 +708,27 @@ class ConversationWindow(AgentsSurface):
         lead = conversation.get("lead")
         provider = self._providers.get(lead, {})
         if not self._model_dirty or "model" not in provider.get("capabilities", []):
-            return
+            return True
         if self._model_bound(conversation):
-            return
+            return True
 
         choices = conversation.get("models", {}).copy()
-        choices[lead] = self.model.text().strip()
+        model = self.model.text().strip()
+        if model:
+            choices[lead] = model
+        else:
+            choices.pop(lead, None)
+
         try:
             self.backend.edit(self.conversation_id, models=choices)
         except BACKEND_ERRORS as error:
             self._show_error(f"Model could not be saved · {error}")
-            return
+            return False
+
         self._model_dirty = False
+        if self.flash.text().startswith("Model could not be saved"):
+            self.flash.hide()
+        return True
 
     def _update_send(self):
         conversation = self._conversation()
@@ -705,7 +741,7 @@ class ConversationWindow(AgentsSurface):
             and not lead.get("error")
             and not live
         )
-        self.send.setEnabled(ready)
+        self.send.setEnabled(ready and not self._snapshot.get("uncertain_writer"))
         both = self._broadcast_providers()
         self.broadcast.setEnabled(ready and bool(both))
         self.broadcast.setToolTip(
@@ -746,7 +782,9 @@ class ConversationWindow(AgentsSurface):
 
     def _submit(self, outbound, broadcast):
         conversation_id, _, prompt, model = outbound
-        self._save_model()
+        if not self._save_model():
+            return
+
         try:
             self.backend.send(conversation_id, prompt, model=model, broadcast=broadcast)
         except BACKEND_ERRORS as error:
@@ -854,6 +892,18 @@ class ConversationWindow(AgentsSurface):
             values.pop(lead, None)
         if not self._perform(self.backend.edit, self.conversation_id, reasoning=values):
             self.refresh()
+
+    def _confirm_writer_stopped(self):
+        run_id = self._snapshot.get("uncertain_writer")
+        if not run_id:
+            return
+
+        description = (
+            f"Verify that the provider process and any commands it started for run {run_id} have stopped "
+            "before allowing new workspace writes."
+        )
+        if self._confirm("Confirm previous writer stopped", description, "Release workspace writes"):
+            self._perform(self.backend.confirm_writer_stopped, run_id)
 
     def _set_default_lead(self):
         provider = self._pick_provider("Workspace default lead", self._ready_providers())

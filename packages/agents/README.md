@@ -37,6 +37,10 @@ a new conversation to change its model or effort. Account, rate limit, skill and
 configured plugin and MCP views are read-only. Each lookup launches the selected
 provider on request and can contact its service. Results are transient.
 
+**Chat options → Review plans and diffs** opens the plan steps and patch
+previews already received from Codex. The viewer is read-only. A preview may
+be truncated and does not establish which changes reached disk.
+
 Send with Ctrl+Enter, search the current
 transcript with Ctrl+F and search thread names with Ctrl+Shift+F. Reviewing a
 text attachment or a selected passage lets you put it into an unsent draft.
@@ -63,6 +67,12 @@ dashboard lists by default. Close views before uninstalling.
 
 A lead receives new prompts. Only one writable turn can run per workspace.
 Switching lead preserves separate native threads.
+
+If a writable provider exits without confirming shutdown, Agents reserves the
+workspace across restarts. Read-only work remains available. Check the provider
+session and its processes. Once you know the previous writer has stopped, use
+**Workspace settings → Confirm previous writer stopped** for the displayed run.
+Confirming releases the reservation and never resends the prompt.
 **Enable multiple providers** permits a worker from the other provider. **Send
 to both** starts two billable read-only turns after a preview. Each provider
 has a separate read-only thread so it cannot inherit a writable conversation.
@@ -99,7 +109,7 @@ An optional `inspect` list advertises one or more of `models`, `account`, `usage
 `skills`, `mcp` and `plugins`. A separate process receives a single
 `{"v":1,"op":"inspect","section":"models"}` request and emits `option` records
 with `id`, `text` and optional `efforts`, followed by `done`. Lookups are limited
-to 30 seconds, 1 MiB and 1,000 rows.
+to 160 seconds including adapter startup, 1 MiB and 1,000 rows.
 
 One process handles one turn. The first UTF-8 JSON line contains `v: 1`,
 `op: "start"`, `prompt`, `read_only` and the private `state_dir`. Optional
@@ -119,7 +129,8 @@ with a five-second cancellation grace period. Providers may impose lower limits.
 "$DOCKPIPE_BIN" package test --workdir "$PWD" --only agents
 ```
 
-The hook checks isolated compiled archives, provider combinations, subprocess
+The hook checks isolated compiled archives, user-store removal and state retention,
+provider combinations, subprocess
 fixtures and the [Codex inventory](parity/README.md). PySide6 enables the
 offscreen Qt tests. Without it, those tests report a skip. [Epic #46](https://github.com/Dockpipe-Industries/dockpipe-packages/issues/46)
 tracks remaining live-provider, native desktop, packaging and feature coverage.

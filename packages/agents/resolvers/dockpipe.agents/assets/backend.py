@@ -105,6 +105,20 @@ class Backend(History):
             self._provider(provider)
             self.set_preference("default", provider)
 
+    def _uncertain_writer(self):
+        writer = self.preference("workspace_writer")
+        if not self.owner or writer in self.turns:
+            return ""
+        return writer
+
+    def confirm_writer_stopped(self, run_id):
+        """Release a durable reservation only for the run the user verified."""
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if not run_id or self._uncertain_writer() != run_id:
+                raise ValueError("The previous writer has changed or is still active.")
+            self.set_preference("workspace_writer", "")
+
     def snapshot(self):
         with self.lock:
             if self.storage_failure:
@@ -119,6 +133,7 @@ class Backend(History):
                 conversation["reasoning"] = json.loads(conversation["reasoning"])
             return {
                 "workspace": str(self.workspace),
+                "uncertain_writer": self._uncertain_writer(),
                 "default_lead": self._default(),
                 "providers": [p.describe() for p in self.providers.values()],
                 "conversations": conversations,
@@ -258,7 +273,17 @@ class Backend(History):
         turn = Turn(self.workspace, provider, request, lambda event: self._record(rid, event))
         return rid, turn
 
-    def _start(self, scheduled):
+    def _start(self, scheduled, clear_draft_for=None):
+        # Persist ownership before a provider can start. An interrupted host
+        # or unconfirmed teardown must leave the workspace protected.
+        for rid, turn in scheduled:
+            if not turn.request["read_only"]:
+                if self.preference("workspace_writer"):
+                    raise ValueError(
+                        "Another task may still be editing this workspace. Verify it stopped "
+                        "before confirming the previous writer in Workspace settings."
+                    )
+                self.set_preference("workspace_writer", rid)
         self.db.commit()
         failed = []
         for rid, turn in scheduled:
@@ -267,9 +292,13 @@ class Backend(History):
                 turn.worker.start()
             except RuntimeError:
                 self.turns.pop(rid)
+                if not turn.request["read_only"]:
+                    self.set_preference("workspace_writer", "")
                 self.db.execute("UPDATE runs SET status='failure' WHERE id=?", (rid,))
                 self.append(rid, "system", "Worker could not start.")
                 failed.append(rid)
+        if clear_draft_for and len(failed) < len(scheduled):
+            self.db.execute("UPDATE conversations SET draft='' WHERE id=?", (clear_draft_for,))
         if failed:
             self.db.commit()
             raise ValueError("Some tasks could not start. Check activity before retrying.")
@@ -317,9 +346,7 @@ class Backend(History):
             if chat["title"] == "New conversation":
                 title = "Chat " + cid[:6]
                 self.db.execute("UPDATE conversations SET title=? WHERE id=?", (title, cid))
-            if not preserve_draft:
-                self.db.execute("UPDATE conversations SET draft='' WHERE id=?", (cid,))
-            self._start(scheduled)
+            self._start(scheduled, clear_draft_for=None if preserve_draft else cid)
 
     def _parent(self, chat):
         row = self.db.execute("""
@@ -443,6 +470,12 @@ class Backend(History):
             if kind == "done":
                 status = event["status"]
                 turn = self.turns[rid]
+                if not turn.request["read_only"] and status != "unknown" and turn.writer_stopped:
+                    self.db.execute(
+                        "DELETE FROM preferences WHERE key='workspace_writer' AND value=?", (rid,)
+                    )
+                for request_id, choice in self.pending_receipts.get(rid, {}).items():
+                    self.append(rid, "system", f"No adapter receipt arrived for {choice} on request {request_id}.")
                 provider = self.providers[run["provider"]]
                 if status == "success" and "resume" in provider.capabilities and not turn.received_thread:
                     status = "unknown"
@@ -458,7 +491,7 @@ class Backend(History):
                 self.seen_decisions.pop(rid, None)
                 self.pending_receipts.pop(rid, None)
                 return
-            if run["status"] == "cancelling" and kind != "thread":
+            if run["status"] == "cancelling" and kind == "approval":
                 return
             if kind == "thread" and not run["parent"]:
                 pair = (run["conversation"], run["provider"], self.turns[rid].request["read_only"])
@@ -506,7 +539,6 @@ class Backend(History):
             if proposal:
                 status = "success"
             else:
-                self.turns[run_id].control({"op": "decision", "id": approval_id, "allow": allow})
                 status = "running"
             self.db.execute("""
                 UPDATE runs SET status=?,approval_id='',approval_text='' WHERE id=?
@@ -515,8 +547,19 @@ class Backend(History):
             if proposal:
                 self.append(run_id, "system", choice + " worker request")
             else:
+                # Commit consumption first. Even a crash between commit and
+                # delivery must never offer this decision a second time.
+                self.append(run_id, "system", f"{choice} selected for request {approval_id}. Delivery unconfirmed.")
+                self.db.commit()
                 self.pending_receipts.setdefault(run_id, {})[approval_id] = choice
-                self.append(run_id, "system", f"{choice} queued for request {approval_id}. Awaiting adapter receipt.")
+                try:
+                    self.turns[run_id].control({"op": "decision", "id": approval_id, "allow": allow})
+                except ValueError as error:
+                    self.pending_receipts[run_id].pop(approval_id)
+                    self.turns[run_id].cancel()
+                    self.append(run_id, "system", "Could not queue the decision. Requested cancellation.")
+                    self.db.commit()
+                    raise ValueError("Could not queue the decision. Requested cancellation.") from error
             if proposal and allow:
                 self.delegate(run["conversation"], *proposal)
             self.proposals.pop(run_id, None)

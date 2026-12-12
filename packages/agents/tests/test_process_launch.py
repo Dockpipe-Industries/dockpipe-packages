@@ -1,0 +1,158 @@
+"""Exercise child process timing and each independently installed launch script."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+
+PACKAGE = Path(__file__).resolve().parents[1]
+ASSETS = PACKAGE / "resolvers/dockpipe.agents/assets"
+sys.path.insert(0, str(ASSETS))
+
+from providers import Provider
+from turn import Turn
+
+
+class TurnProcessTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.workspace = Path(directory.name)
+        self.provider = Provider(
+            "fixture", "Fixture", ("resume",), Path(__file__).resolve().with_name("worker.py"),
+            inspection=("models",),
+        )
+
+    def run_turn(self, request):
+        events = []
+        turn = Turn(self.workspace, self.provider, request, events.append)
+        self.addCleanup(turn.kill)
+        turn.worker.start()
+        turn.worker.join(timeout=8)
+        self.assertFalse(turn.worker.is_alive(), "provider worker did not terminate")
+        self.assertEqual(events[-1]["type"], "done")
+        return turn, events
+
+    def test_inspection_allows_a_cold_build_before_timing_out(self):
+        # Scale the real deadlines for an offline fixture. With the old
+        # 30-second budget, cancellation kills it before the first event.
+        real_timer = threading.Timer
+
+        def accelerated_timer(seconds, callback):
+            return real_timer(seconds / 100, callback)
+
+        request = {"v": 1, "op": "inspect", "section": "models"}
+        with patch.dict(os.environ, {"DOCKPIPE_TEST_COLD_INSPECTION": "1"}), patch(
+            "turn.threading.Timer", side_effect=accelerated_timer
+        ):
+            turn, events = self.run_turn(request)
+        self.assertEqual([event["type"] for event in events], ["option", "done"])
+        self.assertEqual(events[-1]["status"], "success")
+        self.assertTrue(turn.writer_stopped)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process group fixture")
+    def test_only_an_open_stdout_invalidates_identical_success_events(self):
+        request = {"v": 1, "op": "start", "state_dir": str(self.workspace), "thread": "fixture-thread"}
+        clean, clean_events = self.run_turn({**request, "prompt": "clean eof"})
+        leaking, leaking_events = self.run_turn({**request, "prompt": "leak"})
+        expected_thread = {"type": "thread", "thread": "fixture-thread"}
+        self.assertEqual(clean_events[0], expected_thread)
+        self.assertEqual(leaking_events[0], expected_thread)
+        self.assertEqual(clean_events[-1]["status"], "success")
+        self.assertEqual(leaking_events[-1]["status"], "unknown")
+        self.assertTrue(clean.writer_stopped)
+        self.assertFalse(leaking.writer_stopped)
+        self.assertTrue(leaking.forced_kill)
+
+
+_SCOPE_FIXTURE = '''#!/usr/bin/env python3
+import fcntl
+import os
+from pathlib import Path
+import sys
+import time
+
+workspace = Path(os.environ["DOCKPIPE_WORKDIR"])
+assert sys.argv[1:] == ["scope", "resolver", "dockpipe.agents", "assets-dir", "--workdir", str(workspace)]
+fd = os.open(workspace, os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    pass
+else:
+    raise RuntimeError("scope did not inherit the workspace lock")
+finally:
+    os.close(fd)
+
+active = workspace / "extracting"
+active.mkdir()
+try:
+    (workspace / "entered").touch()
+    deadline = time.monotonic() + 5
+    while not (workspace / "release").exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("test did not release the mock resolver extraction")
+        time.sleep(0.01)
+    time.sleep(0.03)
+    print(workspace / "assets")
+finally:
+    active.rmdir()
+'''
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX resolver extraction lock fixture")
+class ResolverLaunchTests(unittest.TestCase):
+    def test_all_launchers_share_one_lock_without_gnu_flock(self):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("Bash is unavailable")
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace with spaces"
+            workspace.mkdir()
+            programs = Path(directory) / "programs"
+            programs.mkdir()
+            (programs / "python3").symlink_to(sys.executable)
+            cli = programs / "dockpipe"
+            cli.write_text(_SCOPE_FIXTURE, encoding="utf-8")
+            cli.chmod(0o700)
+            assets = workspace / "assets"
+            assets.mkdir()
+            (assets / "desktop.py").write_text("import sys\nprint(sys.argv[1])\n", encoding="utf-8")
+            (assets / "windows.py").write_text("print('snapshot')\n", encoding="utf-8")
+            env = os.environ | {"PATH": str(programs), "DOCKPIPE_BIN": str(cli), "DOCKPIPE_WORKDIR": str(workspace)}
+            scripts = {
+                name: PACKAGE / "workflows" / ("agents." + name) / "launch.sh"
+                for name in ("active", "attention", "chat", "recent")
+            }
+            scripts["snapshot"] = ASSETS / "ui/snapshot/assets/snapshot.sh"
+            processes = {}
+            try:
+                for name, script in scripts.items():
+                    processes[name] = subprocess.Popen(
+                        [bash, str(script)], cwd=workspace, env=env, text=True,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    )
+                    if len(processes) == 1:
+                        deadline = time.monotonic() + 3
+                        while not (workspace / "entered").exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertTrue((workspace / "entered").exists(), "scope did not enter the extraction fixture")
+                self.assertTrue((workspace / "extracting").is_dir())
+                (workspace / "release").touch()
+                for name, process in processes.items():
+                    stdout, stderr = process.communicate(timeout=5)
+                    self.assertEqual(process.returncode, 0, stderr)
+                    self.assertEqual(stdout.strip(), name, stderr)
+            finally:
+                (workspace / "release").touch()
+                for process in processes.values():
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate()

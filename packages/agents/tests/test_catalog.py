@@ -103,3 +103,43 @@ class CatalogTests(unittest.TestCase):
         page = next((self.store / "resolvers").glob("*-dockpipe.agents-*.tar.gz"))
         page.rename(self.store.parent / page.name)
         self.verify_catalog(set(RESOLVERS), enabled=False)
+
+    def test_user_store_uninstall_preserves_state(self):
+        user_root = Path(self.environment["DOCKPIPE_GLOBAL_ROOT"])
+        self.store = user_root / "packages"
+        self.store.mkdir(parents=True)
+        self.environment["DOCKPIPE_PACKAGES_ROOT"] = str(self.store)
+        for name in ("agents", *RESOLVERS):
+            self.compile(name)
+        self.compile("agents", "workflows")
+        self.verify_catalog(set(RESOLVERS))
+
+        scope = json.loads(self.cli("scope", "--package", "dockpipe.agents"))
+        state = Path(scope["state_root"])
+        self.assertTrue(state.resolve().is_relative_to(self.workspace.parent.resolve()))
+        state.mkdir(parents=True, exist_ok=True)
+        marker = state / "retention-probe"
+        marker.write_text("preserved", encoding="utf-8")
+
+        remaining = set(RESOLVERS)
+        for name in RESOLVERS:
+            archive = next((self.store / "resolvers").glob(f"*-{name}-*.tar.gz"))
+            self.uninstall(archive)
+            remaining.remove(name)
+            self.verify_catalog(remaining)
+        for archive in sorted(self.store.rglob("*.tar.gz")):
+            self.uninstall(archive)
+        self.verify_catalog(set(), enabled=False)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "preserved")
+
+    def uninstall(self, archive):
+        subprocess.run(
+            [CLI, "package", "uninstall", "--path", str(archive)],
+            cwd=self.workspace,
+            env=self.environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            timeout=45,
+            check=True,
+        )
+        self.assertFalse(archive.exists())

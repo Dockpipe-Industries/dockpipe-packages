@@ -124,6 +124,12 @@ class FakeBackend:
         for chat in expected:
             self.delete(chat["id"])
 
+    def confirm_writer_stopped(self, run_id):
+        if self.state.get("uncertain_writer") != run_id:
+            raise ValueError("The blocked run changed.")
+        self.calls.append(("confirm writer stopped", run_id))
+        self.state["uncertain_writer"] = ""
+
     def inspect(self, provider, section):
         future = Future()
         self.inspections.append((provider, section, future))
@@ -193,6 +199,79 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.close()
         reopened = self.show_view("chat", conversation_id)
         self.assertEqual(reopened.composer.toPlainText(), "Save my next draft")
+
+    def test_close_keeps_unsaved_draft_until_retried(self):
+        conversation_id = self.backend.create()
+        chat = self.show_view("chat", conversation_id)
+        chat.composer.setPlainText("Keep until saved")
+
+        with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("database is busy")):
+            with patch.object(chat, "_confirm", return_value=False) as confirm:
+                self.assertFalse(chat.close())
+            confirm.assert_called_once()
+            self.assertTrue(chat.isVisible())
+            self.assertEqual(chat.composer.toPlainText(), "Keep until saved")
+            self.assertIn("Draft could not be saved", chat.flash.text())
+
+        self.assertTrue(chat.close())
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Keep until saved")
+
+    def test_close_can_explicitly_discard_a_failed_draft(self):
+        conversation_id = self.backend.create()
+        self.backend.edit(conversation_id, draft="Previously saved")
+        chat = self.show_view("chat", conversation_id)
+        chat.composer.setPlainText("Discard only after confirmation")
+
+        with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("database is busy")) as save:
+            with patch.object(chat, "_confirm", return_value=True):
+                self.assertTrue(chat.close())
+            self.assertEqual(save.call_count, 1)
+
+        self.assertFalse(chat.isVisible())
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Previously saved")
+
+    def test_model_save_failure_blocks_send_with_previously_saved_model(self):
+        conversation_id = self.backend.create()
+        self.backend.edit(conversation_id, models={"fake": "old-model"})
+        chat = self.show_view("chat", conversation_id)
+        chat.composer.setPlainText("Only send with the provider default")
+        chat.model.setText("")
+        chat._mark_model_dirty("")
+
+        with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("database is busy")):
+            chat._send()
+        self.assertEqual(self.backend.calls, [])
+        self.assertEqual(chat.composer.toPlainText(), "Only send with the provider default")
+        self.assertEqual(chat.model.text(), "")
+        self.assertIn("Model could not be saved", chat.flash.text())
+
+        chat._send()
+        self.assertEqual(self.backend.state["conversations"][0]["models"], {})
+        self.assertEqual(self.backend.calls, [(conversation_id, "Only send with the provider default", "", False)])
+
+    def test_releasing_uncertain_writer_requires_explicit_review(self):
+        conversation_id = self.backend.create()
+        chat = self.show_view("chat", conversation_id)
+        chat.composer.setPlainText("Write when safe")
+        self.assertFalse(chat.confirm_writer.isEnabled())
+
+        self.backend.state["uncertain_writer"] = "previous-run-id"
+        chat.refresh()
+        self.assertTrue(chat.confirm_writer.isEnabled())
+        self.assertFalse(chat.send.isEnabled())
+        self.assertIn("Workspace writes are paused", chat.setup.text())
+
+        with patch.object(chat, "_confirm", return_value=False) as confirm:
+            chat.confirm_writer.trigger()
+            self.assertIn("previous-run-id", confirm.call_args.args[1])
+            self.assertIn("have stopped", confirm.call_args.args[1])
+        self.assertEqual(self.backend.calls, [])
+
+        with patch.object(chat, "_confirm", return_value=True):
+            chat.confirm_writer.trigger()
+        self.assertEqual(self.backend.calls, [("confirm writer stopped", "previous-run-id")])
+        self.assertFalse(chat.confirm_writer.isEnabled())
+        self.assertTrue(chat.send.isEnabled())
 
     def test_stream_updates_preserve_scrolled_position(self):
         conversation_id = self.backend.create()

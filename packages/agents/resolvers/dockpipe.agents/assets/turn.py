@@ -13,6 +13,8 @@ import time
 MAX_LINE = 256 * 1024
 MAX_OUTPUT = 8 * 1024 * 1024
 MAX_SECONDS = 30 * 60
+# A source adapter can probe its toolchain for 10 seconds and build for 120.
+MAX_INSPECTION_SECONDS = 10 + 120 + 30
 TERMINAL = {"success", "failure", "cancelled", "unknown"}
 
 
@@ -73,6 +75,8 @@ class Turn:
         self.inspection = request.get("op") == "inspect"
         self.callback = callback
         self.process = None
+        self.writer_stopped = False
+        self.forced_kill = False
         self.lock = threading.Lock()
         self.reap_lock = threading.Lock()
         self.stopping = False
@@ -151,6 +155,7 @@ class Turn:
             if process is None or process.returncode is not None:
                 return
             try:
+                self.forced_kill = True
                 if os.name == "posix":
                     os.killpg(process.pid, signal.SIGKILL)
                 else:
@@ -212,7 +217,7 @@ class Turn:
         raise ValueError("Too many events.")
 
     def _run(self):
-        deadline = threading.Timer(30 if self.inspection else MAX_SECONDS, self.cancel)
+        deadline = threading.Timer(MAX_INSPECTION_SECONDS if self.inspection else MAX_SECONDS, self.cancel)
         deadline.daemon = True
         terminal = {
             "type": "done",
@@ -243,6 +248,7 @@ class Turn:
                 raise ValueError("Unexpected data after completion.")
             with self.reap_lock:
                 code = self.process.wait(timeout=5)
+                self.writer_stopped = code == 0 and not self.forced_kill
             if code == 0 or result["status"] != "success":
                 terminal = result
         except (ValueError, OSError, subprocess.SubprocessError, RecursionError, queue.Full):
@@ -250,6 +256,8 @@ class Turn:
                 terminal = {"type": "done", "status": "failure", "text": "Cannot start provider."}
         finally:
             self.finished.set()
+            if self.process is None:
+                self.writer_stopped = True
             deadline.cancel()
             self.kill()
             if self.process:
