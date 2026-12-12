@@ -80,6 +80,9 @@ result = {
 }
 if scenario == "permission":
     result["permission_denials"] = [{"tool_name": "Bash"}]
+if scenario == "burst":
+    for _ in range(64):
+        event({"type": "assistant", "message": {"content": [{"type": "text", "text": "part"}]}})
 event(result)
 if scenario == "trailing_malformed":
     # Invalid bytes after a valid result must be consumed before success.

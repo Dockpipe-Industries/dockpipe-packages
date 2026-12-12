@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 func projectInspectionModels(raw json.RawMessage) ([]InspectionOption, error) {
@@ -175,7 +176,7 @@ func projectInspectionSkills(raw json.RawMessage, workspace string) ([]Inspectio
 	options := make([]InspectionOption, 0, len(entry.Skills))
 	positions := make(map[string]int, len(entry.Skills))
 	for _, skill := range entry.Skills {
-		if !validID(skill.Name) || skill.Enabled == nil {
+		if !validSkillDisplayName(skill.Name) || skill.Enabled == nil {
 			return nil, errInspectionResponse
 		}
 		position, exists := positions[skill.Name]
@@ -186,9 +187,16 @@ func projectInspectionSkills(raw json.RawMessage, workspace string) ([]Inspectio
 			continue
 		}
 		positions[skill.Name] = len(options)
-		options = append(options, InspectionOption{ID: skill.Name, Text: statusLabel(skill.Name, *skill.Enabled)})
+		digest := sha256.Sum256([]byte(skill.Name))
+		options = append(options, InspectionOption{ID: "skill-" + hex.EncodeToString(digest[:]), Text: statusLabel(skill.Name, *skill.Enabled)})
 	}
 	return options, nil
+}
+
+func validSkillDisplayName(name string) bool {
+	const maxSkillNameCharacters = 64
+	return name != "" && strings.TrimSpace(name) == name && !strings.ContainsAny(name, "\r\n\t") &&
+		validToolText(name, maxSkillNameCharacters*utf8.UTFMax) && utf8.RuneCountInString(name) <= maxSkillNameCharacters
 }
 
 type inspectionSkill struct {

@@ -27,7 +27,7 @@ const (
 	maxAuditBytes       = 32 * 1024
 	maxAuditRecords     = 64
 	maxAuditSegments    = 3
-	maxAuditRecordBytes = 1024
+	maxAuditRecordBytes = 2048
 )
 
 type AuditRecord struct {
@@ -66,6 +66,18 @@ type AuditStore interface {
 	Save(context.Context, string, []byte) error
 }
 
+// AuditInstallError means replacement succeeded but its directory durability
+// could not be confirmed. A caller must not treat this as a pre-install failure.
+type AuditInstallError struct{ Err error }
+
+// Error reports the installation boundary without exposing storage paths.
+func (e *AuditInstallError) Error() string {
+	return "audit document installed without confirmed directory durability"
+}
+
+// Unwrap preserves the underlying directory durability error.
+func (e *AuditInstallError) Unwrap() error { return e.Err }
+
 // FileAuditStore atomically replaces a bounded package-owned audit document.
 // The document itself retains a bounded sequence of immutable segments; a
 // replacement never mutates an existing published document in place.
@@ -93,7 +105,13 @@ func (f FileAuditStore) Load(ctx context.Context, evidence string) ([]byte, erro
 
 var auditTemporaryFiles atomic.Uint64
 
+// Save installs the bounded document atomically and reports post-rename sync
+// failures as AuditInstallError so journals can retain the installed cursor.
 func (f FileAuditStore) Save(ctx context.Context, evidence string, data []byte) error {
+	return f.save(ctx, evidence, data, SyncDirectory)
+}
+
+func (f FileAuditStore) save(ctx context.Context, evidence string, data []byte, syncDirectory func(string) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -130,7 +148,10 @@ func (f FileAuditStore) Save(ctx context.Context, evidence string, data []byte) 
 		_ = os.Remove(temporary)
 		return err
 	}
-	return SyncDirectory(filepath.Dir(path))
+	if err := syncDirectory(filepath.Dir(path)); err != nil {
+		return &AuditInstallError{Err: err}
+	}
+	return nil
 }
 
 func (f FileAuditStore) path(evidence string) (string, error) {
@@ -232,6 +253,12 @@ func (j *auditJournal) append(ctx context.Context, record AuditRecord) error {
 		return errors.New("audit journal rotation is not bounded")
 	}
 	if err := j.store.Save(ctx, j.evidence, encoded); err != nil {
+		var installed *AuditInstallError
+		if errors.As(err, &installed) {
+			// The store installed these exact bytes. Retain their cursor even
+			// though the caller must still observe the durability failure.
+			j.document = updated
+		}
 		return err
 	}
 	j.document = updated

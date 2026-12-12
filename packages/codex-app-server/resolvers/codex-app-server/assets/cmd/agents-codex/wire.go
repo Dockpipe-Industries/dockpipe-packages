@@ -65,14 +65,15 @@ func newScanner(reader io.Reader) *bufio.Scanner {
 }
 
 type outputMessage struct {
-	Type    string   `json:"type"`
-	Thread  string   `json:"thread,omitempty"`
-	Text    string   `json:"text,omitempty"`
-	ID      string   `json:"id,omitempty"`
-	Input   *uint64  `json:"input,omitempty"`
-	Output  *uint64  `json:"output,omitempty"`
-	Status  string   `json:"status,omitempty"`
-	Efforts []string `json:"efforts,omitempty"`
+	Type                string   `json:"type"`
+	Thread              string   `json:"thread,omitempty"`
+	Text                string   `json:"text,omitempty"`
+	ID                  string   `json:"id,omitempty"`
+	Input               *uint64  `json:"input,omitempty"`
+	Output              *uint64  `json:"output,omitempty"`
+	Status              string   `json:"status,omitempty"`
+	Efforts             []string `json:"efforts,omitempty"`
+	unconfirmedShutdown bool
 }
 
 const (
@@ -152,8 +153,7 @@ func (s *outputStream) enqueueLocked(message outputMessage) {
 		if message.Type == "delta" {
 			s.streamed = true
 		}
-	default:
-		s.fail()
+	case <-s.stalled:
 	}
 }
 

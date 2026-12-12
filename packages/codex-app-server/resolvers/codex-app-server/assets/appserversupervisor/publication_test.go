@@ -31,6 +31,11 @@ func TestShutdownWhileLaunchIsPendingReapsLateChild(t *testing.T) {
 	select {
 	case <-child.wait:
 	case <-time.After(time.Second):
+		t.Fatal("late child did not exit")
+	}
+	select {
+	case <-child.reaped:
+	case <-time.After(time.Second):
 		t.Fatal("late child was not reaped")
 	}
 }
@@ -155,4 +160,101 @@ func TestWaitRecordsExitStatusBeforeSignalling(t *testing.T) {
 			t.Fatalf("child exit not recorded: %+v", record)
 		}
 	}
+}
+
+type stalledJournalStore struct {
+	memoryAuditStore
+	release chan struct{}
+}
+
+func (store *stalledJournalStore) Save(ctx context.Context, evidence string, data []byte) error {
+	<-store.release
+	return store.memoryAuditStore.Save(ctx, evidence, data)
+}
+
+func TestOperationDeadlineDoesNotWaitForJournalSync(t *testing.T) {
+	s := newTestSupervisor(t, fakeLauncher{}, testDeadlines())
+	store := &stalledJournalStore{release: make(chan struct{})}
+	defer close(store.release)
+	s.audit = newAuditJournal(s.session, s.recoveryEvidence, store)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	done := make(chan bool, 1)
+	go func() {
+		done <- s.auditOperationContext(ctx, "lifecycle", "accepted", "running", "turn_started", providersession.Correlation{}, time.Now())
+	}()
+	select {
+	case ok := <-done:
+		if ok || s.State() != providersession.StateDisconnected {
+			t.Fatal("unconfirmed audit permitted a lifecycle operation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stalled audit held the caller")
+	}
+}
+
+func TestStartupTimeoutDoesNotWaitForDisconnectAudit(t *testing.T) {
+	deadlines := testDeadlines()
+	deadlines.Startup = 20 * time.Millisecond
+	child := newFakeChild()
+	s := newTestSupervisor(t, fakeLauncher{start: func(ctx context.Context) (Child, error) {
+		<-ctx.Done()
+		return child, nil
+	}}, deadlines)
+	store := &stalledJournalStore{release: make(chan struct{})}
+	defer close(store.release)
+	s.audit = newAuditJournal(s.session, s.recoveryEvidence, store)
+	started := time.Now()
+	if err := s.Start(context.Background()); !errors.Is(err, ErrStartupDeadline) || s.State() != providersession.StateDisconnected || time.Since(started) > 500*time.Millisecond {
+		t.Fatalf("startup failed to close promptly: %v", err)
+	}
+	select {
+	case <-child.reaped:
+	case <-time.After(time.Second):
+		t.Fatal("late child not reaped")
+	}
+}
+
+func TestIdleSaveFailureReplacesProvisionalEvent(t *testing.T) {
+	s := newTestSupervisor(t, fakeLauncher{}, testDeadlines())
+	s.sequence = 1
+	event := providersession.Event{
+		ContractVersion: providersession.ContractVersion, Sequence: 1, OccurredAt: nowUTC(),
+		Session: s.session, Kind: providersession.EventProgress, Summary: "thread_idle",
+	}
+	reason := s.publishOrdered(event, "event", "completed", "idle", func() DisconnectReason { return DisconnectPersistenceFailure })
+	terminal := nextEvent(t, s)
+	if reason != DisconnectPersistenceFailure || terminal.Sequence != 1 || terminal.Summary != string(DisconnectPersistenceFailure) || terminal.State != providersession.StateDisconnected {
+		t.Fatalf("expected terminal failure at idle cursor: %+v", terminal)
+	}
+}
+
+func TestCancelledPublicationDoesNotReuseAuditedTurnSequence(t *testing.T) {
+	s := newTestSupervisor(t, fakeLauncher{}, testDeadlines())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	event := providersession.Event{
+		ContractVersion: providersession.ContractVersion, Sequence: 1, OccurredAt: nowUTC(),
+		Session: s.session, Kind: providersession.EventStateChanged, State: providersession.StateRunning, Summary: "turn_started",
+	}
+	reason := s.publishOrderedContext(ctx, event, "lifecycle", "accepted", "running", func() DisconnectReason {
+		cancel()
+		return ""
+	})
+	terminal := nextEvent(t, s)
+	if reason != DisconnectAuditFailure || terminal.Sequence != 2 || terminal.Summary != string(DisconnectAuditFailure) {
+		t.Fatalf("expired start was delivered or its sequence was reused: %+v", terminal)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		s.audit.mu.Lock()
+		records := s.audit.document.Segments[0].Records
+		complete := len(records) == 3 && records[0].EventSequence == 1 && records[1].Summary == "turn_started" && records[1].Outcome == "failed" && records[2].EventSequence == 2
+		s.audit.mu.Unlock()
+		if complete {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("delivery failure evidence missing")
 }

@@ -123,12 +123,18 @@ type recoverySnapshot struct {
 }
 
 func (s *Supervisor) persistIdle(eventCursor uint64) DisconnectReason {
+	return s.persistIdleContext(context.Background(), eventCursor)
+}
+
+// persistIdleContext carries caller cancellation through storage without holding
+// the state lock; a queued turn or changed selection invalidates the snapshot.
+func (s *Supervisor) persistIdleContext(parent context.Context, eventCursor uint64) DisconnectReason {
 	s.mu.RLock()
 	if s.store == nil {
 		s.mu.RUnlock()
 		return ""
 	}
-	if s.lifecycle.threadStatus == "idle" && (s.lifecycle.active || s.lifecycle.turnID != "" || s.lifecycle.itemID != "" || s.lifecycle.pending != nil || s.lifecycle.cancellation != nil) {
+	if s.lifecycle.threadStatus == "idle" && (s.lifecycle.startPending || s.lifecycle.active || s.lifecycle.turnID != "" || s.lifecycle.itemID != "" || s.lifecycle.pending != nil || s.lifecycle.cancellation != nil) {
 		s.mu.RUnlock()
 		return ""
 	}
@@ -136,7 +142,7 @@ func (s *Supervisor) persistIdle(eventCursor uint64) DisconnectReason {
 		s.mu.RUnlock()
 		return DisconnectPersistenceFailure
 	}
-	policyKey := s.lifecycle.policyKey
+	policyKey, selectedPolicyKey := s.lifecycle.policyKey, s.lifecycle.selectedPolicyKey
 	snapshot := recoverySnapshot{Version: snapshotVersion, Evidence: s.recoveryEvidence, Session: s.session, Policy: hex.EncodeToString(policyKey[:]), Lifecycle: "idle", Process: s.processRef, Connection: s.connectionRef, EventCursor: eventCursor, NextCursor: eventCursor + 1, SafeSummary: "thread_idle"}
 	store, journal, requestTimeout := s.store, s.audit, s.deadlines.Request
 	s.mu.RUnlock()
@@ -148,7 +154,7 @@ func (s *Supervisor) persistIdle(eventCursor uint64) DisconnectReason {
 	if journal == nil {
 		return DisconnectAuditFailure
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	ctx, cancel := context.WithTimeout(parent, requestTimeout)
 	defer cancel()
 	record := AuditRecord{Version: auditSchemaVersion, Operation: "persistence", Outcome: "accepted", Lifecycle: "idle", Summary: "thread_idle", Session: snapshot.Session, Progress: auditProgress(eventCursor), Latency: "none"}
 	if err := journal.append(ctx, record); err != nil {
@@ -157,14 +163,14 @@ func (s *Supervisor) persistIdle(eventCursor uint64) DisconnectReason {
 	if err := store.Save(ctx, snapshot.Evidence, data); err != nil {
 		return DisconnectPersistenceFailure
 	}
-	if !s.ownsIdleSnapshot(snapshot, policyKey) {
+	if !s.ownsIdleSnapshot(snapshot, policyKey, selectedPolicyKey) {
 		return DisconnectPersistenceFailure
 	}
 	record.Outcome = "completed"
 	if err := journal.append(ctx, record); err != nil {
 		return DisconnectAuditFailure
 	}
-	if !s.ownsIdleSnapshot(snapshot, policyKey) {
+	if !s.ownsIdleSnapshot(snapshot, policyKey, selectedPolicyKey) {
 		return DisconnectPersistenceFailure
 	}
 	return ""
@@ -172,13 +178,13 @@ func (s *Supervisor) persistIdle(eventCursor uint64) DisconnectReason {
 
 // idleSnapshotEligibleLocked requires the state lock and performs no storage I/O.
 func (s *Supervisor) idleSnapshotEligibleLocked(cursor uint64) bool {
-	return s.state != providersession.StateDisconnected && s.lifecycle.threadStatus == "idle" && !s.lifecycle.active && s.lifecycle.turnID == "" && s.lifecycle.itemID == "" && s.lifecycle.pending == nil && s.lifecycle.cancellation == nil && s.lifecycle.policyKey != [sha256.Size]byte{} && cursor != 0 && cursor == s.sequence
+	return s.state != providersession.StateDisconnected && s.lifecycle.threadStatus == "idle" && !s.lifecycle.startPending && !s.lifecycle.active && s.lifecycle.turnID == "" && s.lifecycle.itemID == "" && s.lifecycle.pending == nil && s.lifecycle.cancellation == nil && s.lifecycle.policyKey != [sha256.Size]byte{} && cursor != 0 && cursor == s.sequence
 }
 
-func (s *Supervisor) ownsIdleSnapshot(snapshot recoverySnapshot, policyKey [sha256.Size]byte) bool {
+func (s *Supervisor) ownsIdleSnapshot(snapshot recoverySnapshot, policyKey, selectedPolicyKey [sha256.Size]byte) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.idleSnapshotEligibleLocked(snapshot.EventCursor) && s.recoveryEvidence == snapshot.Evidence && s.session == snapshot.Session && s.processRef == snapshot.Process && s.connectionRef == snapshot.Connection && s.lifecycle.policyKey == policyKey
+	return s.idleSnapshotEligibleLocked(snapshot.EventCursor) && s.recoveryEvidence == snapshot.Evidence && s.session == snapshot.Session && s.processRef == snapshot.Process && s.connectionRef == snapshot.Connection && s.lifecycle.policyKey == policyKey && s.lifecycle.selectedPolicyKey == selectedPolicyKey
 }
 
 func parseSnapshot(data []byte, evidence string) (recoverySnapshot, error) {
@@ -204,12 +210,19 @@ var ErrRecoveryRejected = errors.New("app server recovery was rejected")
 // against a fresh initialized child before adopting the previously verified
 // idle thread. It never continues an active turn.
 func (s *Supervisor) RecoverBaseline(ctx context.Context, request providersession.RecoveryRequest, policy LifecyclePolicy) (LifecycleReference, providersession.EffectivePolicySnapshot, error) {
+	return s.recover(ctx, request, policy, true)
+}
+
+func (s *Supervisor) recover(ctx context.Context, request providersession.RecoveryRequest, policy LifecyclePolicy, allowIdleShutdown bool) (LifecycleReference, providersession.EffectivePolicySnapshot, error) {
+	if !s.reserveStartup() {
+		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
+	}
 	if err := request.Validate(); err != nil || policy.validate() != nil {
 		s.recoveryRequired("recovery_invalid")
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
 	}
 	s.mu.RLock()
-	fresh, configured, expected := !s.started && !s.initialized, s.store != nil, s.session
+	fresh, configured, expected := !s.initialized, s.store != nil, s.session
 	process, connection := s.processRef, s.connectionRef
 	s.mu.RUnlock()
 	if !fresh || !configured || request.Session != expected {
@@ -231,13 +244,18 @@ func (s *Supervisor) RecoverBaseline(ctx context.Context, request providersessio
 		s.recoveryRequired("audit_rejected")
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
 	}
-	recoveredCursor, err := s.audit.recoverCursorAfterIdleShutdown(ctx, request.RecoveryEvidence, snapshot.Session, snapshot.EventCursor, providersession.Correlation{ProcessIncarnationID: snapshot.Process, ConnectionID: snapshot.Connection})
+	recoveredCursor := snapshot.EventCursor
+	if allowIdleShutdown {
+		recoveredCursor, err = s.audit.recoverCursorAfterIdleShutdown(ctx, request.RecoveryEvidence, snapshot.Session, snapshot.EventCursor, providersession.Correlation{ProcessIncarnationID: snapshot.Process, ConnectionID: snapshot.Connection})
+	} else {
+		err = s.audit.recoverCursor(ctx, request.RecoveryEvidence, snapshot.Session, snapshot.EventCursor, providersession.Correlation{ProcessIncarnationID: snapshot.Process, ConnectionID: snapshot.Connection})
+	}
 	if err != nil {
 		s.recoveryRequired("audit_rejected")
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
 	}
 	s.mu.Lock()
-	if snapshot.Process == s.processRef || snapshot.Connection == s.connectionRef {
+	if s.state == providersession.StateDisconnected || snapshot.Process == s.processRef || snapshot.Connection == s.connectionRef {
 		s.mu.Unlock()
 		s.recoveryRequired("snapshot_rejected")
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
@@ -245,7 +263,7 @@ func (s *Supervisor) RecoverBaseline(ctx context.Context, request providersessio
 	s.sequence, s.recoveryEvidence = recoveredCursor, request.RecoveryEvidence
 	s.published.Store(s.sequence)
 	s.mu.Unlock()
-	if err := s.start(ctx, false); err != nil {
+	if err := s.startReserved(ctx, false); err != nil {
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
 	}
 	effective, err := s.SelectAgentPolicy(ctx, policy)
@@ -315,82 +333,11 @@ func (s *Supervisor) RecoverBaseline(ctx context.Context, request providersessio
 	return s.lifecycleReference(""), effective, nil
 }
 
-// Recover never reuses a prior child or continues prior work. It loads only a
-// safe idle snapshot, launches a fresh initialized child, then proves the
-// persisted thread is idle through one exact private reconciliation read.
+// Recover reselects the persisted effective policy on a fresh child and requires
+// the exact retained idle cursor. It never accepts a subsequent shutdown suffix.
 func (s *Supervisor) Recover(ctx context.Context, request providersession.RecoveryRequest, policy LifecyclePolicy) (LifecycleReference, error) {
-	if err := request.Validate(); err != nil || policy.validate() != nil {
-		s.recoveryRequired("recovery_invalid")
-		return LifecycleReference{}, ErrRecoveryRejected
-	}
-	s.mu.RLock()
-	fresh, configured, expected := !s.started && !s.initialized, s.store != nil, s.session
-	process, connection := s.processRef, s.connectionRef
-	s.mu.RUnlock()
-	if !fresh || !configured || request.Session != expected {
-		s.recoveryRequired("recovery_invalid")
-		return LifecycleReference{}, ErrRecoveryRejected
-	}
-	data, err := s.store.Load(ctx, request.RecoveryEvidence)
-	if err != nil {
-		s.recoveryRequired("snapshot_missing")
-		return LifecycleReference{}, ErrRecoveryRejected
-	}
-	snapshot, err := parseSnapshot(data, request.RecoveryEvidence)
-	policyKey := policy.key()
-	if err != nil || snapshot.Session != request.Session || snapshot.Policy != hex.EncodeToString(policyKey[:]) || snapshot.Process == process || snapshot.Connection == connection {
-		s.recoveryRequired("snapshot_rejected")
-		return LifecycleReference{}, ErrRecoveryRejected
-	}
-	if s.audit == nil || s.audit.recoverCursor(ctx, request.RecoveryEvidence, snapshot.Session, snapshot.EventCursor, providersession.Correlation{ProcessIncarnationID: snapshot.Process, ConnectionID: snapshot.Connection}) != nil {
-		s.recoveryRequired("audit_rejected")
-		return LifecycleReference{}, ErrRecoveryRejected
-	}
-	s.mu.Lock()
-	if snapshot.Process == s.processRef || snapshot.Connection == s.connectionRef {
-		s.mu.Unlock()
-		s.recoveryRequired("snapshot_rejected")
-		return LifecycleReference{}, ErrRecoveryRejected
-	}
-	s.sequence, s.recoveryEvidence = snapshot.EventCursor, request.RecoveryEvidence
-	s.published.Store(s.sequence)
-	s.lifecycle.threadID, s.lifecycle.policyKey, s.lifecycle.threadStatus = snapshot.Session.SessionID, policyKey, ""
-	s.lifecycle.declaredRoots = map[string]bool{}
-	for _, root := range policy.WritableRoots {
-		s.lifecycle.declaredRoots[filepath.Clean(root)] = true
-	}
-	s.mu.Unlock()
-	if err := s.start(ctx, false); err != nil {
-		return LifecycleReference{}, ErrRecoveryRejected
-	}
-	client, ready := s.lifecycleReady()
-	if !ready {
-		s.fail(DisconnectLifecycleRejected)
-		return LifecycleReference{}, ErrRecoveryRejected
-	}
-	params := policy.params()
-	params["threadId"], params["includeTurns"] = snapshot.Session.SessionID, false
-	result, err := s.lifecycleRequest(ctx, client, "thread/read", params)
-	if err != nil {
-		s.fail(client.failureReason())
-		return LifecycleReference{}, ErrRecoveryRejected
-	}
-	if reason := projectIdleReconciliation(result, snapshot.Session.SessionID); reason != "" {
-		s.fail(reason)
-		return LifecycleReference{}, ErrRecoveryRejected
-	}
-	s.mu.Lock()
-	if s.state == providersession.StateDisconnected || s.session != snapshot.Session || s.lifecycle.active || s.lifecycle.pending != nil || s.lifecycle.cancellation != nil {
-		s.mu.Unlock()
-		s.fail(DisconnectEventOrdering)
-		return LifecycleReference{}, ErrRecoveryRejected
-	}
-	s.lifecycle.threadStatus = "idle"
-	s.mu.Unlock()
-	if !s.emit(providersession.StateReady, "recovered_idle", "recovery", "completed") {
-		return LifecycleReference{}, ErrRecoveryRejected
-	}
-	return s.lifecycleReference(""), nil
+	reference, _, err := s.recover(ctx, request, policy, false)
+	return reference, err
 }
 
 // VerifyIdleContinuation proves that this incarnation committed idle evidence and

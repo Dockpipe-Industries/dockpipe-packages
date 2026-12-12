@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -27,6 +28,7 @@ type fakeChild struct {
 	stdoutR *io.PipeReader
 	stdoutW *io.PipeWriter
 	wait    chan struct{}
+	reaped  chan struct{}
 
 	mu        sync.Mutex
 	waitErr   error
@@ -36,13 +38,16 @@ type fakeChild struct {
 func newFakeChild() *fakeChild {
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
-	return &fakeChild{stdinR: stdinR, stdinW: stdinW, stdoutR: stdoutR, stdoutW: stdoutW, wait: make(chan struct{})}
+	return &fakeChild{stdinR: stdinR, stdinW: stdinW, stdoutR: stdoutR, stdoutW: stdoutW, wait: make(chan struct{}), reaped: make(chan struct{})}
 }
 
 func (c *fakeChild) Stdin() io.WriteCloser { return c.stdinW }
 func (c *fakeChild) Stdout() io.ReadCloser { return c.stdoutR }
 func (c *fakeChild) Wait() error {
 	<-c.wait
+	if c.reaped != nil {
+		close(c.reaped)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.waitErr
@@ -290,5 +295,20 @@ func TestNoReplayOrResumeAfterDisconnect(t *testing.T) {
 	case event := <-s.Events():
 		t.Fatalf("unexpected replay event: %+v", event)
 	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestHostLauncherRecognizesResolvedNpmEntrypoint(t *testing.T) {
+	root := t.TempDir()
+	launcher := HostLauncher{
+		Executable: filepath.Join(root, "@openai", "codex", "bin", "codex.js"),
+		Args:       []string{"app-server", "--stdio"},
+	}
+	if err := launcher.validateLaunch(); err != nil {
+		t.Fatal(err)
+	}
+	launcher.Executable = filepath.Join(root, "another", "bin", "codex.js")
+	if err := launcher.validateLaunch(); err == nil {
+		t.Fatal("accepted an unrelated script")
 	}
 }

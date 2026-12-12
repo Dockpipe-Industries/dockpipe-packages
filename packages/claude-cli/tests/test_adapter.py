@@ -2,9 +2,11 @@
 
 import errno
 import importlib.util
+import io
 import json
 import os
 import queue
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -162,7 +164,7 @@ class AdapterTests(unittest.TestCase):
     def test_thread_start_failures_reap_and_close_successfully_spawned_children(self):
         original_popen = subprocess.Popen
         original_start = threading.Thread.start
-        for operation, failed_start in (("probe", 1), ("turn", 1), ("turn", 2)):
+        for operation, failed_start in (("probe", 1), ("turn", 1), ("turn", 2), ("turn", 3)):
             with self.subTest(operation=operation, failed_start=failed_start):
                 processes = []
                 starts = 0
@@ -362,24 +364,19 @@ class AdapterTests(unittest.TestCase):
                         process.kill()
                         process.wait()
 
-    @unittest.skipUnless(os.name == "posix" and hasattr(os, "waitid"), "POSIX waitid fallback")
-    def test_unimplemented_observation_allows_natural_probe_exit_without_signals(self):
-        process = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(0.15)"], start_new_session=True,
-        )
-        try:
-            with mock.patch.object(adapter, "supports_nonreaping_wait", return_value=False):
-                adapter.prepare_exit_observer(process)
-                with mock.patch.object(adapter.os, "killpg") as signals:
-                    status = adapter.wait_for_exit(process, threading.Event(), time.monotonic() + 2)
-                    adapter.stop_process(process)
-            self.assertEqual(status, 0)
-            signals.assert_not_called()
-            self.assert_exited(process.pid)
-        finally:
-            if process.returncode is None:
-                process.kill()
-                process.wait()
+    @unittest.skipUnless(os.name == "posix", "POSIX process-group fallback")
+    def test_unobserved_metadata_exit_preserves_group_for_cleanup(self):
+        process = SimpleNamespace(exit_observer=None, wait=mock.Mock())
+        with self.assertRaisesRegex(adapter.AdapterError, "process-group ownership"):
+            adapter.wait_for_exit(process, threading.Event(), time.monotonic() + 1)
+        process.wait.assert_not_called()
+
+    def test_oversized_probe_does_not_reap_before_cleanup(self):
+        with mock.patch.object(adapter, "MAX_LINE_BYTES", 4):
+            with mock.patch.object(adapter, "wait_for_exit") as wait:
+                with self.assertRaisesRegex(adapter.AdapterError, "size limit"):
+                    adapter.probe([sys.executable, "-c", "print('oversized')"], [], threading.Event())
+                wait.assert_not_called()
 
     def test_reader_observed_eof_preserves_buffered_validation_after_eof_budget(self):
         observed = []
@@ -470,6 +467,266 @@ class AdapterTests(unittest.TestCase):
             # file confirms that no prompt was supplied to the refused child.
             if capture.exists():
                 self.assertEqual(capture.read_bytes(), b"")
+
+    def test_dropped_event_remains_a_transport_failure_after_final_delivery(self):
+        writer = object.__new__(adapter.HostWriter)
+        writer.delivery_failed = False
+        writer.worker = mock.Mock()
+        writer.worker.is_alive.return_value = False
+        writer._enqueue = mock.Mock(side_effect=[adapter.AdapterError("stalled host"), None, None])
+        with self.assertRaises(adapter.AdapterError):
+            writer.emit("delta", text="dropped")
+        self.assertFalse(writer.finish("failure", "host recovered"))
+        self.assertEqual(writer._enqueue.call_count, 3)
+
+    def test_cancellation_during_blocking_exit_observation_wins_for_all_statuses(self):
+        for status in (0, 1):
+            with self.subTest(status=status):
+                entered = threading.Event()
+                release = threading.Event()
+                cancelled = threading.Event()
+
+                def poll(timeout):
+                    entered.set()
+                    self.assertTrue(release.wait(timeout=1))
+                    return True
+
+                observer = SimpleNamespace(poll=poll)
+                process = SimpleNamespace(exit_observer=observer, returncode=None)
+
+                def cancel_during_poll():
+                    if entered.wait(timeout=1):
+                        cancelled.set()
+                        release.set()
+
+                worker = threading.Thread(target=cancel_during_poll)
+                worker.start()
+                try:
+                    with mock.patch.object(adapter, "stop_process", side_effect=lambda child: setattr(child, "returncode", status)):
+                        with self.assertRaisesRegex(adapter.AdapterError, "Turn cancelled"):
+                            adapter.wait_for_exit(process, cancelled, time.monotonic() + 2)
+                finally:
+                    release.set()
+                    worker.join(timeout=1)
+
+    def test_large_buffered_stream_is_not_mistaken_for_an_inherited_pipe(self):
+        received = []
+
+        def slow_emit(kind, **fields):
+            received.append(kind)
+            time.sleep(0.01)
+
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_SCENARIO": "burst"}):
+            with mock.patch.object(adapter, "STREAM_EOF_SECONDS", 0.05):
+                status, _ = adapter.run_turn(
+                    [sys.executable, str(FAKE)], adapter.StartRequest("test"),
+                    threading.Event(), slow_emit,
+                )
+        self.assertEqual(status, "success")
+        self.assertGreater(received.count("delta"), 32)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX containment independent of host delivery")
+    def test_exit_monitor_contains_descendant_while_host_emission_is_blocked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "pid"
+            checked = False
+
+            def slow_emit(kind, **fields):
+                nonlocal checked
+                if checked:
+                    return
+                checked = True
+                child_file = pid_file.with_suffix(".child")
+                for _ in range(100):
+                    if child_file.exists() and child_file.stat().st_size:
+                        break
+                    time.sleep(0.01)
+                time.sleep(0.15)
+                self.assert_exited(int(child_file.read_text()))
+
+            environment = {"FAKE_CLAUDE_SCENARIO": "held_stdout", "FAKE_CLAUDE_PID": str(pid_file)}
+            with mock.patch.dict(os.environ, environment):
+                with mock.patch.object(adapter, "STREAM_EOF_SECONDS", 0.05):
+                    status, _ = adapter.run_turn(
+                        [sys.executable, str(FAKE)], adapter.StartRequest("test"),
+                        threading.Event(), slow_emit,
+                    )
+            self.assertTrue(checked)
+            self.assertEqual(status, "unknown")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX aborted probe process group")
+    def test_aborted_unobserved_probe_contains_startup_descendants_before_reaping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            child_pid = Path(directory) / "child"
+            code = (
+                "import pathlib,subprocess,sys\n"
+                "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'])\n"
+                "pathlib.Path(sys.argv[1]).write_text(str(child.pid))\n"
+                "print('metadata',flush=True)\n"
+            )
+            with mock.patch.object(adapter, "ExitObserver", side_effect=adapter.AdapterError("unavailable")):
+                with mock.patch.object(adapter, "PREFLIGHT_SECONDS", 0.1):
+                    with self.assertRaises(adapter.AdapterError):
+                        adapter.probe([sys.executable, "-c", code, str(child_pid)], [], threading.Event())
+            self.assert_exited(int(child_pid.read_text()))
+
+    def test_whole_stream_budget_is_explicit_and_bounded(self):
+        frames = adapter.StreamQueue()
+        with mock.patch.object(adapter, "MAX_STREAM_BYTES", 8):
+            frames.put(b"12345678")
+            with self.assertRaises(adapter.StreamLimitError):
+                frames.put(b"9")
+        self.assertEqual(frames.total_bytes, 8)
+        self.assertEqual(frames.qsize(), 1)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX refused turn startup containment")
+    def test_refused_turn_contains_descendants_started_before_prompt_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            child_pid = Path(directory) / "child"
+            code = (
+                "import pathlib,subprocess,sys\n"
+                "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)'])\n"
+                "pathlib.Path(sys.argv[1]).write_text(str(child.pid))\n"
+            )
+
+            def unavailable(process):
+                for _ in range(100):
+                    if child_pid.exists() and child_pid.stat().st_size:
+                        break
+                    time.sleep(0.01)
+                raise adapter.AdapterError("observer unavailable")
+
+            with mock.patch.object(adapter, "ExitObserver", side_effect=unavailable):
+                with self.assertRaisesRegex(adapter.AdapterError, "cannot safely observe"):
+                    adapter.run_turn(
+                        [sys.executable, "-c", code, str(child_pid)], adapter.StartRequest("never sent"),
+                        threading.Event(), mock.Mock(),
+                    )
+            self.assert_exited(int(child_pid.read_text()))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable alias fixture")
+    def test_executable_selection_launches_canonical_target_after_alias_retarget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workspace, trusted, evil = root / "workspace", root / "trusted", root / "workspace" / "evil"
+            for path in (workspace, trusted, evil):
+                path.mkdir(exist_ok=True)
+            alias = root / "workspace-alias"
+            alias.symlink_to(workspace, target_is_directory=True)
+            route = workspace / "route"
+            for target, label in ((trusted, "trusted"), (evil, "untrusted")):
+                executable = target / "claude"
+                executable.write_text(f"#!{sys.executable}\nprint({label!r})\n")
+                executable.chmod(0o700)
+            for override in (True, False):
+                with self.subTest(override=override):
+                    route.symlink_to(trusted, target_is_directory=True)
+                    environment = {
+                        "CLAUDE_CLI_BIN": str(alias / "route" / "claude") if override else "",
+                        "PATH": str(alias / "route"),
+                    }
+                    with mock.patch.object(Path, "cwd", return_value=workspace):
+                        with mock.patch.dict(os.environ, environment):
+                            selected = adapter.installed_cli()
+                    self.assertEqual(selected, str(trusted / "claude"))
+                    route.unlink()
+                    route.symlink_to(evil, target_is_directory=True)
+                    result = subprocess.run([selected], capture_output=True, text=True, check=True, timeout=2)
+                    self.assertEqual(result.stdout.strip(), "trusted")
+                    route.unlink()
+
+    def test_queue_allocation_failure_precedes_any_cli_launch(self):
+        with mock.patch.object(adapter.subprocess, "Popen") as launch:
+            with mock.patch.object(adapter.queue, "Queue", side_effect=MemoryError("probe queue")):
+                with self.assertRaises(MemoryError):
+                    adapter.probe(["unused"], [], threading.Event())
+            launch.assert_not_called()
+            with mock.patch.object(adapter, "StreamQueue", side_effect=MemoryError("turn queue")):
+                with self.assertRaises(MemoryError):
+                    adapter.run_turn(["unused"], adapter.StartRequest("test"), threading.Event(), mock.Mock())
+            launch.assert_not_called()
+
+    def test_reader_limit_is_available_before_buffered_frames_are_consumed(self):
+        frames = adapter.StreamQueue()
+        data = io.BytesIO(b"12345\n12345\n")
+        with mock.patch.object(adapter, "MAX_STREAM_BYTES", 8):
+            adapter.read_events(data, frames, threading.Event())
+        self.assertEqual(frames.failure_outcome(), ("failure", "Claude CLI stream exceeded its total budget"))
+        self.assertEqual(frames.get_nowait(), b"12345\n")
+        self.assertIs(frames.get_nowait(), adapter.STREAM_LIMIT)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX no-observer reaped cancellation")
+    def test_cleanup_never_signals_already_reaped_group(self):
+        process = SimpleNamespace(exit_observer=None, returncode=0)
+        with mock.patch.object(adapter.os, "killpg") as signals:
+            adapter.stop_process(process)
+        signals.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX inherited group guard")
+    def test_shared_group_requires_direct_parent_and_current_session_leader(self):
+        with mock.patch.object(adapter.os, "getpid", return_value=101):
+            with mock.patch.object(adapter.os, "getppid", return_value=100):
+                for owner, session, group, expected in (
+                    ("100", 101, 101, True), ("99", 101, 101, False),
+                    ("100", 99, 101, False), ("100", 101, 99, False),
+                ):
+                    with self.subTest(owner=owner, session=session, group=group):
+                        with mock.patch.dict(os.environ, {"DOCKPIPE_AGENTS_GROUP_OWNER": owner}):
+                            with mock.patch.object(adapter.os, "getsid", return_value=session):
+                                with mock.patch.object(adapter.os, "getpgrp", return_value=group):
+                                    self.assertEqual(adapter.agents_owns_process_group(), expected)
+
+    def test_shared_group_cleanup_controls_only_the_direct_child(self):
+        process = SimpleNamespace(
+            shared_group=True, returncode=None, poll=mock.Mock(return_value=None),
+            terminate=mock.Mock(), wait=mock.Mock(return_value=0), kill=mock.Mock(),
+        )
+        with mock.patch.object(adapter.os, "killpg", create=True) as group_signals:
+            adapter.stop_process(process)
+        process.terminate.assert_called_once()
+        process.wait.assert_called_once_with(timeout=1)
+        group_signals.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "waitid"), "POSIX parent-owned forced Stop")
+    def test_parent_owned_group_contains_native_cli_after_adapter_is_killed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "pid"
+            child_file = pid_file.with_suffix(".child")
+            environment = {
+                **os.environ, "DOCKPIPE_AGENTS_GROUP_OWNER": str(os.getpid()),
+                "FAKE_CLAUDE_SCENARIO": "hang", "FAKE_CLAUDE_PID": str(pid_file),
+            }
+            process = subprocess.Popen(
+                [sys.executable, str(Path(__file__).with_name("launch_fixture.py"))],
+                env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                start_new_session=True,
+            )
+            try:
+                process.stdin.write(b'{"v":1,"op":"start","prompt":"fixture"}\n')
+                process.stdin.flush()
+                for _ in range(200):
+                    if child_file.exists() and child_file.stat().st_size:
+                        break
+                    time.sleep(0.01)
+                native_pid = int(pid_file.read_text())
+                descendant_pid = int(child_file.read_text())
+                self.assertEqual(os.getpgid(native_pid), process.pid)
+                self.assertEqual(os.getpgid(descendant_pid), process.pid)
+                os.kill(process.pid, signal.SIGKILL)
+                # The parent retains the adapter leader until group containment.
+                os.killpg(process.pid, signal.SIGKILL)
+                self.assertEqual(process.wait(timeout=2), -signal.SIGKILL)
+                self.assert_exited(native_pid)
+                self.assert_exited(descendant_pid)
+            finally:
+                if process.returncode is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait(timeout=2)
+                process.stdin.close()
+                process.stdout.close()
 
     def test_terminal_delivery_has_its_own_absolute_bound(self):
         writer = object.__new__(adapter.HostWriter)

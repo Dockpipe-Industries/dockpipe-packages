@@ -21,7 +21,7 @@ func TestIdleClaimSurvivesOwnerExitOnlyBeforeDispatch(t *testing.T) {
 			path := filepath.Join(root, "thread.idle")
 			marker := filepath.Join(root, "owner-ready")
 			claim := idleClaim{Evidence: "prior-evidence", Model: "model", Reasoning: "medium"}
-			if err := publishIdle(path, claim); err != nil {
+			if _, err := publishIdle(path, claim); err != nil {
 				t.Fatal(err)
 			}
 			executable, err := os.Executable()
@@ -65,6 +65,31 @@ func TestIdleClaimSurvivesOwnerExitOnlyBeforeDispatch(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestConsumedClaimRestoresOriginalEvidenceWhenWriteWasSkipped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "thread.idle")
+	claim := idleClaim{Evidence: "original", Model: "model", Reasoning: "high"}
+	if _, err := publishIdle(path, claim); err != nil {
+		t.Fatal(err)
+	}
+	reservation, err := reserveIdle(path, "cancelled", inputMessage{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reservation.consume(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("claim remains eligible after consumption: %v", err)
+	}
+	if err := reservation.finish(true); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := readIdle(path)
+	if err != nil || restored != claim {
+		t.Fatalf("no-write outcome did not restore the original evidence: %+v, %v", restored, err)
 	}
 }
 

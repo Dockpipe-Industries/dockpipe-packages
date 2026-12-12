@@ -1,6 +1,7 @@
 package appserversupervisor
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -68,6 +69,13 @@ type tokenUsageBreakdown struct {
 // handleNotification returns a safe disconnect reason rather than an error so
 // the protocol client can apply its one-shot fail-closed shutdown path.
 func (s *Supervisor) handleNotification(method string, raw json.RawMessage) DisconnectReason {
+	return s.handleNotificationContext(context.Background(), method, raw)
+}
+
+func (s *Supervisor) handleNotificationContext(ctx context.Context, method string, raw json.RawMessage) DisconnectReason {
+	if ctx.Err() != nil {
+		return DisconnectRequestDeadline
+	}
 	s.mu.Lock()
 	s.lastNotification = notificationClass(method)
 	s.mu.Unlock()
@@ -107,7 +115,7 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 	if containsModelReroute(raw) {
 		return DisconnectModelRerouted
 	}
-	if isEarlyTurnNotification(method) {
+	if isEarlyTurnNotification(method) || s.initialization.StableWire && method == "turn/completed" {
 		if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
 			return reason
 		}
@@ -332,7 +340,11 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 		if !s.validActiveTurn(params) {
 			return eventMismatch(params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID)
 		}
-		if s.lifecycle.cancellation != nil {
+		repeating, valid := providerErrorWillRepeat(raw)
+		if !valid {
+			return DisconnectMalformedEnvelope
+		}
+		if s.lifecycle.cancellation != nil && !repeating {
 			return DisconnectProviderError
 		}
 		if s.lifecycle.errorCount >= 16 {
@@ -350,9 +362,9 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 			return reason
 		}
 		s.mu.Unlock()
-		if !s.publish(event, "event", "completed", auditLifecycle(s.State())) {
+		if reason := s.publishOrderedContext(ctx, event, "event", "completed", auditLifecycle(s.State()), nil); reason != "" {
 			s.mu.Lock()
-			return DisconnectAuditFailure
+			return reason
 		}
 		s.mu.Lock()
 		if !s.lifecycle.deferredIdle || s.state == providersession.StateDisconnected || s.lifecycle.pending != nil {
@@ -368,9 +380,9 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 	s.sequence++
 	event := providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.sequence, OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventProgress, Correlation: correlation, Summary: summary}
 	s.mu.Unlock()
-	reason := s.publishOrdered(event, "event", "completed", auditLifecycle(s.State()), func() DisconnectReason {
+	reason := s.publishOrderedContext(ctx, event, "event", "completed", auditLifecycle(s.State()), func() DisconnectReason {
 		if persistIdle {
-			if reason := s.persistIdle(event.Sequence); reason != "" {
+			if reason := s.persistIdleContext(ctx, event.Sequence); reason != "" {
 				return reason
 			}
 		}
@@ -439,14 +451,14 @@ func (s *Supervisor) receiveEarlyNotification(method string, raw json.RawMessage
 
 // flushEarlyNotifications validates bounded pre-acknowledgement frames against
 // the exact accepted turn before releasing the protocol reader.
-func (s *Supervisor) flushEarlyNotifications() DisconnectReason {
+func (s *Supervisor) flushEarlyNotifications(ctx context.Context) DisconnectReason {
 	s.mu.Lock()
 	pending := s.lifecycle.earlyNotifications
 	s.lifecycle.earlyNotifications = nil
 	s.lifecycle.earlyNotificationBytes = 0
 	s.mu.Unlock()
 	for _, notification := range pending {
-		if reason := s.handleNotification(notification.method, notification.raw); reason != "" {
+		if reason := s.handleNotificationContext(ctx, notification.method, notification.raw); reason != "" {
 			return reason
 		}
 	}
@@ -846,6 +858,22 @@ func validItemType(kind string) bool {
 
 func safeTokenSummary(total uint64) string {
 	return "token_usage_total_" + strconv.FormatUint(total, 10)
+}
+
+func providerErrorWillRepeat(raw json.RawMessage) (bool, bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return false, false
+	}
+	value, present := fields[willRepeatField]
+	if !present {
+		return false, true
+	}
+	var repeating *bool
+	if json.Unmarshal(value, &repeating) != nil || repeating == nil {
+		return false, false
+	}
+	return *repeating, true
 }
 
 func classifyEventError(raw json.RawMessage) string {

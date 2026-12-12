@@ -163,6 +163,14 @@ func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
 	if second[1].Text != "final answer" {
 		t.Fatalf("completed text was not projected: %+v", second)
 	}
+
+	start.Prompt = "disconnect after ack"
+	unknown := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
+	checkEvents(t, unknown, "unknown", "thread", "done")
+	entries, err := os.ReadDir(filepath.Join(state, "attempts"))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("unreachable predecessor or disconnected attempt was retained: %v, %v", entries, err)
+	}
 }
 
 func TestBridgeForwardsApprovalAndCancelsOnEOF(t *testing.T) {
@@ -217,6 +225,13 @@ func TestBridgeInterruptsAfterApprovalResolution(t *testing.T) {
 	checkEvents(t, messages, "cancelled", "thread", "tool", "approval", "decision_received", "done")
 }
 
+func TestBridgeDeclinesRestrictedCommandWithoutPromptingForApproval(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "restricted approval", StateDir: state}
+	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
+	checkEvents(t, messages, "failure", "thread", "tool", "done")
+}
+
 func TestBridgeOutputStallCancelsTheOwner(t *testing.T) {
 	reader, writer := io.Pipe()
 	defer reader.Close()
@@ -269,6 +284,56 @@ func TestBridgeFlushesTerminalFrameWhileReaderMakesProgress(t *testing.T) {
 	case <-flushed:
 	case <-time.After(outputWriteDeadline):
 		t.Fatal("flush did not finish after the terminal frame")
+	}
+}
+
+type observedWriter struct {
+	io.Writer
+	start chan struct{}
+}
+
+func (writer observedWriter) Write(data []byte) (int, error) {
+	select {
+	case writer.start <- struct{}{}:
+	default:
+	}
+	return writer.Writer.Write(data)
+}
+
+func TestBridgeBackpressuresABurstUntilOutputCanDeliverTerminal(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	started := make(chan struct{}, 1)
+	stream := newOutputStream(observedWriter{Writer: writer, start: started}, nil)
+	stream.write(outputMessage{Type: "delta", Text: "first"})
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("writer did not begin")
+	}
+	for i := 0; i < maxOutputQueue; i++ {
+		stream.write(outputMessage{Type: "delta", Text: "queued"})
+	}
+	flushed := make(chan struct{})
+	go func() {
+		defer close(flushed)
+		stream.write(terminal("success", ""))
+		stream.close()
+		_ = writer.Close()
+	}()
+	scanner := bufio.NewScanner(reader)
+	var messages []outputMessage
+	for scanner.Scan() {
+		var message outputMessage
+		if err := json.Unmarshal(scanner.Bytes(), &message); err != nil {
+			t.Fatal(err)
+		}
+		messages = append(messages, message)
+	}
+	<-flushed
+	if len(messages) != maxOutputQueue+2 || messages[len(messages)-1].Type != "done" {
+		t.Fatalf("queue burst lost output: received %d messages", len(messages))
 	}
 }
 
@@ -449,13 +514,19 @@ func runFakeCodex() error {
 				itemNotice("item/started", "agentMessage", "", "")
 			}
 			response(map[string]any{"turn": map[string]string{"id": turnID, "status": "inProgress"}})
+			if prompt == "disconnect after ack" {
+				return nil
+			}
 			notice("thread/status/changed", map[string]any{"threadId": threadID, "status": map[string]string{"type": "active"}})
-			if prompt == "request approval" || prompt == "request approval then interrupt" {
+			if prompt == "request approval" || prompt == "request approval then interrupt" || prompt == "restricted approval" {
 				itemNotice("item/started", "commandExecution", "inProgress", "")
 				id := uint64(0)
 				params := map[string]any{
 					"threadId": threadID, "turnId": turnID, "itemId": itemID, "command": "pwd", "cwd": workspace,
 					"environmentId": "local", "startedAtMs": 10, "commandActions": []map[string]string{{"type": "unknown", "command": "pwd"}},
+				}
+				if prompt == "restricted approval" {
+					params["availableDecisions"] = []string{"decline", "cancel"}
 				}
 				_ = encoder.Encode(fakeEnvelope{ID: &id, Method: "item/commandExecution/requestApproval", Params: params})
 				continue
@@ -498,8 +569,13 @@ func runFakeCodex() error {
 			var result struct {
 				Decision string `json:"decision"`
 			}
-			if (prompt != "request approval" && prompt != "request approval then interrupt") || request.ID != 0 ||
-				json.Unmarshal(request.Result, &result) != nil || result.Decision != "accept" {
+			if request.ID != 0 || json.Unmarshal(request.Result, &result) != nil {
+				return errors.New("uncorrelated approval decision")
+			}
+			if prompt == "restricted approval" && result.Decision == "decline" {
+				continue
+			}
+			if (prompt != "request approval" && prompt != "request approval then interrupt") || result.Decision != "accept" {
 				return errors.New("uncorrelated approval decision")
 			}
 			if prompt == "request approval then interrupt" {

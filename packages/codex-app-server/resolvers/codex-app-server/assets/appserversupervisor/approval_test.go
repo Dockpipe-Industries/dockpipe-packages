@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -154,10 +155,11 @@ func TestApprovalRelayAcceptsZeroServerRequestID(t *testing.T) {
 		t.Fatal("expected zero-ID decision response")
 	}
 	var response struct {
-		ID     uint64         `json:"id"`
+		ID     *uint64        `json:"id"`
 		Result map[string]any `json:"result"`
 	}
-	if err := json.Unmarshal(scanner.Bytes(), &response); err != nil || response.ID != 0 || !sameResult(response.Result, map[string]any{"decision": "accept"}) {
+	if err := json.Unmarshal(scanner.Bytes(), &response); err != nil || response.ID == nil ||
+		*response.ID != 0 || !sameResult(response.Result, map[string]any{"decision": "accept"}) {
 		t.Fatalf("zero-ID decision response = %s, err=%v", scanner.Text(), err)
 	}
 	if err := <-done; err != nil {
@@ -166,6 +168,104 @@ func TestApprovalRelayAcceptsZeroServerRequestID(t *testing.T) {
 	sendNotification(t, child, "serverRequest/resolved", `{"threadId":"thread-1","requestId":0}`)
 	if resolved := nextEvent(t, s); resolved.State != providersession.StateRunning || resolved.Summary != "approval_resolved" {
 		t.Fatalf("zero-ID resolution event = %+v", resolved)
+	}
+}
+
+func TestNativeCommandApprovalHonorsOfferedDecisions(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		offered      []string
+		allowed      []string
+		nativeDenial string
+	}{
+		{
+			name: "deny-only", offered: []string{"decline", "cancel"},
+			allowed: []string{providersession.DecisionDeny}, nativeDenial: "decline",
+		},
+		{
+			name: "cancel-only", offered: []string{"cancel"},
+			allowed: []string{providersession.DecisionDeny}, nativeDenial: "cancel",
+		},
+		{
+			name: "one-time", offered: []string{"accept", "acceptForSession", "decline"},
+			allowed: []string{providersession.DecisionApprove, providersession.DecisionDeny}, nativeDenial: "decline",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, child, scanner, policy, _ := startApprovalTurn(t)
+			raw, err := json.Marshal(map[string]any{
+				"threadId": "thread-1", "turnId": "turn-1", "itemId": "item-1",
+				"cwd": policy.Workspace, "command": "pwd", "availableDecisions": test.offered,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			event := approvalRequest(t, s, child, 17, "item/commandExecution/requestApproval", string(raw))
+			if !slices.Equal(event.Approval.AllowedDecisions, test.allowed) {
+				t.Fatalf("neutral offers %v; want %v", event.Approval.AllowedDecisions, test.allowed)
+			}
+			assertNativeDenial(t, s, scanner, event.Approval.Correlation, 17, map[string]any{"decision": test.nativeDenial})
+		})
+	}
+}
+
+func TestNativePermissionRequestWithNullableInactiveFieldsIsDenyOnly(t *testing.T) {
+	s, child, scanner, policy, _ := startApprovalTurn(t)
+	raw, err := json.Marshal(map[string]any{
+		"threadId": "thread-1", "turnId": "turn-1", "itemId": "item-1", "cwd": policy.Workspace,
+		"startedAtMs": 123, "reason": "fixture reason", "environmentId": nil,
+		"permissions": map[string]any{
+			"network": nil, "fileSystem": map[string]any{"read": nil, "write": []string{policy.Workspace}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := approvalRequest(t, s, child, 18, "item/permissions/requestApproval", string(raw))
+	if !slices.Equal(event.Approval.AllowedDecisions, []string{providersession.DecisionDeny}) {
+		t.Fatalf("permission request offered expanded access: %v", event.Approval.AllowedDecisions)
+	}
+	assertNativeDenial(t, s, scanner, event.Approval.Correlation, 18, map[string]any{"permissions": map[string]any{}})
+}
+
+func assertNativeDenial(t *testing.T, s *Supervisor, scanner *bufio.Scanner, correlation providersession.Correlation, id uint64, want map[string]any) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Decide(context.Background(), providersession.ApprovalDecision{Correlation: correlation, Decision: providersession.DecisionDeny})
+	}()
+	if !scanner.Scan() {
+		t.Fatal("expected a native denial")
+	}
+	var response struct {
+		ID     *uint64        `json:"id"`
+		Result map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal(scanner.Bytes(), &response); err != nil || response.ID == nil || *response.ID != id || !sameResult(response.Result, want) {
+		t.Fatalf("native denial = %s, err=%v", scanner.Text(), err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if event := nextEvent(t, s); event.Summary != string(DisconnectApprovalDenied) {
+		t.Fatalf("denial outcome = %+v", event)
+	}
+}
+
+func TestApprovalPresentationUnavailableDuringExpiry(t *testing.T) {
+	s, child, _, _, _ := startApprovalTurn(t)
+	event := approvalRequest(t, s, child, 19, "item/commandExecution/requestApproval",
+		`{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1"}`)
+	s.mu.Lock()
+	s.lifecycle.pending.timer.Stop()
+	s.lifecycle.pending.presentation = "Run one command"
+	s.lifecycle.pending.expired = true
+	s.mu.Unlock()
+	if details := s.ApprovalPresentation(event.Approval.Correlation); details != "" {
+		t.Fatalf("approval display escaped expiry: %q", details)
+	}
+	if s.State() != providersession.StateWaitingForApproval {
+		t.Fatal("approval display lookup changed the expiry owner's lifecycle state")
 	}
 }
 

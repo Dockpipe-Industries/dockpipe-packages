@@ -303,7 +303,7 @@ func (r ApprovalRequest) Validate() error {
 		return err
 	}
 	want := []string{DecisionApprove, DecisionDeny}
-	if r.Reason == ApprovalReasonPermission {
+	if r.Reason == ApprovalReasonPermission || (r.Reason == ApprovalReasonCommandExecution && len(r.AllowedDecisions) == 1) {
 		want = []string{DecisionDeny}
 	} else if r.Reason != ApprovalReasonCommandExecution && r.Reason != ApprovalReasonWorkspaceChange {
 		return errors.New("known approval reason is required")
@@ -521,10 +521,16 @@ func (e Event) Validate() error {
 		if e.Approval == nil {
 			return errors.New("approval request is required")
 		}
+		if e.Approval.Correlation.SessionID != e.Session.SessionID {
+			return errors.New("approval request must identify the event session")
+		}
 		return e.Approval.Validate()
 	case EventUserInputRequested:
 		if e.UserInput == nil {
 			return errors.New("user-input request is required")
+		}
+		if e.UserInput.Correlation.SessionID != e.Session.SessionID {
+			return errors.New("user-input request must identify the event session")
 		}
 		return e.UserInput.Validate()
 	case EventCancellationRequested:

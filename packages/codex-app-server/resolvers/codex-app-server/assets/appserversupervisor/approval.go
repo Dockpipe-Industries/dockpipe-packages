@@ -40,6 +40,7 @@ const (
 
 type pendingRequest struct {
 	presentation     string
+	nativeDenial     string
 	providerID       uint64
 	kind             pendingKind
 	correlation      providersession.Correlation
@@ -76,6 +77,7 @@ type serverRequestParams struct {
 	EnvironmentID                string            `json:"environmentId"`
 	Cwd                          string            `json:"cwd"`
 	Patch                        string            `json:"patch"`
+	AvailableDecisions           json.RawMessage   `json:"availableDecisions"`
 	GrantRoot                    string            `json:"grantRoot"`
 	AdditionalPermissions        json.RawMessage   `json:"additionalPermissions"`
 	NetworkApprovalContext       json.RawMessage   `json:"networkApprovalContext"`
@@ -99,6 +101,14 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 	kind, approvalReason, allowedDecisions, reason := classifyServerRequest(method, params)
 	if reason != "" {
 		return reason
+	}
+	nativeDenial := "decline"
+	if kind == pendingCommand {
+		var ok bool
+		allowedDecisions, nativeDenial, ok = commandApprovalDecisions(params.AvailableDecisions)
+		if !ok {
+			return DisconnectUnsupportedEvent
+		}
 	}
 	var inputQuestion *providerUserInputQuestion
 	if kind == pendingUserInput {
@@ -146,7 +156,7 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 	decisionRef := "decision-" + strconv.FormatUint(s.lifecycle.requestCounter, 10)
 	correlation := s.eventCorrelation(s.lifecycle.turnID, s.lifecycle.itemID)
 	correlation.RequestID, correlation.DecisionID = requestRef, decisionRef
-	pending := &pendingRequest{providerID: providerID, kind: kind, correlation: correlation}
+	pending := &pendingRequest{providerID: providerID, kind: kind, correlation: correlation, nativeDenial: nativeDenial}
 	if s.initialization.StableWire {
 		pending.presentation = s.approvalPresentationLocked(kind, params)
 	}
@@ -197,11 +207,12 @@ func serverRequestShapeAllowed(method string, raw json.RawMessage) bool {
 	switch method {
 	case "item/commandExecution/requestApproval":
 		allowed = []string{"threadId", "turnId", "itemId", "command", "cwd", "reason", "startedAtMs", "environmentId", "commandActions",
-			"approvalId", "additionalPermissions", "networkApprovalContext", "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments"}
+			"approvalId", "additionalPermissions", "networkApprovalContext", "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments", "availableDecisions"}
 	case "item/fileChange/requestApproval":
 		allowed = []string{"threadId", "turnId", "itemId", "patch", "reason", "grantRoot", "startedAtMs"}
 	case "item/permissions/requestApproval":
-		allowed = []string{"threadId", "turnId", "itemId", "permissions", "additionalPermissions", "networkApprovalContext", "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments"}
+		allowed = []string{"threadId", "turnId", "itemId", "permissions", "cwd", "environmentId", "reason", "startedAtMs",
+			"additionalPermissions", "networkApprovalContext", "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments"}
 	case "item/tool/requestUserInput":
 		allowed = []string{"threadId", "turnId", "itemId", "questions", "autoResolutionMs"}
 	default:
@@ -258,7 +269,7 @@ func classifyServerRequest(method string, params serverRequestParams) (pendingKi
 		if unsafeApprovalExtension(params) {
 			return 0, "", nil, DisconnectUnsupportedEvent
 		}
-		return pendingCommand, providersession.ApprovalReasonCommandExecution, []string{providersession.DecisionApprove, providersession.DecisionDeny}, ""
+		return pendingCommand, providersession.ApprovalReasonCommandExecution, nil, ""
 	case "item/fileChange/requestApproval":
 		if strings.TrimSpace(params.GrantRoot) != "" {
 			return 0, "", nil, DisconnectUnsupportedEvent
@@ -274,6 +285,47 @@ func classifyServerRequest(method string, params serverRequestParams) (pendingKi
 	default:
 		return 0, "", nil, DisconnectUnsupportedEvent
 	}
+}
+
+// commandApprovalDecisions allows only one-time approvals. An offered native
+// decline or cancel is preferred to closing the transport for a local denial.
+func commandApprovalDecisions(raw json.RawMessage) ([]string, string, bool) {
+	if len(raw) == 0 || explicitJSONNull(raw) {
+		return []string{providersession.DecisionApprove, providersession.DecisionDeny}, "decline", true
+	}
+	var choices []json.RawMessage
+	if json.Unmarshal(raw, &choices) != nil || len(choices) > 8 {
+		return nil, "", false
+	}
+	approve := false
+	denial := ""
+	for _, choice := range choices {
+		var name string
+		if json.Unmarshal(choice, &name) != nil {
+			fields, valid := objectFields(choice, "acceptWithExecpolicyAmendment", "applyNetworkPolicyAmendment")
+			if !valid || len(fields) != 1 {
+				return nil, "", false
+			}
+			continue
+		}
+		switch name {
+		case "accept":
+			approve = true
+		case "decline":
+			denial = name
+		case "cancel":
+			if denial == "" {
+				denial = name
+			}
+		case "acceptForSession":
+		default:
+			return nil, "", false
+		}
+	}
+	if approve {
+		return []string{providersession.DecisionApprove, providersession.DecisionDeny}, denial, true
+	}
+	return []string{providersession.DecisionDeny}, denial, true
 }
 
 func cloneApprovalRequest(request providersession.ApprovalRequest) providersession.ApprovalRequest {
@@ -541,25 +593,16 @@ func (s *Supervisor) rejectUserInputResponse(reason DisconnectReason, err error)
 }
 
 func (s *Supervisor) permissionScopeDeclared(raw json.RawMessage) bool {
-	fields, ok := objectFields(raw, "fileSystem")
-	if !ok {
+	fields, ok := objectFields(raw, "fileSystem", "network")
+	if !ok || presentJSON(fields["network"]) {
 		return false
 	}
-	if !nestedObjectFields(fields["fileSystem"], "write") {
-		return false
-	}
-	var permissions struct {
-		FileSystem map[string]json.RawMessage `json:"fileSystem"`
-	}
-	if json.Unmarshal(raw, &permissions) != nil || len(permissions.FileSystem) != 1 {
-		return false
-	}
-	write, found := permissions.FileSystem["write"]
-	if !found {
+	fileSystem, ok := objectFields(fields["fileSystem"], "read", "write")
+	if !ok || presentJSON(fileSystem["read"]) {
 		return false
 	}
 	var roots []string
-	if json.Unmarshal(write, &roots) != nil || len(roots) == 0 {
+	if json.Unmarshal(fileSystem["write"], &roots) != nil || len(roots) == 0 {
 		return false
 	}
 	for _, root := range roots {
@@ -600,8 +643,12 @@ func (s *Supervisor) Decide(parent context.Context, decision providersession.App
 	}
 	client := s.client
 	pending.decisionInFlight = true
-	providerID, result := pending.providerID, decisionResult(pending.kind, decision.Decision)
+	providerID, result := pending.providerID, pending.decisionResult(decision.Decision)
 	s.mu.Unlock()
+	if result == nil {
+		s.fail(DisconnectApprovalDenied)
+		return ErrDecisionUnavailable
+	}
 	ctx, cancel := context.WithTimeout(parent, s.deadlines.Request)
 	defer cancel()
 	if client == nil || client.respond(ctx, providerID, result) != nil {
@@ -620,14 +667,17 @@ func (s *Supervisor) Decide(parent context.Context, decision providersession.App
 	return nil
 }
 
-func decisionResult(kind pendingKind, decision string) map[string]any {
-	if kind == pendingPermission {
+func (pending *pendingRequest) decisionResult(decision string) map[string]any {
+	if pending.kind == pendingPermission {
 		return map[string]any{"permissions": map[string]any{}}
 	}
 	if decision == providersession.DecisionApprove {
 		return map[string]any{"decision": "accept"}
 	}
-	return map[string]any{"decision": "decline"}
+	if pending.nativeDenial == "" {
+		return nil
+	}
+	return map[string]any{"decision": pending.nativeDenial}
 }
 
 func (s *Supervisor) rejectDecision(reason DisconnectReason) error {
@@ -654,9 +704,11 @@ func (s *Supervisor) expirePending(correlation providersession.Correlation) {
 		return
 	}
 	if responseUnclaimed && pending.kind != pendingUserInput && client != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), s.deadlines.Request)
-		_ = client.respond(ctx, pending.providerID, decisionResult(pending.kind, providersession.DecisionDeny))
-		cancel()
+		if response := pending.decisionResult(providersession.DecisionDeny); response != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), s.deadlines.Request)
+			_ = client.respond(ctx, pending.providerID, response)
+			cancel()
+		}
 	}
 	s.fail(DisconnectRequestDeadline)
 }
@@ -720,7 +772,7 @@ func (s *Supervisor) ApprovalPresentation(correlation providersession.Correlatio
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	request := s.lifecycle.pending
-	if request == nil || request.correlation != correlation || request.approval == nil {
+	if request == nil || request.expired || request.correlation != correlation || request.approval == nil {
 		return ""
 	}
 	return request.presentation

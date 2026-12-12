@@ -1,11 +1,16 @@
 package appserversupervisor
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"dockpipe.packages/codex-app-server/providersession"
 )
 
 func TestStableNotificationFieldsRetainOnlySafeMetadata(t *testing.T) {
@@ -113,5 +118,88 @@ func TestNativeContextCompactionAcceptsEqualCumulativeTokenCounts(t *testing.T) 
 		if total == 19 && event.Summary != string(DisconnectEventOrdering) {
 			t.Fatalf("decreasing cumulative usage was accepted: %+v", event)
 		}
+	}
+}
+
+func TestStableTerminalCanArriveBeforeFirstItem(t *testing.T) {
+	for _, status := range []string{"failed", "interrupted"} {
+		t.Run(status, func(t *testing.T) {
+			s, child, scanner := initializedStableLifecycle(t)
+			policy := selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})
+			thread := startStableFixtureThread(t, s, child, scanner, policy)
+			if event := nextEvent(t, s); event.State != providersession.StateReady {
+				t.Fatal(event)
+			}
+			result := make(chan error, 1)
+			go func() {
+				_, err := s.StartTurn(context.Background(), thread, policy, "turn-input-1")
+				result <- err
+			}()
+			_ = lifecycleRequest(t, scanner, "turn/start", 3)
+			terminal, err := json.Marshal(map[string]any{
+				"threadId": thread.Session.SessionID,
+				"turn":     map[string]string{"id": "turn-1", "status": status},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sendNotification(t, child, "turn/completed", string(terminal))
+			_, _ = child.stdoutW.Write([]byte(response(3, `{"turn":{"id":"turn-1","status":"inProgress"}}`)))
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+			if event := nextEvent(t, s); event.State != providersession.StateRunning {
+				t.Fatalf("start = %+v", event)
+			}
+			if event := nextEvent(t, s); event.Summary != "turn_"+status || event.Correlation.InteractionID != "turn-1" {
+				t.Fatalf("early terminal = %+v", event)
+			}
+		})
+	}
+}
+
+func TestEarlyEventPublicationUsesTurnStartContext(t *testing.T) {
+	s, child, scanner := initializedStableLifecycle(t)
+	policy := selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})
+	thread := startStableFixtureThread(t, s, child, scanner, policy)
+	for len(s.events) < cap(s.events)-1 {
+		s.events <- providersession.Event{}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		turn, err := s.StartTurn(ctx, thread, policy, "turn-input-1")
+		if turn != (LifecycleReference{}) {
+			err = errors.New("undelivered early progress returned a turn reference")
+		}
+		result <- err
+	}()
+	_ = lifecycleRequest(t, scanner, "turn/start", 3)
+	sendNotification(t, child, "item/started", `{"threadId":"thread-1","turnId":"turn-1","item":{"id":"item-1","type":"agentMessage","status":"inProgress"}}`)
+	_, _ = child.stdoutW.Write([]byte(response(3, `{"turn":{"id":"turn-1","status":"inProgress"}}`)))
+
+	deadline := time.After(500 * time.Millisecond)
+	for {
+		s.mu.RLock()
+		reachedPublication := s.lifecycle.itemID == "item-1"
+		s.mu.RUnlock()
+		if reachedPublication {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("the buffered event did not reach publication")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if err == nil || strings.Contains(err.Error(), "turn reference") {
+			t.Fatalf("early publication = %v", err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("early event delivery ignored the turn start context")
 	}
 }

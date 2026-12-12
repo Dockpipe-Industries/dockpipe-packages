@@ -83,11 +83,15 @@ def installed_tool(name):
         if not directory.is_absolute():
             continue
         candidate = directory / filename
-        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+        try:
+            resolved = candidate.resolve(strict=True)
+            parent = directory.resolve(strict=True)
+        except (OSError, RuntimeError):
             continue
-        if directory.resolve().is_relative_to(workspace) or candidate.resolve().is_relative_to(workspace):
+        if any(path.is_relative_to(workspace) for path in (candidate, parent, resolved)):
             continue
-        return str(candidate)
+        if resolved.is_file() and os.access(resolved, os.X_OK):
+            return str(resolved)
     raise ValueError(f"No installed {name} executable found outside the workspace.")
 
 

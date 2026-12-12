@@ -91,6 +91,7 @@ func (g *lifecycleGate) Unlock() {
 
 type lifecycleState struct {
 	threadID               string
+	lastFinishedTurn       string
 	turnID                 string
 	itemID                 string
 	itemType               string
@@ -558,8 +559,6 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
 	}
 	s.lifecycle.startPending = true
-	s.completedTurnText = ""
-	s.completedTurnTextReady = false
 	s.mu.Unlock()
 	params := policy.params()
 	if s.initialization.StableWire {
@@ -578,8 +577,13 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		s.mu.Lock()
 		if s.ownsLifecycleClientLocked(client) {
 			s.lifecycle.startPending = false
+			s.lifecycle.earlyNotifications = nil
+			s.lifecycle.earlyNotificationBytes = 0
 		}
 		s.mu.Unlock()
+		if errors.Is(err, ErrClaimRejected) {
+			return LifecycleReference{}, ErrClaimRejected
+		}
 		s.fail(client.failureReason())
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
@@ -595,6 +599,9 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		s.mu.Unlock()
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
+	s.lifecycle.lastFinishedTurn = ""
+	s.completedTurnText = ""
+	s.completedTurnTextReady = false
 	s.lifecycle.turnID, s.lifecycle.itemID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.startPending = turnID, "", true, steerable, false
 	s.lifecycle.turnNotified, s.lifecycle.warningNotified, s.lifecycle.errorCount, s.lifecycle.tokenTotal = false, false, 0, 0
 	resultReference := s.lifecycleReferenceLocked(turnID)
@@ -622,7 +629,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	if !s.auditOperationContext(ctx, "lifecycle", "accepted", "running", "turn_started", resultReference.Correlation, started) || !s.ownsLifecycleClient(client) {
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
-	if reason := s.flushEarlyNotifications(); reason != "" {
+	if reason := s.flushEarlyNotifications(ctx); reason != "" {
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
 	if ctx.Err() != nil {
