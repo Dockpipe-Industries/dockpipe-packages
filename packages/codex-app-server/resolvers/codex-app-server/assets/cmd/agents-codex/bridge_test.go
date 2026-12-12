@@ -147,7 +147,7 @@ func checkEvents(t *testing.T, messages []outputMessage, status string, types ..
 }
 
 func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
-	_, state := fakeEnvironment(t)
+	workspace, state := fakeEnvironment(t)
 	start := inputMessage{Version: 1, Operation: "start", Prompt: "stream and steer", StateDir: state, ReadOnly: true, Reasoning: "low"}
 	steerOnDelta := func(message outputMessage) (*inputMessage, bool) {
 		if message.Type == "delta" {
@@ -162,6 +162,14 @@ func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
 		t.Fatalf("unexpected streamed events: %+v", first)
 	}
 
+	canonicalWorkspace, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := claimPath(state, canonicalWorkspace, first[0].Thread)
+	if err := os.Rename(path, path+".prepared"); err != nil {
+		t.Fatal(err)
+	}
 	start.Thread = first[0].Thread
 	start.Prompt = "resume with no deltas"
 	start.Reasoning = "high"
@@ -610,6 +618,17 @@ func runFakeCodex() error {
 				params := map[string]any{
 					"threadId": threadID, "turnId": turnID, "itemId": itemID, "command": "pwd", "cwd": workspace,
 					"environmentId": "local", "startedAtMs": 10, "commandActions": []map[string]string{{"type": "unknown", "command": "pwd"}},
+				}
+				if prompt == "request approval" {
+					// Native 0.144.1 offers a persistent alternative alongside
+					// the one-time choice. Only the latter may reach the wire.
+					proposal := []string{"pwd"}
+					params["proposedExecpolicyAmendment"] = proposal
+					params["availableDecisions"] = []any{
+						"accept",
+						map[string]any{"acceptWithExecpolicyAmendment": map[string]any{"execpolicy_amendment": proposal}},
+						"cancel",
+					}
 				}
 				if prompt == "restricted approval" {
 					params["availableDecisions"] = []string{"decline", "cancel"}

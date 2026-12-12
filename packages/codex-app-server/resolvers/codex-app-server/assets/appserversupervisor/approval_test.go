@@ -1010,3 +1010,18 @@ func sameResult(got, want map[string]any) bool {
 	wantJSON, _ := json.Marshal(want)
 	return string(gotJSON) == string(wantJSON)
 }
+
+func TestPersistentSuggestionRequiresMatchingOptionalChoice(t *testing.T) {
+	params := serverRequestParams{ProposedExecpolicyAmendment: json.RawMessage(`["pwd"]`)}
+	for _, choices := range []string{
+		`["accept","cancel"]`,
+		`[{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["pwd"]}},"cancel"]`,
+		`["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["other"]}}]`,
+		`["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["pwd"],"extra":true}}]`,
+	} {
+		params.AvailableDecisions = json.RawMessage(choices)
+		if optionalPolicySuggestion(params) {
+			t.Fatalf("accepted unsupported policy suggestion: %s", choices)
+		}
+	}
+}

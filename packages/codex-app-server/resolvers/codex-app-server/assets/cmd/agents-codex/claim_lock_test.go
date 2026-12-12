@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -11,11 +12,7 @@ import (
 )
 
 func TestIdleClaimSurvivesOwnerExitOnlyBeforeDispatch(t *testing.T) {
-	for _, consume := range []bool{false, true} {
-		name := "before_dispatch"
-		if consume {
-			name = "after_dispatch_boundary"
-		}
+	for _, name := range []string{"before_preparation", "during_preparation_sync", "after_preparation", "after_dispatch_boundary"} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			path := filepath.Join(root, "thread.idle")
@@ -52,7 +49,7 @@ func TestIdleClaimSurvivesOwnerExitOnlyBeforeDispatch(t *testing.T) {
 			_ = owner.Wait()
 
 			resumed, err := reserveIdle(path, "later", inputMessage{})
-			if consume {
+			if name == "after_dispatch_boundary" {
 				if resumed != nil || !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("possibly dispatched prompt became eligible again, reservation=%v err=%v", resumed, err)
 				}
@@ -78,6 +75,9 @@ func TestConsumedClaimRestoresOriginalEvidenceWhenWriteWasSkipped(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := reservation.prepare(); err != nil {
+		t.Fatal(err)
+	}
 	if err := reservation.consume(); err != nil {
 		t.Fatal(err)
 	}
@@ -87,9 +87,12 @@ func TestConsumedClaimRestoresOriginalEvidenceWhenWriteWasSkipped(t *testing.T) 
 	if err := reservation.finish(true); err != nil {
 		t.Fatal(err)
 	}
-	restored, err := readIdle(path)
-	if err != nil || restored != claim {
+	restored, err := reserveIdle(path, "next", inputMessage{})
+	if err != nil || restored.claim != claim {
 		t.Fatalf("no-write outcome did not restore the original evidence: %+v, %v", restored, err)
+	}
+	if err := restored.finish(true); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -116,7 +119,40 @@ func holdClaimFixture(path, marker, phase string) error {
 	if err != nil {
 		return err
 	}
-	defer owner.finish(true)
+	cleanupDeferred := false
+	defer func() {
+		if !cleanupDeferred {
+			_ = owner.finish(true)
+		}
+	}()
+	if phase == "during_preparation_sync" {
+		syncEntered := make(chan struct{})
+		stopSync := make(chan struct{})
+		defer close(stopSync)
+		owner.syncDirectory = func(string) error {
+			close(syncEntered)
+			<-stopSync
+			return nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-syncEntered
+			cancel()
+		}()
+		tracker := &dispatchClaim{}
+		if err := tracker.prepare(ctx, owner); !errors.Is(err, context.Canceled) {
+			return errors.New("preparation did not stop waiting for the blocked sync")
+		}
+		cleanupDeferred = true
+		if _, finished := tracker.finish(ctx, func() error { return owner.finish(true) }); finished {
+			return errors.New("cleanup did not leave the lock held during the blocked sync")
+		}
+	}
+	if phase == "after_preparation" || phase == "after_dispatch_boundary" {
+		if err := owner.prepare(); err != nil {
+			return err
+		}
+	}
 	if phase == "after_dispatch_boundary" {
 		if err := owner.consume(); err != nil {
 			return err

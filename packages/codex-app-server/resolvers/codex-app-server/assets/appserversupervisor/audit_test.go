@@ -366,3 +366,40 @@ func TestStoreDirectoryRetryRecommitsExistingAncestorEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestExistingStoreDoesNotRequireReadAccessToUnrelatedAncestors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory search permissions")
+	}
+	opaque := filepath.Join(t.TempDir(), "opaque")
+	root := filepath.Join(opaque, "private", "existing-store")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(opaque, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(opaque, 0o700) })
+	if err := MakeStoreDirectory(root); err != nil {
+		t.Fatalf("existing store inspected unrelated ancestor: %v", err)
+	}
+	session := providersession.SessionRef{Provider: "test", SessionID: "session"}
+	journal := newAuditJournal(session, "private-evidence", FileAuditStore{Root: root})
+	if err := journal.append(context.Background(), auditTestRecord(session, 1)); err != nil {
+		t.Fatalf("private existing store required ancestor read permission: %v", err)
+	}
+}
+
+func TestExistingStoreDoesNotSyncUnrelatedAncestorEntries(t *testing.T) {
+	root := t.TempDir()
+	calls := 0
+	if err := makeStoreDirectory(root, func(string) error {
+		calls++
+		return errors.New("unrelated existing entry must not be synced")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Fatal("existing directory introduced an ancestor sync obligation")
+	}
+}

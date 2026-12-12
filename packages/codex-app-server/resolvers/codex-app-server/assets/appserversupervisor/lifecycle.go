@@ -576,7 +576,6 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
 	}
 	s.lifecycle.startPending = true
-	s.lifecycle.deferredIdle = false
 	s.mu.Unlock()
 	params := policy.params()
 	if s.initialization.StableWire {
@@ -592,14 +591,23 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	}
 	result, err := s.lifecycleRequestOrdered(ctx, client, "turn/start", params, applied, writeHooks...)
 	if err != nil {
+		claimRejected := errors.Is(err, ErrClaimRejected)
+		var idleEvent providersession.Event
+		var idleDone chan struct{}
 		s.mu.Lock()
 		if s.ownsLifecycleClientLocked(client) {
 			s.lifecycle.startPending = false
 			s.lifecycle.earlyNotifications = nil
 			s.lifecycle.earlyNotificationBytes = 0
+			if claimRejected {
+				idleEvent, idleDone = s.reserveDeferredIdleLocked()
+			}
 		}
 		s.mu.Unlock()
-		if errors.Is(err, ErrClaimRejected) {
+		if claimRejected {
+			if idleDone != nil {
+				go s.restoreDeferredIdle(idleEvent, idleDone)
+			}
 			return LifecycleReference{}, ErrClaimRejected
 		}
 		s.fail(client.failureReason())
@@ -617,6 +625,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		s.mu.Unlock()
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
+	s.lifecycle.deferredIdle = false
 	s.lifecycle.lastFinishedTurn = ""
 	s.completedTurnText = ""
 	s.completedTurnTextReady = false
@@ -658,6 +667,16 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
 	return resultReference, nil
+}
+
+// restoreDeferredIdle completes the prior turn's event without extending the
+// rejected start's caller deadline. The idle reservation excludes new starts.
+func (s *Supervisor) restoreDeferredIdle(event providersession.Event, done chan struct{}) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.deadlines.Request)
+	defer cancel()
+	if reason := s.publishIdle(ctx, event, done); reason != "" {
+		s.fail(reason)
+	}
 }
 
 // SteerTurn is allowed only for the current active steerable turn.

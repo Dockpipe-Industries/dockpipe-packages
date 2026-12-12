@@ -141,6 +141,10 @@ func (s *Supervisor) Catalog(ctx context.Context) (providersession.ModelReasonin
 	}
 	defer s.lifecycleMu.Unlock()
 
+	return s.loadModelCatalog(ctx)
+}
+
+func (s *Supervisor) loadModelCatalog(ctx context.Context) (providersession.ModelReasoningCatalog, error) {
 	s.mu.RLock()
 	client := s.client
 	if !s.ownsLifecycleClientLocked(client) {
@@ -224,19 +228,7 @@ func (s *Supervisor) selectModelReasoning(ctx context.Context, selection provide
 	if err := selection.Validate(catalog); err != nil {
 		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
-	policy := providersession.EffectivePolicySnapshot{
-		Selection:             selection,
-		EffectiveModelRef:     selection.ModelRef,
-		EffectiveReasoningRef: selection.ReasoningRef,
-		Approval: providersession.PolicySelection{
-			SelectedRef:  humanReviewPolicyRef,
-			EffectiveRef: humanReviewPolicyRef,
-		},
-		Sandbox: providersession.PolicySelection{
-			SelectedRef:  workspaceWritePolicyRef,
-			EffectiveRef: workspaceWritePolicyRef,
-		},
-	}
+	policy := baselineEffectivePolicy(selection)
 	if err := policy.Validate(catalog); err != nil {
 		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
@@ -254,6 +246,22 @@ func (s *Supervisor) selectModelReasoning(ctx context.Context, selection provide
 	s.effectivePolicy = &stored
 	s.mu.Unlock()
 	return cloneEffectivePolicy(policy), nil
+}
+
+func baselineEffectivePolicy(selection providersession.ModelReasoningSelection) providersession.EffectivePolicySnapshot {
+	return providersession.EffectivePolicySnapshot{
+		Selection:             selection,
+		EffectiveModelRef:     selection.ModelRef,
+		EffectiveReasoningRef: selection.ReasoningRef,
+		Approval: providersession.PolicySelection{
+			SelectedRef:  humanReviewPolicyRef,
+			EffectiveRef: humanReviewPolicyRef,
+		},
+		Sandbox: providersession.PolicySelection{
+			SelectedRef:  workspaceWritePolicyRef,
+			EffectiveRef: workspaceWritePolicyRef,
+		},
+	}
 }
 
 // ProjectNativePolicies validates and pins one complete fixture-backed stable
@@ -518,7 +526,7 @@ func BaselineLifecyclePolicy(workspace, model, reasoning string) (LifecyclePolic
 func (s *Supervisor) SelectBaselinePolicy(ctx context.Context, model, reasoning string) (providersession.EffectivePolicySnapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
 	defer cancel()
-	return s.selectAgentPolicy(ctx, model, reasoning, false)
+	return s.selectAgentPolicy(ctx, model, reasoning, "")
 }
 
 // SelectAgentPolicy selects the exact model and matching native sandbox mode.
@@ -531,82 +539,153 @@ func (s *Supervisor) SelectAgentPolicy(ctx context.Context, policy LifecyclePoli
 	if err := policy.validate(); err != nil {
 		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
-	readOnly := policy.Sandbox == providerSandboxReadOnly
-	if readOnly {
-		if err := s.bindReadOnlyWorkspace(ctx, policy); err != nil {
-			return providersession.EffectivePolicySnapshot{}, err
-		}
+	verifiedWorkspace := ""
+	if policy.Sandbox == providerSandboxReadOnly {
+		verifiedWorkspace = policy.Workspace
 	} else if policy.Sandbox != providerSandboxWorkspaceWrite || policy.ApprovalPolicy != providerApprovalPolicyUntrusted ||
 		policy.Reviewer != providerApprovalsReviewerUser || policy.AutoReview {
 		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
 	}
-	return s.selectAgentPolicy(ctx, policy.Model, policy.ReasoningEffort, readOnly)
+	return s.selectAgentPolicy(ctx, policy.Model, policy.ReasoningEffort, verifiedWorkspace)
 }
 
-// bindReadOnlyWorkspace ties configuration readback to the path used by this
-// connection. A later lifecycle request must supply that exact workspace.
-func (s *Supervisor) bindReadOnlyWorkspace(ctx context.Context, policy LifecyclePolicy) error {
-	if err := ctx.Err(); err != nil {
-		return err
+type agentPolicyPins struct {
+	catalogRef        string
+	readOnlyWorkspace string
+	native            NativePolicyCatalog
+	capabilities      CapabilityCatalog
+	effective         providersession.EffectivePolicySnapshot
+}
+
+func (s *Supervisor) selectAgentPolicy(ctx context.Context, model, reasoning, readOnlyWorkspace string) (providersession.EffectivePolicySnapshot, error) {
+	if !s.lifecycleMu.LockContext(ctx) {
+		return providersession.EffectivePolicySnapshot{}, ctx.Err()
 	}
+	defer s.lifecycleMu.Unlock()
+
 	client, ready := s.lifecycleReady()
 	if !ready {
-		return s.rejectModelPolicyContext(ctx, DisconnectLifecycleRejected)
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, DisconnectLifecycleRejected)
 	}
-	if err := s.verifyReadOnlyConfig(ctx, policy.Workspace); err != nil {
-		s.fail(DisconnectUnsafeConfiguration)
-		return err
+	if readOnlyWorkspace != "" {
+		if err := ctx.Err(); err != nil {
+			return providersession.EffectivePolicySnapshot{}, err
+		}
+		if err := s.verifyReadOnlyConfig(ctx, readOnlyWorkspace); err != nil {
+			s.fail(DisconnectUnsafeConfiguration)
+			return providersession.EffectivePolicySnapshot{}, err
+		}
 	}
+	catalog, err := s.loadModelCatalog(ctx)
+	if err != nil {
+		return providersession.EffectivePolicySnapshot{}, err
+	}
+	pins, reason := prepareAgentPolicy(catalog, model, reasoning, readOnlyWorkspace)
+	if reason != "" {
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, reason)
+	}
+	return s.commitAgentPolicy(ctx, client, pins)
+}
 
+func prepareAgentPolicy(catalog providersession.ModelReasoningCatalog,
+	model string,
+	reasoning string,
+	readOnlyWorkspace string,
+) (agentPolicyPins, DisconnectReason) {
+	selection := providersession.ModelReasoningSelection{CatalogRef: catalog.CatalogRef, ModelRef: model, ReasoningRef: reasoning}
+	if selection.Validate(catalog) != nil {
+		return agentPolicyPins{}, DisconnectPolicyMismatch
+	}
+	policy := baselineEffectivePolicy(selection)
+	advertisement := baselineNativePolicyAdvertisement()
+	if readOnlyWorkspace != "" {
+		policy.Approval = providersession.PolicySelection{SelectedRef: approvalNeverPolicyRef, EffectiveRef: approvalNeverPolicyRef}
+		policy.Sandbox = providersession.PolicySelection{SelectedRef: readOnlyPolicyRef, EffectiveRef: readOnlyPolicyRef}
+		advertisement.Approval = append(advertisement.Approval, NativeApprovalPolicyOption{
+			PolicyRef: approvalNeverPolicyRef, Stable: true, Available: true,
+			providerPolicy: providerApprovalPolicyNever, providerReviewer: providerApprovalsReviewerUser,
+		})
+		advertisement.Sandbox = append(advertisement.Sandbox, NativeSandboxPolicyOption{
+			PolicyRef: readOnlyPolicyRef, Stable: true, Available: true,
+			providerSandbox: providerSandboxReadOnly, providerSandboxType: "readOnly",
+		})
+	}
+	native, reason := projectNativePolicyCatalog(advertisement)
+	if reason != "" {
+		return agentPolicyPins{}, reason
+	}
+	capabilities, reason := projectCapabilityCatalog(baselineCapabilityAdvertisement())
+	if reason != "" {
+		return agentPolicyPins{}, reason
+	}
+	for _, option := range capabilities.Capabilities {
+		policy.Capabilities = append(policy.Capabilities, providersession.CapabilityRecord{
+			CapabilityRef:      option.CapabilityRef,
+			Supported:          option.Supported,
+			AuthorityExpanding: option.AuthorityExpanding,
+			Experimental:       option.Experimental,
+		})
+	}
+	if policy.Validate(catalog) != nil {
+		return agentPolicyPins{}, DisconnectPolicyMismatch
+	}
+	return agentPolicyPins{
+		catalogRef: catalog.CatalogRef, readOnlyWorkspace: readOnlyWorkspace,
+		native: native, capabilities: capabilities, effective: policy,
+	}, ""
+}
+
+func (s *Supervisor) checkAgentPolicyPinsLocked(client *protocolClient, pins agentPolicyPins) DisconnectReason {
+	if !s.policySelectionReadyLocked(client) || s.modelCatalog == nil {
+		return DisconnectLifecycleRejected
+	}
+	if s.modelCatalog.CatalogRef != pins.catalogRef {
+		return DisconnectPolicyMismatch
+	}
+	if bound := s.lifecycle.readOnlyWorkspace; bound != "" && bound != pins.readOnlyWorkspace {
+		return DisconnectPolicyMismatch
+	}
+	if s.nativePolicyCatalog != nil && !sameNativePolicyCatalog(*s.nativePolicyCatalog, pins.native) {
+		return DisconnectPolicyMismatch
+	}
+	if s.capabilityCatalog != nil && !sameCapabilityCatalog(*s.capabilityCatalog, pins.capabilities) {
+		return DisconnectPolicyMismatch
+	}
+	if prior := s.effectivePolicy; prior != nil {
+		if prior.Selection != pins.effective.Selection ||
+			prior.EffectiveModelRef != pins.effective.EffectiveModelRef ||
+			prior.EffectiveReasoningRef != pins.effective.EffectiveReasoningRef {
+			return DisconnectPolicyMismatch
+		}
+		if s.nativePoliciesSelected && (prior.Approval != pins.effective.Approval || prior.Sandbox != pins.effective.Sandbox) {
+			return DisconnectPolicyMismatch
+		}
+		if s.capabilitiesSelected && !sameCapabilityRecords(prior.Capabilities, pins.effective.Capabilities) {
+			return DisconnectPolicyMismatch
+		}
+	}
+	return ""
+}
+
+func (s *Supervisor) commitAgentPolicy(ctx context.Context, client *protocolClient, pins agentPolicyPins) (providersession.EffectivePolicySnapshot, error) {
 	s.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		s.mu.Unlock()
-		return err
+		return providersession.EffectivePolicySnapshot{}, err
 	}
-	if !s.ownsLifecycleClientLocked(client) {
+	if reason := s.checkAgentPolicyPinsLocked(client, pins); reason != "" {
 		s.mu.Unlock()
-		return ErrModelPolicyUnavailable
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicyContext(ctx, reason)
 	}
-	if workspace := s.lifecycle.readOnlyWorkspace; workspace != "" && workspace != policy.Workspace {
-		s.mu.Unlock()
-		return s.rejectModelPolicyContext(ctx, DisconnectPolicyMismatch)
-	}
-	s.lifecycle.readOnlyWorkspace = policy.Workspace
-	s.mu.Unlock()
-	return nil
-}
 
-func (s *Supervisor) selectAgentPolicy(ctx context.Context, model, reasoning string, readOnly bool) (providersession.EffectivePolicySnapshot, error) {
-	catalog, err := s.Catalog(ctx)
-	if err != nil {
-		return providersession.EffectivePolicySnapshot{}, err
-	}
-	if _, err := s.selectModelReasoning(ctx, providersession.ModelReasoningSelection{CatalogRef: catalog.CatalogRef, ModelRef: model, ReasoningRef: reasoning}); err != nil {
-		return providersession.EffectivePolicySnapshot{}, err
-	}
-	advertisement := baselineNativePolicyAdvertisement()
-	approvalRef, sandboxRef := humanReviewPolicyRef, workspaceWritePolicyRef
-	if readOnly {
-		approvalRef, sandboxRef = approvalNeverPolicyRef, readOnlyPolicyRef
-		advertisement.Approval = append(advertisement.Approval, NativeApprovalPolicyOption{
-			PolicyRef: approvalRef, Stable: true, Available: true, providerPolicy: providerApprovalPolicyNever, providerReviewer: providerApprovalsReviewerUser,
-		})
-		advertisement.Sandbox = append(advertisement.Sandbox, NativeSandboxPolicyOption{
-			PolicyRef: sandboxRef, Stable: true, Available: true, providerSandbox: providerSandboxReadOnly, providerSandboxType: "readOnly",
-		})
-	}
-	nativeCatalog, err := s.projectNativePolicies(ctx, advertisement)
-	if err != nil {
-		return providersession.EffectivePolicySnapshot{}, err
-	}
-	if _, err := s.selectNativePolicies(ctx, NativePolicySelection{CatalogRef: nativeCatalog.CatalogRef, ApprovalRef: approvalRef, SandboxRef: sandboxRef}); err != nil {
-		return providersession.EffectivePolicySnapshot{}, err
-	}
-	capabilityCatalog, err := s.projectCapabilities(ctx, baselineCapabilityAdvertisement())
-	if err != nil {
-		return providersession.EffectivePolicySnapshot{}, err
-	}
-	return s.selectCapabilities(ctx, CapabilitySelection{CatalogRef: capabilityCatalog.CatalogRef})
+	s.lifecycle.readOnlyWorkspace = pins.readOnlyWorkspace
+	s.nativePolicyCatalog = &pins.native
+	s.capabilityCatalog = &pins.capabilities
+	s.effectivePolicy = &pins.effective
+	s.nativePoliciesSelected = true
+	s.capabilitiesSelected = true
+	s.mu.Unlock()
+	return cloneEffectivePolicy(pins.effective), nil
 }
 
 func baselineNativePolicyAdvertisement() NativePolicyAdvertisement {

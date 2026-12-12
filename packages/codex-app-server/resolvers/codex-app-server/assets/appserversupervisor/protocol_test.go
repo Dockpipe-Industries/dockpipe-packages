@@ -455,3 +455,46 @@ func TestFrameSplitterResetsAcrossPartialReadsAndEOF(t *testing.T) {
 		t.Fatal("lost final unterminated frame")
 	}
 }
+
+func TestMultipleLateInterruptRepliesAreRetiredExactlyOnce(t *testing.T) {
+	child := newFakeChild()
+	writer := recordingStdin{attempt: make(chan struct{}, 2)}
+	client := newProtocolClient(writer, child.stdoutR, 3*time.Second, func(DisconnectReason) {})
+	defer child.stdoutW.Close()
+	for i := 0; i < 2; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		_, err := client.request(ctx, "turn/interrupt", map[string]any{})
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("unexpected interrupt result: %v", err)
+		}
+	}
+	if len(writer.attempt) != 2 {
+		t.Fatal("interrupts were not sent")
+	}
+	for _, id := range []uint64{1, 2} {
+		if !client.handle([]byte(response(id, "{}"))) {
+			t.Fatalf("lost retired interrupt %d", id)
+		}
+	}
+	if client.handle([]byte(response(1, "{}"))) || client.failureReason() != DisconnectCorrelationMismatch {
+		t.Fatal("accepted duplicate interrupt reply")
+	}
+}
+
+func TestSplitCRLFDoesNotReducePayloadLimit(t *testing.T) {
+	client := protocolClient{}
+	data := []byte(strings.Repeat("x", maxFrameBytes-1) + "\r\n")
+	split := client.frameSplitter()
+	if _, _, err := split(data[:maxFrameBytes], false); err != nil {
+		t.Fatal(err)
+	}
+	advance, frame, err := split(data, false)
+	if err != nil || advance != len(data) || len(frame) != maxFrameBytes-1 {
+		t.Fatal("rejected split CRLF at the maximum payload size")
+	}
+	data[len(data)-1] = 'x'
+	if _, _, err := split(data, false); !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatal("allowed an oversized ordinary frame")
+	}
+}

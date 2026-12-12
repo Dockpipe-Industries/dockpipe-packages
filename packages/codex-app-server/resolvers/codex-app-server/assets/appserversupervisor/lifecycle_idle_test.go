@@ -1,7 +1,9 @@
 package appserversupervisor
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -26,7 +28,8 @@ func waitForLifecycleCondition(t *testing.T, s *Supervisor, description string, 
 	}
 }
 
-func TestDeferredIdleDoesNotDisconnectNewlyAdmittedTurn(t *testing.T) {
+func startDeferredIdleFixture(t *testing.T) (*Supervisor, *fakeChild, *bufio.Scanner, LifecyclePolicy, LifecycleReference, int) {
+	t.Helper()
 	s, child, scanner := initializedStableLifecycle(t)
 	policy := selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})
 	thread := startStableFixtureThread(t, s, child, scanner, policy)
@@ -63,6 +66,11 @@ func TestDeferredIdleDoesNotDisconnectNewlyAdmittedTurn(t *testing.T) {
 		return state.lastFinishedTurn == "turn-1"
 	})
 
+	return s, child, scanner, policy, thread, filler
+}
+
+func TestDeferredIdleDoesNotDisconnectNewlyAdmittedTurn(t *testing.T) {
+	s, child, scanner, policy, thread, filler := startDeferredIdleFixture(t)
 	second := make(chan error, 1)
 	go func() {
 		_, err := s.StartTurn(context.Background(), thread, policy, "second-input")
@@ -84,5 +92,52 @@ func TestDeferredIdleDoesNotDisconnectNewlyAdmittedTurn(t *testing.T) {
 	}
 	if event := nextEvent(t, s); event.Summary != "turn_started" || event.Correlation.InteractionID != "turn-2" {
 		t.Fatalf("second start preceded by stale idle or disconnect: %+v", event)
+	}
+}
+
+func TestDeferredIdleIsPublishedOnceAfterNewStartClaimIsRejected(t *testing.T) {
+	s, child, _, policy, thread, filler := startDeferredIdleFixture(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	rejected := make(chan error, 1)
+	go func() {
+		_, err := s.StartPromptTurnWithClaim(context.Background(), thread, policy, "next-input", func() error {
+			close(entered)
+			<-release
+			return ErrClaimRejected
+		})
+		rejected <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("second turn did not reach claim validation")
+	}
+	for index := 0; index < filler; index++ {
+		<-s.Events()
+	}
+	terminal := nextEvent(t, s)
+	if terminal.Summary != "turn_completed" {
+		t.Fatalf("first terminal = %+v", terminal)
+	}
+	close(release)
+	if err := <-rejected; !errors.Is(err, ErrClaimRejected) {
+		t.Fatalf("second start rejection = %v", err)
+	}
+	if idle := nextEvent(t, s); idle.Summary != "thread_idle" || idle.Sequence != terminal.Sequence+1 {
+		t.Fatalf("deferred idle = %+v, expected cursor after %+v", idle, terminal)
+	}
+	sendNotification(t, child, "thread/status/changed", `{"threadId":"thread-1","status":"idle"}`)
+	select {
+	case event := <-s.Events():
+		t.Fatalf("duplicate idle or disconnect after claim rejection: %+v", event)
+	case <-time.After(25 * time.Millisecond):
 	}
 }
