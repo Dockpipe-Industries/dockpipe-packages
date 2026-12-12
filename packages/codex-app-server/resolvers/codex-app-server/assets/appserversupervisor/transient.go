@@ -107,3 +107,17 @@ func (s *Supervisor) SetActivitySink(sink func(TransientActivity)) error {
 	s.activitySink = sink
 	return nil
 }
+
+// SetTurnWrittenSink installs a synchronous callback for complete prompt
+// and review writes. It runs before the start reply and buffered activity
+// are applied. The callback must return promptly without reentering the
+// supervisor. Delivery is not evidence of completion or resumability.
+func (s *Supervisor) SetTurnWrittenSink(sink func(string)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started || sink == nil {
+		return errors.New("the turn write sink must be installed before startup")
+	}
+	s.turnWrittenSink = sink
+	return nil
+}

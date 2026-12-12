@@ -16,6 +16,7 @@ const (
 	skillIDPrefix            = "skill-"
 	maxSkillCatalogRows      = 256
 	maxSkillDescriptionBytes = 16 * 1024
+	maxSkillPluginIDBytes    = 1024
 )
 
 // ErrSkillUnavailable means the selected skill cannot be resolved in the
@@ -27,6 +28,7 @@ type nativeSkillMetadata struct {
 	Description *string `json:"description"`
 	Path        string  `json:"path"`
 	Scope       string  `json:"scope"`
+	PluginID    *string `json:"pluginId"`
 }
 
 type nativeSkillInput struct {
@@ -140,8 +142,9 @@ func projectSkillChoices(raw json.RawMessage, workspace string) ([]selectableSki
 		if permitted != nil && !*permitted {
 			continue
 		}
-		// Invalid rows still make a valid row ambiguous when they name the
-		// same skill or path and cannot be verified as disabled.
+		// A malformed row may still be enabled. Count its readable name and
+		// path before validating the rest of the row so a second possible
+		// source cannot appear as a unique choice in the picker.
 		var name, path string
 		if json.Unmarshal(fields["name"], &name) == nil && name != "" {
 			names = append(names, name)
@@ -150,7 +153,7 @@ func projectSkillChoices(raw json.RawMessage, workspace string) ([]selectableSki
 			pathCounts[path]++
 		}
 		var metadata nativeSkillMetadata
-		if permitted != nil && nestedObjectFields(row, "name", "description", "path", "scope", "enabled", "dependencies", "interface", "shortDescription") &&
+		if permitted != nil && nestedObjectFields(row, "name", "description", "path", "scope", "enabled", "dependencies", "interface", "shortDescription", "pluginId") &&
 			json.Unmarshal(row, &metadata) == nil {
 			enabled = append(enabled, metadata)
 		}
@@ -161,7 +164,13 @@ func projectSkillChoices(raw json.RawMessage, workspace string) ([]selectableSki
 		if !validSelectableSkill(metadata) || pathCounts[metadata.Path] != 1 || ambiguousSkillName(metadata.Name, names) {
 			continue
 		}
-		key := strings.Join([]string{"dockpipe-codex-skill-v1", workspace, metadata.Name, metadata.Path, metadata.Scope, *metadata.Description}, "\x00")
+		identity := []string{"dockpipe-codex-skill-v1", workspace, metadata.Name, metadata.Path, metadata.Scope, *metadata.Description}
+		if metadata.PluginID != nil {
+			// Older native catalogs omit this field. An omitted or null ID
+			// keeps the same selection, while a plugin change invalidates it.
+			identity = append(identity, *metadata.PluginID)
+		}
+		key := strings.Join(identity, "\x00")
 		digest := sha256.Sum256([]byte(key))
 		choices = append(choices, selectableSkill{
 			id:    skillIDPrefix + hex.EncodeToString(digest[:]),
@@ -186,6 +195,10 @@ func validSelectableSkill(skill nativeSkillMetadata) bool {
 	}
 	if skill.Description == nil || len(*skill.Description) > maxSkillDescriptionBytes ||
 		strings.TrimSpace(*skill.Description) == "" || strings.ContainsRune(*skill.Description, '\x00') {
+		return false
+	}
+	if skill.PluginID != nil && (len(*skill.PluginID) > maxSkillPluginIDBytes ||
+		strings.IndexFunc(*skill.PluginID, nonPrintableSkillText) >= 0) {
 		return false
 	}
 	switch skill.Scope {

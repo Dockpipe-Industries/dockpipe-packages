@@ -1308,3 +1308,56 @@ func TestTurnReplyRecordedBeforeAuditCompletes(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTurnWrittenSinkRequiresFullWriteBeforeReply(t *testing.T) {
+	child := newFakeChild()
+	s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, testDeadlines())
+	cleanupLifecycleFixture(t, s, child)
+	written := make(chan string, 2)
+	if err := s.SetTurnWrittenSink(func(id string) { written <- id }); err != nil {
+		t.Fatal(err)
+	}
+	if err := startInitialized(t, s, child, ""); err != nil {
+		t.Fatal(err)
+	}
+	if s.SetTurnWrittenSink(func(string) {}) == nil {
+		t.Fatal("allowed replacement after startup")
+	}
+	scanner := bufio.NewScanner(child.stdinR)
+	policy := selectLifecyclePolicyForTest(t, s, "model-stable-b", "medium", NativePolicySelection{}, CapabilitySelection{})
+	thread := startThreadForTest(t, s, child, scanner, policy)
+	_ = nextEvent(t, s)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := s.StartPromptTurnWithClaim(ctx, thread, policy, "stop in claim", func() error {
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, ErrClaimRejected) {
+		t.Fatalf("cancelled claim: %v", err)
+	}
+	select {
+	case id := <-written:
+		t.Fatalf("unwritten prompt published thread %s", id)
+	default:
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.StartPromptTurnWithClaim(context.Background(), thread, policy, "retry", nil)
+		result <- err
+	}()
+	_ = lifecycleRequest(t, scanner, "turn/start", 4)
+	select {
+	case id := <-written:
+		if id != thread.Session.SessionID {
+			t.Fatalf("published thread %s", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("write announcement waited for the start reply")
+	}
+	_, _ = child.stdoutW.Write([]byte(response(4, `{"thread":{"id":"thread-1"},"turn":{"id":"turn-1","status":"inProgress"}}`)))
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+}

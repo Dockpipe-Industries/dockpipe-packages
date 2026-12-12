@@ -254,6 +254,7 @@ type Supervisor struct {
 	lifecycle              lifecycleState
 	lastNotification       string
 	activitySink           func(TransientActivity)
+	turnWrittenSink        func(string)
 	terminalSink           func(string)
 	completedTurnText      string
 	completedTurnTextRef   providersession.Correlation

@@ -254,6 +254,11 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	if err != nil || supervisor.SetActivitySink(output.activity) != nil {
 		return nil, errors.Join(errors.New("Could not construct the Codex supervisor."), reservation.finish(true))
 	}
+	if err := supervisor.SetTurnWrittenSink(func(threadID string) {
+		output.write(outputMessage{Type: "thread", Thread: threadID})
+	}); err != nil {
+		return nil, errors.Join(err, reservation.finish(true))
+	}
 	if request.TerminalOutput {
 		if err := supervisor.SetTerminalSink(output.terminal); err != nil {
 			return nil, errors.Join(err, reservation.finish(true))
@@ -304,14 +309,6 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) setupResult {
 	if err != nil {
 		return setupResult{err: err}
 	}
-	// Do not bind the chat to an empty native thread when a skill was
-	// disabled or changed between the user's selection and dispatch.
-	announceThread := func() {
-		a.output.write(outputMessage{Type: "thread", Thread: thread.Session.SessionID})
-	}
-	if prompt.skillID == "" {
-		announceThread()
-	}
 	if err := ctx.Err(); err != nil {
 		return setupResult{err: err}
 	}
@@ -337,13 +334,7 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) setupResult {
 		if err := a.reservation.consume(); err != nil {
 			return err
 		}
-		if err := a.start.commit(); err != nil {
-			return err
-		}
-		if prompt.skillID != "" {
-			announceThread()
-		}
-		return nil
+		return a.start.commit()
 	}
 	var turn appserversupervisor.LifecycleReference
 	if prompt.review != nil {

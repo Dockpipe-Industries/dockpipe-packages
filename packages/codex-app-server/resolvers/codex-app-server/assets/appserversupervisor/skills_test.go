@@ -19,6 +19,7 @@ type skillFixtureMetadata struct {
 	Description any    `json:"description"`
 	Scope       string `json:"scope"`
 	Enabled     any    `json:"enabled"`
+	PluginID    any    `json:"pluginId,omitempty"`
 }
 
 type skillFixtureEntry struct {
@@ -35,6 +36,7 @@ func TestInspectSkillChoicesProjectsOnlyUnambiguousEnabledNames(t *testing.T) {
 	s, child, scanner := initializedStableLifecycle(t)
 	workspace := t.TempDir()
 	choice := fixtureSkill(workspace, "Écrire & check", "normal")
+	choice.PluginID = json.RawMessage(`null`)
 	duplicate := fixtureSkill(workspace, "Duplicate", "first")
 	samePath := fixtureSkill(workspace, "First path owner", "same-path")
 	shadowed := fixtureSkill(workspace, "Shadowed", "candidate")
@@ -70,6 +72,43 @@ func TestInspectSkillChoicesProjectsOnlyUnambiguousEnabledNames(t *testing.T) {
 	option := outcome.options[0]
 	if option.Text != choice.Name || !validSkillID(option.ID) || len(option.Efforts) != 0 {
 		t.Fatalf("choice exposed more than an opaque ID and exact display name: %+v", option)
+	}
+}
+
+func TestSkillChoiceBindsOptionalPluginIdentity(t *testing.T) {
+	workspace := t.TempDir()
+	metadata := fixtureSkill(workspace, "selected", "provider-skill")
+	legacyID := selectedSkillFixtureID(t, workspace, metadata)
+
+	metadata.PluginID = json.RawMessage(`null`)
+	if nullID := selectedSkillFixtureID(t, workspace, metadata); nullID != legacyID {
+		t.Fatalf("a null plugin ID changed the selection: %q", nullID)
+	}
+	metadata.PluginID = "first@private-marketplace"
+	firstID := selectedSkillFixtureID(t, workspace, metadata)
+	metadata.PluginID = "second@private-marketplace"
+	secondID := selectedSkillFixtureID(t, workspace, metadata)
+	if firstID == legacyID || secondID == firstID || secondID == legacyID {
+		t.Fatal("the selection did not distinguish plugin identities")
+	}
+}
+
+func TestMalformedPluginIdentityDoesNotBecomeOrUnmaskAChoice(t *testing.T) {
+	workspace := t.TempDir()
+	for _, pluginID := range []any{true, 7, []string{"plugin"}, "bad\x00plugin", strings.Repeat("a", maxSkillPluginIDBytes+1)} {
+		valid := fixtureSkill(workspace, "shared name", "valid")
+		invalid := fixtureSkill(workspace, "shared name", "invalid")
+		invalid.PluginID = pluginID
+		malformed := encodeSkillFixture(t, workspace, []skillFixtureMetadata{invalid})
+		choices, err := projectSkillChoices(malformed, workspace)
+		if err != nil || len(choices) != 0 {
+			t.Fatalf("malformed plugin metadata %T became a choice: %+v, %v", pluginID, choices, err)
+		}
+		payload := encodeSkillFixture(t, workspace, []skillFixtureMetadata{valid, invalid})
+		choices, err = projectSkillChoices(payload, workspace)
+		if err != nil || len(choices) != 0 {
+			t.Fatalf("malformed plugin metadata %T left an ambiguous choice: %+v, %v", pluginID, choices, err)
+		}
 	}
 }
 
@@ -148,11 +187,12 @@ func TestSkillTurnRefreshesSelectionBeforeClaimAndPreservesNativeText(t *testing
 func TestSkillTurnRejectsStaleSelectionsWithoutDispatchOrClaim(t *testing.T) {
 	for _, name := range []string{
 		"wrong response workspace", "foreign selection", "disabled", "changed path",
-		"changed scope", "changed description", "ambiguous name", "discovery error",
+		"changed scope", "changed description", "changed plugin", "ambiguous name", "discovery error",
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, child, scanner, policy, thread := stableSkillThread(t)
 			metadata := fixtureSkill(policy.Workspace, "selected", "original")
+			metadata.PluginID = "original@private-marketplace"
 			currentWorkspace, selectionWorkspace := policy.Workspace, policy.Workspace
 			changes := []skillFixtureMetadata{metadata}
 			reportedErrors := []map[string]string{}
@@ -169,6 +209,8 @@ func TestSkillTurnRejectsStaleSelectionsWithoutDispatchOrClaim(t *testing.T) {
 				changes[0].Scope = "admin"
 			case "changed description":
 				changes[0].Description = "Updated description."
+			case "changed plugin":
+				changes[0].PluginID = "replacement@private-marketplace"
 			case "ambiguous name":
 				invalid := fixtureSkill(policy.Workspace, metadata.Name, "ambiguous")
 				invalid.Enabled = "unknown"

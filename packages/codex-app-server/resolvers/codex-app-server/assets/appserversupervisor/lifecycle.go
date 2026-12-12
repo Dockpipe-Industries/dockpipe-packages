@@ -717,6 +717,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		}
 	}
 	s.lifecycle.startPending = true
+	onWritten := s.turnWrittenSink
 	s.mu.Unlock()
 	var params map[string]any
 	method, projectReply := "turn/start", projectTurn
@@ -737,7 +738,15 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	if beforeWrite != nil {
 		writeHooks = append(writeHooks, beforeWrite)
 	}
-	result, err := s.lifecycleRequestOrdered(ctx, client, method, params, applied, writeHooks...)
+	// The start context already includes the lifecycle request deadline.
+	// Publish the thread only after the complete write. The protocol reader
+	// waits for applied and any pre-reply activity is still buffered.
+	written := func() {
+		if onWritten != nil {
+			onWritten(threadID)
+		}
+	}
+	result, err := client.requestWithWriteReceipt(ctx, method, params, applied, written, writeHooks...)
 	if err != nil {
 		claimRejected := errors.Is(err, ErrClaimRejected)
 		var idleEvent providersession.Event

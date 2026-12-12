@@ -28,6 +28,7 @@ const (
 	mcpOAuthNotification            = "mcpServer/oauthLogin/completed"
 	globalWarningNotification       = "warning"
 	accountRateLimitsNotification   = "account/rateLimits/updated"
+	skillsChangedNotification       = "skills/changed"
 	willRepeatField                 = "will" + "Re" + "try"
 )
 
@@ -133,9 +134,10 @@ func (c *protocolClient) initialize(parent context.Context, deadline time.Durati
 	if !config.Review {
 		optOut = append(optOut, turnStartedNotification)
 	}
-	optOut = append(optOut, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification, accountRateLimitsNotification)
+	optOut = append(optOut, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification,
+		accountRateLimitsNotification, skillsChangedNotification)
 	if config.inspectionOnly {
-		optOut = append(optOut, "account/updated", "skills/changed")
+		optOut = append(optOut, "account/updated")
 	}
 	result, err := c.request(ctx, "initialize", map[string]any{
 		"clientInfo": map[string]any{"name": config.ClientName, "version": config.ClientVersion},

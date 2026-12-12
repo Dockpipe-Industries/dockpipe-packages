@@ -154,8 +154,8 @@ func TestBridgeDispatchesAnInlineImageAndRechecksTheResumedModel(t *testing.T) {
 	for _, modalities := range []string{"text", ""} {
 		t.Setenv(fixtureImageModalities, modalities)
 		rejected := scriptedTurn(t, request, noControl)
-		checkEvents(t, rejected, "failure", "thread", "done")
-		if !strings.Contains(rejected[1].Text, "has not advertised image input") {
+		checkEvents(t, rejected, "failure", "done")
+		if !strings.Contains(rejected[0].Text, "has not advertised image input") {
 			t.Fatalf("unsupported model did not reject the image: %+v", rejected)
 		}
 		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
@@ -223,7 +223,7 @@ func TestBridgeDispatchesMultipleImagesInOrderAndEnforcesWireLimit(t *testing.T)
 	t.Setenv(fixtureImageMarker, marker)
 	t.Setenv(fixtureImageModalities, "text")
 	rejected := runPaddedImageRequest(t, request, maxMultiImageRequestBytes)
-	checkEvents(t, rejected, "failure", "thread", "done")
+	checkEvents(t, rejected, "failure", "done")
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("model policy rejection did not prevent dispatch: %v", err)
 	}
