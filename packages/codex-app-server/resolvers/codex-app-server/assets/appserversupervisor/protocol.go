@@ -90,6 +90,7 @@ type protocolClient struct {
 
 	mu                sync.Mutex
 	nextID            uint64
+	echoLimit         int
 	pending           map[uint64]pendingRPC
 	retiredInterrupts map[uint64]struct{}
 	reason            DisconnectReason
@@ -250,6 +251,8 @@ func (c *protocolClient) write(ctx context.Context, value map[string]any, before
 		if ctx.Err() != nil || taken.Swap(true) {
 			return
 		}
+		method, _ := value["method"].(string)
+		c.allowInputEcho(method, len(data))
 		written, err := c.stdin.Write(frame)
 		if err == nil && written != len(frame) {
 			err = io.ErrShortWrite
@@ -325,7 +328,7 @@ func (c *protocolClient) read(stdout io.ReadCloser) {
 	for scanner.Scan() {
 		c.touch()
 		frame := scanner.Bytes()
-		if len(frame) >= maxFrameBytes {
+		if len(frame) >= maxFrameBytes && !c.largeInputEcho(frame) {
 			projected, ok := c.projectHistory(frame)
 			if !ok {
 				c.fail(DisconnectMalformedInput)
