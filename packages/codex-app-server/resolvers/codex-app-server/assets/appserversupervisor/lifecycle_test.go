@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -1266,5 +1267,39 @@ func TestCAS14NativeAutoReviewThreadRejectsEveryPolicyDriftBeforeRequest(t *test
 				}
 			})
 		}
+	}
+}
+
+func TestTurnReplyRecordedBeforeAuditCompletes(t *testing.T) {
+	s, child, scanner, policy := initializedSelectedLifecycle(t)
+	thread := startThreadForTest(t, s, child, scanner, policy)
+	store := &approvalAuditGate{entered: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(store.release) })
+	defer release()
+	s.audit.mu.Lock()
+	store.AuditStore = s.audit.store
+	s.audit.store = store
+	s.audit.mu.Unlock()
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.StartTurn(context.Background(), thread, policy, "turn-input-1")
+		result <- err
+	}()
+	lifecycleRequest(t, scanner, "turn/start", 3)
+	if !s.TurnStartPending() {
+		t.Error("missing pending turn before native reply")
+	}
+	_, _ = child.stdoutW.Write([]byte(response(3, `{"turn":{"id":"turn-1","status":"inProgress"}}`)))
+	select {
+	case <-store.entered:
+		if s.TurnStartPending() {
+			t.Error("accepted turn still waiting for a reply during audit")
+		}
+	case <-time.After(time.Second):
+		t.Error("turn did not reach the audit store")
+	}
+	release()
+	if err := <-result; err != nil {
+		t.Fatal(err)
 	}
 }

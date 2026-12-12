@@ -313,6 +313,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 	var currentQuestion *question
 	var answer <-chan error
 	var pendingAnswerID string
+	var awaitingAnswerResolution providersession.Correlation
 	var completed outputMessage
 	var disconnect string
 	var knownIdle bool
@@ -361,7 +362,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 		}
 	}
 	answerHandoffPending := func() bool {
-		return answer != nil || (currentQuestion != nil && currentQuestion.answered)
+		return answer != nil || awaitingAnswerResolution.RequestID != ""
 	}
 	finishAnswerDelivery := func(err error) {
 		answer = nil
@@ -404,6 +405,9 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				currentQuestion.show(a.output)
 			}
 		case event.Summary == "user_input_resolved":
+			if awaitingAnswerResolution == event.Correlation {
+				awaitingAnswerResolution = providersession.Correlation{}
+			}
 			if currentQuestion != nil && currentQuestion.prompt.Correlation == event.Correlation {
 				currentQuestion = nil
 			}
@@ -491,7 +495,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			signals = nil
 			cancelRequested = true
 			if setup != nil && !waitingForAnswerHandoff {
-				a.start.requestStop(stopSetup)
+				a.start.requestStop(stopSetup, a.supervisor.TurnStartPending)
 			}
 		case result := <-setup:
 			a.start.finish()
@@ -525,7 +529,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			if !open || message.Operation == "cancel" {
 				cancelRequested = true
 				if setup != nil && !waitingForAnswerHandoff {
-					a.start.requestStop(stopSetup)
+					a.start.requestStop(stopSetup, a.supervisor.TurnStartPending)
 				}
 				continue
 			}
@@ -541,6 +545,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 					if valid {
 						currentQuestion.answered = true
 						pendingAnswerID = currentQuestion.id
+						awaitingAnswerResolution = response.Correlation
 						answer = answerQuestion(childCtx, response)
 					}
 				}
@@ -584,7 +589,11 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			drainQuestionHandoff(events, handleEvent, answer, finishAnswerDelivery)
 			if answerHandoffPending() && completed.Type == "" {
 				stopSetup()
-				completed = terminal("unknown", "Codex did not resolve the submitted answer before cancellation.")
+				if awaitingAnswerResolution.RequestID != "" {
+					completed = terminal("unknown", "Codex did not resolve the submitted answer before cancellation.")
+				} else {
+					completed = terminal("unknown", "Codex resolved the submitted answer. The local answer receipt could not be confirmed before cancellation.")
+				}
 			}
 			answer = nil
 			pendingAnswerID = ""
