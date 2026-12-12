@@ -79,7 +79,7 @@ func TestDisconnectAuditFailureNotifiesConsumer(t *testing.T) {
 func TestConfirmedTextSurvivesExitUntilConsumed(t *testing.T) {
 	s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) { return newFakeChild(), nil }}, testDeadlines())
 	s.completedTurnText = "answer"
-	s.completedTurnTextReady = true
+	s.completedTurnTextRef = s.eventCorrelation("fixture-turn", "")
 	s.disconnect(DisconnectChildExit)
 	if text, ok := s.CompletedTurnText(); !ok || text != "answer" {
 		t.Fatal("confirmed final answer lost")

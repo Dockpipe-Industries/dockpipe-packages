@@ -279,6 +279,10 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 	if status == "failed" {
 		terminalClass = classifyEventError(params.Turn.Error)
 	}
+	if status == "completed" && s.lifecycle.review == reviewExited && !hasReviewResult(s.completedTurnText) {
+		status = "failed"
+		terminalClass = "no_review_result"
+	}
 	s.lastNotification = "turn_" + status + "_" + terminalClass
 	if pending := s.lifecycle.cancellation; pending != nil {
 		if pending.expired {
@@ -296,7 +300,6 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 			s.lifecycle.turnID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.turnNotified, s.lifecycle.itemID = "", false, false, false, ""
 			s.lifecycle.clearReview()
 			s.completedTurnText = ""
-			s.completedTurnTextReady = false
 			s.state = providersession.StateCancelled
 			s.sequence++
 			return providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.sequence, OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventStateChanged, State: providersession.StateCancelled, Correlation: pending.intent.Correlation, Summary: "cancelled"}, ""
@@ -307,7 +310,6 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 	if status != "interrupted" {
 		s.lifecycle.lastFinishedTurn = turnID
 	}
-	s.completedTurnTextReady = status == "completed"
 	if status != "completed" {
 		s.completedTurnText = ""
 	}

@@ -743,7 +743,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	s.lifecycle.deferredIdle = false
 	s.lifecycle.lastFinishedTurn = ""
 	s.completedTurnText = ""
-	s.completedTurnTextReady = false
+	s.completedTurnTextRef = providersession.Correlation{}
 	s.lifecycle.turnID, s.lifecycle.itemID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.startPending = turnID, "", true, steerable, false
 	s.lifecycle.turnNotified, s.lifecycle.warningNotified, s.lifecycle.errorCount, s.lifecycle.tokenTotal = false, false, 0, 0
 	if input.review != nil {

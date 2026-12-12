@@ -74,6 +74,9 @@ func TestBridgeReviewStartsAndResumesInline(t *testing.T) {
 		if len(messages) < 3 || messages[0].Thread != "thread-fixture" || messages[len(messages)-1].Status != "success" || text.String() != "Review result" {
 			t.Fatalf("unexpected %s review: %+v", scope["type"], messages)
 		}
+		if messages[len(messages)-1].Thread != messages[0].Thread {
+			t.Fatal("missing review continuation confirmation")
+		}
 		request["thread"] = messages[0].Thread
 	}
 }
@@ -103,8 +106,12 @@ func fixtureReview(request fakeRequest, threadID, turnID string, response func(a
 	item(map[string]string{"type": "enteredReviewMode", "id": "entry", "review": "Scope"})
 	notice("thread/status/changed", map[string]any{"threadId": threadID, "status": map[string]string{"type": "active"}})
 	notice("turn/started", map[string]any{"threadId": threadID, "turn": turn})
-	item(map[string]string{"type": "exitedReviewMode", "id": "exit", "review": "Review result"})
-	item(map[string]string{"type": "agentMessage", "id": "review_rollout_assistant", "text": "Review result"})
+	result := "Review result"
+	if os.Getenv("AGENTS_CODEX_NO_REVIEW_RESULT") != "" {
+		result = "Reviewer failed to output a response."
+	}
+	item(map[string]string{"type": "exitedReviewMode", "id": "exit", "review": result})
+	item(map[string]string{"type": "agentMessage", "id": "review_rollout_assistant", "text": result})
 	return nil
 }
 
@@ -131,5 +138,23 @@ func TestGitReviewRequiresCheckoutBeforeClaim(t *testing.T) {
 	target := appserversupervisor.ReviewTarget{Type: "commit", SHA: strings.Repeat("a", 40)}
 	if !reviewWorkspaceAvailable(filepath.Join(workspace, "nested"), &target) {
 		t.Fatal("linked worktree marker was not detected")
+	}
+}
+
+func TestBridgeDoesNotEmitMissingReviewAsSuccess(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	t.Setenv("AGENTS_CODEX_FIXTURE_REVIEW", `{"type":"uncommittedChanges"}`)
+	t.Setenv("AGENTS_CODEX_NO_REVIEW_RESULT", "true")
+	request := map[string]any{
+		"v": 1, "op": "start", "prompt": "Review", "read_only": true,
+		"state_dir": state, "reasoning": "low",
+		"review": map[string]string{"type": "uncommittedChanges"},
+	}
+	messages := scriptedTurnWithInput(t, func(writer io.Writer) error {
+		return json.NewEncoder(writer).Encode(request)
+	}, func(outputMessage) ([]inputMessage, bool) { return nil, false })
+	checkEvents(t, messages, "failure", "thread", "done")
+	if !strings.Contains(messages[1].Text, "review") {
+		t.Fatalf("missing review diagnostic: %+v", messages[1])
 	}
 }

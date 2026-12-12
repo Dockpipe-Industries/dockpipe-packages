@@ -263,9 +263,10 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			params.Item.Type == reviewExitItem && s.lifecycle.review != reviewEntered {
 			return DisconnectEventOrdering
 		}
-		// Codex can omit completion of its private review draft before the
-		// authoritative exit item. This exception cannot replace a tool item.
-		replacesReviewDraft := params.Item.Type == reviewExitItem && s.lifecycle.itemType == "agentMessage"
+		// Codex suppresses assistant completion while the reviewer is
+		// active. A new item can retire that draft, but never an active tool.
+		replacesReviewDraft := s.lifecycle.review == reviewEntered && s.lifecycle.itemType == "agentMessage" &&
+			params.Item.ID != s.lifecycle.itemID
 		if s.lifecycle.itemID != "" && !replacesReviewDraft {
 			return DisconnectEventOrdering
 		}
@@ -421,23 +422,18 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		s.lifecycle.errorCount++
 		summary, correlation = "error_"+classification, s.eventCorrelation(s.lifecycle.turnID, "")
 	case "turn/completed":
-		isReview := s.lifecycle.review != noReview
 		event, reason := s.terminalEventLocked(params)
 		if reason != "" {
 			return reason
 		}
-		var deliverReview func() DisconnectReason
-		if isReview && s.completedTurnTextReady && s.completedTurnText != "" && s.activitySink != nil {
-			// An interrupted review can emit a placeholder exit result before
-			// confirming interruption. Publish only after terminal success.
-			result := TransientActivity{Delta: s.completedTurnText}
-			deliverReview = func() DisconnectReason {
-				s.activitySink(result)
-				return ""
-			}
+		var completedText *string
+		if event.Summary == "turn_completed" {
+			result := s.completedTurnText
+			completedText = &result
+			s.completedTurnText = ""
 		}
 		s.mu.Unlock()
-		if reason := s.publishOrderedContext(ctx, event, "event", "completed", auditLifecycle(s.State()), deliverReview); reason != "" {
+		if reason := s.publishOrderedEvent(ctx, event, "event", "completed", auditLifecycle(s.State()), nil, completedText); reason != "" {
 			s.mu.Lock()
 			return reason
 		}
