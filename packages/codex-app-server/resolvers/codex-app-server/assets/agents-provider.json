@@ -5,6 +5,6 @@
   "command": ["python3", "adapter.py"],
   "requires": ["codex", "python3", "go"],
   "default_effort": "high",
-  "capabilities": ["resume", "cancel", "model", "reasoning", "read_only", "steer", "approval", "question", "image", "terminal_output", "thread_pages"],
+  "capabilities": ["resume", "cancel", "model", "reasoning", "read_only", "steer", "approval", "question", "image", "images", "terminal_output", "thread_pages"],
   "inspect": ["models", "account", "usage", "skills", "mcp", "plugins", "threads", "archived_threads", "thread_messages"]
 }

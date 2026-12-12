@@ -2,11 +2,12 @@ package appserversupervisor
 
 import "encoding/json"
 
-// Native item notifications repeat the JSON-escaped prompt and data URL.
+// Native item notifications repeat the JSON-escaped prompt and data URLs.
 // Reserve room for the item IDs and timestamps, including when a steer
 // is sent before the original prompt's completed notification arrives.
 const echoMetadataBytes = 4096
-const maxEchoBytes = 6*maxTransientPromptBytes + 4*((maxInlineImageBytes+2)/3) + echoMetadataBytes
+const echoContentStructureBytes = 512
+const maxEchoBytes = 6*maxTransientPromptBytes + maxInlineImagesBase64 + echoContentStructureBytes + echoMetadataBytes
 
 func (c *protocolClient) allowInputEcho(method string, sentBytes int) {
 	if !c.stableWire || (method != "turn/start" && method != "turn/steer") {

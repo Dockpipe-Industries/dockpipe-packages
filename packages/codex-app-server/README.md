@@ -68,11 +68,18 @@ uses `thread`, `delta`, `tool`, `approval`, `decision_received`, `usage`, and
 `done` messages. The decision receipt confirms that the supervisor delivered
 the correlated response. One `done` terminates every request.
 
-A start request can include one `image` with the required text prompt. Use a
-canonical `data:image/png;base64,...` or `data:image/jpeg;base64,...` URL of up
-to 512 KiB decoded and 4096 pixels per dimension. The selected model must
-advertise image and text input. The resolver never fetches URLs or reads an
-attachment path. Codex may retain content in its own native thread.
+A start request with the required text prompt may include one `image` or an
+`images` array of two to four attachments. Send only one of those fields.
+Each attachment is a canonical `data:image/png;base64,...` or
+`data:image/jpeg;base64,...` URL with dimensions up to 4096 × 4096. The
+combined limit is 512 KiB decoded and 16,777,216 pixels. The selected model
+must advertise image and text input. Codex receives the attachments in array
+order. The resolver never fetches URLs or reads an attachment path. Codex may
+retain content in its own native thread.
+
+Agents limits the complete JSONL start request to 1 MiB for either form.
+Direct adapter clients have the same 1 MiB limit for `images` and the
+existing 2 MiB frame limit for `image`.
 
 Set `terminal_output` to true on start to receive `terminal` events with
 bounded plain text. The bridge emits command output deltas or, if no output

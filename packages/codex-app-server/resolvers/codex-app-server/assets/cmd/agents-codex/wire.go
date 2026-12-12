@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	maxInputBytes = 256 * 1024
-	maxFrameBytes = 2 * 1024 * 1024
+	maxInputBytes             = 256 * 1024
+	maxFrameBytes             = 2 * 1024 * 1024
+	maxMultiImageRequestBytes = 1024 * 1024
 )
 
 var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
@@ -29,6 +30,7 @@ type inputMessage struct {
 	Section        string          `json:"section"`
 	Prompt         string          `json:"prompt"`
 	Image          json.RawMessage `json:"image,omitempty"`
+	Images         json.RawMessage `json:"images,omitempty"`
 	Model          string          `json:"model"`
 	Reasoning      string          `json:"reasoning"`
 	Thread         string          `json:"thread"`
@@ -59,15 +61,22 @@ func decodeMessage(line []byte) (inputMessage, error) {
 	return message, nil
 }
 
-func (message inputMessage) inlineImage() (appserversupervisor.InlineImage, error) {
+func (message inputMessage) inlineImages() (appserversupervisor.InlineImages, error) {
+	if message.Images != nil {
+		var dataURLs []string
+		if message.Image != nil || json.Unmarshal(message.Images, &dataURLs) != nil || len(dataURLs) < 2 {
+			return appserversupervisor.InlineImages{}, appserversupervisor.ErrInvalidInlineImage
+		}
+		return appserversupervisor.ParseInlineImages(dataURLs)
+	}
 	if message.Image == nil {
-		return appserversupervisor.InlineImage{}, nil
+		return appserversupervisor.InlineImages{}, nil
 	}
 	var dataURL string
 	if err := json.Unmarshal(message.Image, &dataURL); err != nil {
-		return appserversupervisor.InlineImage{}, appserversupervisor.ErrInvalidInlineImage
+		return appserversupervisor.InlineImages{}, appserversupervisor.ErrInvalidInlineImage
 	}
-	return appserversupervisor.ParseInlineImage(dataURL)
+	return appserversupervisor.ParseInlineImages([]string{dataURL})
 }
 
 func (message inputMessage) inspectionRequest() (appserversupervisor.InspectionRequest, string, error) {
@@ -99,7 +108,20 @@ func validText(value string) bool {
 func newScanner(reader io.Reader) *bufio.Scanner {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 4096), maxFrameBytes)
+	scanner.Split(scanInputLine)
 	return scanner
+}
+
+// scanInputLine retains the line ending for the encoded request byte budget.
+func scanInputLine(data []byte, atEOF bool) (int, []byte, error) {
+	if newline := bytes.IndexByte(data, '\n'); newline >= 0 {
+		end := newline + 1
+		return end, data[:end], nil
+	}
+	if atEOF && len(data) != 0 {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
 }
 
 type outputMessage struct {

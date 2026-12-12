@@ -50,7 +50,7 @@ func readInspectionCancellation(input *bufio.Scanner, cancel context.CancelFunc)
 		if err != nil {
 			return
 		}
-		if message.Image != nil || message.TerminalOutput || message.Search != nil || message.Cursor != nil || message.Thread != "" {
+		if message.Image != nil || message.Images != nil || message.TerminalOutput || message.Search != nil || message.Cursor != nil || message.Thread != "" {
 			continue
 		}
 		if message.Operation == "cancel" {

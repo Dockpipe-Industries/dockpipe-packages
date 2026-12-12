@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"dockpipe.packages/codex-app-server/appserversupervisor"
 	"dockpipe.packages/codex-app-server/providersession"
 )
 
@@ -200,7 +199,7 @@ func TestBridgePreservesAnswerReceiptWhenStopping(t *testing.T) {
 			go func() {
 				defer close(finished)
 				defer writer.Close()
-				result := bridge.runTurn(ctx, ctx, appserversupervisor.PromptInput{Text: test.prompt}, controls, events, answer)
+				result := bridge.runTurn(ctx, ctx, turnPrompt{text: test.prompt}, controls, events, answer)
 				output.write(result)
 				output.close()
 			}()

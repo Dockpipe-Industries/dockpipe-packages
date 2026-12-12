@@ -90,6 +90,13 @@ func scriptedTurn(t *testing.T, start inputMessage, controls func(outputMessage)
 
 func scriptedTurnWithControls(t *testing.T, start inputMessage, controls func(outputMessage) ([]inputMessage, bool)) []outputMessage {
 	t.Helper()
+	return scriptedTurnWithInput(t, func(writer io.Writer) error {
+		return json.NewEncoder(writer).Encode(start)
+	}, controls)
+}
+
+func scriptedTurnWithInput(t *testing.T, writeStart func(io.Writer) error, controls func(outputMessage) ([]inputMessage, bool)) []outputMessage {
+	t.Helper()
 	input, inputWriter := io.Pipe()
 	result, outputWriter := io.Pipe()
 	done := make(chan struct{})
@@ -106,11 +113,11 @@ func scriptedTurnWithControls(t *testing.T, start inputMessage, controls func(ou
 		stream.write(run(ctx, input, stream))
 		stream.close()
 	}()
-	encoder := json.NewEncoder(inputWriter)
-	if err := encoder.Encode(start); err != nil {
+	if err := writeStart(inputWriter); err != nil {
 		t.Fatal(err)
 	}
 
+	encoder := json.NewEncoder(inputWriter)
 	var messages []outputMessage
 	decoder := json.NewDecoder(result)
 	for {
@@ -245,7 +252,7 @@ func TestBridgeRestoresClaimAfterCancelledCommitWithNoWrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	setup := make(chan setupResult, 1)
-	go func() { setup <- bridge.setup(ctx, appserversupervisor.PromptInput{Text: request.Prompt}) }()
+	go func() { setup <- bridge.setup(ctx, turnPrompt{text: request.Prompt}) }()
 	select {
 	case <-syncStarted:
 		cancel()
@@ -529,7 +536,7 @@ func checkStopDuringDispatch(t *testing.T, prompt string, release bool) {
 	controls := make(chan inputMessage)
 	result := make(chan outputMessage, 1)
 	go func() {
-		result <- bridge.run(ctx, ctx, appserversupervisor.PromptInput{Text: prompt}, controls)
+		result <- bridge.run(ctx, ctx, turnPrompt{text: prompt}, controls)
 	}()
 	sendControl := func(control inputMessage) {
 		t.Helper()
