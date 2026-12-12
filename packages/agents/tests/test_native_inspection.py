@@ -241,19 +241,39 @@ else:
     def test_concurrent_message_pages_keep_native_threads_isolated(self):
         self.enable_paging()
         self.adapter.write_text('''import json
+from pathlib import Path
 import sys
+import time
 
 request = json.loads(sys.stdin.readline())
-print(json.dumps({"type": "option", "id": "user-1", "text": request["thread"]}), flush=True)
-print(json.dumps({"type": "done", "status": "success", "next_cursor": "next-" + request["thread"]}), flush=True)
+thread = request["thread"]
+cursor = request["cursor"]
+peers = {"native-A": "native-B", "native-B": "native-A"}
+peer = peers[thread]
+directory = Path(__file__).parent
+pending = directory / (thread + ".pending")
+pending.write_text(json.dumps([thread, cursor]), encoding="utf-8")
+pending.replace(directory / thread)
+
+deadline = time.monotonic() + 4
+while not (directory / peer).exists():
+    if time.monotonic() >= deadline:
+        raise TimeoutError("Expected two concurrent inspections")
+    time.sleep(0.01)
+
+print(json.dumps({"type": "option", "id": "user-1", "text": thread}), flush=True)
+print(json.dumps({"type": "done", "status": "success", "next_cursor": "next-" + cursor}), flush=True)
 ''', encoding="utf-8")
         first = self.backend.inspect("fixture", "thread_messages", thread="native-A", cursor="cursor-A")
         second = self.backend.inspect("fixture", "thread_messages", thread="native-B", cursor="cursor-B")
-        first_rows = first.result(timeout=4)
-        second_rows = second.result(timeout=4)
+        first_rows = first.result(timeout=8)
+        second_rows = second.result(timeout=8)
+        for suffix in ("A", "B"):
+            recorded = (self.root / f"native-{suffix}").read_text(encoding="utf-8")
+            self.assertEqual(json.loads(recorded), [f"native-{suffix}", f"cursor-{suffix}"])
         self.assertEqual(first_rows, [{"id": "user-1", "text": "native-A"}])
         self.assertEqual(second_rows, [{"id": "user-1", "text": "native-B"}])
-        self.assertEqual(first_rows.next_cursor, "next-native-A")
-        self.assertEqual(second_rows.next_cursor, "next-native-B")
+        self.assertEqual(first_rows.next_cursor, "next-cursor-A")
+        self.assertEqual(second_rows.next_cursor, "next-cursor-B")
         self.assertFalse(self.backend.snapshot()["runs"])
         self.assertFalse(self.backend.inspections)

@@ -146,7 +146,9 @@ class Turn:
         self.writer_stopped = False
         self.forced_kill = False
         self.lock = threading.Lock()
-        self.reap_lock = threading.Lock()
+        # EOF teardown can reach the synchronous Stop fallback while it
+        # already holds the process reaping lock.
+        self.reap_lock = threading.RLock()
         self.stopping = False
         self.completion_received = False
         self.deadline_at = None
@@ -227,7 +229,10 @@ class Turn:
             return
         timer = threading.Timer(5, self.kill)
         timer.daemon = True
-        timer.start()
+        try:
+            timer.start()
+        except RuntimeError:
+            self.kill()
 
     def _check_timeouts(self):
         """Keep the overall deadline and cancellation grace active through teardown."""

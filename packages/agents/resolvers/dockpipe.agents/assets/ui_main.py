@@ -296,21 +296,30 @@ class ConversationWindow(AgentsSurface):
         self._save_draft()
         super().hideEvent(event)
 
-    def refresh(self):
-        """Refresh local state and apply an authorized dashboard deep link."""
+    def refresh(self, *, selected_chat=None):
+        """Refresh local state before applying a chat selection or dashboard deep link."""
         modal_open = QApplication.activeModalWidget() is not None
         try:
             self._snapshot = self.backend.snapshot()
-            focus = "" if modal_open else self.backend.take_focus()
+            focus = "" if modal_open or selected_chat is not None else self.backend.take_focus()
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
-            return
+            return False
 
         self._conversations = {item["id"]: item for item in self._snapshot.get("conversations", [])}
         self._providers = {item["id"]: item for item in self._snapshot.get("providers", [])}
-        if focus:
-            self._pending_focus = focus
-        run_to_focus = "" if modal_open else self._select_pending_focus()
+        selected = False
+        run_to_focus = ""
+        if selected_chat is not None:
+            if selected_chat not in self._conversations:
+                self._show_error("The requested conversation was deleted.")
+            elif self._select(selected_chat):
+                selected = True
+                self._pending_focus = None
+        elif not modal_open:
+            if focus:
+                self._pending_focus = focus
+            run_to_focus = self._select_pending_focus()
 
         if self.conversation_id not in self._conversations:
             self._select(self._latest_thread())
@@ -368,6 +377,7 @@ class ConversationWindow(AgentsSurface):
         if new_request or linked_run:
             self.show_activity.setChecked(True)
         self._refresh_actions(conversation, can_summarize)
+        return selected_chat is None or selected
 
     def _select_pending_focus(self):
         if self._pending_focus is None:
@@ -726,8 +736,10 @@ class ConversationWindow(AgentsSurface):
         return True
 
     def _open_thread(self, identity):
-        self._select(identity)
-        self.refresh()
+        selected = self.refresh(selected_chat=identity)
+        if not selected:
+            self.sidebar.set_threads(self._conversations.values(), self._providers, self.conversation_id)
+        return selected
 
     def _create_thread(self):
         if not self._save_draft() or not self._save_model():
@@ -774,12 +786,10 @@ class ConversationWindow(AgentsSurface):
             dialog.deleteLater()
 
     def _open_message_match(self, hit):
-        self.refresh()
-        if hit.conversation not in self._conversations:
-            return "This conversation was deleted."
-        if not self._select(hit.conversation):
+        if not self._open_thread(hit.conversation):
+            if self.flash.text() == "The requested conversation was deleted.":
+                return "This conversation was deleted."
             return "The chat could not be opened. Your current draft and settings are still available."
-        self.refresh()
 
         dialog = EarlierMessages(
             self, self.backend.messages, hit.conversation, hit.sequence + 1, self._providers, match=hit,
@@ -1330,6 +1340,9 @@ class ConversationWindow(AgentsSurface):
         self._perform(self.backend.delegate, conversation_id, provider, objective, reviewed_route=route)
 
     def _summarize(self):
+        if not self._save_model() or self._model_dirty:
+            return
+
         conversation_id = self.conversation_id
         lead_id = self._conversation().get("lead")
         try:
@@ -1343,8 +1356,8 @@ class ConversationWindow(AgentsSurface):
         if not confirm_text(self, "Review worker reports", description, preview, "Ask lead to summarize"):
             return
 
-        if self.conversation_id != conversation_id or self._conversation().get("lead") != lead_id:
-            self._show_error("The conversation or lead changed. Review the worker reports again.")
+        if self.conversation_id != conversation_id or self._conversation().get("lead") != lead_id or self._model_dirty:
+            self._show_error("The conversation settings changed. Review the worker reports again.")
             return
 
         self._perform(self.backend.summarize, conversation_id, expected_prompt=preview)

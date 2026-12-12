@@ -139,7 +139,9 @@ dispatch. A child cannot delegate again or inherit an approval. There are four
 concurrent slots and at most eight children per lead turn. Stop a worker, its
 running parent tree or all tasks in the conversation. **Summarize worker results**
 sends the reviewed reports to the lead only after checking that the preview is
-current. The summary inherits the lead turn's access mode. Very long objectives
+current. After an explicit summary failure, review the reports again before
+retrying. An unknown outcome blocks a retry. The summary inherits the lead
+turn's access mode. Very long objectives
 and reports are explicitly truncated in the review. A provider's own account, context files, model billing and policies
 still apply. Read-only capabilities differ between resolvers.
 

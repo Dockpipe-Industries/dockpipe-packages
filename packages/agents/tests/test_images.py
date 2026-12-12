@@ -41,7 +41,7 @@ class ImageSendTests(unittest.TestCase):
         self.dispatch = dispatch_patch.start()
         self.addCleanup(dispatch_patch.stop)
 
-    def capture_dispatch(self, scheduled, clear_draft_for=None):
+    def capture_dispatch(self, scheduled, clear_draft_for=None, model_update=None):
         # Inspect the actual Turn request without starting any provider. Mark the
         # fixture complete so Restore can send a second independent request.
         for rid, turn in scheduled:

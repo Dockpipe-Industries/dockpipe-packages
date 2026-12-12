@@ -1141,6 +1141,54 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(chat.composer.toPlainText(), "Saved draft in another chat")
         self.assertEqual(self.backend.state["conversations"][0]["draft"], "Unsaved local draft")
 
+    def test_snapshot_failure_keeps_sidebar_and_draft_on_displayed_chat(self):
+        original = self.backend.create()
+        target = self.backend.create()
+        self.backend.edit(original, draft="Draft for the first chat")
+        self.backend.edit(target, draft="Draft for the second chat")
+        chat = self.show_view("chat", original)
+        entries = chat.sidebar.list
+        target_entry = next(entries.item(index) for index in range(entries.count())
+                            if entries.item(index).data(ITEM_DATA) == target)
+
+        with patch.object(self.backend, "snapshot", side_effect=sqlite3.OperationalError("database is locked")):
+            entries.setCurrentItem(target_entry)
+            self.assertEqual(chat.conversation_id, original)
+            self.assertEqual(entries.currentItem().data(ITEM_DATA), original)
+            self.assertEqual(chat.composer.toPlainText(), "Draft for the first chat")
+            self.assertIn("database is locked", chat.flash.text())
+            chat.composer.setPlainText("Edit for the first chat only")
+
+        chat.refresh()
+        self.assertTrue(chat._save_draft())
+        entries.setCurrentItem(target_entry)
+        self.assertEqual(chat.conversation_id, target)
+        self.assertEqual(chat.composer.toPlainText(), "Draft for the second chat")
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Edit for the first chat only")
+        self.assertEqual(self.backend.state["conversations"][1]["draft"], "Draft for the second chat")
+
+    def test_successful_manual_selection_clears_an_older_pending_dashboard_link(self):
+        original = self.backend.create()
+        pending = self.backend.create()
+        chosen = self.backend.create()
+        self.backend.edit(chosen, draft="Draft for the chosen chat")
+        chat = self.show_view("chat", original)
+        chat.composer.setPlainText("Unsaved draft")
+        self.backend.focus(pending)
+        with patch.object(self.backend, "edit", side_effect=ValueError("Draft too large")):
+            chat.refresh()
+            self.assertEqual(chat._pending_focus, (pending, ""))
+            self.assertEqual(chat.conversation_id, original)
+            self.assertFalse(chat._open_thread(chosen))
+            self.assertEqual(chat._pending_focus, (pending, ""))
+
+        chat.composer.setPlainText("Shorter draft")
+        self.assertTrue(chat._open_thread(chosen))
+        self.assertIsNone(chat._pending_focus)
+        chat.refresh()
+        self.assertEqual(chat.conversation_id, chosen)
+        self.assertEqual(chat.composer.toPlainText(), "Draft for the chosen chat")
+
     def test_dashboard_link_resolves_missing_snapshot_row_and_reports_deleted_run(self):
         conversation_id = self.backend.create()
         parent = self.backend.add_run(conversation_id)
@@ -1427,6 +1475,44 @@ class AgentsSurfaceTests(unittest.TestCase):
         with patch.object(self.backend, "snapshot", return_value=snapshot):
             chat = self.show_view("chat", conversation_id)
         self.assertTrue(chat.summarize.isEnabled())
+
+    def test_summary_does_not_start_until_edited_model_is_saved(self):
+        conversation_id = self.backend.create()
+        self.backend.edit(conversation_id, models={"fake": "saved-model"})
+        parent = self.backend.add_run(conversation_id, status="success")
+        self.backend.add_run(conversation_id, status="success", parent=parent["id"])
+        chat = self.show_view("chat", conversation_id)
+        self.assertTrue(chat.summarize.isEnabled())
+        chat.model.setText("bad model")
+        chat._mark_model_dirty("bad model")
+
+        with (
+            patch.object(self.backend, "edit", side_effect=ValueError("Invalid model ID")),
+            patch.object(self.backend, "preview_summary", create=True) as preview,
+            patch.object(self.backend, "summarize", create=True) as dispatch,
+            patch("ui_main.confirm_text") as confirm,
+        ):
+            chat.summarize.trigger()
+        preview.assert_not_called()
+        confirm.assert_not_called()
+        dispatch.assert_not_called()
+        self.assertIn("Model could not be saved", chat.flash.text())
+        self.assertEqual(chat.model.text(), "bad model")
+
+        chat.model.setText("corrected-model")
+
+        def preview_saved_model(cid):
+            self.assertEqual(self.backend.state["conversations"][0]["models"], {"fake": "corrected-model"})
+            return "Worker report"
+
+        with (
+            patch.object(self.backend, "preview_summary", create=True, side_effect=preview_saved_model) as preview,
+            patch.object(self.backend, "summarize", create=True) as dispatch,
+            patch("ui_main.confirm_text", return_value=True),
+        ):
+            chat.summarize.trigger()
+        preview.assert_called_once_with(conversation_id)
+        dispatch.assert_called_once_with(conversation_id, expected_prompt="Worker report")
 
     def test_provider_removal_keeps_lead_and_draft(self):
         conversation_id = self.backend.create()
