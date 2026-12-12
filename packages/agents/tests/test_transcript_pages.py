@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import unittest
 
@@ -16,6 +17,8 @@ except ModuleNotFoundError as error:
         raise
     raise unittest.SkipTest("PySide6 is required for Qt surface tests.") from error
 
+from history import MessageSearchHit
+from ui_find import TranscriptSearch
 from ui_transcript import EarlierMessages, Transcript
 
 
@@ -50,3 +53,49 @@ class TranscriptPagesTests(unittest.TestCase):
         self.assertIn("end", transcript.toPlainText())
         transcript.update_messages("other", [], {}, set())
         self.assertTrue(transcript.earlier_button.isHidden())
+
+    def test_search_match_normalizes_line_breaks_in_both_endpoints(self):
+        raw_text = "A\r\n😀a\r\nbXX"
+        messages = [{"role": "assistant", "text": raw_text, "last_sequence": 11, "run": "run"}]
+        hit = MessageSearchHit("chat", "Chat", False, "run", 11, 2, "a\r\nb", "")
+        dialog = EarlierMessages(None, lambda *args, **kwargs: messages, "chat", 12, {}, match=hit)
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.open_error, "")
+        self.assertEqual(dialog.page.textCursor().selectedText(), "a\u2029b")
+
+    def test_search_preview_reports_failed_reads_separately_from_stale_results(self):
+        hit = MessageSearchHit("chat", "Chat", False, "run", 11, 0, "needle", "")
+
+        def failed_read(cid, before=None):
+            raise sqlite3.OperationalError("database is locked")
+
+        failed = EarlierMessages(None, failed_read, "chat", 12, {}, match=hit)
+        self.addCleanup(failed.close)
+        self.assertEqual(failed.open_error, "Could not load earlier messages · database is locked")
+        self.assertEqual(failed.status.text(), failed.open_error)
+
+        messages = [{"role": "assistant", "text": "other message", "last_sequence": 10, "run": "run"}]
+        stale = EarlierMessages(None, lambda *args, **kwargs: messages, "chat", 12, {}, match=hit)
+        self.addCleanup(stale.close)
+        self.assertEqual(stale.open_error, "The matched message is no longer available.")
+
+    def test_find_refresh_keeps_a_manual_transcript_selection(self):
+        transcript = Transcript()
+        self.addCleanup(transcript.close)
+        query = TranscriptSearch(transcript)
+        self.addCleanup(query.close)
+        transcript.update_messages("chat", [{"role": "assistant", "text": "needle my passage"}], {}, set())
+        query.open_search()
+        query.query.setText("needle")
+        self.assertEqual(transcript.textCursor().selectedText(), "needle")
+        selected = transcript.document().find("my passage")
+        transcript.setTextCursor(selected)
+
+        transcript.update_messages(
+            "chat", [{"role": "assistant", "text": "needle my passage with more streamed text"}], {}, set(),
+        )
+        query.refresh_matches()
+        self.assertEqual(transcript.textCursor().selectedText(), "my passage")
+        self.assertEqual(query.status.text(), "")
+        query.find_next()
+        self.assertEqual(transcript.textCursor().selectedText(), "needle")

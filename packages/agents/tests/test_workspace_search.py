@@ -95,6 +95,23 @@ class LocalHistorySearchTests(SearchFixture):
         with self.assertRaisesRegex(ValueError, "up to 200"):
             self.history.search_messages("a" * 201)
 
+    def test_split_hit_is_ranked_by_ending_sequence_before_result_limit(self):
+        split, split_run = self.add_chat("Split reply")
+        other, other_run = self.add_chat("Other chat")
+        self.append(split_run, "assistant", "nee")
+        for index in range(SEARCH_LIMIT + 1):
+            self.append(other_run, "tool", f"needle {index}")
+        self.append(split_run, "assistant", "dle")
+
+        result = self.history.search_messages("needle")
+        self.assertTrue(result.limited)
+        self.assertEqual(len(result.hits), SEARCH_LIMIT)
+        self.assertEqual(result.hits[0].conversation, split)
+        self.assertEqual(result.hits[1].conversation, other)
+        self.assertIn(f"needle {SEARCH_LIMIT}", result.hits[1].excerpt)
+        sequences = [hit.sequence for hit in result.hits]
+        self.assertEqual(sequences, sorted(sequences, reverse=True))
+
 
 @unittest.skipIf(QApplication is None, "PySide6 is required for Qt surface tests.")
 class WorkspaceSearchTests(SearchFixture):
@@ -162,6 +179,8 @@ class WorkspaceSearchTests(SearchFixture):
 
         def open_hit(hit):
             opened.append(hit)
+            if len(opened) == 1:
+                return "Could not load earlier messages · database is locked"
             return ""
 
         dialog = WorkspaceSearch(None, search, open_hit)
@@ -182,4 +201,33 @@ class WorkspaceSearchTests(SearchFixture):
         self.assertIn("<b>content</b>", dialog.results.item(0).text())
         self.assertEqual(opened, [])
         dialog.open_button.click()
+        self.assertIn("database is locked", dialog.status.text())
+        self.assertEqual(dialog.results.count(), 1)
+        self.assertTrue(dialog.open_button.isEnabled())
+        dialog.open_button.click()
         self.assertEqual(opened[0].conversation, target)
+        self.assertEqual(opened[1], opened[0])
+
+    def test_search_validates_the_full_unicode_query(self):
+        checked = []
+        searched = Event()
+
+        def search(query, token):
+            checked.append(query)
+            searched.set()
+            return MessageSearchResult((), False)
+
+        dialog = WorkspaceSearch(None, search, lambda hit: "")
+        self.addCleanup(dialog.reject)
+        long_query = "😀" * 201
+        dialog.query.setText(long_query)
+        self.assertEqual(dialog.query.text(), long_query)
+        dialog.search_button.click()
+        self.assertIn("up to 200 characters", dialog.status.text())
+        self.assertFalse(searched.is_set())
+
+        valid_query = "😀" * 200
+        dialog.query.setText(valid_query)
+        dialog.search_button.click()
+        self.assertTrue(searched.wait(2))
+        self.assertEqual(checked, [valid_query])

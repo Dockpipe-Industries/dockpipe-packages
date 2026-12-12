@@ -264,15 +264,22 @@ class ConversationWindow(AgentsSurface):
         self._poll.start()
 
     def closeEvent(self, event):
+        unsaved = []
         if not self._save_draft():
+            unsaved.append("draft")
+        if not self._save_model():
+            unsaved.append("model")
+        if unsaved:
+            fields = " and ".join(unsaved)
             if not self._confirm(
-                "Discard unsaved draft?",
-                "The draft could not be saved. Keep the chat open to correct the draft or try saving again.",
+                f"Discard unsaved {fields}?",
+                f"The {fields} could not be saved. Keep the chat open to edit or retry.",
                 "Discard and close",
             ):
                 event.ignore()
                 return
             self._draft_pending = False
+            self._model_dirty = False
 
         super().closeEvent(event)
 
@@ -743,6 +750,8 @@ class ConversationWindow(AgentsSurface):
             self, self.backend.messages, hit.conversation, hit.sequence + 1, self._providers, match=hit,
         )
         try:
+            if dialog.open_error:
+                return dialog.open_error
             dialog.exec()
         finally:
             dialog.deleteLater()
@@ -855,7 +864,14 @@ class ConversationWindow(AgentsSurface):
         if not confirm_text(self, "Send to lead in read-only mode", description, outbound[2], "Send read-only"):
             return
 
-        if outbound != self._outbound() or not self.send_read_only.isEnabled():
+        lead = self._providers.get(outbound[1], {})
+        if (
+            outbound != self._outbound()
+            or not self.composer.isEnabled()
+            or lead.get("error")
+            or "read_only" not in lead.get("capabilities", ())
+            or any(run["status"] in LIVE_STATUSES for run in self._runs)
+        ):
             self._show_error("The draft or provider selection changed. Review the message again.")
             return
 

@@ -13,6 +13,7 @@ class TranscriptSearch(QWidget):
     def __init__(self, transcript):
         super().__init__()
         self.transcript = transcript
+        self._selected_match = QTextCursor()
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
@@ -60,9 +61,15 @@ class TranscriptSearch(QWidget):
             return
 
         current = self.transcript.textCursor()
-        match = current.selectedText().casefold() == query.casefold()
-        if self.status.text() or not match:
-            self._query_changed()
+        if current.hasSelection() and not self._owns_selection(current):
+            match = self.transcript.document().find(query)
+            self.status.setText("No matches" if match.isNull() else "")
+            return
+
+        if not current.hasSelection() or current.selectedText().casefold() != query.casefold():
+            self._find(backward=False, restart=True)
+        else:
+            self.status.clear()
 
     def find_next(self):
         """Select the next match after the current cursor."""
@@ -107,13 +114,23 @@ class TranscriptSearch(QWidget):
             return
 
         self.status.clear()
+        self._selected_match = QTextCursor(match)
         self.transcript.setTextCursor(match)
         self.transcript.ensureCursorVisible()
 
+    def _owns_selection(self, cursor):
+        return (
+            self._selected_match.hasSelection()
+            and cursor.selectionStart() == self._selected_match.selectionStart()
+            and cursor.selectionEnd() == self._selected_match.selectionEnd()
+        )
+
     def _clear_selection(self):
         cursor = self.transcript.textCursor()
-        cursor.clearSelection()
-        self.transcript.setTextCursor(cursor)
+        if self._owns_selection(cursor):
+            cursor.clearSelection()
+            self.transcript.setTextCursor(cursor)
+        self._selected_match = QTextCursor()
 
     def _close_search(self):
         self.hide()

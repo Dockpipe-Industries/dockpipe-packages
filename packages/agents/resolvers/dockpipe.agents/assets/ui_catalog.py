@@ -185,12 +185,20 @@ class ProviderCatalogDialog(QDialog):
             return
 
         real_model = bool(entry and entry.identifier)
-        self._effort_required = bool(
+        # The catalog does not identify which model a blank selection
+        # resolves to. Never carry a different model's effort over silently.
+        reset_needed = bool(
+            entry and not real_model and self.reasoning_enabled and self.current_model and self.current_effort
+        )
+        self._effort_required = reset_needed or bool(
             real_model and self.reasoning_enabled and self.default_effort and self.default_effort not in entry.efforts
         )
         with QSignalBlocker(self.effort):
             self.effort.clear()
-            if real_model and self.reasoning_enabled:
+            if reset_needed:
+                self.effort.addItem("Reset to provider default effort", "")
+                self.effort.setCurrentIndex(-1)
+            elif real_model and self.reasoning_enabled:
                 if not self._effort_required:
                     self.effort.addItem(EFFORT_LABELS[""], "")
                 for value in dict.fromkeys(entry.efforts):
@@ -205,7 +213,9 @@ class ProviderCatalogDialog(QDialog):
 
         self.effort.setVisible(self.effort.count() > 1 or (self._effort_required and self.effort.count() > 0))
         notice = ""
-        if self._effort_required:
+        if reset_needed:
+            notice = "The default model’s supported efforts are unknown. Reset the saved effort to switch models."
+        elif self._effort_required:
             if self.effort.count():
                 notice = "This model lacks the provider default effort. Choose an advertised effort."
             else:
@@ -227,5 +237,5 @@ class ProviderCatalogDialog(QDialog):
             return
 
         model = self._entries[index].identifier
-        effort = self.effort.currentData() if model and self.reasoning_enabled else None
+        effort = self.effort.currentData() if self.reasoning_enabled else None
         self.apply_model.emit(model, effort)

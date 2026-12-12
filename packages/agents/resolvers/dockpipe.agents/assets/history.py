@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from dataclasses import dataclass
+from heapq import heappop, heappush
 from itertools import groupby
 import re
 import sqlite3
@@ -12,6 +13,7 @@ import uuid
 
 LIVE = ("running", "approval", "question", "cancelling")
 SEARCH_LIMIT = 50
+SEARCH_QUERY_LIMIT = 200
 SEARCH_ROWS = 40_000
 SEARCH_CHARACTERS = 16_000_000
 SEARCH_SECONDS = 2
@@ -33,6 +35,12 @@ class MessageSearchHit:
 class MessageSearchResult:
     hits: tuple[MessageSearchHit, ...]
     limited: bool
+
+
+def validate_search_query(query):
+    """Validate the complete query in Unicode characters."""
+    if not isinstance(query, str) or not query.strip() or len(query) > SEARCH_QUERY_LIMIT or "\0" in query:
+        raise ValueError(f"Enter up to {SEARCH_QUERY_LIMIT} characters of text to find.")
 
 
 def _match_excerpt(text, start, end):
@@ -188,12 +196,11 @@ class History:
         open chats. Assistant fragments are joined for matching only when they would
         be contiguous in that conversation's transcript.
         """
-        if not isinstance(query, str) or not query.strip() or len(query) > 200 or "\0" in query:
-            raise ValueError("Enter up to 200 characters of text to find.")
-
+        validate_search_query(query)
         pattern = re.compile(re.escape(query), re.IGNORECASE)
         deadline = time.monotonic() + SEARCH_SECONDS
         hits = []
+        limited = False
         scanned = 0
         continuations = {}
 
@@ -215,7 +222,8 @@ class History:
                 for index, row in enumerate(rows):
                     scanned += len(row["text"])
                     if index == SEARCH_ROWS or scanned > SEARCH_CHARACTERS or cancelled_or_expired():
-                        return MessageSearchResult(tuple(hits), limited=True)
+                        limited = True
+                        break
 
                     cid = row["conversation"]
                     if row["role"] == "assistant":
@@ -233,17 +241,18 @@ class History:
                     match = pattern.search(candidate)
                     found = match is not None and match.start() < len(fragment)
                     if found:
-                        if len(hits) == SEARCH_LIMIT:
-                            return MessageSearchResult(tuple(hits), limited=True)
-
                         end = match.end()
                         for sequence, part, full_length in ((row["sequence"], fragment, len(fragment)), *prefix):
                             if end <= len(part):
-                                hits.append(MessageSearchHit(
+                                hit = MessageSearchHit(
                                     cid, row["title"], bool(row["archived"]), row["run"],
                                     sequence, full_length - end, match.group(),
                                     _match_excerpt(candidate, match.start(), match.end()),
-                                ))
+                                )
+                                heappush(hits, (sequence, hit))
+                                if len(hits) > SEARCH_LIMIT:
+                                    heappop(hits)
+                                    limited = True
                                 break
                             end -= len(part)
 
@@ -261,8 +270,9 @@ class History:
         except sqlite3.OperationalError:
             if not cancelled_or_expired():
                 raise
-            return MessageSearchResult(tuple(hits), limited=True)
-        return MessageSearchResult(tuple(hits), limited=False)
+            limited = True
+        newest_first = tuple(hit for _, hit in sorted(hits, reverse=True))
+        return MessageSearchResult(newest_first, limited)
 
     def messages(self, cid, before=None):
         """Return one bounded chronological page, with a cursor for older text."""

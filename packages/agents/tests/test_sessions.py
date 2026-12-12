@@ -1,5 +1,6 @@
 """Exercise the orchestration contract with independent subprocesses and durable history."""
 
+from contextlib import closing
 import json
 import os
 import sqlite3
@@ -236,6 +237,35 @@ class ConversationTests(unittest.TestCase):
             )
         self.assertFalse(self.backend.can_summarize(self.cid))
 
+    def test_summary_launch_failure_preserves_reports_for_review(self):
+        self.backend.send(self.cid, "lead")
+        self.wait("success")
+        self.release_fixture_writer()
+        self.backend.delegate(self.cid, "first", "report")
+        self.wait("success", 2)
+        preview = self.backend.preview_summary(self.cid)
+        with patch("turn.subprocess.Popen", side_effect=OSError("cannot launch")):
+            self.backend.summarize(self.cid, preview)
+            failed = self.wait("failure")[0]
+        self.assertEqual(failed["source"], "unsent_summary")
+        self.assertTrue(self.backend.can_summarize(self.cid))
+        self.assertEqual(self.backend.preview_summary(self.cid), preview)
+        self.assertIn("Cannot start provider.", str(self.backend.messages(self.cid)))
+
+    def test_adapter_failure_cannot_claim_summary_was_unsent(self):
+        # Wire fields cannot confer host-owned launch evidence.
+        for status in ("failure", "unknown"):
+            with self.subTest(status=status), self.backend.lock, self.backend.db:
+                request = {"read_only": True}
+                rid, turn = self.backend._schedule(
+                    self.cid, self.providers["first"], "reports", request, source="summary"
+                )
+                self.backend.turns[rid] = turn
+                self.backend._event(rid, {
+                    "type": "done", "status": status, "launch_failed": True,
+                })
+                self.assertEqual(self.backend.run(rid)["source"], "summary")
+
     def test_final_proposal_line_is_independent_of_delta_size(self):
         objective = "Inspect the configuration and report any differences. " + "é" * 100
         proposal = json.dumps({"delegate": "second", "objective": objective})
@@ -338,11 +368,39 @@ class ConversationTests(unittest.TestCase):
             self.backend.answer(run["id"], "q1", choice="opt2", text="extra")
         turn = self.backend.turns[run["id"]]
         with patch.object(turn, "control") as dispatch:
-            with patch.object(self.backend, "append", side_effect=sqlite3.OperationalError("busy")):
-                with self.assertRaises(sqlite3.OperationalError):
-                    self.backend.answer(run["id"], "q1", choice="opt2")
+            with (
+                patch.object(self.backend, "append", side_effect=sqlite3.OperationalError("busy")),
+                self.assertRaises(sqlite3.OperationalError),
+            ):
+                self.backend.answer(run["id"], "q1", choice="opt2")
             dispatch.assert_not_called()
         self.backend.answer(run["id"], "q1", choice="opt2")
+        self.wait("success")
+
+    def test_answer_commits_consumption_before_dispatch(self):
+        self.backend.send(self.cid, "ask")
+        run = self.wait("question")[0]
+        turn = self.backend.turns[run["id"]]
+        original_control = turn.control
+        answer = "transient response"
+
+        def observe_committed_answer(command):
+            with closing(sqlite3.connect(self.state / "history.sqlite3")) as observer:
+                status = observer.execute(
+                    "SELECT status FROM runs WHERE id=?", (run["id"],)
+                ).fetchone()[0]
+                messages = [row[0] for row in observer.execute(
+                    "SELECT text FROM messages WHERE run=? ORDER BY sequence", (run["id"],)
+                )]
+            self.assertEqual(status, "running")
+            self.assertIn("Answer submitted. Delivery unconfirmed.", messages)
+            self.assertNotIn(answer, "".join(messages))
+            self.assertEqual(command["text"], answer)
+            original_control(command)
+
+        with patch.object(turn, "control", side_effect=observe_committed_answer) as dispatch:
+            self.backend.answer(run["id"], "q1", text=answer)
+            dispatch.assert_called_once()
         self.wait("success")
 
     def test_stop_invalidates_question(self):

@@ -138,6 +138,8 @@ class Turn:
         self.inspection = request.get("op") == "inspect"
         self.callback = callback
         self.process = None
+        # Host-owned evidence; adapter events cannot assert non-dispatch.
+        self.launch_failed = False
         self.writer_stopped = False
         self.forced_kill = False
         self.lock = threading.Lock()
@@ -384,6 +386,7 @@ class Turn:
                 terminal = result
         except (ValueError, OSError, subprocess.SubprocessError, RecursionError, queue.Full):
             if self.process is None:
+                self.launch_failed = True
                 terminal = {"type": "done", "status": "failure", "text": "Cannot start provider."}
         finally:
             self.finished.set()

@@ -603,9 +603,14 @@ class Backend(History):
                 if status == "success" and "resume" in provider.capabilities and not turn.received_thread:
                     status = "unknown"
                     self.append(rid, "system", "Provider did not confirm the native thread. Check before continuing.")
+                # Only the host can establish that no adapter process launched.
+                # Adapter failures and unknown outcomes may have consumed reports.
+                source = run["source"]
+                if source == "summary" and status == "failure" and turn.launch_failed:
+                    source = "unsent_summary"
                 self.db.execute("""
-                    UPDATE runs SET status=?,approval_id='',approval_text='' WHERE id=?
-                """, (status, rid))
+                    UPDATE runs SET status=?,source=?,approval_id='',approval_text='' WHERE id=?
+                """, (status, source, rid))
                 if event.get("text"):
                     self.append(rid, "system", event["text"])
                 if status == "success" and run["status"] == "running":

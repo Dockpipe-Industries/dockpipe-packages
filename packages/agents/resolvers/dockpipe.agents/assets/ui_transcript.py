@@ -59,19 +59,31 @@ class Transcript(QTextBrowser):
         count = len(self._messages)
         cursor = QTextCursor(self.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
+        selected = self.textCursor()
+        selection_start, selection_end = selected.anchor(), selected.position()
+        appended = False
 
         if same_view and count and len(messages) >= count and messages[:count - 1] == self._messages[:-1]:
             last_message = messages[count - 1]
             previous = self._messages[-1]
             if last_message == previous:
                 self._append_messages(cursor, messages[count:], providers)
+                appended = True
             elif self._same_message(last_message, previous):
-                self._update_last_message(cursor, last_message, previous)
+                appended = self._update_last_message(cursor, last_message, previous)
                 self._append_messages(cursor, messages[count:], providers)
             else:
                 self._rebuild(messages, providers)
         else:
             self._rebuild(messages, providers)
+
+        if appended and selection_start != selection_end:
+            # Qt can grow a selection at the end of the document when new text arrives.
+            current = self.textCursor()
+            if current.anchor() != selection_start or current.position() != selection_end:
+                current.setPosition(selection_start)
+                current.setPosition(selection_end, QTextCursor.MoveMode.KeepAnchor)
+                self.setTextCursor(current)
 
         self._messages = [message.copy() for message in messages]
         self._names = names
@@ -129,10 +141,11 @@ class Transcript(QTextBrowser):
         split_newline = old_text.endswith("\r") and suffix.startswith("\n")
         if new_text.startswith(old_text) and not split_newline:
             cursor.insertText(suffix, body)
-            return
+            return True
 
         cursor.setPosition(self._last_text_start, QTextCursor.MoveMode.KeepAnchor)
         cursor.insertText(new_text, body)
+        return False
 
     @staticmethod
     def _same_message(first, second):
@@ -176,15 +189,19 @@ class Transcript(QTextBrowser):
             return False
 
         # QTextCursor offsets count UTF-16 units and Qt normalizes CRLF to one block break.
-        prefix = text[:start].replace("\r\n", "\n")
-        position = self._last_text_start + len(prefix.encode("utf-16-le")) // 2
+        start_position = self._last_text_start + self._document_length(text[:start])
+        end_position = self._last_text_start + self._document_length(text[:end])
         cursor = QTextCursor(self.document())
-        cursor.setPosition(position)
-        cursor.setPosition(position + len(hit.match.encode("utf-16-le")) // 2, QTextCursor.MoveMode.KeepAnchor)
+        cursor.setPosition(start_position)
+        cursor.setPosition(end_position, QTextCursor.MoveMode.KeepAnchor)
         self.setTextCursor(cursor)
         self.ensureCursorVisible()
         self.setFocus()
         return True
+
+    @staticmethod
+    def _document_length(text):
+        return len(text.replace("\r\n", "\n").encode("utf-16-le")) // 2
 
 
 class EarlierMessages(QDialog):
@@ -218,9 +235,10 @@ class EarlierMessages(QDialog):
         layout.addLayout(controls)
         self.older.setEnabled(False)
         self.newer.setEnabled(False)
-        self._show_page([before])
-        if match and not self.page.select_last_message_match(match):
-            self.status.setText("The matched message is no longer available.")
+        self.open_error = self._show_page([before])
+        if match and not self.open_error and not self.page.select_last_message_match(match):
+            self.open_error = "The matched message is no longer available."
+            self.status.setText(self.open_error)
 
     def _older(self):
         if self.next_cursor is not None:
@@ -234,11 +252,13 @@ class EarlierMessages(QDialog):
         try:
             messages = self.loader(self.conversation, before=cursors[-1])
         except BACKEND_ERRORS as error:
-            self.status.setText(str(error))
-            return
+            problem = f"Could not load earlier messages · {error}"
+            self.status.setText(problem)
+            return problem
         if not messages:
-            self.status.setText("Earlier messages are no longer available.")
-            return
+            problem = "Earlier messages are no longer available."
+            self.status.setText(problem)
+            return problem
         self.cursors = cursors
         self.next_cursor = None
         if messages[0].get("has_earlier"):
@@ -247,3 +267,4 @@ class EarlierMessages(QDialog):
         self.older.setEnabled(self.next_cursor is not None)
         self.newer.setEnabled(len(self.cursors) > 1)
         self.status.setText("Replies can continue across page boundaries.")
+        return ""

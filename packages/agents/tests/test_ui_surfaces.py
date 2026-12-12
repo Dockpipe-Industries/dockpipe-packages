@@ -5,6 +5,7 @@ import os
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 from concurrent.futures import Future
@@ -267,6 +268,32 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertFalse(chat.isVisible())
         self.assertEqual(self.backend.state["conversations"][0]["draft"], "Previously saved")
 
+    def test_message_preview_error_returns_to_search_without_opening_empty_page(self):
+        conversation_id = self.backend.create()
+        chat = self.show_view("chat", conversation_id)
+        hit = SimpleNamespace(conversation=conversation_id, sequence=42)
+
+        with patch("ui_main.EarlierMessages") as preview:
+            preview.return_value.open_error = "History is busy"
+            self.assertEqual(chat._open_message_match(hit), "History is busy")
+            preview.return_value.exec.assert_not_called()
+            preview.return_value.deleteLater.assert_called_once()
+
+    def test_failed_model_save_requires_explicit_discard_on_close(self):
+        conversation_id = self.backend.create()
+        chat = self.show_view("chat", conversation_id)
+        chat.model.setText("unsaved-model")
+        chat._mark_model_dirty("unsaved-model")
+
+        with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("busy")) as save:
+            with patch.object(chat, "_confirm", side_effect=[False, True]):
+                self.assertFalse(chat.close())
+                self.assertTrue(chat.isVisible())
+                self.assertEqual(chat.model.text(), "unsaved-model")
+                self.assertTrue(chat.close())
+            self.assertEqual(save.call_count, 2)
+        self.assertFalse(chat.isVisible())
+
     def test_model_save_failure_blocks_send_with_previously_saved_model(self):
         conversation_id = self.backend.create()
         self.backend.edit(conversation_id, models={"fake": "old-model"})
@@ -379,7 +406,14 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("Workspace writes are in use", chat.setup.text())
         self.assertFalse(chat.confirm_writer.isEnabled())
 
-        with patch("ui_main.confirm_text", return_value=True):
+        def finish_writer(*args):
+            writer["status"] = "success"
+            self.backend.state["active_writer"] = ""
+            chat.refresh()
+            self.assertFalse(chat.send_read_only.isEnabled())
+            return True
+
+        with patch("ui_main.confirm_text", side_effect=finish_writer):
             chat.send_read_only.click()
         self.assertEqual(self.backend.read_only_calls, [read_chat])
 
@@ -606,12 +640,33 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(conversation["models"], {"fake": "medium-model"})
         self.assertEqual(conversation["reasoning"], {"fake": "medium"})
 
-    def test_provider_default_model_keeps_reasoning_until_explicit_reset(self):
+    def test_switch_to_unknown_default_model_requires_explicit_reset(self):
         conversation_id = self.backend.create()
         provider = self.backend.state["providers"][0]
         provider["inspect"] = ["models"]
         provider["capabilities"].append("reasoning")
         self.backend.edit(conversation_id, models={"fake": "saved-model"}, reasoning={"fake": "medium"})
+        chat = self.show_view("chat", conversation_id)
+        chat.catalog_actions["models"].trigger()
+        self.backend.inspections[-1][2].set_result([{"id": "saved-model", "text": "A model", "efforts": ["medium"]}])
+        picker = chat._catalog
+        picker.poll_result()
+        picker.entries.setCurrentRow(0)
+
+        self.assertFalse(picker.apply.isEnabled())
+        self.assertTrue(picker.effort.isVisible())
+        picker.effort.setCurrentIndex(0)
+        picker.apply.click()
+        conversation = self.backend.state["conversations"][0]
+        self.assertEqual(conversation["models"], {})
+        self.assertEqual(conversation["reasoning"], {})
+
+    def test_provider_default_model_keeps_reasoning_until_explicit_reset(self):
+        conversation_id = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["inspect"] = ["models"]
+        provider["capabilities"].append("reasoning")
+        self.backend.edit(conversation_id, reasoning={"fake": "medium"})
         chat = self.show_view("chat", conversation_id)
         chat.catalog_actions["models"].trigger()
         self.backend.inspections[-1][2].set_result([{"id": "saved-model", "text": "A model", "efforts": ["medium"]}])

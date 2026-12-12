@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from history import validate_search_query
 from ui_common import BACKEND_ERRORS, plain_label
 
 
@@ -39,7 +40,6 @@ class WorkspaceSearch(QDialog):
         self.query.setAccessibleName("Text to find in workspace messages")
         self.query.setPlaceholderText("Text to find")
         self.query.setClearButtonEnabled(True)
-        self.query.setMaxLength(200)
         self.query.textChanged.connect(self._clear_results)
         self.query.returnPressed.connect(self._start_search)
         search_controls.addWidget(self.query, 1)
@@ -96,13 +96,20 @@ class WorkspaceSearch(QDialog):
             self._pending = None
 
     def _start_search(self):
-        if not self.query.text().strip() or self._pending is not None:
+        if self._pending is not None:
             return
         self._clear_results()
+        query = self.query.text()
+        try:
+            validate_search_query(query)
+        except ValueError as error:
+            self.status.setText(str(error))
+            return
+
         self.status.setText("Searching local messages…")
         self.search_button.setEnabled(False)
         self._cancelled = Event()
-        self._pending = self._executor.submit(self._search, self.query.text(), self._cancelled)
+        self._pending = self._executor.submit(self._search, query, self._cancelled)
         self._timer.start()
 
     def _collect_results(self):
