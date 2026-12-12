@@ -13,6 +13,7 @@ import time
 MAX_LINE = 256 * 1024
 MAX_OUTPUT = 8 * 1024 * 1024
 MAX_SECONDS = 30 * 60
+CANCEL_CONFIRM_SECONDS = 6
 # A source adapter can probe its toolchain for 10 seconds and build for 120.
 MAX_INSPECTION_SECONDS = 10 + 120 + 30
 TERMINAL = {"success", "failure", "cancelled", "unknown"}
@@ -70,7 +71,6 @@ class Turn:
     def __init__(self, workspace: Path, provider, request, callback):
         self.workspace = workspace
         self.command = provider.command()
-        self.native_provider = provider.id in ("claude", "codex")
         self.owns_group = os.name == "posix" and hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
         self.request = request
         self.received_thread = False
@@ -89,6 +89,7 @@ class Turn:
         self.commands = queue.Queue(maxsize=16)
         self.commands.put(request)
         self.writer = threading.Thread(target=self._write, daemon=True)
+        self.start_gate = None
         self.worker = threading.Thread(target=self._run, daemon=True)
 
     def _write(self):
@@ -176,7 +177,7 @@ class Turn:
                 except ProcessLookupError:
                     pass
             code = self.process.wait(timeout=5)
-            contained = self.owns_group or not self.native_provider or self.inspection
+            contained = self.owns_group or self.inspection
             self.writer_stopped = contained and code == 0 and not self.forced_kill
             return code
 
@@ -217,6 +218,11 @@ class Turn:
         started = time.monotonic()
         exited_at = None
         while True:
+            now = time.monotonic()
+            if self.cancelled_at is not None and now - self.cancelled_at >= CANCEL_CONFIRM_SECONDS:
+                raise ValueError("Provider ignored cancellation.")
+            if final and now - started >= 5:
+                raise ValueError("Timed out waiting for provider EOF.")
             try:
                 line = self.lines.get(timeout=0.2)
                 if line is None:
@@ -224,14 +230,10 @@ class Turn:
                 return line
             except queue.Empty:
                 now = time.monotonic()
-                if final and now - started >= 5:
-                    raise ValueError("Timed out waiting for provider EOF.")
                 if self._exited():
                     exited_at = exited_at or now
                     if now - exited_at >= 1:
                         raise ValueError("Provider stream did not close.")
-                if self.cancelled_at and now - self.cancelled_at >= 6:
-                    raise ValueError("Provider ignored cancellation.")
 
     def _read(self):
         size = 0
@@ -250,6 +252,8 @@ class Turn:
         raise ValueError("Too many events.")
 
     def _run(self):
+        if self.start_gate is not None and not self.start_gate():
+            return
         deadline = threading.Timer(MAX_INSPECTION_SECONDS if self.inspection else MAX_SECONDS, self.cancel)
         deadline.daemon = True
         terminal = {

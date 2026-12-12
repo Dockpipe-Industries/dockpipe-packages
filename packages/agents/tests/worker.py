@@ -45,6 +45,14 @@ if prompt == "mismatch":
     thread = "someone-else"
 
 emit("thread", thread=thread)
+if prompt == "continuous output":
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        emit("delta", text="still streaming")
+        time.sleep(0.01)
+    emit("done", status="success")
+    sys.exit()
+
 if prompt in ("leak", "clean eof"):
     if prompt == "leak":
         import subprocess

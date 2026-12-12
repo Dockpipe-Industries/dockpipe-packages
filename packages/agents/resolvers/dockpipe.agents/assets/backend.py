@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 from pathlib import Path
+import threading
 import time
 import uuid
 
@@ -117,13 +118,17 @@ class Backend(History):
             return ""
         return writer
 
+    def _release_writer(self, run_id):
+        if run_id == self.preference("workspace_writer"):
+            self.db.execute("DELETE FROM preferences WHERE key IN ('workspace_writer', 'writer_details')")
+
     def confirm_writer_stopped(self, run_id):
         """Release a durable reservation only for the run the user verified."""
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             if not run_id or self._uncertain_writer() != run_id:
                 raise ValueError("The previous writer has changed or is still active.")
-            self.set_preference("workspace_writer", "")
+            self._release_writer(run_id)
 
     def snapshot(self):
         with self.lock:
@@ -140,6 +145,7 @@ class Backend(History):
             return {
                 "workspace": str(self.workspace),
                 "uncertain_writer": self._uncertain_writer(),
+                "writer_details": json.loads(self.preference("writer_details") or "{}"),
                 "default_lead": self._default(),
                 "providers": [p.describe() for p in self.providers.values()],
                 "conversations": conversations,
@@ -279,35 +285,59 @@ class Backend(History):
         turn = Turn(self.workspace, provider, request, lambda event: self._record(rid, event))
         return rid, turn
 
+    def _reserve_writer(self, rid):
+        if self.preference("workspace_writer"):
+            raise ValueError(
+                "Another task may still be editing this workspace. Verify it stopped "
+                "before confirming the previous writer in Workspace settings."
+            )
+        run = self.run(rid)
+        self.set_preference("workspace_writer", rid)
+        self.set_preference("writer_details", json.dumps({
+            "provider": run["provider"],
+            "conversation": run["conversation"],
+            "started": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+        }))
+
     def _start(self, scheduled, clear_draft_for=None):
-        # Persist ownership before a provider can start. An interrupted host
-        # or unconfirmed teardown must leave the workspace protected.
-        for rid, turn in scheduled:
-            if not turn.request["read_only"]:
-                if self.preference("workspace_writer"):
-                    raise ValueError(
-                        "Another task may still be editing this workspace. Verify it stopped "
-                        "before confirming the previous writer in Workspace settings."
-                    )
-                self.set_preference("workspace_writer", rid)
-        self.db.commit()
+        # Thread creation can fail independently. Stage workers behind the
+        # same barrier until run state, reservation and draft commit together.
+        ready = threading.Event()
+        committed = False
+
+        def allow_dispatch():
+            ready.wait()
+            return committed
+
         failed = []
-        for rid, turn in scheduled:
-            self.turns[rid] = turn
-            try:
-                turn.worker.start()
-            except RuntimeError:
-                self.turns.pop(rid)
+        staged = []
+        try:
+            for rid, turn in scheduled:
                 if not turn.request["read_only"]:
-                    self.set_preference("workspace_writer", "")
-                self.db.execute("UPDATE runs SET status='failure' WHERE id=?", (rid,))
-                self.append(rid, "system", "Worker could not start.")
-                failed.append(self.run(rid)["provider"])
-        if clear_draft_for and len(failed) < len(scheduled):
-            self.db.execute("UPDATE conversations SET draft='' WHERE id=?", (clear_draft_for,))
-        if failed:
+                    self._reserve_writer(rid)
+                turn.start_gate = allow_dispatch
+                try:
+                    turn.worker.start()
+                except RuntimeError:
+                    self._release_writer(rid)
+                    self.db.execute("UPDATE runs SET status='failure' WHERE id=?", (rid,))
+                    self.append(rid, "system", "Worker could not start.")
+                    failed.append(self.run(rid)["provider"])
+                else:
+                    self.turns[rid] = turn
+                    staged.append(rid)
+            if clear_draft_for and staged:
+                self.db.execute("UPDATE conversations SET draft='' WHERE id=?", (clear_draft_for,))
             self.db.commit()
-            if len(failed) < len(scheduled):
+            committed = True
+        finally:
+            if not committed:
+                for rid in staged:
+                    self.turns.pop(rid, None)
+            ready.set()
+
+        if failed:
+            if staged:
                 missing = ", ".join(failed)
                 raise PartialStartError(f"Could not start {missing}. Check activity before sending again.")
             raise ValueError("No tasks could start. Your draft was retained.")
@@ -343,7 +373,7 @@ class Backend(History):
                 if provider.id == chat["lead"] and model:
                     chosen = model
                 request = self._request(chat, provider, prompt, chosen, read_only=broadcast or read_only)
-                if not broadcast and not preserve_draft:
+                if not request["read_only"] and not preserve_draft:
                     workers = [
                         p.id for p in self._targets(chat) if "read_only" in p.capabilities
                     ]
@@ -488,9 +518,7 @@ class Backend(History):
                 status = event["status"]
                 turn = self.turns[rid]
                 if not turn.request["read_only"] and status != "unknown" and turn.writer_stopped:
-                    self.db.execute(
-                        "DELETE FROM preferences WHERE key='workspace_writer' AND value=?", (rid,)
-                    )
+                    self._release_writer(rid)
                 for request_id, choice in self.pending_receipts.get(rid, {}).items():
                     self.append(rid, "system", f"No adapter receipt arrived for {choice} on request {request_id}.")
                 provider = self.providers[run["provider"]]
@@ -511,6 +539,8 @@ class Backend(History):
             if run["status"] == "cancelling" and kind == "approval":
                 return
             if kind == "thread" and not run["parent"]:
+                if "resume" not in self.providers[run["provider"]].capabilities:
+                    return
                 pair = (run["conversation"], run["provider"], self.turns[rid].request["read_only"])
                 self.db.execute(
                     "INSERT OR IGNORE INTO threads VALUES (?,?,?,?)", (*pair, event["thread"])
@@ -603,23 +633,31 @@ class Backend(History):
                 raise
 
     def cancel(self, run_id):
-        with self.lock, self.db:
+        with self.lock:
+            cancelled_proposals = []
             run = self.run(run_id)
-            for task in self.live(run["conversation"]):
-                rid = task["id"]
-                if rid != run_id and task["parent"] != run_id:
-                    continue
-                if rid in self.proposals:
-                    self.proposals.pop(rid)
-                    status = "cancelled"
-                else:
-                    if rid not in self.turns:
-                        continue
+            targets = [
+                task["id"] for task in self.live(run["conversation"])
+                if task["id"] == run_id or task["parent"] == run_id
+            ]
+            # Stop real processes even if the subsequent history write fails.
+            for rid in targets:
+                if rid in self.turns:
                     self.turns[rid].cancel()
-                    status = "cancelling"
-                self.db.execute("""
-                    UPDATE runs SET status=?,approval_id='',approval_text='' WHERE id=?
-                """, (status, rid))
+            with self.db:
+                for rid in targets:
+                    if rid in self.proposals:
+                        cancelled_proposals.append(rid)
+                        status = "cancelled"
+                    elif rid in self.turns:
+                        status = "cancelling"
+                    else:
+                        continue
+                    self.db.execute("""
+                        UPDATE runs SET status=?,approval_id='',approval_text='' WHERE id=?
+                    """, (status, rid))
+            for rid in cancelled_proposals:
+                self.proposals.pop(rid)
 
     def close(self):
         with self.lock:
@@ -628,10 +666,18 @@ class Backend(History):
             for future, _ in inspections:
                 future.cancel()
             active = list(self.turns.items())
-            for rid in list(self.proposals):
-                self.cancel(rid)
-            for rid, _ in active:
-                self.cancel(rid)
+            for _, turn in active:
+                turn.cancel()
+            try:
+                with self.db:
+                    for rid in self.proposals:
+                        self.db.execute("""
+                            UPDATE runs SET status='cancelled',approval_id='',approval_text='' WHERE id=?
+                        """, (rid,))
+            except sqlite3.Error:
+                # Reconciliation on reopen marks interrupted approvals unknown.
+                self.storage_failure = "Unable to record pending cancellations."
+            self.proposals.clear()
         for _, turn in active + inspections:
             turn.worker.join(timeout=7)
             if turn.worker.is_alive():

@@ -37,6 +37,12 @@ class ConversationTests(unittest.TestCase):
         self.addCleanup(lambda: self.backend.close())
         self.cid = self.backend.create()
 
+    def release_fixture_writer(self):
+        if os.name != "posix" or not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
+            writer = self.backend.snapshot()["uncertain_writer"]
+            self.assertTrue(writer)
+            self.backend.confirm_writer_stopped(writer)
+
     def requests(self, provider):
         return [json.loads(p.read_text()) for p in (self.state / ("provider-" + provider)).glob("*.json")]
 
@@ -69,6 +75,7 @@ class ConversationTests(unittest.TestCase):
         self.backend.cancel(run["id"])
         self.wait("cancelled")
         thread = self.backend.db.execute("SELECT thread FROM threads").fetchone()[0]
+        self.release_fixture_writer()
         self.backend.send(self.cid, "continue")
         self.wait("success")
         self.assertTrue(any(request.get("thread") == thread for request in self.requests("first")))
@@ -87,6 +94,7 @@ class ConversationTests(unittest.TestCase):
             self.backend.edit(self.cid, reasoning={"codex": "low"})
         with self.assertRaises(ValueError):
             self.backend.send(self.cid, "conflicting", model="other")
+        self.release_fixture_writer()
         self.backend.send(self.cid, "same", model="selected")
         self.wait("success", 2)
 
@@ -113,6 +121,7 @@ class ConversationTests(unittest.TestCase):
         self.backend.edit(self.cid, both=True)
         self.backend.send(self.cid, "shared", broadcast=True)
         self.wait("success", 3)
+        self.release_fixture_writer()
         self.backend.send(self.cid, "continue")
         self.wait("success", 4)
 
@@ -179,6 +188,7 @@ class ConversationTests(unittest.TestCase):
         self.assertIn("answer from provider-second", preview)
         with self.assertRaises(ValueError):
             self.backend.summarize(self.cid, "stale preview")
+        self.release_fixture_writer()
         self.backend.summarize(self.cid, preview)
         self.wait("success", 3)
         self.assertEqual(self.backend.snapshot()["conversations"][0]["draft"], "retain")
@@ -205,6 +215,7 @@ class ConversationTests(unittest.TestCase):
         self.backend.decide(run["id"], "a", True)
         self.wait("success")
         self.assertTrue(any("Adapter sent Allow" in row["text"] for row in self.backend.messages(self.cid)))
+        self.release_fixture_writer()
         self.backend.send(self.cid, "mismatch")
         self.wait("unknown")
         self.assertEqual(len(self.requests("first")), 2)
@@ -319,6 +330,66 @@ class ConversationTests(unittest.TestCase):
         self.wait("success")
         self.wait("failure")
         self.assertFalse(self.backend.conversation(self.cid)["draft"])
+
+    def test_draft_update_failure_prevents_dispatch(self):
+        self.backend.edit(self.cid, draft="unsent")
+        self.backend.db.execute("""
+            CREATE TRIGGER reject_draft BEFORE UPDATE OF draft ON conversations
+            BEGIN SELECT RAISE(ABORT, 'cannot save draft'); END
+        """)
+        with patch("turn.subprocess.Popen") as launch:
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.backend.send(self.cid, "unsent")
+            launch.assert_not_called()
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "unsent")
+        self.assertFalse(self.backend.turns)
+        self.assertFalse(self.backend.snapshot()["runs"])
+        self.assertFalse(self.backend.preference("workspace_writer"))
+
+    def test_single_read_only_request_uses_reviewed_prompt(self):
+        self.backend.send(self.cid, "review only", read_only=True)
+        self.wait("success")
+        self.assertEqual(self.requests("first")[0]["prompt"], "review only")
+
+    def test_stateless_provider_cannot_create_a_resume_binding(self):
+        fixture = self.providers["first"]
+        self.providers["first"] = Provider("first", "First", ("read_only",), fixture.adapter)
+        for count in (1, 2):
+            self.backend.send(self.cid, "fresh", read_only=True)
+            self.wait("success", count)
+        self.assertFalse(self.backend.db.execute("SELECT * FROM threads").fetchall())
+
+    def test_failed_proposal_cancellation_can_be_retried(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "split")
+        run = self.wait("approval")[0]
+        self.backend.db.execute("""
+            CREATE TRIGGER reject_cancel BEFORE UPDATE OF status ON runs
+            BEGIN SELECT RAISE(ABORT, 'cannot cancel'); END
+        """)
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.backend.cancel(run["id"])
+            self.assertIn(run["id"], self.backend.proposals)
+        finally:
+            self.backend.db.execute("DROP TRIGGER reject_cancel")
+        self.backend.cancel(run["id"])
+        self.wait("cancelled")
+
+    def test_writer_identity_survives_transcript_deletion(self):
+        self.backend.send(self.cid, "broken")
+        run = self.wait("unknown")[0]
+        self.backend.edit(self.cid, archived=True)
+        self.backend.delete(self.cid)
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        snapshot = self.backend.snapshot()
+        self.assertEqual(snapshot["uncertain_writer"], run["id"])
+        self.assertEqual(snapshot["writer_details"]["conversation"], self.cid)
+        self.assertEqual(snapshot["writer_details"]["provider"], "first")
+        self.assertIn("UTC", snapshot["writer_details"]["started"])
+        self.backend.confirm_writer_stopped(run["id"])
+        self.assertEqual(self.backend.snapshot()["writer_details"], {})
 
     def test_recovery_does_not_replay(self):
         with self.backend.db:

@@ -102,6 +102,51 @@ class TurnProcessTests(unittest.TestCase):
         self.assertEqual(events, [{"type": "done", "status": "cancelled"}])
         self.assertTrue(turn.writer_stopped)
 
+    def test_continuous_output_cannot_extend_stop_or_overall_timeout(self):
+        for stop in ("manual", "timeout"):
+            with self.subTest(stop=stop):
+                events = []
+                started = threading.Event()
+
+                def collect(event):
+                    events.append(event)
+                    if event["type"] == "delta":
+                        started.set()
+
+                request = {
+                    "v": 1, "op": "start", "state_dir": str(self.workspace),
+                    "prompt": "continuous output",
+                }
+                turn = Turn(self.workspace, self.provider, request, collect)
+                self.addCleanup(turn.kill)
+                with patch("turn.CANCEL_CONFIRM_SECONDS", 0.2), patch(
+                    "turn.MAX_SECONDS", 0.4 if stop == "timeout" else 10
+                ):
+                    turn.worker.start()
+                    self.assertTrue(started.wait(timeout=2), "fixture did not begin streaming")
+                    if stop == "manual":
+                        turn.cancel()
+                    turn.worker.join(timeout=4)
+                self.assertFalse(turn.worker.is_alive())
+                self.assertEqual(events[-1]["status"], "unknown")
+                self.assertTrue(turn.forced_kill)
+                self.assertFalse(turn.writer_stopped)
+
+    def test_uncontained_writer_exit_is_not_confirmed_for_generic_provider(self):
+        request = {
+            "v": 1, "op": "start", "state_dir": str(self.workspace),
+            "prompt": "clean eof",
+        }
+        events = []
+        turn = Turn(self.workspace, self.provider, request, events.append)
+        turn.owns_group = False
+        self.addCleanup(turn.kill)
+        turn.worker.start()
+        turn.worker.join(timeout=4)
+        self.assertFalse(turn.worker.is_alive())
+        self.assertEqual(events[-1]["status"], "success")
+        self.assertFalse(turn.writer_stopped)
+
     @unittest.skipUnless(os.name == "posix", "POSIX process group fixture")
     def test_only_an_open_stdout_invalidates_identical_success_events(self):
         request = {"v": 1, "op": "start", "state_dir": str(self.workspace), "thread": "fixture-thread"}
@@ -112,7 +157,7 @@ class TurnProcessTests(unittest.TestCase):
         self.assertEqual(leaking_events[0], expected_thread)
         self.assertEqual(clean_events[-1]["status"], "success")
         self.assertEqual(leaking_events[-1]["status"], "unknown")
-        self.assertTrue(clean.writer_stopped)
+        self.assertEqual(clean.writer_stopped, clean.owns_group)
         self.assertFalse(leaking.writer_stopped)
         self.assertTrue(leaking.forced_kill)
         self.assertFalse(leaking.reader.is_alive())

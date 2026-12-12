@@ -268,10 +268,21 @@ class AgentsSurfaceTests(unittest.TestCase):
             chat.confirm_writer.trigger()
             self.assertIn("previous-run-id", confirm.call_args.args[1])
             self.assertIn("have stopped", confirm.call_args.args[1])
+            self.assertIn("Provider ID: Unavailable", confirm.call_args.args[1])
         self.assertEqual(self.backend.calls, [])
 
-        with patch.object(chat, "_confirm", return_value=True):
+        self.backend.state["writer_details"] = {
+            "provider": "claude",
+            "conversation": conversation_id,
+            "started": "2026-12-12T08:00:00Z",
+        }
+        chat.refresh()
+        with patch.object(chat, "_confirm", return_value=True) as confirm:
             chat.confirm_writer.trigger()
+        description = confirm.call_args.args[1]
+        self.assertIn("Provider ID: claude", description)
+        self.assertIn(f"Conversation ID: {conversation_id}", description)
+        self.assertIn("Started (UTC): 2026-12-12T08:00:00Z", description)
         self.assertEqual(self.backend.calls, [("confirm writer stopped", "previous-run-id")])
         self.assertFalse(chat.confirm_writer.isEnabled())
         self.assertTrue(chat.send.isEnabled())
@@ -729,6 +740,38 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertTrue(chat.show_activity.isChecked())
         self.assertFalse(chat.flash.isVisible())
         self.assertEqual(self.backend.state["conversations"][0]["draft"], "Unsaved draft")
+
+    def test_failed_model_save_during_dashboard_switch_preserves_just_saved_draft(self):
+        original = self.backend.create()
+        target = self.backend.create()
+        self.backend.edit(original, draft="Earlier saved version")
+        chat = self.show_view("chat", original)
+        chat.composer.setPlainText("Updated draft")
+        chat.model.setText("unsaved-model")
+        chat._mark_model_dirty("unsaved-model")
+        self.backend.focus(target)
+
+        edit = self.backend.edit
+
+        def reject_model_save(conversation_id, **updates):
+            if "models" in updates:
+                raise sqlite3.OperationalError("database is busy")
+            edit(conversation_id, **updates)
+
+        with patch.object(self.backend, "edit", side_effect=reject_model_save):
+            chat.refresh()
+            self.assertEqual(chat.conversation_id, original)
+            self.assertEqual(chat.composer.toPlainText(), "Updated draft")
+            self.assertEqual(self.backend.state["conversations"][0]["draft"], "Updated draft")
+            self.assertIn("Model could not be saved", chat.flash.text())
+            self.assertEqual(chat._pending_focus, (target, ""))
+            chat.composer.insertPlainText("Additional edit. ")
+
+        chat.refresh()
+        self.assertEqual(chat.conversation_id, target)
+        self.assertIsNone(chat._pending_focus)
+        self.assertIn("Updated draft", self.backend.state["conversations"][0]["draft"])
+        self.assertIn("Additional edit.", self.backend.state["conversations"][0]["draft"])
 
     def test_newer_focus_replaces_unresolved_link(self):
         original = self.backend.create()

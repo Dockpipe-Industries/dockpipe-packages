@@ -693,12 +693,16 @@ class ConversationWindow(AgentsSurface):
             return True
 
         self._draft_timer.stop()
+        draft = self.composer.toPlainText()
         try:
-            self.backend.edit(self.conversation_id, draft=self.composer.toPlainText())
+            self.backend.edit(self.conversation_id, draft=draft)
         except BACKEND_ERRORS as error:
             self._show_error(f"Draft could not be saved · {error}")
             return False
 
+        conversation = self._conversation()
+        if conversation:
+            conversation["draft"] = draft
         self._draft_pending = False
         if self.flash.text().startswith("Draft could not be saved"):
             self.flash.hide()
@@ -934,9 +938,14 @@ class ConversationWindow(AgentsSurface):
         if not run_id:
             return
 
+        details = self._snapshot.get("writer_details") or {}
+        provider = details.get("provider") or "Unavailable"
+        conversation = details.get("conversation") or "Unavailable"
+        started = details.get("started") or "Unavailable"
         description = (
             f"Verify that the provider process and any commands it started for run {run_id} have stopped "
-            "before allowing new workspace writes."
+            "before allowing new workspace writes.\n\n"
+            f"Provider ID: {provider}\nConversation ID: {conversation}\nStarted (UTC): {started}"
         )
         if self._confirm("Confirm previous writer stopped", description, "Release workspace writes"):
             self._perform(self.backend.confirm_writer_stopped, run_id)
