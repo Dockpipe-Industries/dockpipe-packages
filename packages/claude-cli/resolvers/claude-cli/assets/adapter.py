@@ -25,6 +25,7 @@ TERMINAL_DELIVERY_SECONDS = 2
 CLEAN_EOF = object()
 READER_FAILURE = object()
 STREAM_LIMIT = object()
+FRAME_LIMIT = object()
 
 
 class AdapterError(Exception):
@@ -185,12 +186,14 @@ def installed_cli():
     for candidate in candidates:
         if not candidate.is_file() or not os.access(candidate, os.X_OK):
             continue
-        resolved = candidate.resolve()
+        resolved = candidate.resolve(strict=True)
         if resolved.is_relative_to(workspace) or candidate.is_relative_to(workspace):
             continue
         if os.name == "nt" and resolved.suffix.lower() != ".exe":
             continue
-        return str(candidate)
+        if not resolved.is_file() or not os.access(resolved, os.X_OK):
+            continue
+        return str(resolved)
     raise AdapterError("Claude CLI executable missing; install Claude Code separately")
 
 
@@ -389,6 +392,12 @@ def probe(executable: list[str], arguments: list[str], cancelled):
     """Run a bounded metadata probe without exposing its output or credentials."""
     if cancelled.is_set():
         raise AdapterError("Turn cancelled before Claude CLI dependency check")
+    output = queue.Queue(maxsize=1)
+    collector = None
+
+    def collect():
+        output.put(process.stdout.read(MAX_LINE_BYTES + 1))
+
     launched_at = time.monotonic()
     process = subprocess.Popen(
         [*executable, *arguments],
@@ -397,14 +406,8 @@ def probe(executable: list[str], arguments: list[str], cancelled):
         stderr=subprocess.DEVNULL,
         start_new_session=os.name == "posix",
     )
-    process.launched_at = launched_at
-    output = queue.Queue(maxsize=1)
-
-    def collect():
-        output.put(process.stdout.read(MAX_LINE_BYTES + 1))
-
-    collector = None
     try:
+        process.launched_at = launched_at
         prepare_exit_observer(process)
         collector = threading.Thread(target=collect, daemon=True)
         collector.start()
@@ -558,6 +561,22 @@ class StreamQueue(queue.Queue):
         self.total_frames = 0
         self.eof_at = None
         self.eof_observed = threading.Event()
+        self.failed = threading.Event()
+        self.failure = None
+
+    def fail(self, failure):
+        """Publish reader faults independently of pending frames or host progress."""
+        self.failure = failure
+        self.failed.set()
+
+    def failure_outcome(self):
+        if not self.failed.is_set():
+            return None
+        if self.failure is STREAM_LIMIT:
+            return "failure", "Claude CLI stream exceeded its total budget"
+        if self.failure is FRAME_LIMIT:
+            return "failure", "Claude CLI event exceeded the frame limit"
+        return "unknown", "Claude CLI stream read failed before completion was confirmed"
 
     def put(self, item, block=True, timeout=None):
         if isinstance(item, bytes):
@@ -598,6 +617,9 @@ class TurnMonitor:
         try:
             observer = getattr(self.process, "exit_observer", None)
             while not self.stop.is_set():
+                if self.events.failed.is_set():
+                    stop_process(self.process)
+                    return
                 if observer is not None:
                     exited = observer.poll(timeout=0.01)
                 else:
@@ -608,6 +630,9 @@ class TurnMonitor:
                     self.exit_at = observer.exit_at if observer is not None else time.monotonic()
                     break
             while not self.stop.is_set() and self.exit_at is not None:
+                if self.events.failed.is_set():
+                    stop_process(self.process)
+                    return
                 if self.timely_eof():
                     return
                 remaining = self.exit_at + STREAM_EOF_SECONDS - time.monotonic()
@@ -639,6 +664,7 @@ def read_events(stream, events, cancelled):
                 events.confirm_eof()
                 break
             if len(line) > MAX_LINE_BYTES:
+                events.fail(FRAME_LIMIT)
                 line = None
             while not cancelled.is_set():
                 try:
@@ -649,9 +675,11 @@ def read_events(stream, events, cancelled):
             if line is None:
                 break
     except StreamLimitError:
+        events.fail(STREAM_LIMIT)
         completion = STREAM_LIMIT
     except Exception:
         # The worker is an ownership boundary: any read fault leaves completion unknown.
+        events.fail(READER_FAILURE)
         completion = READER_FAILURE
     finally:
         while not cancelled.is_set():
@@ -679,6 +707,10 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
         arguments.extend(["--model", request.model])
     if request.thread:
         arguments.extend(["--resume", request.thread])
+    events = StreamQueue()
+    reader = None
+    writer = None
+    monitor = None
     launched_at = time.monotonic()
     process = subprocess.Popen(
         arguments,
@@ -687,15 +719,11 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
         stderr=subprocess.DEVNULL,
         start_new_session=os.name == "posix",
     )
-    process.launched_at = launched_at
-    reader = None
-    writer = None
-    monitor = None
     try:
+        process.launched_at = launched_at
         prepare_exit_observer(process)
         if os.name == "posix" and process.exit_observer is None:
             raise AdapterError("This runtime cannot safely observe Claude turn completion")
-        events = StreamQueue()
         monitor = TurnMonitor(process, events)
         monitor.start()
         reader = threading.Thread(
@@ -718,8 +746,11 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
                 return "cancelled", "Turn cancelled"
             if deadline.expired():
                 return "failure", "Claude CLI turn timed out"
+            reader_failure = events.failure_outcome()
+            if reader_failure is not None:
+                return reader_failure
             if monitor.expired.is_set():
-                return "unknown", "Claude CLI stream completion could not be confirmed"
+                return events.failure_outcome() or ("unknown", "Claude CLI stream completion could not be confirmed")
             try:
                 line = events.get(timeout=0.1)
             except queue.Empty:
@@ -731,6 +762,9 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
             if line is READER_FAILURE:
                 return "unknown", "Claude CLI stream read failed before completion was confirmed"
             if line is CLEAN_EOF:
+                reader_failure = events.failure_outcome()
+                if reader_failure is not None:
+                    return reader_failure
                 if monitor.expired.is_set() or not monitor.timely_eof():
                     return "unknown", "Claude CLI stream completion could not be confirmed"
                 break

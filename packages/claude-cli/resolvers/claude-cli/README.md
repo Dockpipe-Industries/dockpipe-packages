@@ -9,7 +9,9 @@ Install and sign in to Claude Code separately in a terminal. The adapter checks
 `claude --version`, required options in `claude --help`, and the JSON result from
 `claude auth status` before each turn. It accepts 2.x versions with the required
 options and rejects missing or incompatible dependencies before sending a prompt.
-`CLAUDE_CLI_BIN` may select an absolute installed executable outside the workspace. Authentication,
+`CLAUDE_CLI_BIN` may select an absolute installed executable outside the workspace.
+The adapter resolves and launches its canonical target, so changing a workspace
+alias after dependency selection cannot redirect later probes or the turn. Authentication,
 settings, native conversation storage and credentials remain owned by Claude Code;
 this package never copies or emits credentials. Revocation during a turn produces
 a failed turn. CLI stderr is deliberately excluded from the host event stream.
@@ -42,7 +44,9 @@ are outside this version's host contract. An exit without a provider result is
 `unknown`, never successful. A provider error or permission denial fails clearly.
 Malformed frames and frames larger than one MiB fail without forwarding their
 contents. Pipe reads use a whole-turn buffer bounded to 8 MiB and 50,000 frames;
-exceeding either limit fails explicitly. The reader does not wait for host
+exceeding either limit fails explicitly. Reader faults and budget failures are
+recorded separately from pending frames, so host speed or an expired EOF timer
+cannot turn a known stream-limit failure into an unknown outcome. The reader does not wait for host
 delivery to free frame slots, so a slow host cannot prevent clean EOF observation.
 The separate host writer applies output backpressure. If the host stops
 reading, the adapter stops the child and abandons stalled delivery after a
@@ -90,8 +94,14 @@ numeric process-group identity remains reserved during both signals. If neither
 observer can be established, the turn is refused before its prompt is sent.
 Successful metadata probes may use a bounded natural-exit wait without an
 observer; a successfully reaped child is never group-signalled afterward.
-Aborted probes and refused turns instead contain the launched group before any
-wait can reap its leader, including descendants started before prompt dispatch. Failure to confirm
+Aborted probes and refused turns contain the launched group before reaping
+whenever they still own an unreaped leader, including descendants started before
+prompt dispatch. There is one limitation on runtimes without either observer:
+if cancellation arrives during a metadata probe's natural-exit wait, it may be
+detected after that wait has reaped the leader. Descendants which already closed
+the inherited stdout may then survive. The adapter reports cancellation and
+never signals the now-unreserved numeric group ID. Turn prompts are refused on
+such runtimes; this fallback applies only to metadata probes. Failure to confirm
 natural turn exit yields `unknown`, rather than using cleanup's exit status as
 completion evidence. Windows terminates the direct CLI child; descendant process
 cleanup and native Windows execution still need qualification. No live model
@@ -120,7 +130,8 @@ emulation is portable control-flow evidence; native macOS qualification remains
 pending. Regression tests also cover more than 32 buffered records with slow
 delivery, independent containment during a blocked emit, aborted unobserved
 startup descendants, cancellation arriving during a blocking exit poll, and
-sticky failure after an event is dropped. Fixture success is not live provider
+sticky failure after an event is dropped, canonical executable selection through
+retargeted aliases, and allocation failure before process launch. Fixture success is not live provider
 qualification. Authorized live Claude-only chat, interruption,
 resume, supported installed versions, macOS/Windows execution and distribution
 remain acceptance work; no live credentials or model calls were used here.

@@ -2,6 +2,7 @@
 
 import errno
 import importlib.util
+import io
 import json
 import os
 import queue
@@ -607,6 +608,74 @@ class AdapterTests(unittest.TestCase):
                         threading.Event(), mock.Mock(),
                     )
             self.assert_exited(int(child_pid.read_text()))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable alias fixture")
+    def test_executable_selection_launches_canonical_target_after_alias_retarget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace, trusted, evil = root / "workspace", root / "trusted", root / "workspace" / "evil"
+            for path in (workspace, trusted, evil):
+                path.mkdir(exist_ok=True)
+            alias = root / "workspace-alias"
+            alias.symlink_to(workspace, target_is_directory=True)
+            route = workspace / "route"
+            for target, label in ((trusted, "trusted"), (evil, "untrusted")):
+                executable = target / "claude"
+                executable.write_text(f"#!{sys.executable}\nprint({label!r})\n")
+                executable.chmod(0o700)
+            for override in (True, False):
+                with self.subTest(override=override):
+                    route.symlink_to(trusted, target_is_directory=True)
+                    environment = {
+                        "CLAUDE_CLI_BIN": str(alias / "route" / "claude") if override else "",
+                        "PATH": str(alias / "route"),
+                    }
+                    with mock.patch.object(Path, "cwd", return_value=workspace):
+                        with mock.patch.dict(os.environ, environment):
+                            selected = adapter.installed_cli()
+                    self.assertEqual(selected, str(trusted / "claude"))
+                    route.unlink()
+                    route.symlink_to(evil, target_is_directory=True)
+                    result = subprocess.run([selected], capture_output=True, text=True, check=True, timeout=2)
+                    self.assertEqual(result.stdout.strip(), "trusted")
+                    route.unlink()
+
+    def test_queue_allocation_failure_precedes_any_cli_launch(self):
+        with mock.patch.object(adapter.subprocess, "Popen") as launch:
+            with mock.patch.object(adapter.queue, "Queue", side_effect=MemoryError("probe queue")):
+                with self.assertRaises(MemoryError):
+                    adapter.probe(["unused"], [], threading.Event())
+            launch.assert_not_called()
+            with mock.patch.object(adapter, "StreamQueue", side_effect=MemoryError("turn queue")):
+                with self.assertRaises(MemoryError):
+                    adapter.run_turn(["unused"], adapter.StartRequest("test"), threading.Event(), mock.Mock())
+            launch.assert_not_called()
+
+    def test_reader_limit_is_available_before_buffered_frames_are_consumed(self):
+        frames = adapter.StreamQueue()
+        data = io.BytesIO(b"12345\n12345\n")
+        with mock.patch.object(adapter, "MAX_STREAM_BYTES", 8):
+            adapter.read_events(data, frames, threading.Event())
+        self.assertEqual(frames.failure_outcome(), ("failure", "Claude CLI stream exceeded its total budget"))
+        self.assertEqual(frames.get_nowait(), b"12345\n")
+        self.assertIs(frames.get_nowait(), adapter.STREAM_LIMIT)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX no-observer reaped cancellation")
+    def test_cancellation_after_fallback_reap_never_signals_recycled_group(self):
+        cancelled = threading.Event()
+        process = SimpleNamespace(exit_observer=None, returncode=None)
+
+        def natural_exit(timeout):
+            process.returncode = 0
+            cancelled.set()
+            return 0
+
+        process.wait = natural_exit
+        with self.assertRaisesRegex(adapter.AdapterError, "Turn cancelled"):
+            adapter.wait_for_exit(process, cancelled, time.monotonic() + 1)
+        with mock.patch.object(adapter.os, "killpg") as signals:
+            adapter.stop_process(process)
+        signals.assert_not_called()
 
     def test_terminal_delivery_has_its_own_absolute_bound(self):
         writer = object.__new__(adapter.HostWriter)
