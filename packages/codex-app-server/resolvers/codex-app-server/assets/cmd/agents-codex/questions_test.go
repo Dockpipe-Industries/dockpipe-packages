@@ -318,7 +318,7 @@ func TestQuestionExpiryDrainsOnlyPublishedEventsBeforeCompletingHandoff(t *testi
 
 	var handled []string
 	var matched bool
-	drainQuestionHandoff(events, func(event providersession.Event) {
+	drainStopHandoff(events, func(event providersession.Event) {
 		handled = append(handled, event.Summary)
 		if event.Summary == "thread_active" {
 			events <- providersession.Event{Summary: "newly_published"}
@@ -411,4 +411,17 @@ func verifyFakeAnswer(id uint64, raw json.RawMessage, expectedID uint64) error {
 		return errors.New("wrong or uncorrelated native question answer")
 	}
 	return nil
+}
+
+func TestStopExpiryDrainsQueuedInterruptionAndIdle(t *testing.T) {
+	events := make(chan providersession.Event, 2)
+	events <- providersession.Event{Summary: "turn_interrupted"}
+	events <- providersession.Event{Summary: "thread_idle"}
+	var received []string
+	drainStopHandoff(events, func(event providersession.Event) {
+		received = append(received, event.Summary)
+	}, nil, nil)
+	if !slices.Equal(received, []string{"turn_interrupted", "thread_idle"}) {
+		t.Fatalf("lost queued terminal evidence: %v", received)
+	}
 }

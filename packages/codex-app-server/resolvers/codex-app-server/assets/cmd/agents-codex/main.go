@@ -20,7 +20,8 @@ const (
 	providerName            = "codex"
 	providerRequestDeadline = 90 * time.Second
 	idleDeadline            = 4 * time.Second
-	approvalCancelDeadline  = 4 * time.Second
+	hostStopDeadline        = 5 * time.Second
+	stopCleanupReserve      = time.Second
 	dispatchStopDeadline    = 3 * time.Second
 )
 
@@ -339,26 +340,31 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 	var deferred *inputMessage
 	var idleTimer *time.Timer
 	var idleExpiry <-chan time.Time
-	var approvalTimer *time.Timer
-	var approvalExpiry <-chan time.Time
-	var steerTimer *time.Timer
-	var steerExpiry <-chan time.Time
-	var questionTimer *time.Timer
-	var questionExpiry <-chan time.Time
+	var stopTimer *time.Timer
+	var stopExpiry <-chan time.Time
+	var shutdownDeadline time.Time
 	defer func() {
-		if approvalTimer != nil {
-			approvalTimer.Stop()
-		}
 		if idleTimer != nil {
 			idleTimer.Stop()
 		}
-		if steerTimer != nil {
-			steerTimer.Stop()
-		}
-		if questionTimer != nil {
-			questionTimer.Stop()
+		if stopTimer != nil {
+			stopTimer.Stop()
 		}
 	}()
+	requestStop := func(waitingForAnswer bool) {
+		if cancelRequested {
+			return
+		}
+		cancelRequested = true
+		// One absolute deadline covers setup, decisions, steering, interrupt
+		// delivery and terminal confirmation. A second Stop cannot extend it.
+		shutdownDeadline = time.Now().Add(hostStopDeadline)
+		stopTimer = time.NewTimer(time.Until(shutdownDeadline) - stopCleanupReserve)
+		stopExpiry = stopTimer.C
+		if setup != nil && !waitingForAnswer {
+			a.start.requestStop(stopSetup)
+		}
+	}
 	signals := ctx.Done()
 
 	submitDecision := func(message inputMessage) {
@@ -431,11 +437,6 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			awaitingCancelApproval = false
 			approval = nil
 			approvalAnswered = false
-			if approvalTimer != nil {
-				approvalTimer.Stop()
-				approvalTimer = nil
-				approvalExpiry = nil
-			}
 		case event.Summary == "thread_idle":
 			if completed.Type != "" {
 				knownIdle = true
@@ -464,16 +465,10 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 
 	for completed.Type == "" || setup != nil || pendingDecision != "" || answer != nil || (!knownIdle && idleExpiry != nil) {
 		waitingForAnswerHandoff := answerHandoffPending()
-		if cancelRequested && completed.Type == "" {
-			if waitingForAnswerHandoff {
-				if questionTimer == nil {
-					questionTimer = time.NewTimer(answerDeliveryDeadline)
-					questionExpiry = questionTimer.C
-				}
-			} else if setup == nil && a.supervisor.State() == providersession.StateWaitingForUserInput {
-				completed = terminal("unknown", "Cancellation closed the Codex session while it was waiting for an answer.")
-				break
-			}
+		if cancelRequested && completed.Type == "" && !waitingForAnswerHandoff && setup == nil &&
+			a.supervisor.State() == providersession.StateWaitingForUserInput {
+			completed = terminal("unknown", "Cancellation closed the Codex session while it was waiting for an answer.")
+			break
 		}
 		if automaticDenial != nil && decision == nil && completed.Type == "" {
 			correlation := automaticDenial.Correlation
@@ -495,12 +490,6 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			// cannot hold up the native interrupt or block its sender.
 			pending = nil
 			pendingOperation = ""
-			steerTimer = time.NewTimer(dispatchStopDeadline)
-			steerExpiry = steerTimer.C
-		}
-		if cancelRequested && (awaitingCancelApproval || (approvalAnswered && approval != nil)) && approvalTimer == nil {
-			approvalTimer = time.NewTimer(approvalCancelDeadline)
-			approvalExpiry = approvalTimer.C
 		}
 		if cancelRequested && !waitingForAnswerHandoff && !cancelling && !awaitingCancelApproval && setup == nil && pending == nil && decision == nil &&
 			completed.Type == "" && !approvalAnswered {
@@ -512,10 +501,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 		select {
 		case <-signals:
 			signals = nil
-			cancelRequested = true
-			if setup != nil && !waitingForAnswerHandoff {
-				a.start.requestStop(stopSetup)
-			}
+			requestStop(waitingForAnswerHandoff)
 		case result := <-setup:
 			a.start.finish()
 			setup = nil
@@ -546,10 +532,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				controls = nil
 			}
 			if !open || message.Operation == "cancel" {
-				cancelRequested = true
-				if setup != nil && !waitingForAnswerHandoff {
-					a.start.requestStop(stopSetup)
-				}
+				requestStop(waitingForAnswerHandoff)
 				continue
 			}
 			if message.Operation == "decision" {
@@ -598,38 +581,44 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			handleEvent(event)
 		case <-idleExpiry:
 			idleExpiry = nil
-		case <-questionExpiry:
-			questionExpiry = nil
-			drainQuestionHandoff(events, handleEvent, answer, finishAnswerDelivery)
-			if answerHandoffPending() && completed.Type == "" {
-				stopSetup()
-				if awaitingAnswerResolution.RequestID != "" {
+		case <-stopExpiry:
+			stopExpiry = nil
+			// The select may have picked the timer over an already queued
+			// terminal event. Include its matching idle event and receipts.
+			drainStopHandoff(events, handleEvent, answer, finishAnswerDelivery)
+			select {
+			case err := <-decision:
+				if pendingDecision != "" && err == nil {
+					a.output.write(outputMessage{Type: "decision_received", ID: pendingDecision})
+				}
+			default:
+			}
+			if completed.Type == "" {
+				switch {
+				case awaitingAnswerResolution.RequestID != "":
 					completed = terminal("unknown", "Codex did not resolve the submitted answer before cancellation.")
-				} else {
+				case answer != nil:
 					completed = terminal("unknown", "Codex resolved the submitted answer. The local answer receipt could not be confirmed before cancellation.")
+				case awaitingCancelApproval || pendingDecision != "":
+					completed = terminal("unknown", "Codex did not confirm the approval response before cancellation.")
+				default:
+					completed = terminal("unknown", "Codex did not confirm interruption before the Stop deadline.")
 				}
 			}
-			answer = nil
-			pendingAnswerID = ""
-		case <-steerExpiry:
-			steerExpiry = nil
-			if completed.Type == "" {
-				completed = terminal("unknown", "Codex did not confirm interruption after steering.")
-				return a.finish(active, completed, knownIdle)
+			if setup != nil {
+				// Setup owns the dispatch claim until its result is received.
+				stopSetup()
 			}
-		case <-approvalExpiry:
-			approvalExpiry = nil
 			pendingDecision = ""
-			if completed.Type == "" {
-				completed = terminal("unknown", "Codex did not confirm the approval response before cancellation.")
-			}
+			answer = nil
+			idleExpiry = nil
 		}
 	}
 
-	return a.finish(active, completed, knownIdle)
+	return a.finishBy(active, completed, knownIdle, shutdownDeadline)
 }
 
-func drainQuestionHandoff(events <-chan providersession.Event,
+func drainStopHandoff(events <-chan providersession.Event,
 	handleEvent func(providersession.Event),
 	answer <-chan error,
 	finishAnswer func(error),
@@ -654,7 +643,14 @@ func disconnectedTurn(reason string, cancelRequested bool) outputMessage {
 }
 
 func (a *adapter) finish(active setupResult, completed outputMessage, knownIdle bool) outputMessage {
-	shutdownCtx, stopShutdown := context.WithTimeout(context.Background(), 5*time.Second)
+	return a.finishBy(active, completed, knownIdle, time.Time{})
+}
+
+func (a *adapter) finishBy(active setupResult, completed outputMessage, knownIdle bool, deadline time.Time) outputMessage {
+	if deadline.IsZero() {
+		deadline = time.Now().Add(hostStopDeadline)
+	}
+	shutdownCtx, stopShutdown := context.WithDeadline(context.Background(), deadline)
 	defer stopShutdown()
 	shutdownErr := a.supervisor.Shutdown(shutdownCtx)
 	record := a.supervisor.ShutdownRecord()
@@ -678,33 +674,33 @@ func (a *adapter) finalizeContinuation(ctx context.Context, active setupResult, 
 		}
 		return a.reservation.finish(true)
 	}
-	if canClean && a.reservation != nil && a.reservation.phase == claimConsumed {
-		discardAttempt(a.state, a.reservation.claim.Directory)
+	retireUnrecoverable := func() error {
+		if canClean {
+			discardAttempt(a.state, a.claim.Directory)
+			if a.reservation != nil && a.reservation.phase == claimConsumed {
+				discardAttempt(a.state, a.reservation.claim.Directory)
+			}
+		}
+		return a.reservation.finish(false)
 	}
-	reservationErr := a.reservation.finish(false)
 	if completed.Status == "unknown" || active.turn.Session.SessionID == "" {
-		if canClean {
-			discardAttempt(a.state, a.claim.Directory)
-		}
-		return reservationErr
+		return retireUnrecoverable()
 	}
-	if reservationErr != nil || shutdownErr != nil || !knownIdle || a.supervisor.VerifyIdleContinuation(ctx) != nil {
-		if canClean {
-			discardAttempt(a.state, a.claim.Directory)
-		}
-		return errors.New("Codex continuation could not be verified")
+	if shutdownErr != nil || !canClean || !knownIdle || a.supervisor.VerifyIdleContinuation(ctx) != nil {
+		return errors.Join(errors.New("Codex continuation could not be verified"), retireUnrecoverable())
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return errors.Join(err, retireUnrecoverable())
 	}
 	path := claimPath(a.state, a.policy.Workspace, active.turn.Session.SessionID)
-	if published, err := publishIdle(path, a.claim); err != nil {
-		if canClean && !published {
-			discardAttempt(a.state, a.claim.Directory)
-		}
-		return err
+	recoverable, err := publishSuccessor(path, a.claim, a.reservation)
+	if !recoverable {
+		return errors.Join(err, retireUnrecoverable())
 	}
-	return nil
+	if a.reservation != nil {
+		err = errors.Join(err, a.reservation.lock.Close())
+	}
+	return err
 }
 
 func continuationLost(completed outputMessage) outputMessage {

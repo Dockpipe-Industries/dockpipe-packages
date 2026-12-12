@@ -497,6 +497,8 @@ func TestBridgeBackpressuresABurstUntilOutputCanDeliverTerminal(t *testing.T) {
 }
 
 const fixtureUnansweredStart = "hold turn start until EOF"
+const fixtureLateInterrupt = "acknowledge interrupt then delay terminal confirmation"
+const fixtureUnansweredInterrupt = "return delayed start then ignore interrupt"
 const fixtureStartStopPrompt = "respond to turn start after Stop"
 const fixtureSteerStopPrompt = "respond to steer after Stop"
 
@@ -506,6 +508,10 @@ func TestBridgeInterruptsAfterInFlightSteerReplies(t *testing.T) {
 
 func TestBridgeInterruptsAfterInFlightStartReplies(t *testing.T) {
 	checkStopDuringDispatch(t, fixtureStartStopPrompt, true)
+}
+
+func TestBridgeBoundsStopAcrossDelayedStartAndUnansweredInterrupt(t *testing.T) {
+	checkStopDuringDispatch(t, fixtureUnansweredInterrupt, true)
 }
 
 func TestBridgeBoundsStopDuringUnansweredStart(t *testing.T) {
@@ -555,6 +561,7 @@ func checkStopDuringDispatch(t *testing.T, prompt string, release bool) {
 	if err := waitForFixtureMarker(marker); err != nil {
 		t.Fatal("fixture did not receive the operation")
 	}
+	stoppedAt := time.Now()
 	sendControl(inputMessage{Operation: "cancel"})
 	// The unbuffered duplicate Stop proves the loop has handled the first
 	// Stop while the fake Codex is still holding its response.
@@ -579,7 +586,14 @@ func checkStopDuringDispatch(t *testing.T, prompt string, release bool) {
 
 	select {
 	case message := <-result:
-		if message.Status != "cancelled" {
+		if prompt == fixtureUnansweredInterrupt {
+			if message.Status != "unknown" || !strings.Contains(message.Text, "Stop deadline") {
+				t.Fatalf("unanswered interrupt had an unexpected result: %+v", message)
+			}
+			if time.Since(stoppedAt) > hostStopDeadline+250*time.Millisecond {
+				t.Fatal("interrupt received a fresh timeout after setup")
+			}
+		} else if message.Status != "cancelled" {
 			t.Fatalf("the native interruption was not confirmed: %+v", message)
 		}
 	case <-ctx.Done():
@@ -592,6 +606,10 @@ func checkStopDuringDispatch(t *testing.T, prompt string, release bool) {
 
 func TestBridgeCancelsWithoutWaitingForSteerReply(t *testing.T) {
 	checkUnansweredSteer(t, "hold steer", "cancelled")
+}
+
+func TestBridgeWaitsForTerminalAfterInterruptReceipt(t *testing.T) {
+	checkUnansweredSteer(t, fixtureLateInterrupt, "cancelled")
 }
 
 func TestBridgeDoesNotInferCancellationWithoutInterruptConfirmation(t *testing.T) {
@@ -634,7 +652,7 @@ func checkUnansweredSteer(t *testing.T, prompt, expectedStatus string) {
 		if _, err := os.Stat(marker + ".interrupt"); err != nil {
 			t.Fatalf("missing exact interrupt before steer reply: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(hostStopDeadline + 250*time.Millisecond):
 		t.Fatal("cancellation exceeded the host Stop deadline")
 	}
 }
@@ -799,7 +817,7 @@ func runFakeCodex() error {
 			if prompt == "resume with no deltas" && !resumed {
 				return errors.New("turn was not resumed")
 			}
-			if prompt == fixtureStartStopPrompt || prompt == fixtureUnansweredStart {
+			if prompt == fixtureStartStopPrompt || prompt == fixtureUnansweredStart || prompt == fixtureUnansweredInterrupt {
 				marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
 				if err := os.WriteFile(marker, nil, 0o600); err != nil {
 					return err
@@ -928,7 +946,7 @@ func runFakeCodex() error {
 				_ = encoder.Encode(fakeEnvelope{ID: &approvalID, Method: "item/commandExecution/requestApproval", Params: params})
 				continue
 			}
-			if prompt == "hold steer" || prompt == "hold steer and interrupt" || prompt == fixtureSteerStopPrompt {
+			if prompt == "hold steer" || prompt == "hold steer and interrupt" || prompt == fixtureSteerStopPrompt || prompt == fixtureLateInterrupt {
 				marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
 				if err := os.WriteFile(marker, nil, 0o600); err != nil {
 					return err
@@ -947,7 +965,7 @@ func runFakeCodex() error {
 			terminalNotice("completed")
 		case "turn/interrupt":
 			switch prompt {
-			case fixtureStartStopPrompt, fixtureSteerStopPrompt, fixtureResolveAnsweredQuestion, "hold steer", "hold steer and interrupt":
+			case fixtureStartStopPrompt, fixtureSteerStopPrompt, fixtureResolveAnsweredQuestion, fixtureUnansweredInterrupt, fixtureLateInterrupt, "hold steer", "hold steer and interrupt":
 				var params struct {
 					ThreadID string `json:"threadId"`
 					TurnID   string `json:"turnId"`
@@ -963,10 +981,13 @@ func runFakeCodex() error {
 					return err
 				}
 			}
-			if prompt == "hold steer and interrupt" {
+			if prompt == "hold steer and interrupt" || prompt == fixtureUnansweredInterrupt {
 				continue
 			}
 			response(struct{}{})
+			if prompt == fixtureLateInterrupt {
+				time.Sleep(3200 * time.Millisecond)
+			}
 			terminalNotice("interrupted")
 		case "":
 			if questionReplyID != 0 {
