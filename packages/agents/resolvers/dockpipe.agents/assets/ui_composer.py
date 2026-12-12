@@ -15,9 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui_common import plain_label
-
-
-MAX_ATTACHMENT_BYTES = 32 * 1024
+from workspace_files import MAX_FILE_BYTES as MAX_ATTACHMENT_BYTES
 
 
 class Composer(QPlainTextEdit):

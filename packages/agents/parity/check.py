@@ -13,6 +13,7 @@ RESPONSE_FILES = (
     "v2/ThreadStartResponse.json",
     "v2/ThreadListResponse.json",
     "v2/ThreadReadResponse.json",
+    "FuzzyFileSearchResponse.json",
 )
 SCHEMA_FILES = RESPONSE_FILES + (
     "ClientRequest.json",

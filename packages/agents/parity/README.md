@@ -34,7 +34,7 @@ model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
 resume, cancel, model, reasoning, read_only, steer, approval, question, image,
-images, thread_pages, thread_search and terminal_output. These capabilities cover part of the inventory.
+images, thread_pages, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
@@ -83,7 +83,7 @@ Both schema arguments are required together. The checker never starts a model,
 reads authentication, modifies configuration or updates pins. It fails on version
 changes, added/removed methods and any canonical schema structure change, including
 method definitions and separately pinned responses for model listing and
-thread startup, listing and reading. JSON object key/whitespace changes alone do not
+thread startup, listing and reading, plus fuzzy file search. JSON object key/whitespace changes alone do not
 change the digest. Synthetic tests exercise additions, removals, parameter drift,
 version changes, malformed unions and missing source anchors.
 
@@ -172,6 +172,17 @@ the compiled archives.
 The current browser reads the provider index. It does not scan the filesystem
 to repair missing records or resume a thread. A history response of 1 MiB or
 more fails the normal frame limit. Use the provider to inspect such threads.
+
+### Workspace file search acceptance
+
+Create separate temporary workspaces with distinct UTF-8 fixtures. Use
+**Context → Find workspace file** to search for a non-contiguous substring.
+Confirm the result is a relative path in the current workspace. Check the
+path-only action and explicit text preview separately. Change the file
+after preview and verify the draft contains the reviewed text. Try a binary
+file, a file over 32 KiB and a symbolic link. Confirm no text is attached.
+Check that switching conversations invalidates the open search and that
+a provider without `workspace_files` does not offer this command.
 
 ### Multiple image acceptance
 

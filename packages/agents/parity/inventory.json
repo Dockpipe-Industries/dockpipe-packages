@@ -211,6 +211,10 @@
     "v2/ThreadReadResponse.json": {
       "sha256": "72eda7e776a6a30f52bc161cd25703e1fd4fb60ed92969b9ddb3978bbae4ae21",
       "methods": []
+    },
+    "FuzzyFileSearchResponse.json": {
+      "sha256": "73021c084fd72fb832e097c92797ec5ec2cbbd80b14e063d4770a22d9356632a",
+      "methods": []
     }
   },
   "protocol": [
@@ -438,7 +442,29 @@
     {
       "id": "ClientRequest:fuzzyFileSearch",
       "schema_file": "ClientRequest.json",
-      "operation": "fuzzyFileSearch"
+      "operation": "fuzzyFileSearch",
+      "status": "implemented",
+      "ui": "Context > Find workspace file",
+      "test": "tests/test_workspace_files.py and README.md native matrix: search",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_file_search.py",
+          "symbol": "WorkspaceFileSearchDialog"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/workspace_files.py",
+          "symbol": "read_workspace_text"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"workspace_files\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection_files.go",
+          "literal": "\"fuzzyFileSearch\""
+        }
+      ],
+      "limitation": "Explicit single-workspace query returning up to 64 relative paths. Text preview requires user selection and is limited to regular UTF-8 files up to 32 KiB."
     },
     {
       "id": "ClientRequest:hooks/list",
@@ -1451,7 +1477,7 @@
     {
       "id": "desktop:search",
       "operation": "thread/list + fuzzyFileSearch",
-      "ui": "Search chats, Find in transcript, Search workspace messages and Provider threads",
+      "ui": "Search chats, Find in transcript, Search workspace messages and Provider threads, Context > Find workspace file",
       "test": "README.md native matrix: search",
       "anchors": [
         {
@@ -1467,8 +1493,8 @@
           "symbol": "ProviderThreadsDialog"
         }
       ],
-      "supported_route": "Local titles, current transcript page, workspace message search and paged provider title and message search for this workspace",
-      "limitation": "Provider message search covers indexed threads in the selected workspace, with active and archived scopes searched separately. No cross-workspace search or fuzzy-file search."
+      "supported_route": "Local titles, current transcript page, workspace message search and paged provider title and message search for this workspace, and fuzzy workspace file lookup with reviewed draft insertion",
+      "limitation": "Provider message search covers indexed threads in the selected workspace, with active and archived scopes searched separately. Search stays in the current workspace."
     },
     {
       "id": "desktop:archive",

@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
-from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut
+from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from backend import PartialStartError
+from backend import PartialStartError, validate_text
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
 from ui_activity_preview import ActivityPreviewDialog, activity_previews
 from ui_provider_threads import ProviderThreadsDialog
@@ -35,6 +35,7 @@ from ui_common import (
     provider_name,
 )
 from ui_composer import Composer, confirm_text
+from ui_file_search import WorkspaceFileSearchDialog
 from ui_find import TranscriptSearch
 from ui_image import ImageSendTarget, confirm_image, confirm_images, load_image, load_images
 from ui_run_panel import RunPanel
@@ -65,6 +66,8 @@ class ConversationWindow(AgentsSurface):
         self._lead_shown = None
         self._catalog = None
         self._catalog_target = None
+        self._file_search = None
+        self._file_search_target = None
         self.setWindowTitle("Agents")
         self.resize(1000, 690)
 
@@ -228,6 +231,7 @@ class ConversationWindow(AgentsSurface):
         context_menu = QMenu(self.context)
         context_menu.addAction("Add text…", self.composer.add_context)
         context_menu.addAction("Attach text file…", self.composer.attach_file)
+        self.find_workspace_file = context_menu.addAction("Find workspace file…", self._open_file_search)
         self.send_image = context_menu.addAction("Send image…", self._send_image)
         self.context.setMenu(context_menu)
         composer_toolbar.addWidget(self.context)
@@ -293,6 +297,7 @@ class ConversationWindow(AgentsSurface):
     def hideEvent(self, event):
         self._poll.stop()
         self._close_catalog()
+        self._close_file_search()
         self._save_model()
         self._save_draft()
         super().hideEvent(event)
@@ -725,6 +730,11 @@ class ConversationWindow(AgentsSurface):
         self.summarize.setEnabled(editable and not live and summary is not None and not summary_blocked)
         self.composer.setEnabled(editable)
         self.context.setEnabled(editable)
+        file_target = self._workspace_file_target()
+        self.find_workspace_file.setVisible(file_target is not None)
+        self.find_workspace_file.setEnabled(file_target is not None)
+        if self._file_search_target is not None and self._file_search_target != file_target:
+            self._close_file_search()
         self.broadcast.setVisible(editable and bool(conversation.get("both")))
         self._update_send()
 
@@ -746,6 +756,7 @@ class ConversationWindow(AgentsSurface):
             return False
 
         self._close_catalog()
+        self._close_file_search()
         self.conversation_id = identity
         self._linked_run = None
         self._model_dirty = False
@@ -800,6 +811,66 @@ class ConversationWindow(AgentsSurface):
             dialog.exec()
         finally:
             dialog.deleteLater()
+
+    def _workspace_file_target(self):
+        conversation = self._conversation()
+        lead = conversation.get("lead")
+        provider = self._providers.get(lead, {})
+        if (
+            conversation and not conversation.get("archived") and not provider.get("error")
+            and "workspace_files" in provider.get("capabilities", ())
+        ):
+            return conversation["id"], lead
+        return None
+
+    def _open_file_search(self):
+        target = self._workspace_file_target()
+        if target is None:
+            return
+        if self._file_search is not None:
+            self._file_search.raise_()
+            self._file_search.activateWindow()
+            return
+        draft = self.composer.toPlainText()
+
+        def check_target():
+            if not self.refresh() or self._file_search is not dialog or self._workspace_file_target() != target:
+                raise ValueError("Could not verify the selected chat and lead. Reopen file search.")
+
+        def lookup(query):
+            check_target()
+            return self.backend.inspect(target[1], "workspace_files", search=query)
+
+        def read_text(path):
+            check_target()
+            return self.backend.workspace_file_text(path)
+
+        def add_context(path, text):
+            check_target()
+            if self.composer.toPlainText() != draft:
+                raise ValueError("The draft changed while file search was open. Reopen file search to add context.")
+            context = path if text is None else f"{path}\n{text}"
+            addition = f"\n\n{context}" if draft else context
+            validate_text(draft + addition)
+            self.composer.moveCursor(QTextCursor.MoveOperation.End)
+            self.composer.insertPlainText(addition)
+            self.composer.setFocus()
+
+        dialog = WorkspaceFileSearchDialog(self, lookup, read_text, add_context)
+        self._file_search = dialog
+        self._file_search_target = target
+        dialog.finished.connect(lambda _: self._file_search_finished(dialog))
+        dialog.show()
+
+    def _file_search_finished(self, dialog):
+        if dialog is self._file_search:
+            self._file_search = None
+            self._file_search_target = None
+        dialog.deleteLater()
+
+    def _close_file_search(self):
+        if self._file_search is not None:
+            self._file_search.reject()
 
     def _open_message_match(self, hit):
         if not self._open_thread(hit.conversation):

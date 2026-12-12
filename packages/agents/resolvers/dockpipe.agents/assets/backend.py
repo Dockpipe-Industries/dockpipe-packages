@@ -17,6 +17,7 @@ import uuid
 from history import History, LIVE
 from terminal_output import TerminalOutput
 from turn import EFFORTS, MAX_INSPECTION_SECONDS, Turn
+from workspace_files import file_option, read_workspace_text
 
 
 CONVERSATION_EDITS = {
@@ -127,10 +128,10 @@ def validate_thread_cursor(cursor):
 def inspection_request(section, search, thread):
     """Keep provider identifiers and search terms confined to their own operations."""
     request = {"v": 1, "op": "inspect", "section": section}
-    if section in THREAD_SEARCH_SECTIONS:
+    if section in THREAD_SEARCH_SECTIONS or section == "workspace_files":
         validate_title_search(search)
         if not search.strip():
-            raise ValueError("Enter text to search provider messages.")
+            raise ValueError("Enter a nonblank search query.")
         request["search"] = search
     elif section in ("threads", "archived_threads") and search is not None:
         validate_title_search(search)
@@ -253,10 +254,17 @@ class Backend(History):
             raise ValueError(f"Provider {name} is unavailable. Check its installation.")
         return provider
 
+    def workspace_file_text(self, relative_path):
+        """Preview a user-selected search result without changing chat history."""
+        if not self.owner:
+            raise ValueError("Open chat to preview workspace files.")
+        return read_workspace_text(self.workspace, relative_path)
+
     def inspect(self, provider_id, section, *, search=None, thread=None, cursor=None):
         """Read provider information transiently, without adopting a native thread.
 
-        Thread lists accept an optional 256-byte UTF-8 search. Message inspection
+        Thread lists accept an optional 256-byte UTF-8 search. Workspace file
+        and message searches require a nonblank query. Message inspection
         requires a bounded native thread ID. These inputs are rejected for other
         sections and never enter conversation history or routing state. Paging
         is opt-in; first-page requests remain unchanged, and each continuation
@@ -294,6 +302,8 @@ class Backend(History):
                 if not future.done():
                     if browsing:
                         event = thread_option(section, event, identifiers)
+                    elif section == "workspace_files":
+                        event = file_option(event, identifiers)
                     options.append(event)
                 return
             with self.lock:
@@ -327,7 +337,10 @@ class Backend(History):
         with self.lock:
             provider = self._provider(provider_id)
             base_section = THREAD_SEARCH_SECTIONS.get(section, section)
-            if base_section not in provider.inspection:
+            if section == "workspace_files":
+                if section not in provider.capabilities:
+                    raise ValueError("This provider does not support workspace file search.")
+            elif base_section not in provider.inspection:
                 raise ValueError("Unsupported provider information.")
             if section in THREAD_SEARCH_SECTIONS and (
                 "thread_search" not in provider.capabilities

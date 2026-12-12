@@ -62,6 +62,15 @@ literal and case-insensitive and happens before text is shortened for display.
 A failed lookup means the page could not be checked. It does not establish
 that there are no matches.
 
+With a compatible lead, open **Context → Find workspace file**. Enter part
+of a file name and choose **Search**. Codex ranks fuzzy matches from the
+current workspace. The list shows up to 64 relative paths. Search results
+are transient. **Add path to draft** inserts only the selected path.
+**Preview text** reads the selected regular UTF-8 file, up to 32 KiB.
+Links and junctions are excluded. Check the preview before choosing
+**Add reviewed text to draft**. These actions leave the message unsent.
+The draft and any text you choose to include are saved in local history.
+
 Enter a prompt and choose **Context → Send images** for up to four still
 PNG or JPEG files. Leads that accept only one file show **Send image**.
 Each image can be up to 4096 × 4096 pixels. All images together must fit
@@ -197,6 +206,17 @@ A separate process receives a single
 `{"v":1,"op":"inspect","section":"models"}` request and emits `option` records
 with `id`, `text` and optional `efforts`, followed by `done`. Lookups are limited
 to 160 seconds including adapter startup, 1 MiB and 1,000 rows.
+
+The `workspace_files` capability enables the `workspace_files` inspection
+section without adding it to the legacy `inspect` list. Require a nonblank
+single-line `search` up to 256 UTF-8 bytes, without control characters or
+directional marks. Do not accept a thread ID, cursor or caller-supplied
+roots. Return up to 64 unique file names in rank order. Each option has
+a sequential `id` from `file-1` through `file-64` and a workspace-relative
+`text` path of up to 4096 UTF-8 bytes with forward slash separators.
+Exclude absolute paths, empty components, dot and parent components,
+backslashes, colons, controls and directional marks. Return names only.
+The chat host handles explicit preview and draft insertion separately.
 
 For `threads` and `archived_threads`, the optional single-line `search`
 string filters titles in the workspace and is limited to 256 UTF-8 bytes. Each lookup
