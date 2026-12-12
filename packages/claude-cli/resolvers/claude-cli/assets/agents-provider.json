@@ -1,0 +1,8 @@
+{
+  "v": 1,
+  "id": "claude",
+  "name": "Claude",
+  "command": ["python3", "adapter.py"],
+  "requires": ["claude", "python3"],
+  "capabilities": ["resume", "cancel", "model", "read_only"]
+}
