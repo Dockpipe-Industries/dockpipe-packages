@@ -42,6 +42,8 @@ MAX_IMAGE_BYTES = 512 * 1024
 MAX_IMAGES = 4
 MAX_IMAGE_REQUEST_BYTES = 1024 * 1024
 MAX_CHILDREN = 8
+SKILL_CHOICE_SECONDS = 300
+SKILL_ID = re.compile(r"skill-[0-9a-f]{64}")
 # Includes JSON escaping of an 8 KiB objective and its envelope.
 MAX_PROPOSAL_BYTES = 64 * 1024
 
@@ -179,6 +181,38 @@ def thread_option(section, event, identifiers):
         raise ValueError("Invalid or excessive native inspection rows.")
     identifiers.add(identifier)
     return {"id": identifier, "text": text}
+
+
+def skill_name_valid(name):
+    return (
+        isinstance(name, str)
+        and 1 <= len(name) <= 128
+        and bool(name.strip())
+        and name.isprintable()
+        and len(name.encode("utf-8")) <= 256
+        and "/" not in name
+        and "\\" not in name
+    )
+
+
+def skill_option(event, identifiers, names):
+    """Accept bounded opaque choices without skill paths or ambiguous names."""
+    identifier = event.get("id")
+    name = event.get("text")
+    if (
+        set(event) != {"type", "id", "text", "efforts"}
+        or not isinstance(identifier, str)
+        or not SKILL_ID.fullmatch(identifier)
+        or not skill_name_valid(name)
+        or event["efforts"] != []
+        or identifier in identifiers
+        or name.strip().casefold() in names
+        or len(identifiers) >= 64
+    ):
+        raise ValueError("Invalid or ambiguous provider skill choices.")
+    identifiers.add(identifier)
+    names.add(name.strip().casefold())
+    return {"id": identifier, "text": name, "efforts": []}
 
 
 def validate_image(image):
@@ -337,6 +371,8 @@ class Backend(History):
         self._process_lock = threading.Lock()
         self._owned_processes = {}
         self.inspections = {}
+        self._skill_choices = {}
+        self._skill_lookup_tokens = {}
         self._active_thread_action = None
         self._closing_worker = None
         self._closing = False
@@ -412,6 +448,8 @@ class Backend(History):
         future = Future()
         options = []
         identifiers = set()
+        skill_names = set()
+        skill_token = None
         completion_lock = threading.Lock()
         completion_claimed = False
 
@@ -442,6 +480,8 @@ class Backend(History):
                         event = thread_option(section, event, identifiers)
                     elif section == "workspace_files":
                         event = file_option(event, identifiers)
+                    elif section == "skill_choices":
+                        event = skill_option(event, identifiers, skill_names)
                     options.append(event)
                 return
             with self.lock:
@@ -468,6 +508,12 @@ class Backend(History):
                     # Settle here, without exposing the rejected opaque token.
                     future.set_exception(ValueError("Invalid provider thread paging information."))
                 else:
+                    if section == "skill_choices":
+                        with self.lock:
+                            if self._skill_lookup_tokens.get(provider.id) is skill_token:
+                                self._skill_choices[provider.id] = (
+                                    time.monotonic(), {row["id"]: row["text"] for row in options}
+                                )
                     future.set_result(result)
             else:
                 future.set_exception(ValueError("Unable to read provider information."))
@@ -478,6 +524,9 @@ class Backend(History):
             if section == "workspace_files":
                 if section not in provider.capabilities:
                     raise ValueError("This provider does not support workspace file search.")
+            elif section == "skill_choices":
+                if "skill_input" not in provider.capabilities:
+                    raise ValueError("This provider does not support selected skills.")
             elif base_section not in provider.inspection:
                 raise ValueError("Unsupported provider information.")
             if section in THREAD_SEARCH_SECTIONS and (
@@ -494,6 +543,10 @@ class Backend(History):
                     raise ValueError("This provider lookup does not support paging.")
                 validate_thread_cursor(cursor)
                 request["cursor"] = cursor
+            if section == "skill_choices":
+                skill_token = object()
+                self._skill_lookup_tokens[provider_id] = skill_token
+                self._skill_choices.pop(provider_id, None)
             deadline = time.monotonic() + MAX_INSPECTION_SECONDS
             turn = Turn(self.workspace, provider, request, receive, inspection_deadline=deadline)
             timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
@@ -1093,7 +1146,10 @@ class Backend(History):
         image=None,
         expected_image_route=None,
         images=None,
-        capture_output_from=None):
+        capture_output_from=None,
+        skill_id=None,
+        skill_name=None,
+        expected_skill_route=None):
         """Dispatch text with one image or a copied list of two to four images.
 
         Images are never written to history or restored with a prompt. An optional
@@ -1106,6 +1162,22 @@ class Backend(History):
             if image is not None and images is not None:
                 raise ValueError("Use either one image or the multiple-image field.")
             has_images = image is not None or images is not None
+            has_skill = any(value is not None for value in (skill_id, skill_name, expected_skill_route))
+            if has_skill:
+                if not isinstance(skill_id, str) or not SKILL_ID.fullmatch(skill_id) or not skill_name_valid(skill_name):
+                    raise ValueError("Select one valid provider skill.")
+                if broadcast or preserve_draft or has_images or capture_output_from is not None:
+                    raise ValueError("A selected skill requires one ordinary text send without attachments or command output.")
+                if type(read_only) is not bool or "skill_input" not in self._provider(chat["lead"]).capabilities:
+                    raise ValueError("This lead cannot receive the selected skill.")
+                saved_model = json.loads(chat["models"]).get(chat["lead"], "")
+                saved_reasoning = json.loads(chat["reasoning"]).get(chat["lead"], "")
+                route = (chat["lead"], saved_model, saved_reasoning)
+                if expected_skill_route != route or (model and model != saved_model) or prompt != chat["draft"]:
+                    raise ValueError("The skill route or draft changed. Review the skill selection again.")
+                selected_at, choices = self._skill_choices.get(chat["lead"], (0, {}))
+                if time.monotonic() - selected_at >= SKILL_CHOICE_SECONDS or choices.get(skill_id) != skill_name:
+                    raise ValueError("Refresh skill choices before sending the selected skill.")
             if has_images:
                 if images is None:
                     validate_image(image)
@@ -1163,7 +1235,7 @@ class Backend(History):
                 request = self._request(chat, provider, prompt, chosen, read_only=broadcast or read_only)
                 if provider.id == capture_output_from:
                     request["terminal_output"] = True
-                if not has_images and not request["read_only"] and not preserve_draft:
+                if not has_images and not has_skill and not request["read_only"] and not preserve_draft:
                     workers = self.worker_options(cid)
                     if workers:
                         request["prompt"] += (
@@ -1183,6 +1255,10 @@ class Backend(History):
                     size = len(json.dumps(request, ensure_ascii=False).encode("utf-8")) + 1
                     if size > MAX_IMAGE_REQUEST_BYTES:
                         raise ValueError("The complete image request exceeds 1 MiB.")
+                if has_skill:
+                    # Only the opaque selection crosses the provider boundary.
+                    # The resolver must revalidate live workspace skill metadata.
+                    request["skill_id"] = skill_id
                 source = "summary" if preserve_draft else "prompt"
                 rid, turn = self._schedule(cid, provider, prompt, request, source=source)
                 if has_images:
@@ -1190,6 +1266,8 @@ class Backend(History):
                     if images is not None:
                         marker = f"{len(images)} image attachments included in this send attempt."
                     self.append(rid, "system", marker + " Image data is not saved or restored.")
+                if has_skill:
+                    self.append(rid, "system", f"Selected skill: {skill_name}. Skill selection is not reused automatically.")
                 scheduled.append((rid, turn))
 
             if chat["title"] == "New conversation":
@@ -1424,7 +1502,7 @@ class Backend(History):
             return
         chat = self.conversation(run["conversation"])
         turn = self.turns.get(run["id"])
-        if turn is None or run["provider"] != chat["lead"] or turn.request["read_only"]:
+        if turn is None or run["provider"] != chat["lead"] or turn.request["read_only"] or turn.request.get("skill_id"):
             return
         with turn.lock:
             # Stop is host intent even when saving cancelling rolled back.

@@ -34,7 +34,7 @@ model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
 resume, cancel, model, reasoning, read_only, review, steer, approval, question, question_forms, image,
-images, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
+images, skill_input, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
@@ -193,6 +193,20 @@ the compiled archives.
 The current browser reads the provider index. It does not scan the filesystem
 to repair missing records or resume a thread. A history response of 1 MiB or
 more fails the normal frame limit. Use the provider to inspect such threads.
+
+### Selected skill acceptance
+
+1. Use an isolated Codex profile with a synthetic enabled skill. Put a
+   unique marker only in the body of its SKILL.md. Select **Context →
+   Send with skill** and verify that the list omits disabled skills.
+2. Cancel the review and verify the draft is intact and no turn started.
+   Choose the skill again, check scope and settings, and confirm. Verify
+   the model fixture received both the marker and the original draft.
+   Check the transcript for the chosen name and one assistant response.
+3. Disable or replace the skill metadata between selection and confirmation.
+   Verify the provider sends no prompt and a subsequent fresh selection
+   can resume the same thread. Confirm a provider without `skill_input`
+   has no skill-send action. Installation and configuration remain external.
 
 ### Workspace file search acceptance
 

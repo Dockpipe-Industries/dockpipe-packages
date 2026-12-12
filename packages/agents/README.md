@@ -39,6 +39,19 @@ a new conversation to change its model or effort. Account, rate limit, skill and
 configured plugin and MCP views are read-only. Each lookup launches the selected
 provider on request and can contact its service. Results are transient.
 
+To use a skill, write a message and choose **Context → Send with skill…**.
+Choose an enabled skill, then review the provider, access mode, workspace,
+model, reasoning and exact message. Cancel to keep the draft without sending.
+Confirm to send to the lead only. This action leaves command-output capture
+for a later regular send. The transcript records the selected name. Sending
+again does not automatically attach the skill. The provider can retain prior
+instructions in conversation context.
+
+Only choose skills you trust. Codex checks the catalog again before dispatch
+and loads the current instructions. Edits to the skill body can change its
+behavior without changing the displayed metadata. Use the provider to
+install, enable or disable skills.
+
 With a compatible lead, choose **Chat options → Provider catalog → Provider
 threads** to browse its indexed conversations in the current workspace.
 Search by title or switch to archived threads when available. Providers
@@ -290,6 +303,18 @@ must be a list containing only `none`, `minimal`, `low`, `medium`, `high`,
 `xhigh`, `max` or `ultra`. The same values apply to `default_effort`.
 Lookups are limited
 to 160 seconds including adapter startup, 1 MiB and 1,000 rows.
+
+The `skill_input` capability adds the nonpaged `skill_choices` lookup without
+changing the legacy `inspect` list. Accept no parameters and return up to 64
+enabled options. Each `id` is `skill-` followed by 64 lowercase hexadecimal
+digits. Each `text` is a distinct printable name of 1–128 characters and at
+most 256 UTF-8 bytes without path separators. Omit reasoning options.
+The client accepts the chosen name and ID from a recent lookup for that
+lead for up to five minutes. Send only `skill_id` with an ordinary single
+text request. The adapter must recheck the selection in its own workspace
+before dispatch. Never accept a client-supplied skill path or silently
+fall back to an ordinary prompt. Reviews, image attachments, summaries,
+worker tasks, command-output capture and broadcast cannot use this field.
 
 The `workspace_files` capability enables the `workspace_files` inspection
 section without adding it to the legacy `inspect` list. Require a nonblank

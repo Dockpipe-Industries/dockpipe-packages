@@ -43,6 +43,7 @@ from ui_image import ImageSendTarget, confirm_image, confirm_images, load_image,
 from ui_review import CodeReviewDialog, review_scope_text
 from ui_run_panel import RunPanel
 from ui_search import WorkspaceSearch
+from ui_skill import SkillPicker, SkillSendTarget
 from ui_threads import ThreadSidebar
 from ui_terminal import TerminalDialog
 from ui_transcript import EarlierMessages, Transcript
@@ -78,6 +79,8 @@ class ConversationWindow(AgentsSurface):
         self._catalog_target = None
         self._file_search = None
         self._file_search_target = None
+        self._skill_picker = None
+        self._skill_target = None
         self.setWindowTitle("Agents")
         self.resize(1000, 690)
 
@@ -254,6 +257,7 @@ class ConversationWindow(AgentsSurface):
         context_menu.addAction("Attach text file…", self.composer.attach_file)
         self.find_workspace_file = context_menu.addAction("Find workspace file…", self._open_file_search)
         self.send_image = context_menu.addAction("Send image…", self._send_image)
+        self.send_skill = context_menu.addAction("Send with skill…", self._open_skill_picker)
         self.context.setMenu(context_menu)
         composer_toolbar.addWidget(self.context)
         composer_toolbar.addStretch(1)
@@ -320,6 +324,7 @@ class ConversationWindow(AgentsSurface):
         self._poll.stop()
         self._close_catalog()
         self._close_file_search()
+        self._close_skill_picker()
         self._save_model()
         self._save_draft()
         super().hideEvent(event)
@@ -881,6 +886,7 @@ class ConversationWindow(AgentsSurface):
 
         self._close_catalog()
         self._close_file_search()
+        self._close_skill_picker()
         self.composer.cancel_attachment()
         source = self._flash_source
         if isinstance(source, tuple) and source[:2] == ("linked_run", self.conversation_id):
@@ -1165,10 +1171,16 @@ class ConversationWindow(AgentsSurface):
         capabilities = lead.get("capabilities", ())
         supports_image = "image" in capabilities
         supports_images = supports_image and "images" in capabilities
-        can_send_image = ready and (not writes_paused or read_only_available)
+        lead_send_available = ready and (not writes_paused or read_only_available)
         self.send_image.setText("Send images…" if supports_images else "Send image…")
         self.send_image.setVisible(supports_image)
-        self.send_image.setEnabled(can_send_image and supports_image)
+        self.send_image.setEnabled(lead_send_available and supports_image)
+        supports_skill = "skill_input" in capabilities
+        self.send_skill.setVisible(supports_skill)
+        self.send_skill.setEnabled(lead_send_available and supports_skill)
+        target = self._skill_target
+        if target is not None and (self._model_dirty or self._skill_send_target(read_only=target.read_only) != target):
+            self._close_skill_picker()
         both = self._broadcast_providers()
         issues = self._broadcast_issues(both)
         self.broadcast.setEnabled(ready and bool(both) and not issues)
@@ -1291,6 +1303,113 @@ class ConversationWindow(AgentsSurface):
         self._submit(
             outbound, False, read_only=target.read_only, expected_image_route=target.expected_route, **media,
         )
+
+    def _skill_send_target(self, *, read_only=None):
+        chat = self._conversation()
+        lead = chat.get("lead")
+        provider = self._providers.get(lead, {})
+        capabilities = provider.get("capabilities", ())
+        draft = self.composer.draft_text()
+        writes_paused = bool(self._snapshot.get("active_writer") or self._snapshot.get("uncertain_writer"))
+        if read_only is None:
+            read_only = writes_paused
+        if (
+            not chat or chat.get("archived") or self._conversation_has_live_runs(chat)
+            or self._uncertain_action() or not draft.strip() or provider.get("error")
+            or self._unsupported_provider_settings(chat, provider) or "skill_input" not in capabilities
+            or (read_only and "read_only" not in capabilities) or (writes_paused and not read_only)
+        ):
+            return None
+        return SkillSendTarget(
+            self.conversation_id, lead, provider_name(self._providers, lead), self._snapshot.get("workspace", ""),
+            draft, chat.get("models", {}).get(lead, ""), chat.get("reasoning", {}).get(lead, ""), read_only,
+        )
+
+    def _open_skill_picker(self):
+        if not self.send_skill.isEnabled():
+            return
+        if self._skill_picker is not None:
+            self._skill_picker.raise_()
+            self._skill_picker.activateWindow()
+            return
+        identity = self.conversation_id
+        if not self.refresh() or identity != self.conversation_id:
+            return
+        target = self._skill_send_target()
+        if target is None or not self._save_model() or self._model_dirty:
+            return
+        target = self._skill_send_target(read_only=target.read_only)
+        if target is None:
+            return
+
+        try:
+            future = self.backend.inspect(target.lead, "skill_choices")
+        except BACKEND_ERRORS:
+            self._show_error("Could not load enabled skills. Check the provider setup and try again.")
+            return
+        dialog = SkillPicker(self, target.provider_name, future)
+        self._skill_picker = dialog
+        self._skill_target = target
+        dialog.finished.connect(lambda result: self._skill_picker_finished(dialog, result))
+        dialog.show()
+
+    def _close_skill_picker(self):
+        if self._skill_picker is not None:
+            self._skill_picker.reject()
+
+    def _skill_picker_finished(self, dialog, result):
+        target = None
+        if dialog is self._skill_picker:
+            target = self._skill_target
+            self._skill_picker = None
+            self._skill_target = None
+        selected = dialog.selected if result == QDialog.DialogCode.Accepted else None
+        dialog.selected = None
+        dialog.deleteLater()
+        if target is not None and selected is not None:
+            self._review_skill_send(target, selected)
+
+    def _check_skill_target(self, target):
+        if not self.refresh() or not self._check_new_turn_allowed():
+            return False
+        if self._model_dirty or self._skill_send_target(read_only=target.read_only) != target:
+            self._show_error("The draft or provider settings changed. Choose the skill and review the message again.")
+            return False
+        return True
+
+    def _review_skill_send(self, target, selected):
+        if not self._check_skill_target(target):
+            return
+        skill_id, skill_name = selected
+        mode = "in read-only mode" if target.read_only else "with workspace write access"
+        description = (
+            f"{target.provider_name} will receive this message with the selected skill {mode}. "
+            "This starts a billable provider call."
+        )
+        if self.capture_output.isChecked():
+            description += " Your command-output selection stays ready for a later regular send."
+        details = (
+            f"Skill · {skill_name}\nWorkspace · {target.workspace}\n"
+            f"Model · {target.model or 'Provider default'}\n"
+            f"Reasoning · {target.reasoning or 'Provider default'}\n\n{target.draft}"
+        )
+        action = "Send read-only with skill" if target.read_only else "Send with skill"
+        if not confirm_text(self, "Review skill and message", description, details, action):
+            return
+        if not self._check_skill_target(target) or not self._save_draft():
+            return
+        try:
+            self.backend.send(
+                target.conversation, target.draft, skill_id=skill_id, skill_name=skill_name,
+                expected_skill_route=target.expected_route, read_only=target.read_only,
+            )
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        self._clear_dispatched_draft()
+        self.flash.hide()
+        self.refresh()
 
     def _broadcast_providers(self):
         conversation = self._conversation()

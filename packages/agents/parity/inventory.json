@@ -1741,10 +1741,10 @@
     {
       "id": "desktop:skills",
       "operation": "skills/list + skills/config/write",
-      "ui": "Skills list",
+      "ui": "Provider catalog > Skills and Context > Send with skill",
       "test": "README.md native matrix: skills",
-      "supported_route": "skills/list",
-      "limitation": "Configuration and selection remain unavailable."
+      "supported_route": "skills/list and explicit skill input on turn/start",
+      "limitation": "One enabled skill per lead text turn. No installation, configuration changes or content pinning."
     },
     {
       "id": "desktop:plugins",
