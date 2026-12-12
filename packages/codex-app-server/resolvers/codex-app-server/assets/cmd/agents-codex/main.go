@@ -33,9 +33,10 @@ type setupResult struct {
 }
 
 type turnPrompt struct {
-	review *appserversupervisor.ReviewTarget
-	text   string
-	images appserversupervisor.InlineImages
+	skillID string
+	review  *appserversupervisor.ReviewTarget
+	text    string
+	images  appserversupervisor.InlineImages
 }
 
 type adapter struct {
@@ -108,6 +109,12 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			return terminal("failure", "Codex requires valid inline PNG or JPEG images within the attachment limits.")
 		}
 		prompt = turnPrompt{text: request.Prompt, images: images}
+		if request.SkillID != nil {
+			prompt.skillID, err = request.selectedSkill(line)
+			if err != nil {
+				return terminal("failure", "Invalid Codex skill selection.")
+			}
+		}
 		if request.Review != nil {
 			target, err := decodeReview(line, request)
 			if err != nil {
@@ -118,7 +125,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		request.Image = nil
 		request.Images = nil
 	case "inspect":
-		if request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
+		if request.SkillID != nil || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
 			request.Reasoning != "" || request.ReadOnly || request.ID != "" ||
 			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.Images != nil || request.TerminalOutput {
 			return terminal("failure", "Invalid Codex inspection request.")
@@ -297,7 +304,14 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) setupResult {
 	if err != nil {
 		return setupResult{err: err}
 	}
-	a.output.write(outputMessage{Type: "thread", Thread: thread.Session.SessionID})
+	// Do not bind the chat to an empty native thread when a skill was
+	// disabled or changed between the user's selection and dispatch.
+	announceThread := func() {
+		a.output.write(outputMessage{Type: "thread", Thread: thread.Session.SessionID})
+	}
+	if prompt.skillID == "" {
+		announceThread()
+	}
 	if err := ctx.Err(); err != nil {
 		return setupResult{err: err}
 	}
@@ -323,11 +337,19 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) setupResult {
 		if err := a.reservation.consume(); err != nil {
 			return err
 		}
-		return a.start.commit()
+		if err := a.start.commit(); err != nil {
+			return err
+		}
+		if prompt.skillID != "" {
+			announceThread()
+		}
+		return nil
 	}
 	var turn appserversupervisor.LifecycleReference
 	if prompt.review != nil {
 		turn, err = a.supervisor.StartReviewWithClaim(ctx, thread, a.policy, *prompt.review, beforeWrite)
+	} else if prompt.skillID != "" {
+		turn, err = a.supervisor.StartSkillTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.skillID, beforeWrite)
 	} else {
 		turn, err = a.supervisor.StartPromptImagesTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.images, beforeWrite)
 	}
@@ -584,6 +606,8 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 					completed = terminal("unknown", "The turn outcome could not be confirmed.")
 				case cancelRequested:
 					completed = terminal("cancelled", "")
+				case errors.Is(result.err, appserversupervisor.ErrSkillUnavailable):
+					completed = terminal("failure", "The selected Codex skill could not be verified. Refresh the skill list before sending.")
 				case errors.Is(result.err, appserversupervisor.ErrImageModelUnsupported):
 					completed = terminal("failure", "The selected Codex model has not advertised image input.")
 				default:

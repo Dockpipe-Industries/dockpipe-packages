@@ -26,6 +26,8 @@ const (
 )
 
 type fixtureTurnInput struct {
+	Name string `json:"name,omitempty"`
+	Path string `json:"path,omitempty"`
 	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
 	URL  string `json:"url,omitempty"`

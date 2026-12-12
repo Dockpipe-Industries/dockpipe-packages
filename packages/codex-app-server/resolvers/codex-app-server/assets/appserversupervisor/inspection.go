@@ -26,6 +26,7 @@ const (
 	InspectAccount               InspectionSection = "account"
 	InspectUsage                 InspectionSection = "usage"
 	InspectSkills                InspectionSection = "skills"
+	InspectSkillChoices          InspectionSection = "skill_choices"
 	InspectMCP                   InspectionSection = "mcp"
 	InspectPlugins               InspectionSection = "plugins"
 	InspectThreads               InspectionSection = "threads"
@@ -47,7 +48,7 @@ var (
 // Supported reports whether a section has a bounded native read projection.
 func (s InspectionSection) Supported() bool {
 	switch s {
-	case InspectModels, InspectAccount, InspectUsage, InspectSkills, InspectMCP, InspectPlugins,
+	case InspectModels, InspectAccount, InspectUsage, InspectSkills, InspectSkillChoices, InspectMCP, InspectPlugins,
 		InspectThreads, InspectArchivedThreads, InspectThreadMessages,
 		InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages, InspectWorkspaceFiles:
 		return true
@@ -297,6 +298,16 @@ func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient
 			return nil, err
 		}
 		return projectInspectionSkills(result, workspace)
+	case InspectSkillChoices:
+		skills, err := s.currentSkillChoices(ctx, client, workspace)
+		if err != nil {
+			return nil, err
+		}
+		options := make([]InspectionOption, 0, len(skills))
+		for _, skill := range skills {
+			options = append(options, InspectionOption{ID: skill.id, Text: skill.input.Name})
+		}
+		return options, nil
 	case InspectMCP, InspectPlugins:
 		result, err := s.lifecycleRequest(ctx, client, "config/read", map[string]any{"cwd": workspace, "includeLayers": false})
 		if err != nil {

@@ -216,6 +216,7 @@ untouched.
 | `account` | Current sign-in status and a recognized ChatGPT plan |
 | `usage` | Remaining percentages for the primary and secondary ChatGPT quota windows, using an existing sign-in |
 | `skills` | Skill names and enabled state for the current workspace |
+| `skill_choices` | Up to 64 enabled, unambiguous choices for a single prompt |
 | `mcp` | Configured server names and enabled state from Codex configuration |
 | `plugins` | Configured plugin names and enabled state from Codex configuration |
 | `threads` | Up to 32 current threads in the exact workspace, newest update first |
@@ -278,6 +279,22 @@ chronological order, with up to 64 per page. Its history cursor binds the exact
 query bytes as well as the thread, workspace, and returned history. Changing
 the query or history requires a new first page. Search results can contain
 private prompt or response text. They remain transient in the inspection client.
+
+The optional `skill_input` capability adds `{"v":1,"op":"inspect","section":"skill_choices"}`.
+This is a fresh `skills/list` lookup for the current workspace. It accepts no
+query, thread ID or cursor. At most 256 native entries are scanned. The
+adapter returns the display name as `text` and an opaque `id` consisting of
+`skill-` followed by 64 lowercase hexadecimal digits. It skips disabled and
+ambiguous entries. The list and adapter events omit skill paths and bodies.
+
+Supply exactly one such ID as `skill_id` on an ordinary text `start`. Images,
+review targets and terminal capture cannot accompany this selection. Before
+claiming the prompt, the adapter checks the current workspace, name, native
+path, scope and description against a fresh catalog. A stale selection fails
+without binding a new conversation or consuming a saved continuation.
+A successful lookup sends the original text and a native `skill` item in one
+`turn/start`. Codex resolves the actual instructions. The ID does not pin the
+file contents, so select only skills whose current instructions you trust.
 
 The optional `workspace_files` capability enables file-path lookup with
 `section` set to `workspace_files`. Supply a nonblank, single-line `search`

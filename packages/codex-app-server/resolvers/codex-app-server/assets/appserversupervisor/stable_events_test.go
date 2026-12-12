@@ -293,3 +293,33 @@ func TestEarlyEventPublicationUsesTurnStartContext(t *testing.T) {
 		t.Fatal("early event delivery ignored the turn start context")
 	}
 }
+
+func TestStableGoalClearedIsCorrelatedWithoutAdvancingLifecycle(t *testing.T) {
+	s, child, scanner := initializedStableLifecycleWithActivity(t, nil)
+	policy := selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})
+	thread := startStableFixtureThread(t, s, child, scanner, policy)
+	_ = nextEvent(t, s)
+	for _, fixture := range []struct {
+		payload string
+		want    DisconnectReason
+	}{
+		{`{"threadId":"thread-1"}`, ""},
+		{`{"threadId":"other"}`, DisconnectCorrelationMismatch},
+		{`{"threadId":"thread-1","goal":"unknown"}`, DisconnectMalformedEnvelope},
+		{`{"threadId":"other","threadId":"thread-1"}`, DisconnectMalformedEnvelope},
+		{`{"threadId":null}`, DisconnectMalformedEnvelope},
+		{`{}`, DisconnectMalformedEnvelope},
+	} {
+		if reason := s.handleNotification("thread/goal/cleared", json.RawMessage(fixture.payload)); reason != fixture.want {
+			t.Fatalf("goal notification %s yielded %q, want %q", fixture.payload, reason, fixture.want)
+		}
+	}
+	if current := s.lifecycleReference(""); current != thread {
+		t.Fatal("a goal notification changed the active thread")
+	}
+	select {
+	case event := <-s.Events():
+		t.Fatalf("goal notification published an unexpected event: %+v", event)
+	default:
+	}
+}

@@ -608,7 +608,7 @@ func (s *Supervisor) StartPromptImagesTurnWithClaim(ctx context.Context,
 	images InlineImages,
 	beforeWrite func() error,
 ) (LifecycleReference, error) {
-	if strings.TrimSpace(prompt) == "" || len(prompt) > maxTransientPromptBytes || !utf8.ValidString(prompt) || strings.ContainsRune(prompt, '\x00') {
+	if !validTransientPrompt(prompt) {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
 	input := make([]any, 0, len(images.dataURLs)+1)
@@ -619,10 +619,34 @@ func (s *Supervisor) StartPromptImagesTurnWithClaim(ctx context.Context,
 	return s.startTurn(ctx, reference, policy, turnStartInput{items: input, hasImage: len(images.dataURLs) != 0}, beforeWrite)
 }
 
+func validTransientPrompt(prompt string) bool {
+	return strings.TrimSpace(prompt) != "" && len(prompt) <= maxTransientPromptBytes &&
+		utf8.ValidString(prompt) && !strings.ContainsRune(prompt, '\x00')
+}
+
+// waitForIdlePublicationLocked prevents a start from invalidating a reserved
+// idle snapshot. It releases the state lock while waiting and returns with
+// the lock held, including after cancellation.
+func (s *Supervisor) waitForIdlePublicationLocked(ctx context.Context) bool {
+	for idleDone := s.lifecycle.idlePublishing; idleDone != nil; idleDone = s.lifecycle.idlePublishing {
+		s.mu.Unlock()
+		select {
+		case <-idleDone:
+		case <-ctx.Done():
+		}
+		s.mu.Lock()
+		if ctx.Err() != nil {
+			return false
+		}
+	}
+	return ctx.Err() == nil
+}
+
 type turnStartInput struct {
 	items    []any
 	hasImage bool
 	review   *ReviewTarget
+	skillID  string
 }
 
 // startTurn shares the ordered transport, claim, and correlation boundaries
@@ -649,19 +673,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
 	s.mu.Lock()
-	// A reserved idle publication must finish before a new turn can invalidate
-	// its snapshot. A terminal event can also lose this race in the other
-	// direction, in which case it skips publishing its deferred idle.
-	for idleDone := s.lifecycle.idlePublishing; idleDone != nil; idleDone = s.lifecycle.idlePublishing {
-		s.mu.Unlock()
-		select {
-		case <-idleDone:
-		case <-ctx.Done():
-			return LifecycleReference{}, ErrLifecycleUnavailable
-		}
-		s.mu.Lock()
-	}
-	if ctx.Err() != nil {
+	if !s.waitForIdlePublicationLocked(ctx) {
 		s.mu.Unlock()
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
@@ -682,6 +694,27 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	if input.hasImage && !s.supportsImageModelLocked(policy.Model) {
 		s.mu.Unlock()
 		return LifecycleReference{}, ErrImageModelUnsupported
+	}
+	if input.skillID != "" {
+		s.mu.Unlock()
+		skill, err := s.selectCurrentSkill(ctx, client, policy.Workspace, input.skillID)
+		if err != nil {
+			return LifecycleReference{}, err
+		}
+		input.items = append(input.items, skill)
+		s.mu.Lock()
+		if !s.waitForIdlePublicationLocked(ctx) || !s.ownsLifecycleClientLocked(client) {
+			s.mu.Unlock()
+			return LifecycleReference{}, ErrLifecycleUnavailable
+		}
+		if threadID != s.lifecycle.threadID || s.lifecycle.active || reference != s.lifecycleReferenceLocked("") {
+			s.mu.Unlock()
+			return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
+		}
+		if s.lifecycle.selectedPolicyKey != resolved.key {
+			s.mu.Unlock()
+			return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
+		}
 	}
 	s.lifecycle.startPending = true
 	s.mu.Unlock()
