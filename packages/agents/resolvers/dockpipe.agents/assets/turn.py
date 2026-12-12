@@ -457,7 +457,9 @@ class Turn:
                     os.killpg(self.process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-            contained = self.inspection or (
+            # Only a metadata read can finish on the adapter's exit alone.
+            # A thread mutation may still have a live provider descendant.
+            contained = self.request.get("op") == "inspect" or (
                 self.owns_group and self.process.returncode is None and session_drained(self.process.pid)
             )
             exit_deadline = time.monotonic() + 5
@@ -694,7 +696,7 @@ class Turn:
                 raise ValueError("Unexpected data after completion.")
             code = self._finish_process()
             if (
-                self.request.get("op") == "thread_action" and code != 0
+                self.request.get("op") == "thread_action" and not self.writer_stopped
                 and result["status"] == "success"
                 and result.get("thread") == self.request["thread"]
                 and result.get("id") == self.request["action"]

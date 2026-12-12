@@ -473,6 +473,31 @@ class Backend(History):
                 timer.cancel()
                 turn.cancel()
 
+        def receive_skill_success(event):
+            with self.lock:
+                self.inspections.pop(future, None)
+                # Keep the deadline live while cache publication waits for
+                # history I/O. Claim only when the result can be prepared here.
+                expired = time.monotonic() >= deadline
+                if not expired:
+                    if not claim_completion():
+                        return
+                    invalid_cursor = "next_cursor" in event
+                    if not invalid_cursor and self._skill_lookup_tokens.get(provider.id) is skill_token:
+                        self._skill_choices[provider.id] = (
+                            time.monotonic(), {row["id"]: row["text"] for row in options}
+                        )
+            if expired:
+                expire()
+                return
+            timer.cancel()
+            # Future callbacks may perform their own work. Invoke them after
+            # releasing the history lock, with no further cache lock needed.
+            if invalid_cursor:
+                future.set_exception(ValueError("Invalid provider thread paging information."))
+            else:
+                future.set_result(options)
+
         def receive(event):
             if event["type"] == "option":
                 if not future.done():
@@ -483,6 +508,9 @@ class Backend(History):
                     elif section == "skill_choices":
                         event = skill_option(event, identifiers, skill_names)
                     options.append(event)
+                return
+            if section == "skill_choices" and event["status"] == "success":
+                receive_skill_success(event)
                 return
             with self.lock:
                 self.inspections.pop(future, None)
@@ -508,12 +536,6 @@ class Backend(History):
                     # Settle here, without exposing the rejected opaque token.
                     future.set_exception(ValueError("Invalid provider thread paging information."))
                 else:
-                    if section == "skill_choices":
-                        with self.lock:
-                            if self._skill_lookup_tokens.get(provider.id) is skill_token:
-                                self._skill_choices[provider.id] = (
-                                    time.monotonic(), {row["id"]: row["text"] for row in options}
-                                )
                     future.set_result(result)
             else:
                 future.set_exception(ValueError("Unable to read provider information."))

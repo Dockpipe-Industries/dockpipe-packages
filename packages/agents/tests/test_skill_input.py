@@ -143,6 +143,112 @@ else:
         self.send()
         self.wait_success()
 
+    def test_skill_lookup_times_out_while_cache_publication_waits_for_history_lock(self):
+        from turn import Turn
+
+        completion_ready = threading.Event()
+        release_completion = threading.Event()
+        callback_entered = threading.Event()
+        turns = []
+
+        def create_turn(workspace, provider, request, callback, **arguments):
+            def receive(event):
+                if event["type"] == "done":
+                    completion_ready.set()
+                    if not release_completion.wait(timeout=3):
+                        raise AssertionError("fixture did not release completion")
+                    callback_entered.set()
+                callback(event)
+
+            turn = Turn(workspace, provider, request, receive, **arguments)
+            turns.append(turn)
+            return turn
+
+        self.prepare()
+        with patch("backend.Turn", side_effect=create_turn), patch("backend.MAX_INSPECTION_SECONDS", 0.2):
+            future = self.backend.inspect("first", "skill_choices")
+            try:
+                self.assertTrue(completion_ready.wait(timeout=2))
+                with self.backend.lock:
+                    release_completion.set()
+                    self.assertTrue(callback_entered.wait(timeout=1))
+                    with self.assertRaisesRegex(ValueError, "lookup timed out"):
+                        future.result(timeout=1)
+                    self.assertNotIn("first", self.backend._skill_choices)
+            finally:
+                release_completion.set()
+                turns[0].worker.join(timeout=3)
+            self.assertFalse(turns[0].worker.is_alive())
+        self.assertNotIn("first", self.backend._skill_choices)
+        self.assertFalse(self.backend.inspections)
+
+    def test_skill_result_never_reacquires_history_lock_after_claiming_completion(self):
+        from turn import Turn
+
+        history_requested = threading.Event()
+        history_acquired = threading.Event()
+        release_history = threading.Event()
+        callback_threads = set()
+        original_lock = self.backend.lock
+        turns = []
+
+        class PublicationLock:
+            def __init__(self):
+                self.transferred = False
+
+            def acquire(self, *arguments, **keywords):
+                return original_lock.acquire(*arguments, **keywords)
+
+            def release(self):
+                original_lock.release()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *arguments):
+                self.release()
+                if threading.get_ident() in callback_threads and not self.transferred:
+                    self.transferred = True
+                    history_requested.set()
+                    if not history_acquired.wait(timeout=2):
+                        raise AssertionError("fixture did not acquire history lock")
+
+        self.backend.lock = PublicationLock()
+
+        def hold_history():
+            if not history_requested.wait(timeout=3):
+                return
+            with self.backend.lock:
+                history_acquired.set()
+                release_history.wait(timeout=3)
+
+        def create_turn(workspace, provider, request, callback, **arguments):
+            def receive(event):
+                if event["type"] == "done":
+                    callback_threads.add(threading.get_ident())
+                callback(event)
+
+            turn = Turn(workspace, provider, request, receive, **arguments)
+            turns.append(turn)
+            return turn
+
+        history_worker = threading.Thread(target=hold_history, daemon=True)
+        history_worker.start()
+        self.prepare()
+        try:
+            with patch("backend.Turn", side_effect=create_turn), patch("backend.MAX_INSPECTION_SECONDS", 0.2):
+                future = self.backend.inspect("first", "skill_choices")
+                self.assertTrue(history_acquired.wait(timeout=2))
+                self.assertEqual(future.result(timeout=0.6), [{"id": SKILL_ID, "text": SKILL_NAME, "efforts": []}])
+        finally:
+            release_history.set()
+            history_worker.join(timeout=3)
+            for turn in turns:
+                turn.worker.join(timeout=3)
+            self.backend.lock = original_lock
+        self.assertFalse(history_worker.is_alive())
+
     def test_invalid_choices_fail_without_retaining_an_older_selection(self):
         cases = (
             [choice(identifier="skill-" + "A" * 64)], [choice(identifier="skill-short")],
@@ -198,6 +304,7 @@ else:
         self.assertNotIn("[Agents] Optional:", request["prompt"])
 
     def test_skill_reply_cannot_request_automatic_delegation(self):
+        self.backend.edit(self.cid, both=True)
         self.load_choices()
         adapter = self.adapter.read_text(encoding="utf-8")
         adapter = adapter.replace('"Skill fixture reply."', 'json.dumps({"delegate": "second", "objective": "Inspect this"})')
@@ -205,6 +312,11 @@ else:
         self.send()
         self.wait_success()
         self.assertFalse(self.backend.proposals)
+        self.backend.send(self.cid, "Ordinary delegation control")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not self.backend.proposals:
+            time.sleep(0.005)
+        self.assertTrue(self.backend.proposals, "ordinary reply did not prove the proposed worker is eligible")
 
     def test_saved_route_draft_capability_and_exact_cached_name_are_rechecked(self):
         self.load_choices()

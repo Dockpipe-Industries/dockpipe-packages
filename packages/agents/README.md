@@ -296,19 +296,22 @@ An optional `inspect` list advertises one or more of `models`, `account`, `usage
 `skills`, `mcp`, `plugins`, `threads`, `archived_threads` and `thread_messages`.
 A separate process receives a single
 `{"v":1,"op":"inspect","section":"models"}` request and emits `option` records
-with `id`, `text` and optional `efforts`, followed by `done`. Each option requires
-an `id` of 1–256 characters and `text` of 1–4096 characters. Section-specific
-UTF-8 byte limits also apply where specified below. If supplied, `efforts`
-must be a list containing only `none`, `minimal`, `low`, `medium`, `high`,
-`xhigh`, `max` or `ultra`. The same values apply to `default_effort`.
-Lookups are limited
-to 160 seconds including adapter startup, 1 MiB and 1,000 rows.
+with `id`, `text` and optional `efforts`. For a successful inspection, emit
+`{"type":"done","status":"success"}` as the final event, close stdout and exit
+with status zero. Each option requires an `id` of 1–256 characters and `text` of
+1–4096 characters. Section-specific UTF-8 byte limits also apply where specified
+below. If supplied, `efforts` must be a list containing only `none`, `minimal`,
+`low`, `medium`, `high`, `xhigh`, `max` or `ultra`. The same values apply to
+`default_effort`. Lookups are limited to 160 seconds including adapter startup,
+1 MiB and 1,000 rows.
 
 The `skill_input` capability adds the nonpaged `skill_choices` lookup without
 changing the legacy `inspect` list. Accept no parameters and return up to 64
 enabled options. Each `id` is `skill-` followed by 64 lowercase hexadecimal
-digits. Each `text` is a distinct printable name of 1–128 characters and at
-most 256 UTF-8 bytes without path separators. Omit reasoning options.
+digits and must be unique in the lookup. Each `text` is a nonblank printable
+name of 1–128 characters and at most 256 UTF-8 bytes without path separators.
+Names must also be unique after trimming surrounding whitespace and applying
+Unicode case folding (`strip().casefold()`). Omit reasoning options.
 The client accepts the chosen name and ID from a recent lookup for that
 lead for up to five minutes. Send only `skill_id` with an ordinary single
 text request. The adapter must recheck the selection in its own workspace
@@ -328,11 +331,15 @@ backslashes, colons, controls and directional marks. Return names only.
 The chat host handles explicit preview and draft insertion separately.
 
 For `threads` and `archived_threads`, the optional single-line `search`
-string filters titles in the workspace and is limited to 256 UTF-8 bytes. Each lookup
-returns up to 32 options with the native thread ID, a one-line title and
+string filters titles in the workspace and is limited to 256 UTF-8 bytes.
+Search strings may contain ordinary right-to-left text. Exclude Unicode
+control characters (`Cc`, including tabs), line and paragraph separators
+(`Zl` and `Zp`), and bidirectional formatting marks. Each lookup returns up
+to 32 options with the native thread ID, a one-line title and
 a UTC timestamp on the next line. Use exactly `YYYY-MM-DDTHH:MM:SSZ`,
 without fractional seconds or a numeric offset. Each native thread ID must match
-`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` in full. For `thread_messages`, supply the
+`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` in full. Native thread IDs must be unique
+within each thread-list or thread-search page. For `thread_messages`, supply the
 selected ID as `thread`. Providers must check the workspace and thread
 identity before returning any text. Return up to 64 recent user and
 assistant text messages in chronological order. Message IDs must be unique,
@@ -379,7 +386,12 @@ native dispatch. Success must include the exact
 provider might have changed the thread without confirming the result.
 An exact success receipt followed by EOF and a nonzero exit means the
 change was confirmed but provider shutdown is uncertain. Check for a
-remaining process before continuing.
+remaining process before continuing. Even with a zero exit code, the
+adapter must finish all provider work before exiting. Agents checks the
+private Linux process session while the leader ID is still reserved.
+If a process remains or the host cannot verify shutdown (including on
+macOS and Windows), the change stays paused for explicit reconciliation
+in Workspace settings. Providers must not detach work outside this session.
 
 Providers advertising both `review` and `read_only` can accept a native
 review on a read-only start frame. The `prompt` is the local history label.
@@ -427,9 +439,10 @@ including attachments must fit in 1 MiB. Agents requests `terminal_output: true`
 start only for an explicitly selected send to a lead advertising
 `terminal_output`. Only those runs
 can emit `terminal` events with a nonempty `text` field. A `usage` event requires
-integer token counts `input` and `output` and may
-include `cached_input` and `reasoning_output` as additional details of the
-reported input and output counts. Agents does not add these to the totals.
+token counts `input` and `output`. It may include `cached_input` and
+`reasoning_output` as details of those counts. Every supplied count must be an
+integer `n` with `0 <= n < 2**63`. Omit optional counts when unavailable.
+Agents does not add these to the totals.
 
 A writable provider advertising `question` can ask a non-secret question. Codex CLI 0.144.1 lists `default_mode_request_user_input` as under
 development and disabled by default. Agents respects the native configuration.
@@ -458,8 +471,9 @@ A form uses one request ID, one decision and one receipt. The provider
 receives no partial answers. Secret questions are unsupported.
 
 For two to eight questions the event replaces `text` and `options` with
-an ordered `fields` list. Each field has a distinct `id`, optional printable
-`header` of up to 128 UTF-8 bytes, `text` and `options` as above. The
+an ordered `fields` list. Each field has a distinct `id` that must be nonblank,
+printable and at most 512 UTF-8 bytes. Each also has `text` and `options` as above
+and may include a printable `header` of up to 128 UTF-8 bytes. The
 `answer` control carries the request ID and an ordered `answers` list.
 Each entry has the matching field ID and either a choice ID or text.
 When a choice field has `allow_other: true`, you can enter a custom text

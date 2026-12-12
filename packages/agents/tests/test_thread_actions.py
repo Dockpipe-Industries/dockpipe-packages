@@ -57,6 +57,18 @@ if fixture.get("reservation_db"):
     reservation = json.loads(row[0])
     assert reservation["action"] == request["action"]
     assert reservation["thread"] == request["thread"]
+if fixture["mode"] == "descendant":
+    import subprocess
+
+    subprocess.Popen(
+        [sys.executable, str(root / "descendant.py")],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + 3
+    while not (root / "descendant-ready").exists():
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.01)
 (root / "entered").touch()
 if fixture["mode"] == "cancel":
     command = json.loads(sys.stdin.readline())
@@ -558,6 +570,43 @@ else:
             self.configure(action, **arguments)
             result = self.backend.thread_action("fixture", action, "native", EXPECTED, include_descendants=False, **arguments)
             self.assertIsNone(result.result(timeout=4))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux private session verification")
+    def test_clean_adapter_exit_does_not_release_action_with_live_session_member(self):
+        (self.root / "descendant.py").write_text("""import os
+from pathlib import Path
+import time
+
+root = Path(__file__).parent
+os.setpgrp()
+(root / "descendant-ready").touch()
+deadline = time.monotonic() + 10
+while not (root / "release").exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+(root / "descendant-finished").touch()
+""", encoding="utf-8")
+        self.configure(mode="descendant")
+        result = self.backend.thread_action("fixture", "archive", "native", EXPECTED, include_descendants=True)
+        try:
+            with self.assertRaises(ConfirmedThreadActionShutdownError):
+                result.result(timeout=5)
+            self.assertTrue((self.root / "descendant-ready").exists())
+            self.assertFalse((self.root / "descendant-finished").exists())
+            self.assertTrue(self.backend.snapshot()["uncertain_action"])
+            with self.assertRaisesRegex(ValueError, "previous native thread change"):
+                self.backend.send(self.cid, "blocked", read_only=True)
+        finally:
+            self.release.touch()
+            self.wait_file(self.root / "descendant-finished")
+        self.verify_pause_after_restart()
+
+    def test_unavailable_session_evidence_requires_explicit_reconciliation(self):
+        self.configure("restore")
+        with patch("turn.session_drained", return_value=False):
+            result = self.backend.thread_action("fixture", "restore", "native", EXPECTED)
+            with self.assertRaises(ConfirmedThreadActionShutdownError):
+                result.result(timeout=4)
+        self.verify_pause_after_restart()
 
     def test_confirmed_action_with_nonzero_exit_has_distinct_shutdown_error(self):
         self.configure(mode="nonzero")
