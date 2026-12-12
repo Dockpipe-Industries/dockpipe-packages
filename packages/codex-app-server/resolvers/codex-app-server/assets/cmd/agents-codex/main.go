@@ -38,16 +38,17 @@ type turnPrompt struct {
 }
 
 type adapter struct {
-	start       promptDispatch
-	supervisor  *appserversupervisor.Supervisor
-	policy      appserversupervisor.LifecyclePolicy
-	output      *outputStream
-	claim       idleClaim
-	reservation *idleReservation
-	state       string
-	thread      string
-	model       string
-	reasoning   string
+	questionForms bool
+	start         promptDispatch
+	supervisor    *appserversupervisor.Supervisor
+	policy        appserversupervisor.LifecyclePolicy
+	output        *outputStream
+	claim         idleClaim
+	reservation   *idleReservation
+	state         string
+	thread        string
+	model         string
+	reasoning     string
 }
 
 func main() {
@@ -88,7 +89,8 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	var inspectionCursor string
 	switch request.Operation {
 	case "start":
-		if request.Section != "" || request.Choice != nil || request.Search != nil || request.Cursor != nil || !validText(request.Prompt) ||
+		if request.Answers != nil || (request.QuestionForms && request.ReadOnly) ||
+			request.Section != "" || request.Choice != nil || request.Search != nil || request.Cursor != nil || !validText(request.Prompt) ||
 			(request.Model != "" && !identifier.MatchString(request.Model)) ||
 			(request.Reasoning != "" && !identifier.MatchString(request.Reasoning)) ||
 			(request.Thread != "" && !identifier.MatchString(request.Thread)) {
@@ -105,7 +107,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		request.Image = nil
 		request.Images = nil
 	case "inspect":
-		if request.Prompt != "" || request.Model != "" ||
+		if request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
 			request.Reasoning != "" || request.ReadOnly || request.ID != "" ||
 			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.Images != nil || request.TerminalOutput {
 			return terminal("failure", "Invalid Codex inspection request.")
@@ -148,7 +150,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			if err != nil {
 				return
 			}
-			if message.Image != nil || message.Images != nil || message.TerminalOutput || message.Search != nil || message.Cursor != nil || message.Thread != "" {
+			if message.invalidControlPayload() {
 				continue
 			}
 			select {
@@ -232,7 +234,18 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 			return nil, errors.Join(err, reservation.finish(true))
 		}
 	}
-	return &adapter{supervisor: supervisor, policy: policy, output: output, claim: claim, reservation: reservation, state: state, thread: request.Thread, model: request.Model, reasoning: request.Reasoning}, nil
+	return &adapter{
+		supervisor:    supervisor,
+		policy:        policy,
+		output:        output,
+		claim:         claim,
+		reservation:   reservation,
+		state:         state,
+		thread:        request.Thread,
+		model:         request.Model,
+		reasoning:     request.Reasoning,
+		questionForms: request.QuestionForms,
+	}, nil
 }
 
 func (a *adapter) setup(ctx context.Context, prompt turnPrompt) setupResult {

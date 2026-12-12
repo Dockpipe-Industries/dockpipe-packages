@@ -824,6 +824,10 @@ func runFakeCodex() error {
 				return errors.New("incorrect read-only turn policy")
 			}
 			prompt = params.Input[0].Text
+			// A writable Agents turn can append the optional worker instructions.
+			if strings.HasPrefix(prompt, fixtureQuestionForm+"\n\n[Agents] Optional:") {
+				prompt = fixtureQuestionForm
+			}
 			if prompt == fixtureImagePrompt {
 				if err := verifyFixtureImageInput(params.Input); err != nil {
 					return err
@@ -888,6 +892,12 @@ func runFakeCodex() error {
 					})
 				}
 				terminalNotice("completed")
+				continue
+			case fixtureQuestionForm:
+				questionReplyID = 82
+				if err := sendFakeQuestionForm(encoder, threadID, turnID, questionReplyID); err != nil {
+					return err
+				}
 				continue
 			case "request user input", "request user input then stop", "request secret input", "drop answer transport", "unrelated question",
 				fixtureResolveAnsweredQuestion, fixtureHoldAnsweredQuestion, fixtureAskNextQuestion:
@@ -1014,6 +1024,15 @@ func runFakeCodex() error {
 			}
 			terminalNotice("interrupted")
 		case "":
+			if prompt == fixtureQuestionForm {
+				if err := verifyFakeForm(request.ID, request.Result, questionReplyID); err != nil {
+					return err
+				}
+				notice("serverRequest/resolved", map[string]any{"threadId": threadID, "requestId": questionReplyID})
+				questionReplyID = 0
+				terminalNotice("completed")
+				continue
+			}
 			if questionReplyID != 0 {
 				if prompt != "request user input" && questionReplyID == 81 {
 					return errors.New("received an unwanted answer")

@@ -105,8 +105,21 @@ and `reasoning_output` when available.
 A writable turn can also emit a non-secret `question` with an opaque `id`,
 `text` and `options`. Reply once with `op: "answer"`, the matching `id` and
 either a listed `choice` ID or, when the list is empty, nonblank `text` up to
-4096 UTF-8 bytes. The `answer_received` event acknowledges dispatch. Multiple
-questions, secret prompts and custom Other answers are unsupported. Stopping
+4096 UTF-8 bytes. The `answer_received` event acknowledges dispatch.
+
+For a writable turn, a host can also request `question_forms: true` on
+`start`. A batch of two to eight questions arrives as one `question`
+with a request `id` and ordered `fields`. A single choice question that
+allows a custom answer also uses this form. Each field has its own opaque
+`id`, a header, question text and options. Return a single `answer` with
+the request ID and an ordered `answers` list. Each entry must have the
+matching field ID and either a listed choice ID or text as above.
+A choice field permits free text only when it has `allow_other: true`.
+The bridge checks the entire form before mapping it to one native reply.
+Question and option identifiers from Codex stay inside the supervisor.
+A host without form support never receives a partial batch.
+
+Secret prompts are unsupported. Stopping
 a pending question never fabricates a response. The adapter respects the
 native configuration. In Codex CLI 0.144.1, `codex features list` reports
 `default_mode_request_user_input` under development and off by default.

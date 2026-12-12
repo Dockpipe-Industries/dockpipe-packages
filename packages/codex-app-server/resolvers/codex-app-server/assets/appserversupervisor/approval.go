@@ -47,7 +47,7 @@ type pendingRequest struct {
 	correlation      providersession.Correlation
 	approval         *providersession.ApprovalRequest
 	prompt           *providersession.UserInputPrompt
-	input            *pendingUserInputState
+	input            []pendingUserInputQuestion
 	decisionInFlight bool
 	denialDone       chan struct{}
 	expired          bool
@@ -56,15 +56,17 @@ type pendingRequest struct {
 	timer            *time.Timer
 }
 
-type pendingUserInputState struct {
+type pendingUserInputQuestion struct {
 	questionID     string
 	answerByOption map[string]string
 }
 
 type providerUserInputQuestion struct {
-	id      string
-	summary string
-	options []providerUserInputOption
+	id         string
+	header     string
+	summary    string
+	options    []providerUserInputOption
+	allowOther bool
 }
 
 type providerUserInputOption struct {
@@ -119,13 +121,13 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 			return DisconnectUnsupportedEvent
 		}
 	}
-	var inputQuestion *providerUserInputQuestion
+	var inputQuestions []providerUserInputQuestion
 	if kind == pendingUserInput {
-		parsed, ok := parseProviderUserInputQuestion(params.Questions)
+		var ok bool
+		inputQuestions, ok = parseProviderUserInputQuestions(params.Questions, s.initialization.StableWire)
 		if !ok {
 			return DisconnectUnsupportedEvent
 		}
-		inputQuestion = &parsed
 	}
 
 	s.mu.Lock()
@@ -171,13 +173,13 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 	}
 	if kind == pendingUserInput {
 		request := providersession.UserInputRequest{Correlation: correlation, PromptRef: requestRef}
-		prompt, input, ok := projectProviderUserInput(*inputQuestion, request)
+		prompt, input, ok := projectProviderUserInput(inputQuestions, request)
 		if !ok {
 			s.mu.Unlock()
 			return DisconnectUnsupportedEvent
 		}
 		pending.prompt = &prompt
-		pending.input = &input
+		pending.input = input
 	} else {
 		approval := providersession.ApprovalRequest{
 			Correlation:      correlation,
@@ -240,18 +242,6 @@ func serverRequestShapeAllowed(method string, raw json.RawMessage) bool {
 	}
 	if autoResolution, found := fields["autoResolutionMs"]; found && !explicitJSONNull(autoResolution) {
 		return false
-	}
-	if questions, found := fields["questions"]; found {
-		var values []json.RawMessage
-		if json.Unmarshal(questions, &values) != nil {
-			return false
-		}
-		for _, value := range values {
-			questionFields, allowed := objectFields(value, "id", "header", "question", "options", "isOther", "isSecret")
-			if !allowed || !absentOrExplicitFalse(questionFields, "isOther") || !absentOrExplicitFalse(questionFields, "isSecret") {
-				return false
-			}
-		}
 	}
 	return true
 }
@@ -387,14 +377,30 @@ func presentJSON(raw json.RawMessage) bool {
 	return len(raw) != 0 && string(raw) != "null"
 }
 
-func parseProviderUserInputQuestion(questions []json.RawMessage) (providerUserInputQuestion, bool) {
-	// The neutral contract represents one prompt and one response. A provider
-	// batch cannot be partially answered or correlated safely by this slice.
-	if len(questions) != 1 {
+func parseProviderUserInputQuestions(rawQuestions []json.RawMessage, stableWire bool) ([]providerUserInputQuestion, bool) {
+	if len(rawQuestions) == 0 || len(rawQuestions) > providersession.MaxUserInputQuestions {
+		return nil, false
+	}
+	questions := make([]providerUserInputQuestion, 0, len(rawQuestions))
+	seen := make(map[string]bool, len(rawQuestions))
+	for _, raw := range rawQuestions {
+		question, ok := parseProviderUserInputQuestion(raw, stableWire)
+		if !ok || seen[question.id] {
+			return nil, false
+		}
+		seen[question.id] = true
+		questions = append(questions, question)
+	}
+	return questions, true
+}
+
+func parseProviderUserInputQuestion(raw json.RawMessage, stableWire bool) (providerUserInputQuestion, bool) {
+	fields, ok := objectFields(raw, "id", "header", "question", "options", "isOther", "isSecret")
+	if !ok || !absentOrExplicitFalse(fields, "isSecret") {
 		return providerUserInputQuestion{}, false
 	}
-	fields, ok := objectFields(questions[0], "id", "header", "question", "options", "isOther", "isSecret")
-	if !ok || !absentOrExplicitFalse(fields, "isOther") || !absentOrExplicitFalse(fields, "isSecret") {
+	allowOther := stableWire && strings.TrimSpace(string(fields["isOther"])) == "true"
+	if !allowOther && !absentOrExplicitFalse(fields, "isOther") {
 		return providerUserInputQuestion{}, false
 	}
 	for _, required := range []string{"id", "header", "question"} {
@@ -408,17 +414,21 @@ func parseProviderUserInputQuestion(questions []json.RawMessage) (providerUserIn
 		Question string            `json:"question"`
 		Options  []json.RawMessage `json:"options"`
 	}
-	if json.Unmarshal(questions[0], &question) != nil || !validID(question.ID) || len(question.Options) > 16 {
+	if json.Unmarshal(raw, &question) != nil || !validID(question.ID) || len(question.Options) > 16 {
 		return providerUserInputQuestion{}, false
 	}
-	if _, ok := normalizeUserInputDisplayText(question.Header, 128); !ok {
+	header, ok := normalizeUserInputDisplayText(question.Header, 128)
+	if !ok {
 		return providerUserInputQuestion{}, false
 	}
 	summary, ok := normalizeUserInputDisplayText(question.Question, 512)
 	if !ok {
 		return providerUserInputQuestion{}, false
 	}
-	parsed := providerUserInputQuestion{id: question.ID, summary: summary, options: make([]providerUserInputOption, 0, len(question.Options))}
+	parsed := providerUserInputQuestion{
+		id: question.ID, header: header, summary: summary, allowOther: allowOther,
+		options: make([]providerUserInputOption, 0, len(question.Options)),
+	}
 	answers := make(map[string]struct{}, len(question.Options))
 	displayLabels := make(map[string]struct{}, len(question.Options))
 	for _, raw := range question.Options {
@@ -472,30 +482,95 @@ func normalizeUserInputDisplayText(value string, maximum int) (string, bool) {
 	return normalized, true
 }
 
-func projectProviderUserInput(question providerUserInputQuestion, request providersession.UserInputRequest) (providersession.UserInputPrompt, pendingUserInputState, bool) {
-	prompt := providersession.UserInputPrompt{Correlation: request.Correlation, PromptRef: request.PromptRef, Summary: question.summary}
-	input := pendingUserInputState{questionID: question.id}
+func projectProviderUserInput(questions []providerUserInputQuestion, request providersession.UserInputRequest) (providersession.UserInputPrompt, []pendingUserInputQuestion, bool) {
+	prompts := make([]providersession.UserInputPrompt, 0, len(questions))
+	mappings := make([]pendingUserInputQuestion, 0, len(questions))
+	strictMetadata := len(questions) > 1
+	for index, question := range questions {
+		ref := request.PromptRef
+		if index > 0 {
+			ref += "-" + strconv.Itoa(index+1)
+		}
+		prompt, mapping, ok := projectProviderUserInputQuestion(question, request.Correlation, ref, strictMetadata)
+		if !ok {
+			return providersession.UserInputPrompt{}, nil, false
+		}
+		prompts = append(prompts, prompt)
+		mappings = append(mappings, mapping)
+	}
+
+	prompt := prompts[0]
+	if len(prompts) > 1 {
+		prompt.Additional = prompts[1:]
+	}
+	if err := prompt.ValidateFor(request); err != nil {
+		return providersession.UserInputPrompt{}, nil, false
+	}
+	return prompt, mappings, true
+}
+
+func projectProviderUserInputQuestion(question providerUserInputQuestion,
+	correlation providersession.Correlation,
+	ref string,
+	strictMetadata bool,
+) (providersession.UserInputPrompt, pendingUserInputQuestion, bool) {
+	allowOther := question.allowOther && len(question.options) != 0
+	strictMetadata = strictMetadata || allowOther
+	header, ok := userInputDisplayMetadata(question.header, 128, strictMetadata)
+	if !ok {
+		return providersession.UserInputPrompt{}, pendingUserInputQuestion{}, false
+	}
+	prompt := providersession.UserInputPrompt{
+		Correlation: correlation, PromptRef: ref, Header: header, Summary: question.summary,
+	}
+	input := pendingUserInputQuestion{questionID: question.id}
 	if len(question.options) == 0 {
 		prompt.Kind = providersession.UserInputPromptText
 		prompt.MaxTextBytes = 4096
-	} else {
-		prompt.Kind = providersession.UserInputPromptSelectOne
-		prompt.MaxSelections = 1
-		prompt.Options = make([]providersession.UserInputOption, 0, len(question.options))
-		input.answerByOption = make(map[string]string, len(question.options))
-		for _, option := range question.options {
-			optionRef := providerUserInputOptionReference(request.Correlation, question.id, option)
-			if _, duplicate := input.answerByOption[optionRef]; duplicate {
-				return providersession.UserInputPrompt{}, pendingUserInputState{}, false
-			}
-			prompt.Options = append(prompt.Options, providersession.UserInputOption{OptionRef: optionRef, Label: option.label})
-			input.answerByOption[optionRef] = option.answer
-		}
+		return prompt, input, true
 	}
-	if err := prompt.ValidateFor(request); err != nil {
-		return providersession.UserInputPrompt{}, pendingUserInputState{}, false
+
+	prompt.Kind = providersession.UserInputPromptSelectOne
+	prompt.MaxSelections = 1
+	if allowOther {
+		prompt.AllowOther = true
+		prompt.MaxTextBytes = 4096
+	}
+	prompt.Options = make([]providersession.UserInputOption, 0, len(question.options))
+	input.answerByOption = make(map[string]string, len(question.options))
+	for _, option := range question.options {
+		optionRef := providerUserInputOptionReference(correlation, question.id, option)
+		if _, duplicate := input.answerByOption[optionRef]; duplicate {
+			return providersession.UserInputPrompt{}, pendingUserInputQuestion{}, false
+		}
+		description, ok := userInputDisplayMetadata(option.description, 512, strictMetadata)
+		if !ok {
+			return providersession.UserInputPrompt{}, pendingUserInputQuestion{}, false
+		}
+		prompt.Options = append(prompt.Options, providersession.UserInputOption{
+			OptionRef: optionRef, Label: option.label, Description: description,
+		})
+		input.answerByOption[optionRef] = option.answer
 	}
 	return prompt, input, true
+}
+
+func userInputDisplayMetadata(value string, maximum int, strict bool) (string, bool) {
+	if strings.TrimSpace(value) == "" {
+		return "", true
+	}
+	normalized, ok := normalizeUserInputDisplayText(value, maximum)
+	if ok {
+		for _, character := range normalized {
+			if !unicode.IsPrint(character) {
+				return "", !strict
+			}
+		}
+		return normalized, true
+	}
+	// Single-question clients previously received neither of these fields.
+	// Keep their valid answer choices if optional display metadata is unsafe.
+	return "", !strict
 }
 
 func providerUserInputOptionReference(correlation providersession.Correlation, questionID string, option providerUserInputOption) string {
@@ -518,9 +593,9 @@ func providerUserInputOptionReference(correlation providersession.Correlation, q
 	return fmt.Sprintf("option-%x", hash.Sum(nil))
 }
 
-// UserInputPrompt returns a defensive copy of the one normalized prompt bound
-// to the exact current request. Lookup is read-only and does not consume,
-// answer, persist, replay, or dispatch the prompt.
+// UserInputPrompt returns a defensive copy of the normalized questions bound
+// to the exact current request. Lookup leaves the pending form available for
+// one correlated answer.
 func (s *Supervisor) UserInputPrompt(ctx context.Context, request providersession.UserInputRequest) (providersession.UserInputPrompt, error) {
 	if err := ctx.Err(); err != nil {
 		return providersession.UserInputPrompt{}, err
@@ -562,7 +637,12 @@ func (s *Supervisor) rejectUserInputPrompt(reason DisconnectReason, err error) e
 }
 
 func cloneUserInputPrompt(prompt providersession.UserInputPrompt) providersession.UserInputPrompt {
-	prompt.Options = append([]providersession.UserInputOption(nil), prompt.Options...)
+	prompt.Options = slices.Clone(prompt.Options)
+	prompt.Additional = slices.Clone(prompt.Additional)
+	for index := range prompt.Additional {
+		question := &prompt.Additional[index]
+		question.Options = slices.Clone(question.Options)
+	}
 	return prompt
 }
 
@@ -594,7 +674,7 @@ func (s *Supervisor) RespondUserInput(parent context.Context, response providers
 		s.mu.Unlock()
 		return s.rejectUserInputResponse(DisconnectDecisionRejected, ErrUserInputResponseRejected)
 	}
-	result, ok := userInputResult(response, *pending.input)
+	result, ok := userInputResult(response, pending.input)
 	if !ok {
 		s.mu.Unlock()
 		return s.rejectUserInputResponse(DisconnectDecisionRejected, ErrUserInputResponseRejected)
@@ -616,20 +696,34 @@ func (s *Supervisor) RespondUserInput(parent context.Context, response providers
 	return nil
 }
 
-func userInputResult(response providersession.UserInputResponse, input pendingUserInputState) (map[string]any, bool) {
-	answers := make([]string, 0, len(response.SelectedOptionRefs)+1)
-	if response.Text != "" {
-		answers = append(answers, response.Text)
-	} else {
-		for _, optionRef := range response.SelectedOptionRefs {
-			answer, found := input.answerByOption[optionRef]
-			if !found {
-				return nil, false
-			}
-			answers = append(answers, answer)
-		}
+func userInputResult(response providersession.UserInputResponse, questions []pendingUserInputQuestion) (map[string]any, bool) {
+	if len(questions) != 1+len(response.Additional) {
+		return nil, false
 	}
-	return map[string]any{"answers": map[string]any{input.questionID: map[string]any{"answers": answers}}}, true
+	type nativeAnswer struct {
+		Answers []string `json:"answers"`
+	}
+	result := make(map[string]nativeAnswer, len(questions))
+	for index, question := range questions {
+		answer := response
+		if index > 0 {
+			answer = response.Additional[index-1]
+		}
+		answers := make([]string, 0, len(answer.SelectedOptionRefs)+1)
+		if answer.Text != "" {
+			answers = append(answers, answer.Text)
+		} else {
+			for _, optionRef := range answer.SelectedOptionRefs {
+				value, found := question.answerByOption[optionRef]
+				if !found {
+					return nil, false
+				}
+				answers = append(answers, value)
+			}
+		}
+		result[question.questionID] = nativeAnswer{Answers: answers}
+	}
+	return map[string]any{"answers": result}, true
 }
 
 func (s *Supervisor) rejectUserInputResponse(reason DisconnectReason, err error) error {

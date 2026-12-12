@@ -37,6 +37,8 @@ type inputMessage struct {
 	Search         json.RawMessage `json:"search,omitempty"`
 	Cursor         json.RawMessage `json:"cursor,omitempty"`
 	ReadOnly       bool            `json:"read_only"`
+	QuestionForms  bool            `json:"question_forms,omitempty"`
+	Answers        json.RawMessage `json:"answers,omitempty"`
 	TerminalOutput bool            `json:"terminal_output,omitempty"`
 	StateDir       string          `json:"state_dir"`
 	ID             string          `json:"id"`
@@ -59,6 +61,12 @@ func decodeMessage(line []byte) (inputMessage, error) {
 		return message, errors.New("invalid input frame")
 	}
 	return message, nil
+}
+
+func (message inputMessage) invalidControlPayload() bool {
+	return message.Image != nil || message.Images != nil || message.TerminalOutput ||
+		message.Search != nil || message.Cursor != nil || message.Thread != "" ||
+		message.QuestionForms || (message.Answers != nil && message.Operation != "answer")
 }
 
 func (message inputMessage) inlineImages() (appserversupervisor.InlineImages, error) {
@@ -136,6 +144,7 @@ type outputMessage struct {
 	Status              string            `json:"status,omitempty"`
 	Efforts             []string          `json:"efforts,omitempty"`
 	NextCursor          string            `json:"next_cursor,omitempty"`
+	Fields              []questionField   `json:"fields,omitempty"`
 	Options             *[]questionOption `json:"options,omitempty"`
 	unconfirmedShutdown bool
 }
@@ -199,9 +208,9 @@ func (s *outputStream) writeMessage(writer io.Writer, message outputMessage) boo
 func (s *outputStream) writeFrame(writer io.Writer, message outputMessage) bool {
 	var encoded bytes.Buffer
 	encoder := json.NewEncoder(&encoded)
-	// Inspection options are plain JSONL. HTML escaping can expand a
-	// 64-message source preview past the host's aggregate 1 MiB limit.
-	encoder.SetEscapeHTML(message.Type != "option")
+	// These are plain JSONL. Escaping HTML can expand inspection pages
+	// beyond 1 MiB or a full question form beyond the 256 KiB line limit.
+	encoder.SetEscapeHTML(message.Type != "option" && len(message.Fields) == 0)
 	if err := encoder.Encode(message); err != nil || encoded.Len() > maxOutputLineBytes {
 		return false
 	}

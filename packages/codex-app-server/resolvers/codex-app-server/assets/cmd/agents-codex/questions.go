@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"dockpipe.packages/codex-app-server/providersession"
@@ -26,6 +27,9 @@ func (a *adapter) loadQuestion(ctx context.Context, request providersession.User
 	if err != nil {
 		return nil, err
 	}
+	if requiresForm(prompt) && !a.questionForms {
+		return nil, errors.New("question forms were not negotiated")
+	}
 	id, err := randomRef()
 	if err != nil {
 		return nil, err
@@ -34,6 +38,14 @@ func (a *adapter) loadQuestion(ctx context.Context, request providersession.User
 }
 
 func (q *question) show(output *outputStream) {
+	if requiresForm(q.prompt) {
+		fields := []questionField{projectField(q.prompt)}
+		for _, prompt := range q.prompt.Additional {
+			fields = append(fields, projectField(prompt))
+		}
+		output.write(outputMessage{Type: "question", ID: q.id, Fields: fields})
+		return
+	}
 	options := make([]questionOption, 0, len(q.prompt.Options))
 	for _, option := range q.prompt.Options {
 		options = append(options, questionOption{ID: option.OptionRef, Label: option.Label})
@@ -42,7 +54,13 @@ func (q *question) show(output *outputStream) {
 }
 
 func (q *question) response(message inputMessage) (providersession.UserInputResponse, bool) {
-	if q == nil || q.answered || message.ID != q.id || message.Allow != nil || (message.Choice == nil) == (message.Text == nil) {
+	if q == nil || q.answered || message.ID != q.id || message.Allow != nil {
+		return providersession.UserInputResponse{}, false
+	}
+	if requiresForm(q.prompt) {
+		return q.formResponse(message)
+	}
+	if message.Answers != nil || (message.Choice == nil) == (message.Text == nil) {
 		return providersession.UserInputResponse{}, false
 	}
 	response := providersession.UserInputResponse{Correlation: q.prompt.Correlation, PromptRef: q.prompt.PromptRef}

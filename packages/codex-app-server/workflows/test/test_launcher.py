@@ -19,6 +19,7 @@ class DescriptorTests(unittest.TestCase):
         descriptor = json.loads((ASSETS / "agents-provider.json").read_text(encoding="utf-8"))
         self.assertIn("thread_search", descriptor["capabilities"])
         self.assertIn("workspace_files", descriptor["capabilities"])
+        self.assertIn("question_forms", descriptor["capabilities"])
         self.assertEqual(descriptor["inspect"], [
             "models", "account", "usage", "skills", "mcp", "plugins",
             "threads", "archived_threads", "thread_messages",
