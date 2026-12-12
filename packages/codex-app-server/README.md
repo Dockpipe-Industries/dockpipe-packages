@@ -200,9 +200,12 @@ The request supplies the exact workspace as its only search root. Results
 contain IDs such as `file-1` and slash-separated paths relative to that root.
 Directory matches, stale entries, links, and filenames unsuitable for portable
 display are omitted while valid matches retain their rank. For example,
-a Unix filename with a colon, a literal backslash, or a control character is
-omitted. An unsafe path or malformed native response fails the lookup. This
-section accepts neither `thread` nor `cursor`. The adapter queries file
+the Unix name `draft:note.md` is omitted. Containment checks take precedence
+over display filtering. A path beginning with an ASCII letter followed by a
+colon, such as `a:b.md`, is treated as a drive-qualified path even on Unix
+and fails the whole lookup. Rooted paths, traversal with either separator
+and malformed responses also fail the lookup. This section accepts neither
+`thread` nor `cursor`. The adapter queries file
 metadata only. Results remain transient in the inspection client.
 
 ## Validation
