@@ -1,14 +1,27 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"dockpipe.packages/codex-app-server/appserversupervisor"
 )
 
-const fixtureAnswer = "  a temporary answer  "
+const (
+	fixtureAnswer                  = "  a temporary answer  "
+	fixtureResolveAnsweredQuestion = "resolve the answered question after Stop"
+	fixtureHoldAnsweredQuestion    = "leave the answered question unresolved after Stop"
+	fixtureAskNextQuestion         = "ask a new question after Stop"
+	fixtureQuestionMarker          = "AGENTS_CODEX_FIXTURE_QUESTION_MARKER"
+)
 
 func TestBridgeRelaysBoundedQuestionsAndExactAnswers(t *testing.T) {
 	_, state := fakeEnvironment(t)
@@ -94,6 +107,109 @@ func TestBridgeStopsWhileWaitingForAnAnswer(t *testing.T) {
 			if !strings.Contains(messages[2].Text, "while it was waiting for an answer") {
 				t.Fatalf("cancellation was not attributed to the pending question: %+v", messages[2])
 			}
+		})
+	}
+}
+
+func TestBridgePreservesAnswerReceiptWhenStopping(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		prompt   string
+		status   string
+		releases bool
+	}{
+		{name: "confirmed interrupt", prompt: fixtureResolveAnsweredQuestion, status: "cancelled", releases: true},
+		{name: "missing resolution", prompt: fixtureHoldAnsweredQuestion, status: "unknown"},
+		{name: "next question", prompt: fixtureAskNextQuestion, status: "unknown", releases: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			workspace, state := fakeEnvironment(t)
+			workspace, err := filepath.EvalSymlinks(workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(t.TempDir(), "answer")
+			t.Setenv(fixtureQuestionMarker, marker)
+			codex, err := codexExecutable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			defer writer.Close()
+			output := newOutputStream(writer, nil)
+			bridge, err := newAdapter(inputMessage{StateDir: state}, workspace, codex, output)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, stop := context.WithTimeout(context.Background(), 8*time.Second)
+			defer stop()
+			controls := make(chan inputMessage)
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				defer writer.Close()
+				result := bridge.run(ctx, ctx, appserversupervisor.PromptInput{Text: test.prompt}, controls)
+				output.write(result)
+				output.close()
+			}()
+			send := func(control inputMessage) {
+				t.Helper()
+				select {
+				case controls <- control:
+				case <-finished:
+					t.Fatal("bridge stopped before accepting the control")
+				case <-ctx.Done():
+					t.Fatal("bridge did not receive the control")
+				}
+			}
+			decoder := json.NewDecoder(reader)
+			read := func() outputMessage {
+				t.Helper()
+				var message outputMessage
+				if err := decoder.Decode(&message); err != nil {
+					t.Fatal(err)
+				}
+				return message
+			}
+
+			thread := read()
+			question := read()
+			if question.Type != "question" || question.Options == nil || len(*question.Options) == 0 {
+				t.Fatalf("fixture did not ask a choice question: %+v", question)
+			}
+			choice := (*question.Options)[0].ID
+			send(inputMessage{Operation: "answer", ID: question.ID, Choice: &choice})
+			send(inputMessage{Operation: "cancel"})
+			// The second unbuffered Stop is received only after the bridge
+			// handles the first. Codex has not received the resolution gate.
+			send(inputMessage{Operation: "cancel"})
+			receipt := read()
+			if receipt.Type != "answer_received" || receipt.ID != question.ID {
+				t.Fatalf("Stop lost the receipt for the submitted answer: %+v", receipt)
+			}
+			if test.releases {
+				if err := os.WriteFile(marker+".release", nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			completed := read()
+			checkEvents(t, []outputMessage{thread, question, receipt, completed}, test.status, "thread", "question", "answer_received", "done")
+			if test.prompt == fixtureHoldAnsweredQuestion && !strings.Contains(completed.Text, "did not resolve the submitted answer") {
+				t.Fatalf("bridge did not reach the bounded resolution fallback: %+v", completed)
+			}
+			if test.status == "cancelled" {
+				if _, err := os.Stat(marker + ".interrupt"); err != nil {
+					t.Fatalf("native Codex did not receive the exact interrupt: %v", err)
+				}
+			}
+			var extra outputMessage
+			if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+				t.Fatalf("unexpected output after terminal event: %+v, %v", extra, err)
+			}
+			<-finished
 		})
 	}
 }
