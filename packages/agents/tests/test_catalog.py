@@ -79,6 +79,12 @@ class CatalogTests(unittest.TestCase):
             self.assertTrue((assets / "adapter.py").is_file())
             metadata = json.loads((assets / "agents-provider.json").read_text(encoding="utf-8"))
             self.assertEqual(metadata["command"], ["python3", "adapter.py"])
+            provider = providers.load_provider(assets)
+            browsing = {"threads", "archived_threads", "thread_messages"}
+            if name == "codex-app-server":
+                self.assertTrue(browsing.issubset(provider.inspection))
+            elif name == "claude-cli":
+                self.assertTrue(browsing.isdisjoint(provider.inspection))
 
     def test_independent_archives(self):
         self.verify_catalog(set(), enabled=False)

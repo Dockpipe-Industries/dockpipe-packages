@@ -666,7 +666,20 @@
     {
       "id": "ClientRequest:thread/list",
       "schema_file": "ClientRequest.json",
-      "operation": "thread/list"
+      "operation": "thread/list",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Provider threads",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection_threads.go",
+          "literal": "\"thread/list\""
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
+          "symbol": "ProviderThreadsDialog"
+        }
+      ],
+      "limitation": "Up to 32 indexed interactive threads in the exact workspace, with title filtering and separate archived results. No pagination."
     },
     {
       "id": "ClientRequest:thread/loaded/list",
@@ -688,14 +701,22 @@
       "schema_file": "ClientRequest.json",
       "operation": "thread/read",
       "status": "implemented",
-      "ui": "Internal idle-state recovery only",
+      "ui": "Chat options > Provider catalog > Provider threads",
       "anchors": [
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/recovery.go",
           "literal": "\"thread/read\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection_threads.go",
+          "literal": "\"thread/read\""
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
+          "symbol": "ProviderThreadsDialog"
         }
       ],
-      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+      "limitation": "Read-only text preview of the latest 64 messages for a matching thread ID and workspace. History must fit the ordinary native frame limit. Idle-state recovery is separate."
     },
     {
       "id": "ClientRequest:thread/resume",
@@ -1418,6 +1439,10 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_threads.py",
           "symbol": "set_threads"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
+          "symbol": "ProviderThreadsDialog"
         }
       ],
       "supported_route": "Workspace thread list, archived list, title search and read-only transcript preview. Local conversations support a selection-to-draft fork.",
@@ -1436,6 +1461,10 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/history.py",
           "symbol": "search_messages"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
+          "symbol": "ProviderThreadsDialog"
         }
       ],
       "supported_route": "Local titles, current transcript page, workspace message search and provider title search for this workspace",
@@ -1450,6 +1479,10 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
           "symbol": "_toggle_archive"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
+          "symbol": "ProviderThreadsDialog"
         }
       ],
       "supported_route": "Local archive and retention, plus read-only browsing of archived provider threads",
