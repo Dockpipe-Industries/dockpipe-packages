@@ -1,0 +1,8 @@
+name: agents.snapshot
+description: List Agents windows without starting any providers.
+docker_preflight: false
+steps:
+  - id: snapshot
+    kind: host
+    cwd: repo
+    run: assets/snapshot.sh

@@ -1,0 +1,18 @@
+schema: 1
+kind: resolver
+name: dockpipe.agents
+title: Agents
+version: 0.1.0
+license: Apache-2.0
+description: Open chat and dashboard views using separately installed provider resolvers.
+surface: assets/ui/surface.json
+catalog_type: integration
+categories: [development, ai]
+dependencies:
+  host:
+    - id: python3
+      command: python3
+      description: Python 3.10 or newer with PySide6 Essentials 6.8 or newer.
+package_state:
+  compatibility_import: package-owned
+  owner_ids: [dockpipe.agents]

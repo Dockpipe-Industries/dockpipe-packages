@@ -1,0 +1,171 @@
+"""Exercise the orchestration contract with independent subprocesses and durable history."""
+
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import patch
+
+ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
+sys.path.insert(0, str(ASSETS))
+
+from backend import Backend
+from providers import Provider, load_provider
+from turn import decode
+from windows import register, snapshot
+
+
+class ConversationTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.workspace = Path(directory.name) / "project"
+        self.workspace.mkdir()
+        self.state = Path(directory.name) / "history"
+        self.providers = {}
+        for name in ("first", "second"):
+            self.providers[name] = Provider(
+                name, name.title(), ("model", "resume", "approval", "read_only", "steer"),
+                Path(__file__).resolve().with_name("worker.py"),
+            )
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.addCleanup(lambda: self.backend.close())
+        self.cid = self.backend.create()
+
+    def requests(self, provider):
+        return [json.loads(p.read_text()) for p in (self.state / ("provider-" + provider)).glob("*.json")]
+
+    def wait(self, status, count=1):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            runs = self.backend.snapshot()["runs"]
+            selected = [run for run in runs if run["status"] == status]
+            if len(selected) == count:
+                return selected
+            time.sleep(0.01)
+        self.fail(f"Did not reach {status}: {runs}")
+
+    def test_resume_and_separate_read_only_conversations(self):
+        self.backend.send(self.cid, "private", model="one")
+        self.wait("success")
+        self.assertFalse(self.requests("second"))
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "shared", broadcast=True)
+        self.wait("success", 3)
+        self.backend.send(self.cid, "continue")
+        self.wait("success", 4)
+
+        other = self.requests("second")
+        self.assertEqual(len(other), 1)
+        self.assertEqual(other[0]["prompt"], "shared")
+        self.assertTrue(other[0]["read_only"])
+        first = {r["prompt"].splitlines()[0]: r for r in self.requests("first")}
+        self.assertEqual(first["private"]["model"], "one")
+        self.assertNotIn("thread", first["shared"])
+        self.assertIn("thread", first["continue"])
+
+    def test_delegate_requires_confirmation_and_guards_summary(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "split")
+        run = self.wait("approval")[0]
+        self.assertFalse(self.requests("second"))
+        self.backend.edit(self.cid, draft="retain")
+        self.backend.decide(run["id"], run["approval_id"], True)
+        self.wait("success", 2)
+        with self.assertRaises(ValueError):
+            self.backend.decide(run["id"], run["approval_id"], True)
+        request = self.requests("second")[0]
+        self.assertEqual(request["prompt"], "Inspect only this.")
+        self.assertNotIn("thread", request)
+        self.assertTrue(request["read_only"])
+
+        preview = self.backend.preview_summary(self.cid)
+        self.assertIn("answer from provider-second", preview)
+        with self.assertRaises(ValueError):
+            self.backend.summarize(self.cid, "stale preview")
+        self.backend.summarize(self.cid, preview)
+        self.wait("success", 3)
+        self.assertEqual(self.backend.snapshot()["conversations"][0]["draft"], "retain")
+
+    def test_parallel_cancellation_and_routing_guard(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "hold")
+        lead = self.wait("running")[0]
+        self.backend.delegate(self.cid, "second", "hold")
+        self.backend.delegate(self.cid, "first", "hold")
+        self.wait("running", 3)
+        with self.assertRaises(ValueError):
+            self.backend.edit(self.cid, lead="second")
+        with self.assertRaises(ValueError):
+            self.backend.delete(self.cid)
+        self.backend.cancel(lead["id"])
+        self.wait("cancelled", 3)
+
+    def test_native_approval_and_mismatched_resume(self):
+        self.backend.send(self.cid, "approve")
+        run = self.wait("approval")[0]
+        with self.assertRaises(ValueError):
+            self.backend.decide(run["id"], "invalid", True)
+        self.backend.decide(run["id"], "a", True)
+        self.wait("success")
+        self.backend.send(self.cid, "mismatch")
+        self.wait("unknown")
+        self.assertEqual(len(self.requests("first")), 2)
+
+    def test_recovery_does_not_replay(self):
+        with self.backend.db:
+            self.backend.add_run(self.cid, "first", "interrupted")
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.wait("unknown")
+        self.assertFalse(self.requests("first"))
+        self.backend.send(self.cid, "broken")
+        self.wait("unknown", 2)
+
+    def test_provider_loss_and_no_fallback(self):
+        self.backend.edit(self.cid, both=True)
+        del self.providers["second"]
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "both", broadcast=True)
+        self.backend.send(self.cid, "lead only")
+        self.wait("success")
+        self.providers.clear()
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "do not retry")
+        self.assertEqual(len(self.requests("first")), 1)
+
+    def test_local_history_removal_and_workspace_isolation(self):
+        self.backend.edit(self.cid, title="Title", draft="Draft", archived=True)
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "archived")
+        self.backend.delete(self.cid)
+        self.assertEqual(self.backend.snapshot()["conversations"], [])
+        with self.assertRaises(ValueError):
+            Backend(self.workspace, self.workspace / "private", self.providers)
+
+    def test_dashboard_registration_validates_process_and_launch_id(self):
+        with patch("windows.process_token", return_value="boot:42"):
+            with patch.dict(os.environ, {"DOCKPIPE_SURFACE_LAUNCH_ID": "opaque-12"}):
+                with register(self.state, "attention", "xcb"):
+                    item = snapshot(self.state)["resources"][0]
+                    self.assertEqual(item["launch_id"], "opaque-12")
+                    self.assertEqual(item["display"]["process_id"], os.getpid())
+                    with patch("windows.process_token", return_value="boot:99"):
+                        self.assertFalse(snapshot(self.state)["resources"])
+        self.assertFalse(snapshot(self.state)["resources"])
+
+    def test_malformed_protocol_and_untrusted_command(self):
+        for frame in (b"[]\n", b'{"type":"done"}\n', b'{"type":"usage","input":-1}\n'):
+            with self.assertRaises(ValueError):
+                decode(frame)
+        (self.state / "adapter.py").touch()
+        (self.state / "agents-provider.json").write_text(
+            json.dumps({"v": 1, "command": ["sh", "other"]})
+        )
+        with self.assertRaises(ValueError):
+            load_provider(self.state)

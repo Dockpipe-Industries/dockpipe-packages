@@ -1,0 +1,108 @@
+# Agents
+
+Agents adds a workspace chat page and three activity views to Dockpipe. Install
+[Codex App Server](../codex-app-server) or [Claude CLI](../claude-cli) to send a
+message. Install both for explicit handoffs, comparison and cross-provider tasks.
+The existing [agent](../agent) container workflows are separate.
+
+## Run from the catalog checkout
+
+Use the absolute CLI selected by the repository lock, Bash and Python 3.10+
+with PySide6 Essentials 6.8+ on PATH. Sign in separately through each provider's
+CLI. Codex also requires the Go toolchain. This source distribution contains
+no provider binaries, installers, authentication or generated conversation data.
+
+```bash
+for package in agents codex-app-server claude-cli
+do
+  "$DOCKPIPE_BIN" package compile resolvers --workdir "$PWD" --from "$PWD/packages/$package" --force
+done
+"$DOCKPIPE_BIN" package compile workflows --workdir "$PWD" --from "$PWD/packages/agents" --force
+"$DOCKPIPE_BIN" --workflow agents.chat
+```
+
+For an unrelated workspace install the compiled resolver and workflow archives
+through the Dockpipe store. Only enable trusted packages and workspaces. Resolver
+profiles and project sources can select host code, including the provider adapter.
+Reopen chat after changing installed resolvers, CLI versions or sign-in state.
+Opening a page does not start either provider.
+
+## Use the desktop
+
+The **Agents** entry uses the existing package surface. Choose **Open chat**,
+then **New**. Select a lead and optionally enter its model. Use **Chat options**
+for reasoning effort when supported. Send with Ctrl+Enter, search the current
+transcript with Ctrl+F and search thread names with Ctrl+Shift+F. Reviewing a
+text attachment or a selected passage lets you put it into an unsent draft.
+The selected Dockpipe workspace determines the working directory and history.
+
+| Workflow | Purpose |
+| --- | --- |
+| `agents.chat` | Stream messages, inspect tools, review approvals, steer and stop tasks |
+| `agents.active` | See live turns and delegated work with token counts when reported |
+| `agents.attention` | Review pending decisions, failed runs and unknown outcomes |
+| `agents.recent` | Return to recent conversations |
+
+Use the corresponding surface actions to open the views. On Linux/X11 the host
+can attach a running window from the dashboard's Add widget picker. The package
+reports a process ID and boot/start token only for an XCB display. The host
+verifies window ownership. Other platforms use standalone Qt windows. A dashboard
+selection queues the exact conversation and run for chat to pick up when visible.
+One instance of each view is allowed per workspace. Chat titles are hidden in
+dashboard lists by default. Close views before uninstalling.
+
+## Routing and permissions
+
+A lead receives new prompts. Switching lead preserves separate native threads.
+**Enable multiple providers** permits a worker from the other provider. **Send
+to both** starts two billable read-only turns after a preview. Each provider
+has a separate read-only thread so it cannot inherit a writable conversation.
+A missing provider never causes automatic failover. A thread that cannot be
+verified may require a fresh conversation. An unknown outcome is never replayed.
+
+**Activity → Delegate** starts a fresh read-only worker with just the reviewed
+objective. A lead can also propose a worker by returning a final JSON line with
+`delegate` and `objective` fields. Agents asks for a one-use decision before
+dispatch. A child cannot delegate again or inherit an approval. There are four
+concurrent slots and at most eight children per lead turn. Stop a worker, its
+running parent tree or all tasks in the conversation. **Summarize worker results**
+sends the reviewed reports to the lead only after checking that the preview is
+current. A provider's own account, context files, model billing and policies
+still apply. Read-only capabilities differ between resolvers.
+
+The user's Dockpipe package scope for `dockpipe.agents` holds SQLite history,
+drafts, task objectives, tool messages, approvals and provider continuation
+evidence. This is local, unencrypted data. Never paste credentials. Deleting a
+chat or cleaning up archived conversations removes its local history and thread
+references. It does not purge provider transcripts, separate audit records,
+backups or underlying storage pages. Uninstallation retains durable state.
+
+## Provider contract
+
+Dockpipe catalog discovery filters `agents.chat` resolvers. Each exports
+`assets/agents-provider.json` with version `v: 1`, stable `id`, display
+`name`, `requires`, `capabilities` and `command: ["python3", "adapter.py"]`.
+Agents resolves the assets through Dockpipe and runs the fixed adapter with the
+current Python interpreter. No shell command is accepted from the descriptor.
+
+One process handles one turn. The first UTF-8 JSON line contains `v: 1`,
+`op: "start"`, `prompt`, `read_only` and the private `state_dir`. Optional
+fields are `model`, `reasoning` and the exact native `thread`. Keep stdin open.
+Controls use `op` values `cancel`, `steer` with `text`, or `decision` with
+`id` and boolean `allow`. Events use `type` values `thread`, `delta`,
+`tool`, `usage`, `approval` and a single terminal `done`. The terminal status
+is `success`, `failure`, `cancelled` or `unknown`. The client limits output
+to 256 KiB per line, 8 MiB and 50,000 events per turn. Timeout is 30 minutes
+with a five-second cancellation grace period. Providers may impose lower limits.
+
+## Verification
+
+```bash
+"$DOCKPIPE_BIN" package test --workdir "$PWD" --only agents
+```
+
+The hook checks isolated compiled archives, provider combinations, subprocess
+fixtures and the [Codex inventory](parity/README.md). PySide6 enables the
+offscreen Qt tests. Without it, those tests report a skip. [Epic #46](https://github.com/Dockpipe-Industries/dockpipe-packages/issues/46)
+tracks remaining live-provider, native desktop, packaging and feature coverage.
+The current interface covers a subset of the Codex feature inventory.

@@ -28,6 +28,12 @@ def tool_cache():
     return path
 
 
+def safe_binary(binary):
+    if not binary.is_file() or binary.is_symlink():
+        return False
+    return os.name != "posix" or binary.stat().st_mode & 0o022 == 0
+
+
 def bridge_binary(source, go, environment):
     """Key the bridge by the source tree and selected toolchain."""
     identity = hashlib.sha256()
@@ -46,15 +52,17 @@ def bridge_binary(source, go, environment):
     cache = tool_cache()
     suffix = ".exe" if sys.platform == "win32" else ""
     binary = cache / (identity.hexdigest() + suffix)
-    if not binary.is_file():
+    if not safe_binary(binary):
         with tempfile.TemporaryDirectory(dir=cache) as staging:
             candidate = Path(staging) / binary.name
             subprocess.run(
                 [go, "build", "-trimpath", "-buildvcs=false", "-o", str(candidate), "./cmd/agents-codex"],
                 cwd=source, env=environment, stdout=sys.stderr, check=True, timeout=120,
             )
+            if os.name == "posix":
+                candidate.chmod(0o700)
             os.replace(candidate, binary)
-    if binary.is_symlink() or (os.name == "posix" and binary.stat().st_mode & 0o022):
+    if not safe_binary(binary):
         raise ValueError("the resolver binary must be writable only by its owner")
     return binary
 

@@ -1,0 +1,9 @@
+schema: 1
+kind: workflow
+name: agents.recent
+version: 0.1.0
+license: Apache-2.0
+requires_resolvers: [dockpipe.agents]
+package_state:
+  compatibility_import: package-owned
+  owner_ids: [dockpipe.agents]

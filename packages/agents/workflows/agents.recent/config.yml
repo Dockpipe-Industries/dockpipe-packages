@@ -1,0 +1,14 @@
+name: agents.recent
+title: Agents — Recent conversations
+description: Open the recent view for the current workspace.
+docker_preflight: false
+dependencies:
+  host:
+    - id: python3
+      command: python3
+      description: Python 3.10+ with PySide6 Essentials 6.8+.
+steps:
+  - id: open
+    kind: host
+    cwd: repo
+    run: launch.sh
