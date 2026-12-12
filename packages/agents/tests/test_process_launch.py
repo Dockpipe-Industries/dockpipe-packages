@@ -132,6 +132,36 @@ class TurnProcessTests(unittest.TestCase):
                 self.assertTrue(turn.forced_kill)
                 self.assertFalse(turn.writer_stopped)
 
+    def test_done_does_not_disable_deadline_during_eof_or_exit_wait(self):
+        for prompt in ("done then delayed eof", "done then delayed exit"):
+            with self.subTest(prompt=prompt):
+                events = []
+                request = {"v": 1, "op": "start", "state_dir": str(self.workspace), "prompt": prompt}
+                turn = Turn(self.workspace, self.provider, request, events.append)
+                self.addCleanup(turn.kill)
+                started = time.monotonic()
+                with patch("turn.MAX_SECONDS", 0.15), patch("turn.CANCEL_CONFIRM_SECONDS", 0.2):
+                    turn.worker.start()
+                    until = time.monotonic() + 1
+                    while not turn.completion_received and time.monotonic() < until:
+                        time.sleep(0.005)
+                    self.assertTrue(turn.completion_received, "fixture did not deliver done")
+                    with self.assertRaisesRegex(ValueError, "no longer accepting input"):
+                        turn.control({"op": "steer", "text": "too late"})
+                    turn.worker.join(timeout=2)
+                self.assertFalse(turn.worker.is_alive())
+                self.assertEqual(events[-1]["status"], "unknown")
+                self.assertIsNotNone(turn.cancelled_at)
+                self.assertTrue(turn.forced_kill)
+                self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_done_with_timely_eof_and_exit_preserves_success(self):
+        request = {"v": 1, "op": "start", "state_dir": str(self.workspace), "prompt": "done with quick cleanup"}
+        with patch("turn.MAX_SECONDS", 1):
+            turn, events = self.run_turn(request)
+        self.assertEqual(events[-1]["status"], "success")
+        self.assertIsNone(turn.cancelled_at)
+
     @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "WNOWAIT"), "Linux session observation")
     def test_separate_group_with_closed_pipes_keeps_writer_reserved(self):
         request = {

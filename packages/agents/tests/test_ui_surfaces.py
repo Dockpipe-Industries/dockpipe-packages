@@ -36,6 +36,7 @@ class FakeBackend:
         self.calls = []
         self.inspections = []
         self.answers = []
+        self.exhausted_worker_budgets = set()
         self.read_only_calls = []
         self.state = {
             "workspace": "/workspaces/sample",
@@ -76,7 +77,28 @@ class FakeBackend:
             run for run in self.state["runs"]
             if run["conversation"] == conversation_id and run["provider"] == conversation["lead"] and not run["parent"]
         ]
-        return bool(matching and matching[-1]["status"] in {"running", "success", "approval"})
+        return (
+            bool(matching and matching[-1]["status"] in {"running", "success", "approval"})
+            and bool(self.worker_options(conversation_id))
+            and not self.worker_budget_reached(conversation_id)
+        )
+
+    def worker_options(self, conversation_id):
+        conversation = next(item for item in self.state["conversations"] if item["id"] == conversation_id)
+        return [
+            provider["id"] for provider in self.state["providers"]
+            if "read_only" in provider.get("capabilities", ()) and not provider.get("error")
+            and (provider["id"] == conversation["lead"] or conversation["both"])
+        ]
+
+    def worker_budget_reached(self, conversation_id):
+        return conversation_id in self.exhausted_worker_budgets
+
+    def can_summarize(self, conversation_id):
+        return any(
+            run["conversation"] == conversation_id and run.get("parent") and run["status"] == "success"
+            for run in self.state["runs"]
+        )
 
     def selected_run(self, conversation_id, run_id):
         for run in self.state["runs"]:
@@ -710,7 +732,10 @@ class AgentsSurfaceTests(unittest.TestCase):
 
         self.assertTrue(chat.run_panel.select_run(parent["id"]))
         QTest.mouseClick(attention.open_button, Qt.MouseButton.LeftButton)
-        chat.refresh()
+        capped = self.backend.snapshot()
+        capped["runs"] = [parent.copy()]
+        with patch.object(self.backend, "snapshot", return_value=capped):
+            chat.refresh()
         self.assertEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), question["id"])
         self.assertTrue(chat.run_panel.answer_button.isVisible())
         self.assertFalse(chat.run_panel.steer.isVisible())
@@ -788,6 +813,47 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertNotIn("Use the project convention.", chat.transcript.toPlainText())
         self.assertEqual(chat.composer.toPlainText(), "")
         self.assertEqual(self.backend.state["conversations"][0]["draft"], "")
+
+    def test_question_keeps_reviewed_answer_after_sqlite_error_for_same_request(self):
+        conversation_id = self.backend.create()
+        question = self.backend.add_run(
+            conversation_id,
+            status="question",
+            question_id="question",
+            question_text="Which convention should I follow?",
+            question_options=[],
+        )
+        chat = self.show_view("chat", conversation_id)
+        observations = {}
+        answer = self.backend.answer
+
+        def retry_answer():
+            dialog = QApplication.activeModalWidget()
+            try:
+                dialog.editor.setPlainText("Keep this reviewed answer.")
+                dialog.review_button.click()
+                with patch.object(self.backend, "answer", side_effect=sqlite3.OperationalError("database is busy")):
+                    dialog.send_button.click()
+                observations["preview"] = dialog.preview.toPlainText()
+                observations["status"] = dialog.status.text()
+                observations["enabled"] = dialog.send_button.isEnabled()
+                observations["answers"] = list(self.backend.answers)
+                with patch.object(self.backend, "answer", wraps=answer):
+                    dialog.send_button.click()
+            finally:
+                if QApplication.activeModalWidget() is dialog:
+                    dialog.reject()
+
+        QTimer.singleShot(0, retry_answer)
+        QTest.mouseClick(chat.run_panel.answer_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(observations, {
+            "preview": "Keep this reviewed answer.",
+            "status": "The answer could not be submitted. Try sending it again.",
+            "enabled": True,
+            "answers": [],
+        })
+        self.assertEqual(self.backend.answers, [(question["id"], "question", "", "Keep this reviewed answer.")])
+        self.assertIsNone(chat.run_panel._question_dialog)
 
     def test_stop_or_expiry_prevents_sending_a_reviewed_question_answer(self):
         conversation_id = self.backend.create()
@@ -1002,6 +1068,51 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat = self.show_view("chat", conversation_id)
         self.assertFalse(chat.run_panel.delegate_button.isEnabled())
 
+    def test_delegate_uses_backend_options_and_explains_worker_budget(self):
+        conversation_id = self.backend.create()
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        self.backend.state["providers"].append({
+            "id": "peer-two", "name": "Second peer", "capabilities": ["read_only"],
+        })
+        self.backend.add_run(conversation_id, status="success")
+        chat = self.show_view("chat", conversation_id)
+        self.assertTrue(chat.dual.isEnabled())
+        with patch.object(chat, "_confirm", return_value=True) as confirm:
+            chat.dual.trigger()
+        self.assertIn("exactly two", confirm.call_args.args[1])
+        self.assertTrue(self.backend.state["conversations"][0]["both"])
+        chat.composer.setPlainText("Request")
+        self.assertFalse(chat.broadcast.isEnabled())
+
+        with patch.object(self.backend, "worker_options", return_value=[]):
+            chat.refresh()
+            self.assertFalse(chat.run_panel.delegate_button.isEnabled())
+
+        with patch.object(self.backend, "worker_options", return_value=["peer-two"]):
+            chat.refresh()
+            self.assertTrue(chat.run_panel.delegate_button.isEnabled())
+            with patch.object(chat, "_pick_provider", return_value="") as pick:
+                chat._delegate()
+            providers = pick.call_args.args[1]
+            self.assertEqual([item["id"] for item in providers], ["peer-two"])
+
+        self.backend.exhausted_worker_budgets.add(conversation_id)
+        chat.show_activity.setChecked(True)
+        chat.refresh()
+        self.assertFalse(chat.run_panel.delegate_button.isEnabled())
+        self.assertTrue(chat.run_panel.worker_status.isVisible())
+        self.assertIn("Start a new lead turn", chat.run_panel.worker_status.text())
+
+    def test_summarize_can_use_stored_report_outside_capped_snapshot(self):
+        conversation_id = self.backend.create()
+        parent = self.backend.add_run(conversation_id, status="success")
+        self.backend.add_run(conversation_id, status="success", parent=parent["id"])
+        snapshot = self.backend.snapshot()
+        snapshot["runs"] = [parent.copy()]
+        with patch.object(self.backend, "snapshot", return_value=snapshot):
+            chat = self.show_view("chat", conversation_id)
+        self.assertTrue(chat.summarize.isEnabled())
+
     def test_provider_removal_keeps_lead_and_draft(self):
         conversation_id = self.backend.create()
         chat = self.show_view("chat", conversation_id)
@@ -1090,14 +1201,17 @@ class AgentsSurfaceTests(unittest.TestCase):
 
         def deny_from_dialog():
             dialog = QApplication.activeModalWidget()
-            editor = dialog.findChild(QPlainTextEdit)
-            if editor:
-                reviewed.append(editor.toPlainText())
-            for button in dialog.findChildren(QPushButton):
-                if button.text() == "Deny":
-                    button.click()
-                    return
-            dialog.reject()
+            try:
+                editor = dialog.findChild(QPlainTextEdit)
+                if editor:
+                    reviewed.append(editor.toPlainText())
+                for button in dialog.findChildren(QPushButton):
+                    if button.text() == "Deny":
+                        button.click()
+                        return
+            finally:
+                if QApplication.activeModalWidget() is dialog and dialog is not None:
+                    dialog.reject()
 
         QTimer.singleShot(0, deny_from_dialog)
         QTest.mouseClick(chat.run_panel.review, Qt.MouseButton.LeftButton)

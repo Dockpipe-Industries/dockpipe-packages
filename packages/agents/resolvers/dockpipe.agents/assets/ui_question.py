@@ -21,6 +21,8 @@ class QuestionDialog(QDialog):
         self.resize(560, 440)
         self._expired = False
         self._reviewed = None
+        self._submitting = False
+        self._submission_failed = False
 
         layout = QVBoxLayout(self)
         heading = plain_label(f"{name} · {conversation}", "threadTitle")
@@ -102,6 +104,15 @@ class QuestionDialog(QDialog):
         self.entry.setEnabled(False)
         self._update_controls()
 
+    def submission_failed(self):
+        """Restore confirmation for the same pending question after a failed send."""
+        if self._expired:
+            return
+
+        self._submitting = False
+        self._submission_failed = True
+        self._update_controls()
+
     def _update_choice(self, index):
         description = self.options[index].get("description") if index >= 0 else ""
         self.description.setText(description or "")
@@ -124,13 +135,15 @@ class QuestionDialog(QDialog):
         self.review_button.setVisible(not reviewing)
         self.review_button.setEnabled(valid)
         self.back_button.setVisible(reviewing)
-        self.back_button.setEnabled(not self._expired)
+        self.back_button.setEnabled(not self._expired and not self._submitting)
         self.send_button.setVisible(reviewing)
-        self.send_button.setEnabled(reviewing and valid)
+        self.send_button.setEnabled(reviewing and valid and not self._submitting)
 
         message = ""
         if self._expired:
             message = "This question is no longer active."
+        elif self._submission_failed:
+            message = "The answer could not be submitted. Try sending it again."
         elif reviewing:
             message = "The reviewed answer will be sent to the provider."
         elif self.editor is not None:
@@ -151,6 +164,7 @@ class QuestionDialog(QDialog):
 
     def _edit(self):
         self._reviewed = None
+        self._submission_failed = False
         self.preview.clear()
         self.pages.setCurrentWidget(self.entry)
         self._update_controls()
@@ -158,12 +172,13 @@ class QuestionDialog(QDialog):
 
     def _submit(self):
         choice, text = self._selection()
-        if self._expired or self.pages.currentWidget() is not self.preview:
+        if self._expired or self._submitting or self.pages.currentWidget() is not self.preview:
             return
         if self._reviewed != (choice, text) or not self._valid_answer(choice, text):
             self._edit()
             return
 
-        self._reviewed = None
+        self._submitting = True
+        self._submission_failed = False
+        self._update_controls()
         self.answer.emit(choice, text)
-        self.accept()

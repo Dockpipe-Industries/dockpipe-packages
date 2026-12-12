@@ -81,9 +81,12 @@ session through /proc before releasing a writer. A command in another process
 group in that session keeps the reservation. This check assumes a visible
 process table and trusted providers. Commands that detach into another session
 are outside its scope. When session observation is unavailable, including on
-Windows and macOS, verify shutdown manually before releasing a writer. Read-only comparisons remain available.
-**Enable multiple providers** permits a worker from the other provider. **Send
-to both** starts two billable read-only turns after a preview. Each provider
+Windows and macOS, verify shutdown manually before releasing a writer.
+Read-only comparisons remain available.
+
+**Enable multiple providers** allows individually reviewed workers from any
+available provider with read-only support. **Send to both** requires exactly
+two available providers and starts two billable read-only turns after a preview. Each provider
 has a separate read-only thread so it cannot inherit a writable conversation.
 A missing provider never causes automatic failover. A thread that cannot be
 verified may require a fresh conversation. An unknown outcome is never replayed.

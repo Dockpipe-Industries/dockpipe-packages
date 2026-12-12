@@ -143,6 +143,8 @@ class Turn:
         self.lock = threading.Lock()
         self.reap_lock = threading.Lock()
         self.stopping = False
+        self.completion_received = False
+        self.deadline_at = None
         self.cancelled_at = None
         self.finished = threading.Event()
         self.lines = queue.Queue(maxsize=8)
@@ -172,7 +174,7 @@ class Turn:
 
     def control(self, message):
         with self.lock:
-            if self.stopping or not self.process or self._exited():
+            if self.stopping or self.completion_received or not self.process or self._exited():
                 raise ValueError("The turn is no longer accepting input.")
             try:
                 self.commands.put_nowait(message)
@@ -180,22 +182,38 @@ class Turn:
                 raise ValueError("Wait for the provider to process pending input.") from error
 
     def cancel(self):
+        force = False
         with self.lock:
             if self.stopping:
                 return
             self.stopping = True
             self.cancelled_at = time.monotonic()
-            if not self.process or self._exited():
+            if not self.process:
                 return
-            try:
-                self.commands.put_nowait({"op": "cancel"})
-            except queue.Full:
-                self.kill()
-                return
+            if not self.completion_received and not self._exited():
+                try:
+                    self.commands.put_nowait({"op": "cancel"})
+                except queue.Full:
+                    force = True
 
+        if force:
+            self.kill()
+            return
         timer = threading.Timer(5, self.kill)
         timer.daemon = True
         timer.start()
+
+    def _check_timeouts(self):
+        """Keep the overall deadline and cancellation grace active through teardown."""
+        now = time.monotonic()
+        with self.lock:
+            expired = self.deadline_at is not None and now >= self.deadline_at
+        if expired:
+            self.cancel()
+        with self.lock:
+            cancelled_at = self.cancelled_at
+        if cancelled_at is not None and now - cancelled_at >= CANCEL_CONFIRM_SECONDS:
+            raise ValueError("Provider ignored cancellation.")
 
     def _exited(self):
         process = self.process
@@ -224,6 +242,7 @@ class Turn:
         if self.owns_group:
             deadline = time.monotonic() + 5
             while True:
+                self._check_timeouts()
                 observed = os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
                 if observed is not None:
                     break
@@ -240,7 +259,17 @@ class Turn:
             contained = self.inspection or (
                 self.owns_group and self.process.returncode is None and session_drained(self.process.pid)
             )
-            code = self.process.wait(timeout=5)
+            exit_deadline = time.monotonic() + 5
+            while True:
+                self._check_timeouts()
+                remaining = exit_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError("Provider did not exit after EOF.")
+                try:
+                    code = self.process.wait(timeout=min(0.05, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
             self.writer_stopped = contained and code == 0 and not self.forced_kill
             return code
 
@@ -281,9 +310,8 @@ class Turn:
         started = time.monotonic()
         exited_at = None
         while True:
+            self._check_timeouts()
             now = time.monotonic()
-            if self.cancelled_at is not None and now - self.cancelled_at >= CANCEL_CONFIRM_SECONDS:
-                raise ValueError("Provider ignored cancellation.")
             if final and now - started >= 5:
                 raise ValueError("Timed out waiting for provider EOF.")
             try:
@@ -310,6 +338,8 @@ class Turn:
             if event["type"] == "thread":
                 self.received_thread = True
             if event["type"] == "done":
+                with self.lock:
+                    self.completion_received = True
                 return event
             self.callback(event)
         raise ValueError("Too many events.")
@@ -317,7 +347,8 @@ class Turn:
     def _run(self):
         if self.start_gate is not None and not self.start_gate():
             return
-        deadline = threading.Timer(MAX_INSPECTION_SECONDS if self.inspection else MAX_SECONDS, self.cancel)
+        budget = MAX_INSPECTION_SECONDS if self.inspection else MAX_SECONDS
+        deadline = threading.Timer(budget, self.cancel)
         deadline.daemon = True
         terminal = {
             "type": "done",
@@ -338,17 +369,18 @@ class Turn:
                     stderr=subprocess.DEVNULL,
                     start_new_session=os.name == "posix",
                 )
+                self.deadline_at = time.monotonic() + budget
             deadline.start()
             self.reader.start()
             self.writer.start()
             result = self._read()
-            with self.lock:
-                self.stopping = True
             self.commands.put(None, timeout=1)
             if self._line(final=True):
                 raise ValueError("Unexpected data after completion.")
             code = self._finish_process()
-            if code == 0 or result["status"] != "success":
+            with self.lock:
+                timely = self.cancelled_at is None and time.monotonic() < self.deadline_at
+            if result["status"] != "success" or code == 0 and timely:
                 terminal = result
         except (ValueError, OSError, subprocess.SubprocessError, RecursionError, queue.Full):
             if self.process is None:

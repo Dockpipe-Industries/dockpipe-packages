@@ -315,11 +315,17 @@ class ConversationWindow(AgentsSurface):
         self._messages = []
         self._last_prompt = ""
         can_delegate = False
+        can_summarize = False
+        worker_options = []
+        budget_reached = False
         if conversation:
             try:
                 self._messages = self.backend.messages(self.conversation_id)
                 self._last_prompt = self.backend.last_prompt(self.conversation_id)
                 can_delegate = self.backend.can_delegate(self.conversation_id)
+                can_summarize = self.backend.can_summarize(self.conversation_id)
+                worker_options = self.backend.worker_options(self.conversation_id)
+                budget_reached = self.backend.worker_budget_reached(self.conversation_id)
             except BACKEND_ERRORS as error:
                 self._show_error(str(error))
 
@@ -331,7 +337,9 @@ class ConversationWindow(AgentsSurface):
             self._activity_previews = activity_previews(self._messages, self._providers)
             self.transcript_search.refresh_matches()
 
-        new_request = self.run_panel.update_runs(conversation, self._runs, self._providers, can_delegate)
+        new_request = self.run_panel.update_runs(
+            conversation, self._runs, self._providers, can_delegate, worker_options, budget_reached,
+        )
         linked_run = bool(run_to_focus) and link_resolved and self.run_panel.select_run(run_to_focus)
         if linked_run:
             self._linked_run = run_to_focus
@@ -340,7 +348,7 @@ class ConversationWindow(AgentsSurface):
                 self.flash.hide()
         if new_request or linked_run:
             self.show_activity.setChecked(True)
-        self._refresh_actions(conversation)
+        self._refresh_actions(conversation, can_summarize)
 
     def _select_pending_focus(self):
         if self._pending_focus is None:
@@ -591,7 +599,7 @@ class ConversationWindow(AgentsSurface):
         if self._catalog is not None:
             self._catalog.reject()
 
-    def _refresh_actions(self, conversation):
+    def _refresh_actions(self, conversation, can_summarize):
         pending_count = sum(run["status"] in REQUEST_STATUSES for run in self._runs)
         live = any(run["status"] in LIVE_STATUSES for run in self._runs)
         self.show_activity.setText(f"Activity ({pending_count})" if pending_count else "Activity")
@@ -616,12 +624,10 @@ class ConversationWindow(AgentsSurface):
         self.dual.setText("Disable multiple providers" if conversation.get("both") else "Enable multiple providers…")
         editable = bool(conversation and not conversation.get("archived"))
         self.dual.setEnabled(
-            editable and not live and (conversation.get("both") or len(self._ready_providers()) == 2)
+            editable and not live and (conversation.get("both") or len(self._ready_providers()) >= 2)
         )
         self.retry.setEnabled(editable and not live and bool(self._last_prompt))
-        self.summarize.setEnabled(
-            editable and not live and any(run.get("parent") for run in self._runs)
-        )
+        self.summarize.setEnabled(editable and not live and can_summarize)
         self.composer.setEnabled(editable)
         self.context.setEnabled(editable)
         self.broadcast.setVisible(editable and bool(conversation.get("both")))
@@ -1033,7 +1039,7 @@ class ConversationWindow(AgentsSurface):
 
         description = (
             "The lead remains the default recipient. Eligible providers can accept worker tasks. "
-            "Send to both requires read-only support from both providers."
+            "Send to both requires exactly two available providers, both with read-only support."
         )
         if self._confirm("Enable multiple providers", description, "Enable"):
             self._edit_thread(both=True)
@@ -1073,15 +1079,39 @@ class ConversationWindow(AgentsSurface):
         self._perform(actions[operation], *args)
 
     def _answer_question(self, run_id, question_id, choice, text):
-        self._perform(self.backend.answer, run_id, question_id, choice=choice, text=text)
+        try:
+            self.backend.answer(run_id, question_id, choice=choice, text=text)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            pending = self._answer_is_pending(run_id, question_id)
+            self.run_panel.finish_answer(run_id, question_id, pending=pending)
+            if not pending:
+                self.refresh()
+            return
+
+        self.run_panel.finish_answer(run_id, question_id, submitted=True)
+        self.flash.hide()
+        self.refresh()
+
+    def _answer_is_pending(self, run_id, question_id):
+        try:
+            run = self.backend.selected_run(self.conversation_id, run_id)
+        except ValueError:
+            return False
+        except BACKEND_ERRORS:
+            # The backend still checks request identity on the next attempt.
+            return True
+        return run["status"] == "question" and run.get("question_id") == question_id
 
     def _delegate(self):
         conversation = self._conversation()
-        providers = [
-            item for item in self._ready_providers()
-            if "read_only" in item.get("capabilities", [])
-            and (conversation.get("both") or item["id"] == conversation.get("lead"))
-        ]
+        try:
+            eligible = self.backend.worker_options(self.conversation_id)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        providers = [self._providers[provider] for provider in eligible if provider in self._providers]
         provider = self._pick_provider("Delegate a task", providers)
         if not provider:
             return

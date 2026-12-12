@@ -187,7 +187,12 @@ class History:
             conversations.append(item)
         runs = self.db.execute("""
             SELECT * FROM runs
+            WHERE status IN ('running','approval','question','cancelling')
+               OR rowid IN (
+                    SELECT rowid FROM runs
+                    WHERE status NOT IN ('running','approval','question','cancelling')
+                    ORDER BY rowid DESC LIMIT 100
+               )
             ORDER BY status IN ('running','approval','question','cancelling') DESC, rowid DESC
-            LIMIT 100
         """)
         return conversations, [dict(row) for row in runs]

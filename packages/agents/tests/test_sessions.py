@@ -169,6 +169,53 @@ class ConversationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode(b'{"type":"done","status":"success","text":"\\ud800"}\n')
 
+    def test_third_provider_allows_individual_workers_but_not_broadcast(self):
+        self.backend.edit(self.cid, both=True)
+        self.providers["third"] = Provider("third", "Third", ("read_only",), self.providers["first"].adapter)
+        self.assertEqual(self.backend.worker_options(self.cid), ["first", "second", "third"])
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "review", broadcast=True)
+        self.backend.send(self.cid, "single")
+        self.wait("success")
+        self.backend.delegate(self.cid, "second", "check")
+        self.wait("success", 2)
+        self.backend.delegate(self.cid, "third", "verify")
+        self.wait("success", 3)
+
+    def test_failed_worker_start_consumes_committed_proposal(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "split")
+        lead = self.wait("approval")[0]
+        with patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
+            with self.assertRaises(ValueError):
+                self.backend.decide(lead["id"], lead["approval_id"], True)
+        self.assertNotIn(lead["id"], self.backend.proposals)
+        self.wait("failure")
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.assertEqual(self.backend.run(lead["id"])["status"], "success")
+
+    def test_history_cap_preserves_pending_requests_and_stored_worker_eligibility(self):
+        other = self.backend.create()
+        with self.backend.db:
+            lead = self.backend.add_run(self.cid, "first", "lead")
+            for index in range(8):
+                self.backend.add_run(self.cid, "second", f"child {index}", parent=lead)
+            for index in range(101):
+                self.backend.add_run(other, "second", f"done {index}")
+            self.backend.db.execute("UPDATE runs SET status='success'")
+            for index in range(101):
+                rid = self.backend.add_run(other, "first", f"pending {index}")
+                self.backend.db.execute("UPDATE runs SET status='approval' WHERE id=?", (rid,))
+        runs = self.backend.snapshot()["runs"]
+        self.assertEqual(sum(row["status"] == "approval" for row in runs), 101)
+        self.assertEqual(sum(row["status"] == "success" for row in runs), 100)
+        self.assertTrue(self.backend.can_summarize(self.cid))
+        self.assertTrue(self.backend.worker_budget_reached(self.cid))
+        self.assertFalse(self.backend.can_delegate(self.cid))
+        with self.assertRaisesRegex(ValueError, "budget"):
+            self.backend.delegate(self.cid, "first", "ninth worker")
+
     def test_delegate_requires_confirmation_and_guards_summary(self):
         self.backend.edit(self.cid, both=True)
         self.backend.send(self.cid, "split")
@@ -212,9 +259,11 @@ class ConversationTests(unittest.TestCase):
         run = self.wait("question")[0]
         self.assertEqual(run["question_text"], "Transient question?")
         self.assertTrue(self.backend.live(self.cid))
+        self.assertEqual(self.backend.selected_run(self.cid, run["id"]), run)
         observer = Backend(self.workspace, self.state, self.providers, owner=False)
         try:
             self.assertNotIn("question_text", observer.snapshot()["runs"][0])
+            self.assertNotIn("question_text", observer.selected_run(self.cid, run["id"]))
         finally:
             observer.close()
         for text in ("   ", "é" * 2049, "bad\x00answer"):
@@ -396,9 +445,20 @@ class ConversationTests(unittest.TestCase):
             CREATE TRIGGER reject_draft BEFORE UPDATE OF draft ON conversations
             BEGIN SELECT RAISE(ABORT, 'cannot save draft'); END
         """)
-        with patch("turn.subprocess.Popen") as launch:
+        staged = []
+        schedule = self.backend._schedule
+
+        def capture_worker(*args, **kwargs):
+            rid, turn = schedule(*args, **kwargs)
+            staged.append(turn.worker)
+            return rid, turn
+
+        with patch.object(self.backend, "_schedule", side_effect=capture_worker), patch("turn.subprocess.Popen") as launch:
             with self.assertRaises(sqlite3.IntegrityError):
                 self.backend.send(self.cid, "unsent")
+            self.assertEqual(len(staged), 1)
+            staged[0].join(timeout=2)
+            self.assertFalse(staged[0].is_alive())
             launch.assert_not_called()
         self.assertEqual(self.backend.conversation(self.cid)["draft"], "unsent")
         self.assertFalse(self.backend.turns)

@@ -51,6 +51,15 @@ if prompt == "mismatch":
     thread = "someone-else"
 
 emit("thread", thread=thread)
+if prompt in ("done then delayed eof", "done then delayed exit", "done with quick cleanup"):
+    emit("done", status="success")
+    if prompt == "done then delayed eof":
+        time.sleep(0.45)
+    sys.stdout.flush()
+    os.close(sys.stdout.fileno())
+    time.sleep(0.45 if prompt != "done with quick cleanup" else 0.02)
+    os._exit(0)
+
 if prompt == "continuous output":
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:

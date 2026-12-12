@@ -19,6 +19,10 @@ MAX_PROMPT = 100_000
 MAX_CHILDREN = 8
 
 
+class WorkerStartError(ValueError):
+    """A failed worker attempt was committed without dispatch."""
+
+
 class PartialStartError(ValueError):
     """At least one worker started and the draft is already consumed."""
 
@@ -132,17 +136,26 @@ class Backend(History):
                 raise ValueError("The previous writer has changed or is still active.")
             self._release_writer(run_id)
 
+    def _include_question(self, run):
+        question = self.questions.get(run["id"])
+        if self.owner and run["status"] == "question" and question:
+            run["question_id"] = question["id"]
+            run["question_text"] = question["text"]
+            run["question_options"] = deepcopy(question["options"])
+
+    def selected_run(self, cid, run_id):
+        with self.lock:
+            run = super().selected_run(cid, run_id)
+            self._include_question(run)
+            return run
+
     def snapshot(self):
         with self.lock:
             if self.storage_failure:
                 raise ValueError(self.storage_failure)
             conversations, runs = self.snapshot_rows()
             for run in runs:
-                question = self.questions.get(run["id"])
-                if self.owner and run["status"] == "question" and question:
-                    run["question_id"] = question["id"]
-                    run["question_text"] = question["text"]
-                    run["question_options"] = deepcopy(question["options"])
+                self._include_question(run)
             pinned = {row[0] for row in self.db.execute(
                 "SELECT DISTINCT conversation FROM threads WHERE provider='codex'"
             )}
@@ -236,8 +249,7 @@ class Backend(History):
             others = [p for p in self.providers.values() if p.id != chat["lead"] and not p.error]
             if require_both and len(others) != 1:
                 raise ValueError("Dual mode requires exactly two available providers.")
-            if len(others) == 1:
-                targets.extend(others)
+            targets.extend(others)
         return targets
 
     def _reserve(self, count):
@@ -348,7 +360,7 @@ class Backend(History):
             if staged:
                 missing = ", ".join(failed)
                 raise PartialStartError(f"Could not start {missing}. Check activity before sending again.")
-            raise ValueError("No tasks could start. Your draft was retained.")
+            raise WorkerStartError("No tasks could start. Your draft was retained.")
 
     def send(self, cid, prompt, model="", broadcast=False, preserve_draft=False, read_only=False):
         with self.lock, self.db:
@@ -382,9 +394,7 @@ class Backend(History):
                     chosen = model
                 request = self._request(chat, provider, prompt, chosen, read_only=broadcast or read_only)
                 if not request["read_only"] and not preserve_draft:
-                    workers = [
-                        p.id for p in self._targets(chat) if "read_only" in p.capabilities
-                    ]
+                    workers = self.worker_options(cid)
                     if workers:
                         request["prompt"] += (
                             "\n\n[Agents] Optional: to request one separate read-only worker, "
@@ -410,11 +420,39 @@ class Backend(History):
             raise ValueError("Start a lead conversation before delegating.")
         return row["id"]
 
+    def worker_options(self, cid):
+        with self.lock:
+            chat = self.conversation(cid)
+            if chat["archived"] or not self.owner or self.storage_failure:
+                return []
+            try:
+                targets = self._targets(chat)
+            except ValueError:
+                return []
+            return [provider.id for provider in targets if "read_only" in provider.capabilities]
+
+    def _child_count(self, cid):
+        parent = self._parent(self.conversation(cid))
+        return self.db.execute("SELECT COUNT(*) FROM runs WHERE parent=?", (parent,)).fetchone()[0]
+
+    def worker_budget_reached(self, cid):
+        with self.lock:
+            try:
+                return self._child_count(cid) >= MAX_CHILDREN
+            except ValueError:
+                return False
+
+    def can_summarize(self, cid):
+        with self.lock:
+            try:
+                return self._child_count(cid) > 0 and not self.live(cid)
+            except ValueError:
+                return False
+
     def can_delegate(self, cid):
         with self.lock:
             try:
-                self._parent(self.conversation(cid))
-                return True
+                return self._child_count(cid) < MAX_CHILDREN and bool(self.worker_options(cid))
             except ValueError:
                 return False
 
@@ -423,10 +461,9 @@ class Backend(History):
             chat = self.conversation(cid)
             parent = self._parent(chat)
             worker = self._provider(provider)
-            if worker not in self._targets(chat):
+            if worker.id not in self.worker_options(cid):
                 raise ValueError("Enable this provider before delegating.")
-            count = self.db.execute("SELECT COUNT(*) FROM runs WHERE parent=?", (parent,)).fetchone()
-            if count[0] >= MAX_CHILDREN:
+            if self.worker_budget_reached(cid):
                 raise ValueError("Worker budget reached. Start a new lead turn.")
             self._reserve(1)
             model = json.loads(chat["models"]).get(provider, "")
@@ -491,7 +528,7 @@ class Backend(History):
             if not isinstance(proposal, dict) or set(proposal) != {"delegate", "objective"}:
                 return
             provider = self._provider(proposal["delegate"])
-            if provider not in self._targets(chat) or "read_only" not in provider.capabilities:
+            if provider.id not in self.worker_options(chat["id"]) or self.worker_budget_reached(chat["id"]):
                 return
             objective = proposal["objective"]
             validate_text(objective, 8000)
@@ -673,7 +710,13 @@ class Backend(History):
                     self.db.commit()
                     raise ValueError("Could not queue the decision. Requested cancellation.") from error
             if proposal and allow:
-                self.delegate(run["conversation"], *proposal)
+                try:
+                    self.delegate(run["conversation"], *proposal)
+                except WorkerStartError:
+                    # _start committed both the lead decision and the failed child.
+                    # A validation error instead rolls back and leaves it retryable.
+                    self.proposals.pop(run_id, None)
+                    raise
             self.proposals.pop(run_id, None)
 
     def steer(self, run_id, text):

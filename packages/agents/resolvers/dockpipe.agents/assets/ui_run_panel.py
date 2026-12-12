@@ -29,7 +29,6 @@ class RunPanel(QWidget):
         self._providers = {}
         self._runs = {}
         self._conversation = None
-        self._conversation_lead = None
         self._request_keys = set()
         self._question_dialog = None
         self._question_key = None
@@ -45,6 +44,10 @@ class RunPanel(QWidget):
         self.delegate_button.clicked.connect(self.delegate.emit)
         heading.addWidget(self.delegate_button)
         layout.addLayout(heading)
+        self.worker_status = plain_label("Worker limit reached. Start a new lead turn to delegate again.", "muted")
+        self.worker_status.setWordWrap(True)
+        self.worker_status.hide()
+        layout.addWidget(self.worker_status)
 
         self.runs = ActivityList(("Agent", "Status", "Tokens"))
         self.runs.setAccessibleName("Conversation runs")
@@ -71,10 +74,15 @@ class RunPanel(QWidget):
         layout.addLayout(actions)
         self._update_actions()
 
-    def update_runs(self, conversation, runs, providers, can_delegate):
+    def update_runs(self, conversation,
+        runs,
+        providers,
+        can_delegate,
+        worker_options,
+        budget_reached,
+    ):
         """Refresh available actions and return whether a new request arrived."""
         self._conversation = conversation.get("id")
-        self._conversation_lead = conversation.get("lead")
         self._title = conversation.get("title", "")
         self._providers = providers
         self._runs = {run["id"]: run for run in runs}
@@ -89,15 +97,8 @@ class RunPanel(QWidget):
             )
             rows.append((run["id"], values))
         self.runs.replace_rows(rows)
-        self.delegate_button.setEnabled(
-            can_delegate
-            and not conversation.get("archived")
-            and any(
-                "read_only" in provider.get("capabilities", []) and not provider.get("error")
-                for provider in providers.values()
-                if conversation.get("both") or provider["id"] == self._conversation_lead
-            )
-        )
+        self.delegate_button.setEnabled(can_delegate and bool(worker_options) and not budget_reached)
+        self.worker_status.setVisible(budget_reached)
         self._update_actions()
 
         requests = []
@@ -206,6 +207,21 @@ class RunPanel(QWidget):
         finally:
             self._question_dialog = None
             self._question_key = None
+
+    def finish_answer(self, run_id, question_id, *, submitted=False, pending=False):
+        """Update only the dialog that holds the answer to this question."""
+        dialog = self._question_dialog
+        if dialog is None or self._question_key != ("question", run_id, question_id):
+            return
+
+        if pending:
+            dialog.submission_failed()
+        else:
+            dialog.expire()
+            if submitted:
+                self._question_dialog = None
+                self._question_key = None
+                dialog.accept()
 
     def _steer(self):
         run = self._selected_run()
