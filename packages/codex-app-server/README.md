@@ -68,6 +68,21 @@ uses `thread`, `delta`, `tool`, `approval`, `decision_received`, `usage`, and
 `done` messages. The decision receipt confirms that the supervisor delivered
 the correlated response. One `done` terminates every request.
 
+A start request can include one `image` with the required text prompt. Use a
+canonical `data:image/png;base64,...` or `data:image/jpeg;base64,...` URL of up
+to 512 KiB decoded and 4096 pixels per dimension. The selected model must
+advertise image and text input. The resolver never fetches URLs or reads an
+attachment path. Codex may retain content in its own native thread.
+
+Set `terminal_output` to true on start to receive `terminal` events with
+bounded plain text. The bridge emits command output deltas or, if no output
+streamed, the completed command's aggregate. It includes lifecycle labels and
+the exit code when available. The preview stops at 64 KiB per turn plus a
+truncation marker. These events may contain private data. They bypass the
+supervisor audit and recovery stores. No command input is accepted through
+this channel. Usage events include the last call's reported `cached_input`
+and `reasoning_output` when available.
+
 A writable turn can also emit a non-secret `question` with an opaque `id`,
 `text` and `options`. Reply once with `op: "answer"`, the matching `id` and
 either a listed `choice` ID or, when the list is empty, nonblank `text` up to

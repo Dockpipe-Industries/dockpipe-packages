@@ -71,10 +71,12 @@ func (s *Supervisor) publishTransientUpdateLocked(activity TransientActivity) Di
 // TransientActivity is the bounded Agents projection of one validated live
 // notification. It is deliberately absent from supervisor events and stores.
 type TransientActivity struct {
-	Delta        string
-	Tool         string
-	InputTokens  *uint64
-	OutputTokens *uint64
+	Delta                 string
+	Tool                  string
+	InputTokens           *uint64
+	OutputTokens          *uint64
+	CachedInputTokens     *uint64
+	ReasoningOutputTokens *uint64
 }
 
 func (a TransientActivity) hasValue() bool {

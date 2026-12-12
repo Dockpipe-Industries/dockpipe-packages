@@ -160,6 +160,9 @@ func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
 	first := scriptedTurn(t, start, steerOnDelta)
 	checkEvents(t, first, "success", "thread", "tool", "tool", "delta", "usage", "done")
 	wantPlan := "Plan update v1\n- [pending] Inspect workspace\nExplanation\nEarlier work:\n- [completed] Build"
+	if first[4].CachedInput == nil || *first[4].CachedInput != 0 || first[4].ReasoningOutput == nil || *first[4].ReasoningOutput != 1 {
+		t.Fatal("last model call usage details missing")
+	}
 	if first[0].Thread != "thread-fixture" || first[1].Text != wantPlan || first[2].Text != "Diff update\n+example" || first[3].Text != "draft" || *first[4].Input != 11 || *first[4].Output != 2 {
 		t.Fatalf("unexpected streamed events: %+v", first)
 	}
@@ -242,7 +245,7 @@ func TestBridgeRestoresClaimAfterCancelledCommitWithNoWrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	setup := make(chan setupResult, 1)
-	go func() { setup <- bridge.setup(ctx, request.Prompt) }()
+	go func() { setup <- bridge.setup(ctx, appserversupervisor.PromptInput{Text: request.Prompt}) }()
 	select {
 	case <-syncStarted:
 		cancel()
@@ -606,6 +609,9 @@ func runFakeCodex() error {
 			response(map[string]any{"config": config})
 		case "model/list":
 			model := map[string]any{"id": appserversupervisor.PinnedModel, "supportedReasoningEfforts": []map[string]string{{"reasoningEffort": appserversupervisor.PinnedReasoningEffort}, {"reasoningEffort": "low"}}}
+			if modalities := os.Getenv(fixtureImageModalities); modalities != "" {
+				model["inputModalities"] = strings.Split(modalities, ",")
+			}
 			response(map[string]any{"data": []any{model}})
 		case "thread/start", "thread/resume":
 			resumed = request.Method == "thread/resume"
@@ -636,9 +642,7 @@ func runFakeCodex() error {
 			response(map[string]any{"thread": thread, "cwd": params.Cwd, "approvalPolicy": params.Approval, "approvalsReviewer": params.Reviewer, "sandbox": sandbox, "model": params.Model, "modelProvider": params.Provider})
 		case "turn/start":
 			var params struct {
-				Input []struct {
-					Text string `json:"text"`
-				} `json:"input"`
+				Input   []fixtureTurnInput `json:"input"`
 				Sandbox struct {
 					Type    string `json:"type"`
 					Network bool   `json:"networkAccess"`
@@ -646,13 +650,24 @@ func runFakeCodex() error {
 				Approval string `json:"approvalPolicy"`
 				Effort   string `json:"effort"`
 			}
-			if json.Unmarshal(request.Params, &params) != nil || len(params.Input) != 1 || params.Sandbox.Network {
+			if json.Unmarshal(request.Params, &params) != nil || len(params.Input) == 0 || params.Sandbox.Network {
 				return errors.New("invalid turn policy")
 			}
 			if readOnly && (params.Sandbox.Type != "readOnly" || params.Approval != "never") {
 				return errors.New("incorrect read-only turn policy")
 			}
 			prompt = params.Input[0].Text
+			if prompt == fixtureImagePrompt {
+				if err := verifyFixtureImageInput(params.Input); err != nil {
+					return err
+				}
+				item := map[string]any{"type": "userMessage", "id": "image-user-fixture", "content": params.Input}
+				fields := map[string]any{"threadId": threadID, "turnId": turnID, "item": item}
+				notice("item/started", fields)
+				notice("item/completed", fields)
+			} else if len(params.Input) != 1 || params.Input[0].Type != "text" || params.Input[0].URL != "" {
+				return errors.New("unexpected image input")
+			}
 			if (prompt == "stream and steer" || prompt == "resume with no deltas") && params.Effort != "low" {
 				return errors.New("unsupported or unretained reasoning selection")
 			}
@@ -671,6 +686,30 @@ func runFakeCodex() error {
 			}
 			notice("thread/status/changed", map[string]any{"threadId": threadID, "status": map[string]string{"type": "active"}})
 			switch prompt {
+			case fixtureImagePrompt:
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", "image received")
+				terminalNotice("completed")
+				continue
+			case "terminal preview":
+				itemNotice("item/started", "commandExecution", "inProgress", "")
+				notice("item/commandExecution/outputDelta", map[string]string{
+					"threadId": threadID, "turnId": turnID, "itemId": itemID, "delta": "private-stream\x1b[31m",
+				})
+				for _, output := range []string{"private-stream", "private-final"} {
+					if output == "private-final" {
+						itemNotice("item/started", "commandExecution", "inProgress", "")
+					}
+					notice("item/completed", map[string]any{
+						"threadId": threadID, "turnId": turnID,
+						"item": map[string]any{
+							"id": itemID, "type": "commandExecution", "status": "completed",
+							"aggregatedOutput": output, "exitCode": 0,
+						},
+					})
+				}
+				terminalNotice("completed")
+				continue
 			case "request user input", "request user input then stop", "request secret input", "drop answer transport", "unrelated question":
 				if prompt == "unrelated question" {
 					itemNotice("item/started", "agentMessage", "", "")

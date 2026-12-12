@@ -241,6 +241,7 @@ type Supervisor struct {
 	initializationInfo     InitializationInfo
 	pendingInitialization  *InitializationInfo
 	modelCatalog           *providersession.ModelReasoningCatalog
+	imageModels            map[string]bool
 	defaultModel           string
 	nativePolicyCatalog    *NativePolicyCatalog
 	capabilityCatalog      *CapabilityCatalog
@@ -253,6 +254,7 @@ type Supervisor struct {
 	lifecycle              lifecycleState
 	lastNotification       string
 	activitySink           func(TransientActivity)
+	terminalSink           func(string)
 	completedTurnText      string
 	completedTurnTextReady bool
 	waitDone               chan struct{}

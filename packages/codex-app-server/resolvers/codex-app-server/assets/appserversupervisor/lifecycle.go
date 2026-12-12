@@ -507,7 +507,7 @@ func (s *Supervisor) StartTurn(ctx context.Context, reference LifecycleReference
 	if err := validateInputReference(input); err != nil {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
-	return s.startTurn(ctx, reference, policy, inputParam(input), nil)
+	return s.startTurn(ctx, reference, policy, inputParam(input), false, nil)
 }
 
 // StartPromptTurn is the first-consumer input seam. It transmits one bounded
@@ -525,10 +525,38 @@ func (s *Supervisor) StartPromptTurnWithClaim(ctx context.Context,
 	prompt string,
 	beforeWrite func() error,
 ) (LifecycleReference, error) {
-	if strings.TrimSpace(prompt) == "" || len(prompt) > maxTransientPromptBytes || !utf8.ValidString(prompt) || strings.ContainsRune(prompt, '\x00') {
+	return s.StartPromptInputTurnWithClaim(ctx, reference, policy, PromptInput{Text: prompt}, beforeWrite)
+}
+
+// PromptInput is transient user input and is never written to adapter stores.
+type PromptInput struct {
+	Text  string
+	Image InlineImage
+}
+
+type nativePromptInputItem struct {
+	Type string `json:"type"`
+	Text string `json:"text,omitempty"`
+	URL  string `json:"url,omitempty"`
+}
+
+// StartPromptInputTurnWithClaim dispatches a bounded text prompt and optional
+// image under the same policy and pre-write claim as a text-only turn.
+func (s *Supervisor) StartPromptInputTurnWithClaim(ctx context.Context,
+	reference LifecycleReference,
+	policy LifecyclePolicy,
+	prompt PromptInput,
+	beforeWrite func() error,
+) (LifecycleReference, error) {
+	if strings.TrimSpace(prompt.Text) == "" || len(prompt.Text) > maxTransientPromptBytes || !utf8.ValidString(prompt.Text) || strings.ContainsRune(prompt.Text, '\x00') {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
-	return s.startTurn(ctx, reference, policy, []any{map[string]any{"type": "text", "text": prompt}}, beforeWrite)
+	input := []any{nativePromptInputItem{Type: "text", Text: prompt.Text}}
+	hasImage := prompt.Image.dataURL != ""
+	if hasImage {
+		input = append(input, nativePromptInputItem{Type: "image", URL: prompt.Image.dataURL})
+	}
+	return s.startTurn(ctx, reference, policy, input, hasImage, beforeWrite)
 }
 
 // startTurn keeps the private provider input inside the supervisor package.
@@ -537,6 +565,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	reference LifecycleReference,
 	policy LifecyclePolicy,
 	input []any,
+	hasImage bool,
 	beforeWrite func() error,
 ) (LifecycleReference, error) {
 	started := time.Now()
@@ -580,6 +609,10 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	if s.lifecycle.selectedPolicyKey != resolved.key {
 		s.mu.Unlock()
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
+	}
+	if hasImage && (!s.initialization.StableWire || !s.imageModels[policy.Model]) {
+		s.mu.Unlock()
+		return LifecycleReference{}, ErrImageModelUnsupported
 	}
 	s.lifecycle.startPending = true
 	s.mu.Unlock()

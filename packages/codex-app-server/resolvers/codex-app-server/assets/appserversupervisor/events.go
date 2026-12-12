@@ -36,11 +36,13 @@ type eventParams struct {
 		Error  json.RawMessage `json:"error"`
 	} `json:"turn"`
 	Item struct {
-		ID      string            `json:"id"`
-		Type    string            `json:"type"`
-		Status  string            `json:"status"`
-		Text    string            `json:"text"`
-		Changes []json.RawMessage `json:"changes"`
+		ID               string            `json:"id"`
+		Type             string            `json:"type"`
+		Status           string            `json:"status"`
+		Text             string            `json:"text"`
+		Changes          []json.RawMessage `json:"changes"`
+		AggregatedOutput string            `json:"aggregatedOutput"`
+		ExitCode         *int              `json:"exitCode"`
 	} `json:"item"`
 	Warning     json.RawMessage   `json:"warning"`
 	Error       json.RawMessage   `json:"error"`
@@ -115,6 +117,18 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 	if containsModelReroute(raw) {
 		return DisconnectModelRerouted
 	}
+	if s.initialization.StableWire && params.Item.Type == "userMessage" {
+		// An echoed image can exceed the entire pre-acknowledgement queue.
+		// Keep only correlation and lifecycle fields after shape validation.
+		var err error
+		raw, err = json.Marshal(map[string]any{
+			"threadId": params.ThreadID, "turnId": params.TurnID,
+			"item": map[string]string{"id": params.Item.ID, "type": params.Item.Type, "status": params.Item.Status},
+		})
+		if err != nil {
+			return DisconnectMalformedEnvelope
+		}
+	}
 	if isEarlyTurnNotification(method) || s.initialization.StableWire && method == "turn/completed" {
 		if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
 			return reason
@@ -160,6 +174,7 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 	var correlation providersession.Correlation
 	persistIdle := false
 	var activity TransientActivity
+	var terminalText string
 	switch method {
 	case "thread/started":
 		if !validID(params.Thread.ID) {
@@ -250,6 +265,9 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		}
 		s.lifecycle.itemStreamed = false
 		activity.Tool = transientToolLabel(params.Item.Type)
+		if s.terminalSink != nil && params.Item.Type == "commandExecution" {
+			terminalText = "\n[Command started]\n"
+		}
 		summary, correlation = "item_started", s.eventCorrelation(s.lifecycle.turnID, params.Item.ID)
 	case "item/updated":
 		if !s.validActiveItem(params) {
@@ -272,6 +290,9 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		if params.Item.Type != s.lifecycle.itemType || !validItemCompleted(params.Item.Type, params.Item.Status) {
 			return DisconnectUnsupportedLifecycle
 		}
+		if s.terminalSink != nil && params.Item.Type == "commandExecution" {
+			terminalText = terminalCompletion(params, s.lifecycle.itemStreamed)
+		}
 		if params.Item.Type == "agentMessage" {
 			if len(params.Item.Text) > maxCompletedTurnTextBytes || !utf8.ValidString(params.Item.Text) || strings.ContainsRune(params.Item.Text, '\x00') {
 				return DisconnectUnsupportedEvent
@@ -289,6 +310,13 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 	case "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress", "item/plan/delta":
 		if !s.validDelta(params) {
 			return eventMismatch(params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID || params.ItemID != s.lifecycle.itemID)
+		}
+		if method == "item/commandExecution/outputDelta" && s.terminalSink != nil {
+			if s.lifecycle.itemType != "commandExecution" {
+				return DisconnectUnsupportedEvent
+			}
+			terminalText = params.Delta
+			s.lifecycle.itemStreamed = s.lifecycle.itemStreamed || terminalText != ""
 		}
 		if method == "item/agentMessage/delta" {
 			if s.lifecycle.itemType != "agentMessage" || len(params.Delta) > maxCompletedTurnTextBytes || !utf8.ValidString(params.Delta) || strings.ContainsRune(params.Delta, '\x00') {
@@ -331,6 +359,8 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		s.lifecycle.tokenTotal = total
 		activity.InputTokens = params.TokenUsage.Last.InputTokens
 		activity.OutputTokens = params.TokenUsage.Last.OutputTokens
+		activity.CachedInputTokens = params.TokenUsage.Last.CachedInputTokens
+		activity.ReasoningOutputTokens = params.TokenUsage.Last.ReasoningOutputTokens
 		summary, correlation = safeTokenSummary(total), s.eventCorrelation(s.lifecycle.turnID, "")
 	case "warning":
 		if !s.validActiveTurn(params) {
@@ -399,6 +429,9 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 	reason := s.publishOrderedContext(ctx, event, "event", "completed", auditLifecycle(s.State()), func() DisconnectReason {
 		if s.activitySink != nil && activity.hasValue() {
 			s.activitySink(activity)
+		}
+		if terminalText != "" {
+			emitTerminal(s.terminalSink, terminalText)
 		}
 		return ""
 	})
@@ -475,7 +508,7 @@ type earlyNotification struct {
 
 func isEarlyTurnNotification(method string) bool {
 	switch method {
-	case "turn/started", "item/started", "item/updated", "item/completed", "item/agentMessage/delta", "item/reasoning/textDelta",
+	case "turn/started", "item/started", "item/updated", "item/completed", "item/commandExecution/outputDelta", "item/agentMessage/delta", "item/reasoning/textDelta",
 		"item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/fileChange/patchUpdated", "thread/tokenUsage/updated",
 		"item/plan/delta", "turn/plan/updated", "turn/diff/updated":
 		return true

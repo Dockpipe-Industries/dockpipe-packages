@@ -74,6 +74,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	if err != nil || request.Version != 1 {
 		return terminal("failure", "Invalid Codex adapter request.")
 	}
+	var prompt appserversupervisor.PromptInput
 	switch request.Operation {
 	case "start":
 		if request.Section != "" || request.Choice != nil || !validText(request.Prompt) ||
@@ -82,10 +83,16 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			(request.Thread != "" && !identifier.MatchString(request.Thread)) {
 			return terminal("failure", "Invalid Codex start request.")
 		}
+		image, err := request.inlineImage()
+		if err != nil {
+			return terminal("failure", "Codex requires a valid inline PNG or JPEG image within the attachment limits.")
+		}
+		prompt = appserversupervisor.PromptInput{Text: request.Prompt, Image: image}
+		request.Image = nil
 	case "inspect":
 		if !appserversupervisor.InspectionSection(request.Section).Supported() || request.Prompt != "" || request.Model != "" ||
 			request.Reasoning != "" || request.Thread != "" || request.ReadOnly || request.ID != "" ||
-			request.Text != nil || request.Choice != nil || request.Allow != nil {
+			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.TerminalOutput {
 			return terminal("failure", "Invalid Codex inspection request.")
 		}
 	default:
@@ -122,6 +129,9 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			if err != nil {
 				return
 			}
+			if message.Image != nil || message.TerminalOutput {
+				continue
+			}
 			select {
 			case controls <- message:
 			case <-childCtx.Done():
@@ -129,7 +139,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			}
 		}
 	}()
-	return adapter.run(ctx, childCtx, request.Prompt, controls)
+	return adapter.run(ctx, childCtx, prompt, controls)
 }
 
 func codexExecutable() (string, error) {
@@ -198,10 +208,15 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	if err != nil || supervisor.SetActivitySink(output.activity) != nil {
 		return nil, errors.Join(errors.New("Could not construct the Codex supervisor."), reservation.finish(true))
 	}
+	if request.TerminalOutput {
+		if err := supervisor.SetTerminalSink(output.terminal); err != nil {
+			return nil, errors.Join(err, reservation.finish(true))
+		}
+	}
 	return &adapter{supervisor: supervisor, policy: policy, output: output, claim: claim, reservation: reservation, state: state, thread: request.Thread, model: request.Model, reasoning: request.Reasoning}, nil
 }
 
-func (a *adapter) setup(ctx context.Context, prompt string) setupResult {
+func (a *adapter) setup(ctx context.Context, prompt appserversupervisor.PromptInput) setupResult {
 	var thread appserversupervisor.LifecycleReference
 	var err error
 	if a.thread == "" {
@@ -245,7 +260,7 @@ func (a *adapter) setup(ctx context.Context, prompt string) setupResult {
 			return setupResult{turn: thread, err: err, claim: claim}
 		}
 	}
-	turn, err := a.supervisor.StartPromptTurnWithClaim(ctx, thread, a.policy, prompt, func() error {
+	turn, err := a.supervisor.StartPromptInputTurnWithClaim(ctx, thread, a.policy, prompt, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -266,7 +281,7 @@ func (a *adapter) setup(ctx context.Context, prompt string) setupResult {
 	}
 }
 
-func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-chan inputMessage) outputMessage {
+func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.PromptInput, controls <-chan inputMessage) outputMessage {
 	setupCtx, stopSetup := context.WithCancel(childCtx)
 	defer stopSetup()
 	setup := make(chan setupResult, 1)
@@ -386,6 +401,8 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 					completed = terminal("unknown", "The turn outcome could not be confirmed.")
 				case cancelRequested:
 					completed = terminal("cancelled", "")
+				case errors.Is(result.err, appserversupervisor.ErrImageModelUnsupported):
+					completed = terminal("failure", "The selected Codex model has not advertised image input.")
 				default:
 					completed = terminal("failure", "Codex could not start or verify the requested session.")
 				}
