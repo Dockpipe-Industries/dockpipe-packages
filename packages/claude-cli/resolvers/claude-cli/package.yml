@@ -1,0 +1,17 @@
+schema: 1
+kind: resolver
+name: claude-cli
+version: 0.1.0
+title: Claude CLI chat provider
+capability: agents.chat
+description: Structured local-process adapter for a separately installed and signed-in Claude Code CLI.
+catalog_type: integration
+categories: [ai, development]
+dependencies:
+  host:
+    - id: claude
+      command: claude
+      description: User-installed Claude Code 2.x with streaming and auth status.
+    - id: python3
+      command: python3
+      description: Python 3.10 or later.

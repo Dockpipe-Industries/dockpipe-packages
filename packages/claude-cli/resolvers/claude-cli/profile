@@ -1,0 +1,2 @@
+# Installed executable adapter; no container, installer, or credentials are shipped.
+DOCKPIPE_RESOLVER_CMD=claude

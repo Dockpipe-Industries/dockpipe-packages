@@ -1,0 +1,82 @@
+# Claude CLI chat provider
+
+`claude-cli` is an independent `agents.chat` resolver for Agents. It needs the user's
+installed Claude Code and Python 3.10+, and can run with no Codex package or Docker.
+It ships source and deterministic fixtures, never a Claude binary or installer.
+The existing `agent` package's container-backed `claude` resolver is unchanged.
+
+Install and sign in to Claude Code separately in a terminal. The adapter checks
+`claude --version`, required options in `claude --help`, and the JSON result from
+`claude auth status` before each turn. It accepts 2.x versions with the required
+options and rejects missing or incompatible dependencies before sending a prompt.
+`CLAUDE_CLI_BIN` may explicitly name another installed executable. Authentication,
+settings, native conversation storage and credentials remain owned by Claude Code;
+this package never copies or emits credentials. Revocation during a turn produces
+a failed turn. CLI stderr is deliberately excluded from the host event stream.
+
+The canonical adapter and descriptor live in `resolvers/claude-cli/assets/` so a
+compiled resolver carries its runtime sources. Agents starts `python3 adapter.py`
+with the selected workspace as the working directory, resolving the script from
+the installed assets. Each adapter invocation owns exactly one Claude process
+for one turn, plus bounded version/help/auth probes. The model is optional; omitted
+models use the provider's configured default. A returned native session ID can be
+sent in the next turn's `thread` field to resume. Session recovery depends on
+Claude's native storage remaining available under the same user and workspace.
+
+The protocol is one JSON object per line. Start with:
+
+```json
+{"v":1,"op":"start","prompt":"Explain this project","model":"sonnet","read_only":false}
+```
+
+The optional `thread` resumes a native conversation. `state_dir` is accepted for
+Agents protocol compatibility and unused because Claude owns its session store.
+Keep stdin open while a turn runs. Send `{"op":"cancel"}` or close stdin to cancel.
+Signals also cancel. No approval or arbitrary command operation is accepted.
+
+Output consists of `thread`, `delta`, `tool`, `usage` and exactly one final `done`
+event with `success`, `failure`, `cancelled` or `unknown` status. Tool events carry
+the tool name, excluding inputs and outputs. Token counts use the final Claude
+`usage.input_tokens` and `usage.output_tokens` fields; cache accounting and billing
+are outside this version's host contract. An exit without a provider result is
+`unknown`, never successful. A provider error or permission denial fails clearly.
+Malformed frames and frames larger than one MiB fail without forwarding their
+contents. A bounded queue applies output backpressure. Turns have a five-minute
+limit; metadata probes each have a five-second limit.
+
+Permissions remain in Claude Code. The adapter explicitly uses `--permission-mode
+default`, without bypass flags or auto-approved tool lists. Existing provider and
+managed permission rules still apply. Permission requests cannot be approved by
+this JSONL protocol; use the provider terminal to resolve a denied request and
+retry. With `read_only:true`, the adapter passes `--tools ""` to disable all model
+tools, including read tools. This is a tool prohibition, not an operating-system
+sandbox: installed CLI customizations, hooks and existing provider configuration
+still belong to the user and may run. Do not use it to contain an untrusted CLI.
+
+POSIX cancellation terminates the owned process group, then escalates to SIGKILL
+and reaps the child. Windows terminates the direct CLI child; descendant process
+cleanup and native Windows execution still need qualification. No live model
+calls are made by the package tests.
+
+Run the package checks with an explicitly pinned Dockpipe binary:
+
+```bash
+DOCKPIPE_BIN=/absolute/path/to/dockpipe
+"$DOCKPIPE_BIN" package compile resolvers --workdir "$PWD" --from "$PWD/packages/claude-cli" --force
+"$DOCKPIPE_BIN" package compile workflows --workdir "$PWD" --from "$PWD/packages/claude-cli" --force
+"$DOCKPIPE_BIN" package test --workdir "$PWD" --only claude-cli
+```
+
+The fake installed CLI covers streaming, native resume arguments, model selection,
+usage, tool labels, permission refusal, signed-out and revoked authentication,
+malformed and oversized output, missing executable, unsupported capabilities,
+cancellation, EOF, turn timeout and POSIX process reaping. Fixture success is not
+live provider qualification. Authorized live Claude-only chat, interruption,
+resume, supported installed versions, macOS/Windows execution and distribution
+remain acceptance work; no live credentials or model calls were used here.
+
+CLI behavior follows the provider's [CLI reference](https://code.claude.com/docs/en/cli-reference)
+and [programmatic execution guide](https://code.claude.com/docs/en/headless), reviewed
+2026-12-12. The guide documents structured output, streaming partial messages,
+resume and native permission handling. Capability checks keep an incompatible
+local CLI from being treated as a qualified provider.
