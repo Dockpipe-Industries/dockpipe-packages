@@ -543,11 +543,11 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.backend.edit(source, draft="Original draft")
         self.backend.history[source] = [
             {"role": "user", "text": "Unselected private text"},
-            {"role": "assistant", "text": "Share this excerpt only."},
+            {"role": "assistant", "text": "Share notes\u00a0file.txt only."},
         ]
         chat = self.show_view("chat", source)
         self.assertFalse(chat.fork.isEnabled())
-        selected = chat.transcript.document().find("this excerpt")
+        selected = chat.transcript.document().find("notes file.txt")
         self.assertNotEqual(selected.position(), -1)
         chat.transcript.setTextCursor(selected)
         self.assertTrue(chat.fork.isEnabled())
@@ -558,9 +558,9 @@ class AgentsSurfaceTests(unittest.TestCase):
 
         with patch("ui_main.confirm_text", return_value=True) as reviewed:
             chat.fork.trigger()
-        self.assertEqual(reviewed.call_args.args[3], "this excerpt")
+        self.assertEqual(reviewed.call_args.args[3], "notes\u00a0file.txt")
         self.assertNotEqual(chat.conversation_id, source)
-        self.assertEqual(chat.composer.toPlainText(), "this excerpt")
+        self.assertEqual(chat.composer.draft_text(), "notes\u00a0file.txt")
         self.assertEqual(self.backend.messages(chat.conversation_id), [])
         self.assertEqual(self.backend.state["conversations"][0]["draft"], "Original draft")
         self.assertEqual(self.backend.calls, [])

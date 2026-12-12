@@ -189,7 +189,7 @@ class WorkspaceFileSearchTests(unittest.TestCase):
                 warning.assert_called_once()
                 self.assertEqual(composer.draft_text(), original)
         with (
-            patch("ui_composer.QInputDialog.getMultiLineText", return_value=("é", True)),
+            patch("ui_composer.request_context", return_value="é"),
             patch("ui_composer.QMessageBox.warning") as warning,
         ):
             composer.add_context()
@@ -198,3 +198,35 @@ class WorkspaceFileSearchTests(unittest.TestCase):
         composer.setPlainText(original[:-1])
         composer.append_context("Context", "é")
         self.assertEqual(len(composer.draft_text().encode("utf-8")), MAX_PROMPT)
+
+    def test_pasted_context_preserves_nonbreaking_spaces_only_on_accept(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QPlainTextEdit
+
+        composer = self.chat.composer
+        composer.setPlainText("Original")
+
+        def fill_context(accept):
+            dialog = QApplication.activeModalWidget()
+            dialog.findChild(QPlainTextEdit).setPlainText("notes\u00a0file.txt")
+            if accept:
+                dialog.accept()
+            else:
+                dialog.reject()
+
+        QTimer.singleShot(0, lambda: fill_context(False))
+        composer.add_context()
+        self.assertEqual(composer.draft_text(), "Original")
+        QTimer.singleShot(0, lambda: fill_context(True))
+        composer.add_context()
+        self.assertEqual(composer.draft_text(), "Original\n\nContext\nnotes\u00a0file.txt")
+
+    def test_crlf_counts_as_one_byte_before_context_insertion(self):
+        composer = self.chat.composer
+        original = "a" * (MAX_PROMPT - 14)
+        composer.setPlainText(original)
+        with self.assertRaises(ValueError):
+            composer.append_context("notes.txt", "ab\r\n")
+        self.assertEqual(composer.draft_text(), original)
+        composer.append_context("notes.txt", "a\r\n")
+        self.assertEqual(composer.draft_text(), original + "\n\nnotes.txt\na\n")

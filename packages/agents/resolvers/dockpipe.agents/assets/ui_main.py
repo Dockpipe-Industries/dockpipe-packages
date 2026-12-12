@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from backend import PartialStartError
+from backend import PartialStartError, unsupported_saved_settings
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
 from ui_activity_preview import ActivityPreviewDialog, activity_previews
 from ui_provider_threads import ProviderThreadsDialog
@@ -34,7 +34,7 @@ from ui_common import (
     plain_label,
     provider_name,
 )
-from ui_composer import Composer, confirm_text
+from ui_composer import Composer, confirm_text, normalize_editor_text
 from ui_file_search import WorkspaceFileSearchDialog
 from ui_find import TranscriptSearch
 from ui_image import ImageSendTarget, confirm_image, confirm_images, load_image, load_images
@@ -167,6 +167,7 @@ class ConversationWindow(AgentsSurface):
             action.setData(value)
             reasoning_group.addAction(action)
             self.reasoning_actions[value] = action
+        self.reset_unsupported = menu.addAction("Reset unsupported settings…", self._reset_unsupported_settings)
         self.catalog_menu = menu.addMenu("Provider catalog")
         self.catalog_actions = {}
         for section, label in CATALOG_SECTIONS.items():
@@ -460,6 +461,8 @@ class ConversationWindow(AgentsSurface):
             message = f"{provider.get('name', provider['id'])} · {provider['error']}"
         elif self._model_bound(conversation):
             message = self._bound_model_guidance(conversation)
+        elif self._unsupported_lead_settings(conversation, provider):
+            message = "The lead no longer supports some saved settings. Use Chat options → Reset unsupported settings."
 
         notice = ""
         if self._snapshot.get("uncertain_writer"):
@@ -499,6 +502,9 @@ class ConversationWindow(AgentsSurface):
         self.model.setVisible(show_model)
         model_bound = self._model_bound(conversation)
         settings_editable = self._model_settings_editable(conversation)
+        can_reset = bool(self._unsupported_lead_settings(conversation, provider)) and not model_bound
+        self.reset_unsupported.setVisible(can_reset)
+        self.reset_unsupported.setEnabled(can_reset and settings_editable)
         self.model.setEnabled(settings_editable)
         model_tooltip = self._model_settings_tooltip(conversation)
         self.model.setToolTip(model_tooltip)
@@ -522,6 +528,12 @@ class ConversationWindow(AgentsSurface):
     @staticmethod
     def _model_bound(conversation):
         return conversation.get("lead") in conversation.get("bound_models", ())
+
+    @staticmethod
+    def _unsupported_lead_settings(conversation, provider):
+        if not provider or provider.get("error"):
+            return {}
+        return unsupported_saved_settings(conversation, conversation.get("lead"), provider.get("capabilities", ()))
 
     def _conversation_has_live_runs(self, conversation, snapshot=None):
         source = self._snapshot if snapshot is None else snapshot
@@ -727,7 +739,11 @@ class ConversationWindow(AgentsSurface):
             "Summarize worker results… (workspace writes blocked)" if summary_blocked else "Summarize worker results…"
         )
         self.summarize.setToolTip(summary_blocked)
-        self.summarize.setEnabled(editable and not live and summary is not None and not summary_blocked)
+        provider = self._providers.get(conversation.get("lead"), {})
+        self.summarize.setEnabled(
+            editable and not live and summary is not None and not summary_blocked
+            and not self._unsupported_lead_settings(conversation, provider)
+        )
         self.composer.setEnabled(editable)
         self.context.setEnabled(editable)
         file_target = self._workspace_file_target()
@@ -958,6 +974,7 @@ class ConversationWindow(AgentsSurface):
             and bool(lead)
             and not lead.get("error")
             and not live
+            and not self._unsupported_lead_settings(conversation, lead)
         )
         writes_paused = bool(self._snapshot.get("uncertain_writer") or self._snapshot.get("active_writer"))
         self.send.setEnabled(ready and not writes_paused)
@@ -1030,6 +1047,7 @@ class ConversationWindow(AgentsSurface):
             or not draft.strip()
             or not provider
             or provider.get("error")
+            or self._unsupported_lead_settings(conversation, provider)
             or "image" not in capabilities
             or (require_multiple and "images" not in capabilities)
             or (read_only and "read_only" not in capabilities)
@@ -1170,7 +1188,8 @@ class ConversationWindow(AgentsSurface):
         if not self.fork.isEnabled():
             return
 
-        selection = self.transcript.textCursor().selection().toPlainText()
+        fragment = self.transcript.textCursor().selection()
+        selection = normalize_editor_text(fragment.toRawText())
         if not selection.strip():
             return
 
@@ -1228,6 +1247,38 @@ class ConversationWindow(AgentsSurface):
         )
         if confirm_text(self, "Remove local archived chats", description, listing, "Remove locally"):
             self._perform(self.backend.purge_archived, days, expected=candidates)
+
+    def _reset_unsupported_settings(self):
+        conversation = self._conversation()
+        identity = self.conversation_id
+        lead = conversation.get("lead")
+        provider = self._providers.get(lead, {})
+        settings = self._unsupported_lead_settings(conversation, provider)
+        if not settings or not self._model_settings_editable(conversation):
+            return
+
+        labels = {"models": "Model", "reasoning": "Reasoning effort"}
+        options = "\n".join(f"{labels[field]} · {value}" for field, value in settings.items())
+        name = provider_name(self._providers, lead)
+        if not self._confirm(
+            "Reset unsupported settings",
+            f"{name} no longer supports the saved options below. Reset them to the provider defaults?\n\n{options}",
+            "Reset settings",
+        ):
+            return
+        if identity != self.conversation_id:
+            self._show_error("The selected chat changed. Review the reset again.")
+            return
+        try:
+            self.backend.reset_unsupported_settings(identity, lead, settings)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        if "models" in settings:
+            self._model_dirty = False
+        self.flash.hide()
+        self.refresh()
 
     def _select_reasoning(self, action):
         conversation = self._conversation()

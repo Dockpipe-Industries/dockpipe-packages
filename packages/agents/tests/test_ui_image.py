@@ -123,7 +123,7 @@ class ImageInputTests(unittest.TestCase):
         self.save_image(self.path, "PNG")
         backend = FakeBackend()
         if image:
-            backend.state["providers"][0]["capabilities"].extend(("image", "read_only"))
+            backend.state["providers"][0]["capabilities"].extend(("image", "read_only", "reasoning"))
         if multiple:
             backend.state["providers"][0]["capabilities"].append("images")
         cid = backend.create()

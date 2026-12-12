@@ -87,6 +87,16 @@ class PartialStartError(ValueError):
     """At least one worker started and the draft is already consumed."""
 
 
+def unsupported_saved_settings(settings, provider_id, capabilities):
+    """Return only non-default saved options the selected provider no longer supports."""
+    unsupported = {}
+    for field, capability in (("models", "model"), ("reasoning", "reasoning")):
+        saved = settings.get(field, {}).get(provider_id)
+        if saved and capability not in capabilities:
+            unsupported[field] = saved
+    return unsupported
+
+
 def validate_text(value, limit=MAX_PROMPT):
     if not isinstance(value, str) or "\0" in value or len(value.encode("utf-8")) > limit:
         raise ValueError(f"Expected text up to {limit} UTF-8 bytes.")
@@ -502,6 +512,30 @@ class Backend(History):
                 # after commit, so a failed save leaves recovery available.
                 self.db.commit()
                 self._draft_recovery.pop(cid, None)
+
+    def reset_unsupported_settings(self, cid, lead, reviewed):
+        """Clear the reviewed unsupported options without changing the native thread or draft."""
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            chat = self.conversation(cid)
+            if chat["lead"] != lead:
+                raise ValueError("The lead changed. Review its saved settings again.")
+            if chat["archived"] or self.live(cid):
+                raise ValueError("Restore the chat or stop its current tasks before resetting settings.")
+            provider = self._provider(lead)
+            if lead == "codex" and self.db.execute(
+                "SELECT 1 FROM threads WHERE conversation=? AND provider='codex'", (cid,)
+            ).fetchone():
+                raise ValueError("Start a new chat to change the bound Codex model or reasoning.")
+            settings = {field: json.loads(chat[field]) for field in ("models", "reasoning")}
+            unsupported = unsupported_saved_settings(settings, lead, provider.capabilities)
+            if not unsupported or unsupported != reviewed:
+                raise ValueError("The saved settings or provider capabilities changed. Review the reset again.")
+
+            updated = time.time()
+            for field in unsupported:
+                del settings[field][lead]
+                self.db.execute(CONVERSATION_EDITS[field], (json.dumps(settings[field]), updated, cid))
 
     def terminal_output(self, cid, selected=None):
         with self.lock:

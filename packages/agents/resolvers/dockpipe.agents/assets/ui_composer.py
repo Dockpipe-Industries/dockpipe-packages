@@ -8,7 +8,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
-    QInputDialog,
     QMessageBox,
     QPlainTextEdit,
     QVBoxLayout,
@@ -19,9 +18,14 @@ from ui_common import plain_label
 from workspace_files import MAX_FILE_BYTES as MAX_ATTACHMENT_BYTES
 
 
+def normalize_editor_text(text):
+    lines = text.replace("\r\n", "\n").replace("\r", "\n")
+    return lines.replace("\u2029", "\n").replace("\u2028", "\n")
+
+
 def editor_text(editor):
     """Preserve nonbreaking spaces and normalize Qt paragraph breaks."""
-    return editor.document().toRawText().replace("\u2029", "\n").replace("\u2028", "\n")
+    return normalize_editor_text(editor.document().toRawText())
 
 
 class Composer(QPlainTextEdit):
@@ -60,8 +64,8 @@ class Composer(QPlainTextEdit):
 
     def add_context(self):
         """Let the user review pasted context before adding it to the draft."""
-        contents, accepted = QInputDialog.getMultiLineText(self, "Add context", "Paste or type context")
-        if accepted and contents.strip():
+        contents = request_context(self)
+        if contents and contents.strip():
             self._insert_context("Context", contents)
 
     def draft_text(self):
@@ -71,6 +75,7 @@ class Composer(QPlainTextEdit):
         draft = self.draft_text()
         context = source if contents is None else f"{source}\n{contents}"
         addition = f"\n\n{context}" if draft else context
+        addition = normalize_editor_text(addition)
         validate_text(draft + addition)
         self.moveCursor(QTextCursor.MoveOperation.End)
         self.insertPlainText(addition)
@@ -85,8 +90,25 @@ class Composer(QPlainTextEdit):
 
 def confirm_text(parent, title, description, content, action):
     """Show the exact reviewed text and make cancellation the default action."""
-    dialog = QDialog(parent)
+    dialog, _ = _text_dialog(parent, title, description, content, action, read_only=True)
     dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    return dialog.exec() == QDialog.DialogCode.Accepted
+
+
+def request_context(parent):
+    dialog, editor = _text_dialog(
+        parent, "Add context", "Paste or type context", "", "Add to draft", read_only=False
+    )
+    try:
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            return editor_text(editor)
+        return None
+    finally:
+        dialog.deleteLater()
+
+
+def _text_dialog(parent, title, description, content, action, *, read_only):
+    dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     dialog.resize(560, 400)
     layout = QVBoxLayout(dialog)
@@ -94,8 +116,8 @@ def confirm_text(parent, title, description, content, action):
     label.setWordWrap(True)
     layout.addWidget(label)
     editor = QPlainTextEdit(content)
-    editor.setAccessibleName("Content preview")
-    editor.setReadOnly(True)
+    editor.setAccessibleName("Content preview" if read_only else "Context")
+    editor.setReadOnly(read_only)
     layout.addWidget(editor, 1)
 
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
@@ -106,4 +128,4 @@ def confirm_text(parent, title, description, content, action):
     confirm.clicked.connect(dialog.accept)
     cancel.clicked.connect(dialog.reject)
     layout.addWidget(buttons, alignment=Qt.AlignmentFlag.AlignRight)
-    return dialog.exec() == QDialog.DialogCode.Accepted
+    return dialog, editor
