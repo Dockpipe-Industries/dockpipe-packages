@@ -133,7 +133,10 @@ class DashboardWidget(AgentsSurface):
     def refresh(self):
         """Refresh only local activity data. Opening a widget never starts a run."""
         try:
-            snapshot = self.backend.snapshot()
+            snapshot = self.backend.dashboard_snapshot(
+                recent=self.view == "recent",
+                show_titles=self.show_titles.isChecked(),
+            )
         except BACKEND_ERRORS as error:
             self.status.setText(f"Activity unavailable · {error}")
             self.status.show()

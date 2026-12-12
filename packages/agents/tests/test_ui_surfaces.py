@@ -24,7 +24,7 @@ except ModuleNotFoundError as error:
         raise
     raise unittest.SkipTest("PySide6 is required for Qt surface tests.") from error
 
-from backend import Backend, PartialStartError
+from backend import Backend, PartialStartError, SummaryAvailability
 from providers import Provider
 from ui_activity import ITEM_DATA
 from ui_main import create_window
@@ -50,6 +50,9 @@ class FakeBackend:
             "runs": [],
         }
         self.history = {}
+
+    def dashboard_snapshot(self, *, recent, show_titles):
+        return self.snapshot()
 
     def snapshot(self):
         return copy.deepcopy(self.state)
@@ -100,6 +103,11 @@ class FakeBackend:
             run["conversation"] == conversation_id and run.get("parent") and run["status"] == "success"
             for run in self.state["runs"]
         )
+
+    def summary_availability(self, conversation_id):
+        if self.can_summarize(conversation_id):
+            return SummaryAvailability(read_only=False)
+        return None
 
     def selected_run(self, conversation_id, run_id):
         for run in self.state["runs"]:
@@ -1644,7 +1652,85 @@ class AgentsSurfaceTests(unittest.TestCase):
         ):
             chat.summarize.trigger()
         preview.assert_called_once_with(conversation_id)
-        dispatch.assert_called_once_with(conversation_id, expected_prompt="Worker report")
+        dispatch.assert_called_once_with(conversation_id, expected_prompt="Worker report", expected_read_only=False)
+
+    def _chat_with_worker_reports(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        workspace = root / "workspace"
+        workspace.mkdir()
+        adapter = Path(__file__).with_name("worker.py").resolve()
+        provider = Provider("fake", "Fake provider", ("read_only",), adapter)
+        self.backend = Backend(workspace, root / "state", {"fake": provider})
+        self.addCleanup(self.backend.close)
+        conversation_id = self.backend.create()
+        with self.backend.db:
+            parent = self.backend.add_run(conversation_id, "fake", "Lead prompt")
+            worker = self.backend.add_run(conversation_id, "fake", "Worker task", parent=parent, source="worker")
+            self.backend.append(worker, "assistant", "Worker report")
+            self.backend.db.execute("UPDATE runs SET status='success'")
+        return self.show_view("chat", conversation_id), parent
+
+    def test_summary_action_explains_active_and_unresolved_workspace_writers(self):
+        chat, parent = self._chat_with_worker_reports()
+        self.assertTrue(chat.summarize.isEnabled())
+        writer = SimpleNamespace(request={"read_only": False})
+        with patch.dict(self.backend.turns, {"other-writer": writer}):
+            chat.refresh()
+            self.assertFalse(chat.summarize.isEnabled())
+            self.assertIn("workspace writes blocked", chat.summarize.text())
+            self.assertIn("Another conversation", chat.summarize.toolTip())
+
+        with self.backend.db:
+            self.backend.set_preference("workspace_writer", "unresolved-writer")
+        with patch("ui_main.confirm_text") as confirm:
+            chat._summarize()
+        confirm.assert_not_called()
+        self.assertIn("Verify the previous writer", chat.flash.text())
+        chat.refresh()
+        self.assertFalse(chat.summarize.isEnabled())
+        self.assertIn("Workspace settings", chat.summarize.toolTip())
+
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET read_only=1 WHERE id=?", (parent,))
+        chat.refresh()
+        self.assertTrue(chat.summarize.isEnabled())
+        with (
+            patch("ui_main.confirm_text", return_value=True) as confirm,
+            patch.object(self.backend, "send") as send,
+        ):
+            chat.summarize.trigger()
+        self.assertIn("in read-only mode", confirm.call_args.args[2])
+        send.assert_called_once()
+        self.assertTrue(send.call_args.kwargs["read_only"])
+
+    def test_summary_dispatch_rechecks_reservation_and_reviewed_access_mode(self):
+        chat, parent = self._chat_with_worker_reports()
+        conversation_id = chat.conversation_id
+
+        def reserve_while_reviewing(*_):
+            with self.backend.db:
+                self.backend.set_preference("workspace_writer", "new-writer")
+            return True
+
+        with (
+            patch("ui_main.confirm_text", side_effect=reserve_while_reviewing),
+            patch("threading.Thread.start") as dispatch,
+        ):
+            chat.summarize.trigger()
+        dispatch.assert_not_called()
+        self.assertIn("may still be editing", chat.flash.text())
+        self.assertEqual(len(self.backend.snapshot()["runs"]), 2)
+
+        with self.backend.db:
+            self.backend.set_preference("workspace_writer", "")
+            self.backend.db.execute("UPDATE runs SET read_only=1 WHERE id=?", (parent,))
+        preview = self.backend.preview_summary(conversation_id)
+        with patch.object(self.backend, "send") as send:
+            with self.assertRaisesRegex(ValueError, "access mode changed"):
+                self.backend.summarize(conversation_id, preview, expected_read_only=False)
+        send.assert_not_called()
 
     def test_provider_removal_keeps_lead_and_draft(self):
         conversation_id = self.backend.create()

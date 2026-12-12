@@ -131,7 +131,7 @@ def session_drained(leader):
 
 
 class Turn:
-    def __init__(self, workspace: Path, provider, request, callback):
+    def __init__(self, workspace: Path, provider, request, callback, *, inspection_deadline=None):
         self.workspace = workspace
         self.command = provider.command()
         self.owns_group = os.name == "posix" and hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
@@ -151,7 +151,7 @@ class Turn:
         self.reap_lock = threading.RLock()
         self.stopping = False
         self.completion_received = False
-        self.deadline_at = None
+        self.deadline_at = inspection_deadline
         self.cancelled_at = None
         self.finished = threading.Event()
         self.lines = queue.Queue(maxsize=8)
@@ -187,6 +187,10 @@ class Turn:
                     payload = json.dumps(message, ensure_ascii=False).encode("utf-8")
                     if self.writer_shutdown.is_set():
                         return
+                    if message.get("op") == "inspect":
+                        with self.lock:
+                            if self._inspection_stopped_locked():
+                                return
                     self.process.stdin.write(payload + b"\n")
                     self.process.stdin.flush()
         except (OSError, ValueError):
@@ -376,34 +380,62 @@ class Turn:
             self.callback(event)
         raise ValueError("Too many events.")
 
+    def _spawn(self):
+        return subprocess.Popen(
+            self.command,
+            cwd=self.workspace,
+            env=self._environment(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=os.name == "posix",
+        )
+
+    def _inspection_stopped_locked(self):
+        return self.stopping or time.monotonic() >= self.deadline_at
+
+    def _launch_inspection(self):
+        with self.lock:
+            if self._inspection_stopped_locked():
+                self.cancelled_before_launch = True
+                return False
+        # Popen can block. Leave the state lock available for cancellation, and
+        # attach even a late child so finalization can kill and reap it.
+        process = self._spawn()
+        with self.lock:
+            self.process = process
+            return not self._inspection_stopped_locked()
+
     def _run(self):
         if self.start_gate is not None and not self.start_gate():
             return
-        budget = MAX_INSPECTION_SECONDS if self.inspection else MAX_SECONDS
-        deadline = threading.Timer(budget, self.cancel)
-        deadline.daemon = True
+        deadline = None
         terminal = {
             "type": "done",
             "status": "unknown",
             "text": "Lost provider confirmation. Check the native session before continuing.",
         }
         try:
-            with self.lock:
-                if self.stopping:
-                    self.cancelled_before_launch = True
+            if self.inspection:
+                if self.deadline_at is None:
+                    self.deadline_at = time.monotonic() + MAX_INSPECTION_SECONDS
+                    deadline = threading.Timer(MAX_INSPECTION_SECONDS, self.cancel)
+                    deadline.daemon = True
+                    deadline.start()
+                if not self._launch_inspection():
                     terminal = {"type": "done", "status": "cancelled"}
                     return
-                self.process = subprocess.Popen(
-                    self.command,
-                    cwd=self.workspace,
-                    env=self._environment(),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=os.name == "posix",
-                )
-                self.deadline_at = time.monotonic() + budget
-            deadline.start()
+            else:
+                deadline = threading.Timer(MAX_SECONDS, self.cancel)
+                deadline.daemon = True
+                with self.lock:
+                    if self.stopping:
+                        self.cancelled_before_launch = True
+                        terminal = {"type": "done", "status": "cancelled"}
+                        return
+                    self.process = self._spawn()
+                    self.deadline_at = time.monotonic() + MAX_SECONDS
+                deadline.start()
             self.reader.start()
             self.writer.start()
             result = self._read()
@@ -423,16 +455,27 @@ class Turn:
             self.finished.set()
             if self.process is None:
                 self.writer_stopped = True
-            deadline.cancel()
+            if deadline is not None:
+                deadline.cancel()
             self.kill()
             if self.process:
-                try:
-                    with self.reap_lock:
-                        self.process.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    pass
-                if self.reader.is_alive():
+                while True:
+                    try:
+                        with self.reap_lock:
+                            self.process.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        if not self.inspection:
+                            break
+                        # The inspection worker owns its slot until the
+                        # child is reaped, even after the result expires.
+                    else:
+                        break
+                if self.reader.ident is None:
+                    self.process.stdout.close()
+                elif self.reader.is_alive():
                     self.reader.join(timeout=1)
-                if self.writer.is_alive():
+                if self.writer.ident is None:
+                    self.process.stdin.close()
+                elif self.writer.is_alive():
                     self.writer.join(timeout=1)
             self.callback(terminal)

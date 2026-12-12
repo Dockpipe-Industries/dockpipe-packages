@@ -16,7 +16,7 @@ import uuid
 
 from history import History, LIVE
 from terminal_output import TerminalOutput
-from turn import EFFORTS, Turn
+from turn import EFFORTS, MAX_INSPECTION_SECONDS, Turn
 
 
 CONVERSATION_EDITS = {
@@ -32,6 +32,7 @@ CONVERSATION_EDITS = {
 
 UNSENT_SOURCES = {"prompt": "unsent_prompt", "summary": "unsent_summary"}
 MAX_WORKERS = 4
+INSPECTION_CLOSE_SECONDS = 7
 MAX_PROMPT = 100_000
 MAX_IMAGE_BYTES = 512 * 1024
 MAX_IMAGES = 4
@@ -60,6 +61,12 @@ class PendingReceipt:
 class PendingDraft:
     prompt: str
     run_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SummaryAvailability:
+    read_only: bool
+    blocked_reason: str = ""
 
 
 class ThreadPage(list):
@@ -240,16 +247,43 @@ class Backend(History):
         future = Future()
         options = []
         identifiers = set()
+        completion_lock = threading.Lock()
+        completion_claimed = False
+
+        def claim_completion():
+            nonlocal completion_claimed
+            with completion_lock:
+                if completion_claimed:
+                    return False
+                completion_claimed = True
+                return future.set_running_or_notify_cancel()
+
+        def expire():
+            if claim_completion():
+                try:
+                    future.set_exception(ValueError("Provider lookup timed out."))
+                finally:
+                    turn.cancel()
+
+        def cancel_lookup(result):
+            if result.cancelled():
+                timer.cancel()
+                turn.cancel()
 
         def receive(event):
             if event["type"] == "option":
-                if browsing:
-                    event = thread_option(section, event, identifiers)
-                options.append(event)
+                if not future.done():
+                    if browsing:
+                        event = thread_option(section, event, identifiers)
+                    options.append(event)
                 return
             with self.lock:
                 self.inspections.pop(future, None)
-            if not future.set_running_or_notify_cancel():
+            timer.cancel()
+            if time.monotonic() >= deadline:
+                expire()
+                return
+            if not claim_completion():
                 return
             if event["status"] == "success":
                 try:
@@ -283,13 +317,19 @@ class Backend(History):
                     raise ValueError("This provider lookup does not support paging.")
                 validate_thread_cursor(cursor)
                 request["cursor"] = cursor
-            turn = Turn(self.workspace, provider, request, receive)
+            deadline = time.monotonic() + MAX_INSPECTION_SECONDS
+            turn = Turn(self.workspace, provider, request, receive, inspection_deadline=deadline)
+            timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
+            timer.daemon = True
             self.inspections[future] = turn
-            future.add_done_callback(lambda result: turn.cancel() if result.cancelled() else None)
+            future.add_done_callback(cancel_lookup)
             try:
+                timer.start()
                 turn.worker.start()
             except RuntimeError as error:
                 self.inspections.pop(future)
+                timer.cancel()
+                turn.cancel()
                 raise ValueError("Could not start the provider lookup.") from error
             return future
 
@@ -332,6 +372,18 @@ class Backend(History):
             run = super().selected_run(cid, run_id)
             self._include_question(run)
             return run
+
+    def dashboard_snapshot(self, *, recent, show_titles):
+        with self.lock:
+            if self.storage_failure:
+                raise ValueError(self.storage_failure)
+            conversations, runs = self.dashboard_rows(recent=recent, show_titles=show_titles)
+            return {
+                "workspace": str(self.workspace),
+                "providers": [provider.describe() for provider in self.providers.values()],
+                "conversations": conversations,
+                "runs": runs,
+            }
 
     def snapshot(self):
         with self.lock:
@@ -724,12 +776,32 @@ class Backend(History):
             except ValueError:
                 return False
 
-    def can_summarize(self, cid):
+    def summary_availability(self, cid):
+        """Return the stored report batch's access mode and any workspace-write block."""
         with self.lock:
             try:
-                return self._child_count(cid) > 0 and not self.live(cid)
+                chat = self.conversation(cid)
+                if chat["archived"] or self.live(cid):
+                    return None
+                parent = self.run(self._parent(chat))
             except ValueError:
-                return False
+                return None
+
+            if self.db.execute("SELECT 1 FROM runs WHERE parent=? LIMIT 1", (parent["id"],)).fetchone() is None:
+                return None
+
+            read_only = bool(parent["read_only"])
+            if read_only:
+                return SummaryAvailability(read_only=True)
+            if self._uncertain_writer():
+                return SummaryAvailability(False, "Verify the previous writer stopped in Workspace settings.")
+            if any(not turn.request["read_only"] for turn in self.turns.values()):
+                return SummaryAvailability(False, "Another conversation is editing this workspace.")
+            return SummaryAvailability(read_only=False)
+
+    def can_summarize(self, cid):
+        availability = self.summary_availability(cid)
+        return availability is not None and not availability.blocked_reason
 
     def can_delegate(self, cid):
         with self.lock:
@@ -818,12 +890,15 @@ class Backend(History):
             validate_text(prompt)
             return prompt
 
-    def summarize(self, cid, expected_prompt):
+    def summarize(self, cid, expected_prompt, *, expected_read_only=None):
         with self.lock:
             if self.preview_summary(cid) != expected_prompt:
                 raise ValueError("The task results changed. Review them again.")
             parent = self.run(self._parent(self.conversation(cid)))
-            self.send(cid, expected_prompt, preserve_draft=True, read_only=bool(parent["read_only"]))
+            read_only = bool(parent["read_only"])
+            if expected_read_only is not None and read_only != expected_read_only:
+                raise ValueError("The summary access mode changed. Review the worker reports again.")
+            self.send(cid, expected_prompt, preserve_draft=True, read_only=read_only)
 
     def _final_answer_line(self, run_id):
         rows = self.db.execute("""
@@ -1191,8 +1266,9 @@ class Backend(History):
             self.owner = False
             self._terminal = TerminalOutput()
             inspections = list(self.inspections.items())
-            for future, _ in inspections:
+            for future, turn in inspections:
                 future.cancel()
+                turn.cancel()
             active = list(self.turns.items())
             for _, turn in active:
                 turn.cancel()
@@ -1206,7 +1282,12 @@ class Backend(History):
                 # Reconciliation on reopen marks interrupted approvals unknown.
                 self.storage_failure = "Unable to record pending cancellations."
             self.proposals.clear()
-        for _, turn in active + inspections:
+        inspection_deadline = time.monotonic() + INSPECTION_CLOSE_SECONDS
+        for _, turn in inspections:
+            # A spawn still blocked at this deadline remains tracked by its
+            # worker, which checks cancellation before sending the request.
+            turn.worker.join(timeout=max(0, inspection_deadline - time.monotonic()))
+        for _, turn in active:
             turn.worker.join(timeout=7)
             if turn.worker.is_alive():
                 turn.kill()

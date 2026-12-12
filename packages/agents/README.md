@@ -206,17 +206,19 @@ One process handles one turn. The first UTF-8 JSON line contains `v: 1`,
 `op: "start"`, `prompt`, `read_only` and the private `state_dir`. Optional
 fields are `model`, `reasoning` and the exact native `thread`. Keep stdin open.
 A resolver advertising `resume` must emit a `thread` event with the native
-thread ID before each successful `done`, including on resumed turns. The ID
-must match any supplied `thread`. Missing confirmation leaves the outcome
-unknown.
+thread ID in the `thread` field (1–1024 characters) before each successful
+`done`, including on resumed turns. The ID must match any supplied `thread`.
+Missing confirmation leaves the outcome unknown.
 Controls use `op` values `cancel`, `steer` with `text`, or `decision` with
-`id` and boolean `allow`. Events use `type` values `thread`, `delta`,
-`tool`, `usage`, `approval`, optional `decision_received` with the matching request
-ID and a single terminal `done`. A receipt confirms that the adapter sent the
-decision. The provider can still reject the action. The terminal status
-is `success`, `failure`, `cancelled` or `unknown`. The client limits output
+`id` and boolean `allow`. Each event carries a `type`. Both `delta` and `tool`
+require a nonempty `text` string. An `approval` requires nonempty `text` and an
+`id` of 1–512 characters. An optional `decision_received` receipt with the
+same `id` confirms that the adapter sent the decision. The provider can still
+reject the action. A single terminal `done` must carry a `status` of
+`success`, `failure`, `cancelled` or `unknown`. The client limits output
 to 256 KiB per line, 8 MiB and 50,000 events per turn. Timeout is 30 minutes
-with a five-second cancellation grace period. Providers may impose lower limits.
+with five seconds for graceful cancellation and six seconds overall for
+confirmation. Providers may impose lower limits.
 
 A provider advertising `image` accepts an optional `image` field on start
 with a canonical base64 PNG or JPEG data URL. A provider advertising both
@@ -224,7 +226,8 @@ with a canonical base64 PNG or JPEG data URL. A provider advertising both
 such URLs in place of `image`. Never send both fields. The complete request
 including attachments must fit in 1 MiB. Agents requests `terminal_output: true` on
 start only from providers advertising `terminal_output`. Only those runs
-can emit `terminal` events with a nonempty `text` field. A `usage` event may
+can emit `terminal` events with a nonempty `text` field. A `usage` event requires
+integer token counts `input` and `output` and may
 include `cached_input` and `reasoning_output` as additional details of the
 reported input and output counts. Agents does not add these to the totals.
 

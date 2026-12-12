@@ -349,8 +349,27 @@ class History:
             item["both"] = bool(item["both"])
             item["archived"] = bool(item["archived"])
             conversations.append(item)
-        runs = self.db.execute("""
-            SELECT * FROM runs
+        return conversations, self._snapshot_runs()
+
+    def dashboard_rows(self, *, recent, show_titles):
+        """Do not load composer, routing, approval or objective text for widgets."""
+        fields = "id, lead, updated"
+        if show_titles:
+            fields += ", title"
+        query = f"SELECT {fields} FROM conversations WHERE archived=0"
+        if recent:
+            query += " ORDER BY updated DESC LIMIT 20"
+        conversations = [dict(row) for row in self.db.execute(query)]
+        if recent:
+            return conversations, []
+        return conversations, self._snapshot_runs(metadata_only=True)
+
+    def _snapshot_runs(self, *, metadata_only=False):
+        fields = "*"
+        if metadata_only:
+            fields = "id, conversation, provider, parent, status, input, output"
+        runs = self.db.execute(f"""
+            SELECT {fields} FROM runs
             WHERE status IN ('running','approval','question','cancelling')
                OR rowid IN (
                     SELECT rowid FROM runs
@@ -359,4 +378,4 @@ class History:
                )
             ORDER BY status IN ('running','approval','question','cancelling') DESC, rowid DESC
         """)
-        return conversations, [dict(row) for row in runs]
+        return [dict(row) for row in runs]

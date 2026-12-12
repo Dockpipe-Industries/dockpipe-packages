@@ -141,6 +141,7 @@ class ConversationWindow(AgentsSurface):
 
         self.thread_options = QPushButton("Chat options")
         menu = QMenu(self.thread_options)
+        menu.setToolTipsVisible(True)
         self.find_transcript = menu.addAction("Find in transcript", self._focus_transcript_search)
         self.find_transcript.setShortcut(QKeySequence.StandardKey.Find)
         self.fork = menu.addAction("Fork selected text into new draft…", self._fork_selection)
@@ -353,7 +354,7 @@ class ConversationWindow(AgentsSurface):
         self._messages = []
         self._last_prompt = ""
         can_delegate = False
-        can_summarize = False
+        summary = None
         worker_options = []
         budget_reached = False
         if conversation:
@@ -361,7 +362,7 @@ class ConversationWindow(AgentsSurface):
                 self._messages = self.backend.messages(self.conversation_id)
                 self._last_prompt = self.backend.last_prompt(self.conversation_id)
                 can_delegate = self.backend.can_delegate(self.conversation_id)
-                can_summarize = self.backend.can_summarize(self.conversation_id)
+                summary = self.backend.summary_availability(self.conversation_id)
                 worker_options = self.backend.worker_options(self.conversation_id)
                 budget_reached = self.backend.worker_budget_reached(self.conversation_id)
             except BACKEND_ERRORS as error:
@@ -386,7 +387,7 @@ class ConversationWindow(AgentsSurface):
                 self.flash.hide()
         if new_request or linked_run:
             self.show_activity.setChecked(True)
-        self._refresh_actions(conversation, can_summarize)
+        self._refresh_actions(conversation, summary)
 
     def _select_pending_focus(self):
         if self._pending_focus is None:
@@ -683,7 +684,7 @@ class ConversationWindow(AgentsSurface):
         if self._catalog is not None:
             self._catalog.reject()
 
-    def _refresh_actions(self, conversation, can_summarize):
+    def _refresh_actions(self, conversation, summary):
         pending_count = sum(run["status"] in REQUEST_STATUSES for run in self._runs)
         live = any(run["status"] in LIVE_STATUSES for run in self._runs)
         self.show_activity.setText(f"Activity ({pending_count})" if pending_count else "Activity")
@@ -715,7 +716,12 @@ class ConversationWindow(AgentsSurface):
             editable and not live and (conversation.get("both") or len(self._ready_providers()) >= 2)
         )
         self.retry.setEnabled(editable and not live and bool(self._last_prompt))
-        self.summarize.setEnabled(editable and not live and can_summarize)
+        summary_blocked = summary.blocked_reason if summary else ""
+        self.summarize.setText(
+            "Summarize worker results… (workspace writes blocked)" if summary_blocked else "Summarize worker results…"
+        )
+        self.summarize.setToolTip(summary_blocked)
+        self.summarize.setEnabled(editable and not live and summary is not None and not summary_blocked)
         self.composer.setEnabled(editable)
         self.context.setEnabled(editable)
         self.broadcast.setVisible(editable and bool(conversation.get("both")))
@@ -1397,13 +1403,19 @@ class ConversationWindow(AgentsSurface):
         conversation_id = self.conversation_id
         lead_id = self._conversation().get("lead")
         try:
+            summary = self.backend.summary_availability(conversation_id)
+            if summary is None:
+                raise ValueError("No worker reports are available to summarize.")
+            if summary.blocked_reason:
+                raise ValueError(summary.blocked_reason)
             preview = self.backend.preview_summary(conversation_id)
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
 
         lead = provider_name(self._providers, lead_id)
-        description = f"{lead} will receive the worker reports below. This starts another provider call."
+        mode = "in read-only mode" if summary.read_only else "with workspace write access"
+        description = f"{lead} will receive the worker reports below {mode}. This starts another provider call."
         if not confirm_text(self, "Review worker reports", description, preview, "Ask lead to summarize"):
             return
 
@@ -1411,7 +1423,9 @@ class ConversationWindow(AgentsSurface):
             self._show_error("The conversation settings changed. Review the worker reports again.")
             return
 
-        self._perform(self.backend.summarize, conversation_id, expected_prompt=preview)
+        self._perform(
+            self.backend.summarize, conversation_id, expected_prompt=preview, expected_read_only=summary.read_only,
+        )
 
     def _pick_provider(self, title, providers):
         if not providers:
