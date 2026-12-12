@@ -354,10 +354,19 @@ class Backend(History):
         self._recovery_warning = ""
         self._missing_receipts = set()
         if owner:
-            try:
-                self._unsent.reconcile(self)
-            except sqlite3.Error:
-                self._recovery_warning = "Unable to reconcile unsent prompts. Check history before resending."
+            self._startup_batches = self.db.execute(
+                "SELECT conversation,first_run,second_run FROM pending_drafts"
+            ).fetchall()
+            self._recover_interrupted_sends()
+
+    def _recover_interrupted_sends(self):
+        try:
+            self._unsent.reconcile(self, self._startup_batches, self._prelaunch_outcomes)
+        except sqlite3.Error:
+            self._recovery_warning = "Unable to reconcile unsent prompts. Check history before resending."
+        else:
+            self._startup_batches = []
+            self._recovery_warning = ""
 
     def _prune_reaping_turns(self):
         """Drop finished cleanup owners while holding the backend lock."""
@@ -711,6 +720,8 @@ class Backend(History):
 
     def snapshot(self):
         with self.lock:
+            if self._recovery_warning:
+                self._recover_interrupted_sends()
             self._retry_prelaunch_outcomes()
             self._prune_reaping_turns()
             if self.storage_failure:
@@ -1409,6 +1420,14 @@ class Backend(History):
             )
         )
 
+    def _save_unsent_receipt(self, rid, status):
+        try:
+            self._unsent.record(rid, status, self.turns[rid].writer_stopped)
+        except sqlite3.Error:
+            self._missing_receipts.add(rid)
+        else:
+            self._missing_receipts.discard(rid)
+
     def _retry_prelaunch_outcomes(self):
         if not self._prelaunch_outcomes:
             return
@@ -1422,16 +1441,14 @@ class Backend(History):
                 try:
                     self._event(rid, event)
                 except sqlite3.Error:
+                    if rid in self._missing_receipts:
+                        self._save_unsent_receipt(rid, event["status"])
                     continue
                 del self._prelaunch_outcomes[rid]
                 if rid in self._missing_receipts:
                     self._missing_receipts.remove(rid)
                     continue
-                try:
-                    self._unsent.discard(rid)
-                except sqlite3.Error:
-                    # A committed run no longer qualifies for replay on restart.
-                    pass
+                self._unsent.discard([rid])
         finally:
             self.db.execute(f"PRAGMA busy_timeout={timeout:d}")
 
@@ -1446,10 +1463,7 @@ class Backend(History):
                     # The prompt never dispatched. Preserve the terminal facts
                     # and the original draft guard until this transaction saves.
                     self._prelaunch_outcomes[rid] = dict(event)
-                    try:
-                        self._unsent.record(rid, event["status"], self.turns[rid].writer_stopped)
-                    except sqlite3.Error:
-                        self._missing_receipts.add(rid)
+                    self._save_unsent_receipt(rid, event["status"])
                     return
                 self._retire_turn(rid)
                 self.questions.pop(rid, None)
