@@ -92,6 +92,11 @@ class History:
                 cached_input INTEGER,
                 reasoning_output INTEGER
             );
+            CREATE TABLE IF NOT EXISTS pending_drafts (
+                conversation TEXT PRIMARY KEY REFERENCES conversations ON DELETE CASCADE,
+                first_run TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,
+                second_run TEXT REFERENCES runs ON DELETE CASCADE
+            );
             CREATE INDEX IF NOT EXISTS conversation_runs ON runs(conversation);
             CREATE TABLE IF NOT EXISTS messages (
                 sequence INTEGER PRIMARY KEY,

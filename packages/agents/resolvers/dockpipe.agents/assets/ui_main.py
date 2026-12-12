@@ -501,6 +501,9 @@ class ConversationWindow(AgentsSurface):
             notice = "Workspace writes are in use by another turn."
         if notice:
             message = f"{message}\n{notice}" if message else notice
+        recovery = self._snapshot.get("recovery_warning")
+        if recovery:
+            message = f"{message}\n{recovery}" if message else recovery
         self.setup.setText(message)
         self.setup.setVisible(bool(message))
 

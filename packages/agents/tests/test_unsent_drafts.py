@@ -154,6 +154,34 @@ class UnsentDraftTests(unittest.TestCase):
         self.assertEqual(self.backend.conversation(self.cid)["draft"], "draft B")
         self.assertFalse(self.backend._draft_recovery)
 
+    def test_journal_failure_warns_until_history_retry_restores_the_prompt(self):
+        self.send_held()
+        with self.block_history_commit(), patch.object(
+            self.backend._unsent, "record", side_effect=sqlite3.OperationalError("unavailable")
+        ):
+            self.finish()
+            self.assertIn("Keep Agents open", self.backend.snapshot()["recovery_warning"])
+
+        self.assertFalse(self.backend.snapshot()["recovery_warning"])
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "draft B")
+        self.assertFalse(self.backend.preference("workspace_writer"))
+
+    def test_recovered_unknown_shutdown_keeps_writer_reserved(self):
+        self.send_held()
+        rid = self.backend.snapshot()["runs"][0]["id"]
+        with self.block_history_commit():
+            self.finish()
+            self.backend.close()
+            self.backend.wait_closed()
+
+        # Simulate a timer reporting non-delivery while shutdown is unconfirmed.
+        self.backend._unsent.record(rid, "unknown", False)
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.assertEqual(self.backend.run(rid)["source"], "unsent_prompt")
+        self.assertEqual(self.backend.run(rid)["status"], "unknown")
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "draft B")
+        self.assertEqual(self.backend.preference("workspace_writer"), rid)
+
     def test_locked_outcome_retries_and_restores_the_draft_once(self):
         self.send_held()
         rid = self.backend.snapshot()["runs"][0]["id"]
@@ -215,6 +243,121 @@ class UnsentDraftTests(unittest.TestCase):
         self.backend = Backend(self.workspace, self.state, self.providers)
         self.assertEqual(self.backend.run(rid)["status"], "failure")
         self.assertEqual(self.backend.conversation(self.cid)["draft"], "draft B")
+
+    def test_locked_outcome_survives_close_and_recovers_once_on_owner_restart(self):
+        self.send_held()
+        rid = self.backend.snapshot()["runs"][0]["id"]
+        with self.block_history_commit():
+            self.finish()
+            self.assertTrue(self.held["first"].writer_stopped)
+            self.backend.close()
+            self.backend.wait_closed()
+
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        for _ in range(2):
+            self.backend.snapshot()
+            self.assertEqual(self.backend.run(rid)["status"], "failure")
+            self.assertEqual(self.backend.run(rid)["source"], "unsent_prompt")
+            self.assertEqual(self.backend.conversation(self.cid)["draft"], "draft B")
+            self.assertFalse(self.backend.preference("workspace_writer"))
+        self.backend.close()
+        self.backend.wait_closed()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.backend.snapshot()
+        self.assertEqual(self.backend.run(rid)["status"], "failure")
+        self.assertEqual(self.backend.run(rid)["source"], "unsent_prompt")
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "draft B")
+        self.assertFalse(self.backend.preference("workspace_writer"))
+        notices = [row["text"] for row in self.backend.messages(self.cid) if row["role"] == "system"]
+        self.assertEqual(notices.count("Recovered after restart. This prompt was not sent."), 1)
+        self.assertNotIn("[Agents] Optional:", self.backend.conversation(self.cid)["draft"])
+
+    def test_new_edit_or_explicit_clear_survives_durable_recovery_on_restart(self):
+        for draft in ("new draft C", ""):
+            with self.subTest(draft=draft):
+                self.send_held()
+                rid = self.backend.snapshot()["runs"][0]["id"]
+                with self.block_history_commit():
+                    self.finish()
+                self.backend.edit(self.cid, draft=draft)
+                with self.block_history_commit():
+                    self.backend.close()
+                    self.backend.wait_closed()
+                self.backend = Backend(self.workspace, self.state, self.providers)
+                self.backend.snapshot()
+                self.assertEqual(self.backend.run(rid)["status"], "failure")
+                self.assertEqual(self.backend.run(rid)["source"], "unsent_prompt")
+                self.assertEqual(self.backend.conversation(self.cid)["draft"], draft)
+                self.assertFalse(self.backend.preference("workspace_writer"))
+
+    def test_observer_does_not_consume_durable_unsent_recovery(self):
+        self.send_held()
+        rid = self.backend.snapshot()["runs"][0]["id"]
+        with self.block_history_commit():
+            self.finish()
+            self.backend.close()
+            self.backend.wait_closed()
+
+        observer = Backend(self.workspace, self.state, self.providers, owner=False)
+        try:
+            for _ in range(2):
+                observer.snapshot()
+                self.assertNotEqual(observer.run(rid)["source"], "unsent_prompt")
+                self.assertEqual(observer.conversation(self.cid)["draft"], "")
+                self.assertEqual(observer.preference("workspace_writer"), rid)
+        finally:
+            observer.close()
+            observer.wait_closed()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.backend.snapshot()
+        self.assertEqual(self.backend.run(rid)["status"], "failure")
+        self.assertEqual(self.backend.run(rid)["source"], "unsent_prompt")
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "draft B")
+        self.assertFalse(self.backend.preference("workspace_writer"))
+
+    def test_all_failed_broadcast_routes_recover_after_locked_close(self):
+        self.backend.edit(self.cid, both=True)
+        self.send_held(broadcast=True)
+        run_ids = [run["id"] for run in self.backend.snapshot()["runs"]]
+        with self.block_history_commit():
+            self.finish("first")
+            self.finish("second")
+            self.backend.close()
+            self.backend.wait_closed()
+
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.backend.snapshot()
+        for rid in run_ids:
+            self.assertEqual(self.backend.run(rid)["status"], "failure")
+            self.assertEqual(self.backend.run(rid)["source"], "unsent_prompt")
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "draft B")
+        self.assertFalse(self.backend.preference("workspace_writer"))
+
+    def test_mixed_broadcast_cannot_restore_whole_draft_after_locked_close(self):
+        for prompt in ("sent successfully", "broken"):
+            with self.subTest(prompt=prompt):
+                self.backend.edit(self.cid, both=True)
+                self.send_held(prompt, broadcast=True)
+                runs = {run["provider"]: run["id"] for run in self.backend.snapshot()["runs"]}
+                self.held["first"].command = self.providers["first"].command()
+                self.finish("first")
+                first_status = self.backend.run(runs["first"])["status"]
+                self.assertIn(first_status, ("success", "unknown"))
+                with self.block_history_commit():
+                    self.finish("second")
+                    self.backend.close()
+                    self.backend.wait_closed()
+
+                self.backend = Backend(self.workspace, self.state, self.providers)
+                self.backend.snapshot()
+                self.assertEqual(self.backend.run(runs["first"])["status"], first_status)
+                self.assertEqual(self.backend.run(runs["second"])["status"], "failure")
+                self.assertEqual(self.backend.run(runs["second"])["source"], "unsent_prompt")
+                self.assertEqual(self.backend.conversation(self.cid)["draft"], "")
+                if first_status == "unknown":
+                    self.assertEqual(self.backend.preference("workspace_writer"), runs["first"])
+                else:
+                    self.assertFalse(self.backend.preference("workspace_writer"))
 
     @contextmanager
     def block_history_commit(self):

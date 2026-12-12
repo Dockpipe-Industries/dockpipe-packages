@@ -172,9 +172,12 @@ all selected routes are known to have failed or stopped before dispatch,
 unless you edited the draft. This includes a local I/O thread failing to
 start before any write was claimed. A restored draft does not prove the
 adapter process exited. The workspace stays reserved if shutdown is uncertain.
-If history is busy, leave the chat open while Agents retries the save.
-Closing before the retry succeeds can leave the run marked unknown on
-reopen. The original prompt remains in the transcript. Reattach any images
+When history is busy, Agents retries the save and keeps a separate local
+`unsent.sqlite3` receipt with the run ID, outcome and shutdown confirmation.
+On restart the next chat owner can restore a wholly unsent draft without
+resending it. If both stores fail, keep Agents open for retries. Without a
+receipt the outcome may remain unknown after restart. The original prompt
+remains in the transcript. Reattach any images
 before resending. Partial delivery never restores the message
 automatically. Only one writable turn can run per workspace.
 Switching lead preserves separate native threads.
@@ -269,7 +272,10 @@ A separate process receives a single
 `{"v":1,"op":"inspect","section":"models"}` request and emits `option` records
 with `id`, `text` and optional `efforts`, followed by `done`. Each option requires
 an `id` of 1–256 characters and `text` of 1–4096 characters. Section-specific
-UTF-8 byte limits also apply where specified below. Lookups are limited
+UTF-8 byte limits also apply where specified below. If supplied, `efforts`
+must be a list containing only `none`, `minimal`, `low`, `medium`, `high`,
+`xhigh`, `max` or `ultra`. The same values apply to `default_effort`.
+Lookups are limited
 to 160 seconds including adapter startup, 1 MiB and 1,000 rows.
 
 The `workspace_files` capability enables the `workspace_files` inspection

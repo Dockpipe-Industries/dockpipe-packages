@@ -18,6 +18,7 @@ import uuid
 from history import History, LIVE
 from terminal_output import TerminalOutput
 from turn import EFFORTS, MAX_INSPECTION_SECONDS, Turn
+from unsent import UnsentJournal
 from workspace_files import file_option, read_workspace_text
 
 
@@ -349,6 +350,14 @@ class Backend(History):
         self._prelaunch_outcomes = {}
         self.questions = {}
         self._terminal = TerminalOutput()
+        self._unsent = UnsentJournal(self.state)
+        self._recovery_warning = ""
+        self._missing_receipts = set()
+        if owner:
+            try:
+                self._unsent.reconcile(self)
+            except sqlite3.Error:
+                self._recovery_warning = "Unable to reconcile unsent prompts. Check history before resending."
 
     def _prune_reaping_turns(self):
         """Drop finished cleanup owners while holding the backend lock."""
@@ -706,6 +715,9 @@ class Backend(History):
             self._prune_reaping_turns()
             if self.storage_failure:
                 raise ValueError(self.storage_failure)
+            warning = self._recovery_warning
+            if self._missing_receipts:
+                warning = "Cannot save unsent status. Keep Agents open while history retries."
             conversations, runs = self.snapshot_rows()
             for run in runs:
                 self._include_question(run)
@@ -718,6 +730,7 @@ class Backend(History):
                 conversation["reasoning"] = json.loads(conversation["reasoning"])
             return {
                 "workspace": str(self.workspace),
+                "recovery_warning": warning,
                 "uncertain_writer": self._uncertain_writer(),
                 "active_writer": next(
                     (rid for rid, turn in self.turns.items() if not turn.request["read_only"]), ""
@@ -777,6 +790,7 @@ class Backend(History):
             if "draft" in changes:
                 # Explicit clears count as newer edits too. Invalidate only
                 # after commit, so a failed save leaves recovery available.
+                self.db.execute("DELETE FROM pending_drafts WHERE conversation=?", (cid,))
                 self.db.commit()
                 self._draft_recovery.pop(cid, None)
 
@@ -975,6 +989,11 @@ class Backend(History):
                 # automatic instructions or transient attachment data.
                 prompt = self.run(scheduled[0][0])["objective"]
                 recovery = PendingDraft(prompt, tuple(rid for rid, _ in scheduled))
+                second = recovery.run_ids[1] if len(recovery.run_ids) == 2 else None
+                self.db.execute(
+                    "INSERT OR REPLACE INTO pending_drafts VALUES (?,?,?)",
+                    (clear_draft_for, recovery.run_ids[0], second),
+                )
             self.db.commit()
             if recovery is not None:
                 self._draft_recovery[clear_draft_for] = recovery
@@ -1405,6 +1424,14 @@ class Backend(History):
                 except sqlite3.Error:
                     continue
                 del self._prelaunch_outcomes[rid]
+                if rid in self._missing_receipts:
+                    self._missing_receipts.remove(rid)
+                    continue
+                try:
+                    self._unsent.discard(rid)
+                except sqlite3.Error:
+                    # A committed run no longer qualifies for replay on restart.
+                    pass
         finally:
             self.db.execute(f"PRAGMA busy_timeout={timeout:d}")
 
@@ -1419,6 +1446,10 @@ class Backend(History):
                     # The prompt never dispatched. Preserve the terminal facts
                     # and the original draft guard until this transaction saves.
                     self._prelaunch_outcomes[rid] = dict(event)
+                    try:
+                        self._unsent.record(rid, event["status"], self.turns[rid].writer_stopped)
+                    except sqlite3.Error:
+                        self._missing_receipts.add(rid)
                     return
                 self._retire_turn(rid)
                 self.questions.pop(rid, None)
@@ -1497,6 +1528,8 @@ class Backend(History):
                 if status == "success" and run["status"] == "running":
                     self._propose(run)
                 settled_draft = self._recover_unsent_draft(run, source)
+                if settled_draft is not None:
+                    self.db.execute("DELETE FROM pending_drafts WHERE conversation=?", (settled_draft,))
                 self.db.commit()
                 if settled_draft is not None:
                     self._draft_recovery.pop(settled_draft, None)
