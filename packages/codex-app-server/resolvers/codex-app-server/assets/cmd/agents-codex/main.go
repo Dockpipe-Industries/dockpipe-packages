@@ -77,9 +77,10 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		return terminal("failure", "Invalid Codex adapter request.")
 	}
 	var prompt appserversupervisor.PromptInput
+	var inspectionRequest appserversupervisor.InspectionRequest
 	switch request.Operation {
 	case "start":
-		if request.Section != "" || request.Choice != nil || !validText(request.Prompt) ||
+		if request.Section != "" || request.Choice != nil || request.Search != nil || !validText(request.Prompt) ||
 			(request.Model != "" && !identifier.MatchString(request.Model)) ||
 			(request.Reasoning != "" && !identifier.MatchString(request.Reasoning)) ||
 			(request.Thread != "" && !identifier.MatchString(request.Thread)) {
@@ -92,9 +93,13 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		prompt = appserversupervisor.PromptInput{Text: request.Prompt, Image: image}
 		request.Image = nil
 	case "inspect":
-		if !appserversupervisor.InspectionSection(request.Section).Supported() || request.Prompt != "" || request.Model != "" ||
-			request.Reasoning != "" || request.Thread != "" || request.ReadOnly || request.ID != "" ||
+		if request.Prompt != "" || request.Model != "" ||
+			request.Reasoning != "" || request.ReadOnly || request.ID != "" ||
 			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.TerminalOutput {
+			return terminal("failure", "Invalid Codex inspection request.")
+		}
+		inspectionRequest, err = request.inspectionRequest()
+		if err != nil {
 			return terminal("failure", "Invalid Codex inspection request.")
 		}
 	default:
@@ -114,7 +119,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		return terminal("failure", err.Error())
 	}
 	if request.Operation == "inspect" {
-		return inspect(ctx, scanner, workspace, codex, appserversupervisor.InspectionSection(request.Section), output)
+		return inspect(ctx, scanner, workspace, codex, inspectionRequest, output)
 	}
 	adapter, err := newAdapter(request, workspace, codex, output)
 	if err != nil {
@@ -131,7 +136,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			if err != nil {
 				return
 			}
-			if message.Image != nil || message.TerminalOutput {
+			if message.Image != nil || message.TerminalOutput || message.Search != nil || message.Thread != "" {
 				continue
 			}
 			select {

@@ -71,7 +71,9 @@ func objectFields(raw json.RawMessage, allowed ...string) (map[string]json.RawMe
 	return fields, true
 }
 
-func uniqueJSONObjectKeys(raw json.RawMessage) bool {
+// uniqueJSONObjectKeys checks object shape and rejects duplicate keys.
+// exactNames reject differently cased aliases for fields decoded by Go.
+func uniqueJSONObjectKeys(raw json.RawMessage, exactNames ...string) bool {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	opening, err := decoder.Token()
 	if err != nil || opening != json.Delim('{') {
@@ -83,6 +85,11 @@ func uniqueJSONObjectKeys(raw json.RawMessage) bool {
 		name, ok := token.(string)
 		if err != nil || !ok || seen[name] {
 			return false
+		}
+		for _, exact := range exactNames {
+			if name != exact && strings.EqualFold(name, exact) {
+				return false
+			}
 		}
 		seen[name] = true
 		var value json.RawMessage

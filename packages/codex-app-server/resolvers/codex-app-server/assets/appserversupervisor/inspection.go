@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"dockpipe.packages/codex-app-server/providersession"
@@ -21,12 +22,15 @@ const (
 type InspectionSection string
 
 const (
-	InspectModels  InspectionSection = "models"
-	InspectAccount InspectionSection = "account"
-	InspectUsage   InspectionSection = "usage"
-	InspectSkills  InspectionSection = "skills"
-	InspectMCP     InspectionSection = "mcp"
-	InspectPlugins InspectionSection = "plugins"
+	InspectModels          InspectionSection = "models"
+	InspectAccount         InspectionSection = "account"
+	InspectUsage           InspectionSection = "usage"
+	InspectSkills          InspectionSection = "skills"
+	InspectMCP             InspectionSection = "mcp"
+	InspectPlugins         InspectionSection = "plugins"
+	InspectThreads         InspectionSection = "threads"
+	InspectArchivedThreads InspectionSection = "archived_threads"
+	InspectThreadMessages  InspectionSection = "thread_messages"
 )
 
 var (
@@ -38,11 +42,39 @@ var (
 // Supported reports whether a section has a bounded native read projection.
 func (s InspectionSection) Supported() bool {
 	switch s {
-	case InspectModels, InspectAccount, InspectUsage, InspectSkills, InspectMCP, InspectPlugins:
+	case InspectModels, InspectAccount, InspectUsage, InspectSkills, InspectMCP, InspectPlugins,
+		InspectThreads, InspectArchivedThreads, InspectThreadMessages:
 		return true
 	default:
 		return false
 	}
+}
+
+// InspectionRequest identifies an explicit read and its section-specific filter.
+type InspectionRequest struct {
+	Section InspectionSection
+	Thread  string
+	Search  string
+}
+
+// Validate validates filters before a native inspection process is started.
+func (request InspectionRequest) Validate() error {
+	switch request.Section {
+	case InspectThreads, InspectArchivedThreads:
+		if request.Thread != "" || !validToolText(request.Search, 256) ||
+			strings.ContainsAny(request.Search, "\r\n\t\u2028\u2029") {
+			return errInspectionResponse
+		}
+	case InspectThreadMessages:
+		if !validID(request.Thread) || request.Search != "" {
+			return errInspectionResponse
+		}
+	default:
+		if !request.Section.Supported() || request.Thread != "" || request.Search != "" {
+			return errInspectionResponse
+		}
+	}
+	return nil
 }
 
 // InspectionOption is the complete metadata projection allowed out of the adapter.
@@ -55,7 +87,12 @@ type InspectionOption struct {
 // Inspect reads one section from a dedicated App Server child with an in-memory
 // audit. The child receives only initialization and allowlisted read requests.
 func Inspect(parent context.Context, executable, workspace string, section InspectionSection) ([]InspectionOption, error) {
-	if _, valid := boundedLocalPath(workspace); !valid || !section.Supported() {
+	return InspectWithRequest(parent, executable, workspace, InspectionRequest{Section: section})
+}
+
+// InspectWithRequest performs the section's bounded read with optional filters.
+func InspectWithRequest(parent context.Context, executable, workspace string, request InspectionRequest) ([]InspectionOption, error) {
+	if _, valid := boundedLocalPath(workspace); !valid || request.Validate() != nil {
 		return nil, errInspectionResponse
 	}
 	ctx, cancel := context.WithTimeout(parent, inspectionDeadline)
@@ -74,7 +111,7 @@ func Inspect(parent context.Context, executable, workspace string, section Inspe
 	var options []InspectionOption
 	err = supervisor.Start(ctx)
 	if err == nil {
-		options, err = supervisor.inspect(ctx, filepath.Clean(workspace), section)
+		options, err = supervisor.inspect(ctx, filepath.Clean(workspace), request)
 	}
 	shutdownCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
 	defer stop()
@@ -110,12 +147,12 @@ func inspectionNotifications() func(string, json.RawMessage) DisconnectReason {
 	}
 }
 
-func (s *Supervisor) inspect(ctx context.Context, workspace string, section InspectionSection) ([]InspectionOption, error) {
+func (s *Supervisor) inspect(ctx context.Context, workspace string, request InspectionRequest) ([]InspectionOption, error) {
 	client, ready := s.lifecycleReady()
 	if !ready {
 		return nil, ErrLifecycleUnavailable
 	}
-	switch section {
+	switch request.Section {
 	case InspectModels:
 		result, err := s.lifecycleRequest(ctx, client, "model/list", map[string]any{"limit": maxInspectionRows, "includeHidden": false})
 		if err != nil {
@@ -127,7 +164,7 @@ func (s *Supervisor) inspect(ctx context.Context, workspace string, section Insp
 		if err != nil {
 			return nil, err
 		}
-		if section == InspectAccount {
+		if request.Section == InspectAccount {
 			return []InspectionOption{{ID: "account", Text: account.description()}}, nil
 		}
 		if account.Type != "chatgpt" {
@@ -149,7 +186,11 @@ func (s *Supervisor) inspect(ctx context.Context, workspace string, section Insp
 		if err != nil {
 			return nil, err
 		}
-		return projectInspectionConfig(result, section)
+		return projectInspectionConfig(result, request.Section)
+	case InspectThreads, InspectArchivedThreads:
+		return s.inspectThreadList(ctx, client, workspace, request)
+	case InspectThreadMessages:
+		return s.inspectThreadMessages(ctx, client, workspace, request.Thread)
 	default:
 		return nil, errInspectionResponse
 	}
