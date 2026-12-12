@@ -114,13 +114,15 @@ func TestBridgeStopsWhileWaitingForAnAnswer(t *testing.T) {
 
 func TestBridgePreservesAnswerReceiptWhenStopping(t *testing.T) {
 	for _, test := range []struct {
-		name     string
-		prompt   string
-		status   string
-		releases bool
+		name        string
+		prompt      string
+		status      string
+		releases    bool
+		holdReceipt bool
 	}{
 		{name: "confirmed interrupt", prompt: fixtureResolveAnsweredQuestion, status: "cancelled", releases: true},
 		{name: "missing resolution", prompt: fixtureHoldAnsweredQuestion, status: "unknown"},
+		{name: "resolved without local receipt", prompt: fixtureResolveAnsweredQuestion, status: "unknown", holdReceipt: true},
 		{name: "next question", prompt: fixtureAskNextQuestion, status: "unknown", releases: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -149,8 +151,10 @@ func TestBridgePreservesAnswerReceiptWhenStopping(t *testing.T) {
 			controls := make(chan inputMessage)
 			events := make(chan providersession.Event)
 			successorReceived := make(chan struct{})
+			resolutionReceived := make(chan struct{})
 			go func() {
 				questions := 0
+				var firstQuestion providersession.Correlation
 				for {
 					var event providersession.Event
 					select {
@@ -165,9 +169,14 @@ func TestBridgePreservesAnswerReceiptWhenStopping(t *testing.T) {
 					}
 					if event.Kind == providersession.EventUserInputRequested {
 						questions++
-						if questions == 2 {
+						if questions == 1 {
+							firstQuestion = event.Correlation
+						} else if questions == 2 {
 							close(successorReceived)
 						}
+					}
+					if event.Summary == "user_input_resolved" && event.Correlation == firstQuestion {
+						close(resolutionReceived)
 					}
 				}
 			}()
@@ -234,10 +243,12 @@ func TestBridgePreservesAnswerReceiptWhenStopping(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("native answer delivery did not finish")
 			}
-			if test.prompt == fixtureAskNextQuestion {
+			if test.prompt == fixtureAskNextQuestion || test.holdReceipt {
 				if err := os.WriteFile(marker+".release", nil, 0o600); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if test.prompt == fixtureAskNextQuestion {
 				if err := waitForFixtureMarker(marker + ".next"); err != nil {
 					t.Fatal("native Codex did not send the successor question")
 				}
@@ -247,10 +258,22 @@ func TestBridgePreservesAnswerReceiptWhenStopping(t *testing.T) {
 					t.Fatal("bridge did not receive the successor question")
 				}
 			}
-			close(releaseReceipt)
-			receipt := read()
-			if receipt.Type != "answer_received" || receipt.ID != question.ID {
-				t.Fatalf("Stop lost the receipt for the submitted answer: %+v", receipt)
+			messages := []outputMessage{thread, question}
+			expectedTypes := []string{"thread", "question"}
+			if test.holdReceipt {
+				select {
+				case <-resolutionReceived:
+				case <-ctx.Done():
+					t.Fatal("bridge did not receive the native answer resolution")
+				}
+			} else {
+				close(releaseReceipt)
+				receipt := read()
+				if receipt.Type != "answer_received" || receipt.ID != question.ID {
+					t.Fatalf("Stop lost the receipt for the submitted answer: %+v", receipt)
+				}
+				messages = append(messages, receipt)
+				expectedTypes = append(expectedTypes, "answer_received")
 			}
 			if test.releases && test.prompt != fixtureAskNextQuestion {
 				if err := os.WriteFile(marker+".release", nil, 0o600); err != nil {
@@ -259,12 +282,17 @@ func TestBridgePreservesAnswerReceiptWhenStopping(t *testing.T) {
 			}
 
 			completed := read()
-			checkEvents(t, []outputMessage{thread, question, receipt, completed}, test.status, "thread", "question", "answer_received", "done")
+			messages = append(messages, completed)
+			expectedTypes = append(expectedTypes, "done")
+			checkEvents(t, messages, test.status, expectedTypes...)
 			if test.prompt == fixtureHoldAnsweredQuestion && !strings.Contains(completed.Text, "did not resolve the submitted answer") {
 				t.Fatalf("bridge did not reach the bounded resolution fallback: %+v", completed)
 			}
 			if test.prompt == fixtureAskNextQuestion && !strings.Contains(completed.Text, "while it was waiting for an answer") {
 				t.Fatalf("bridge did not stop on the unanswered successor question: %+v", completed)
+			}
+			if test.holdReceipt && !strings.Contains(completed.Text, "Codex resolved the submitted answer. The local answer receipt could not be confirmed") {
+				t.Fatalf("bridge did not distinguish native resolution and the unconfirmed receipt: %+v", completed)
 			}
 			if test.status == "cancelled" {
 				if _, err := os.Stat(marker + ".interrupt"); err != nil {

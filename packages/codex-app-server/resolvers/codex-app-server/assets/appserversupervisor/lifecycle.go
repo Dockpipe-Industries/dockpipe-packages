@@ -501,6 +501,15 @@ func (s *Supervisor) threadOperation(ctx context.Context, method string, referen
 	return current, nil
 }
 
+// TurnStartPending reports whether the supervisor still awaits a validated
+// turn/start reply. Once the turn ID is installed, publication and audit may
+// still be in progress. Callers must await StartTurn before using the turn.
+func (s *Supervisor) TurnStartPending() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lifecycle.startPending
+}
+
 // StartTurn allows one active turn for the supervisor-owned thread. The input
 // is deliberately an opaque reference rather than a retained prompt.
 func (s *Supervisor) StartTurn(ctx context.Context, reference LifecycleReference, policy LifecyclePolicy, input InputReference) (LifecycleReference, error) {

@@ -558,8 +558,8 @@ func checkStopDuringDispatch(t *testing.T, prompt string, release bool) {
 			if message.Status != "unknown" || message.Text != "The turn outcome could not be confirmed." {
 				t.Fatalf("expected unconfirmed start: %+v", message)
 			}
-		case <-time.After(2500 * time.Millisecond):
-			t.Fatal("Stop waited for an unanswered turn/start")
+		case <-ctx.Done():
+			t.Fatal("Stop exceeded the startup and shutdown budgets")
 		}
 		return
 	}
