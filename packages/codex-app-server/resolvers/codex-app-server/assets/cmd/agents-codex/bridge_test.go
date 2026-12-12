@@ -78,6 +78,17 @@ func fakeEnvironment(t *testing.T) (string, string) {
 
 func scriptedTurn(t *testing.T, start inputMessage, controls func(outputMessage) (*inputMessage, bool)) []outputMessage {
 	t.Helper()
+	return scriptedTurnWithControls(t, start, func(message outputMessage) ([]inputMessage, bool) {
+		control, closeInput := controls(message)
+		if control != nil {
+			return []inputMessage{*control}, closeInput
+		}
+		return nil, closeInput
+	})
+}
+
+func scriptedTurnWithControls(t *testing.T, start inputMessage, controls func(outputMessage) ([]inputMessage, bool)) []outputMessage {
+	t.Helper()
 	input, inputWriter := io.Pipe()
 	result, outputWriter := io.Pipe()
 	done := make(chan struct{})
@@ -110,11 +121,13 @@ func scriptedTurn(t *testing.T, start inputMessage, controls func(outputMessage)
 			break
 		}
 		messages = append(messages, message)
-		if next, closeInput := controls(message); next != nil {
-			if err := encoder.Encode(next); err != nil {
+		next, closeInput := controls(message)
+		for _, control := range next {
+			if err := encoder.Encode(control); err != nil {
 				t.Fatal(err)
 			}
-		} else if closeInput {
+		}
+		if closeInput {
 			_ = inputWriter.Close()
 		}
 	}
@@ -138,7 +151,8 @@ func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
 	start := inputMessage{Version: 1, Operation: "start", Prompt: "stream and steer", StateDir: state, ReadOnly: true, Reasoning: "low"}
 	steerOnDelta := func(message outputMessage) (*inputMessage, bool) {
 		if message.Type == "delta" {
-			return &inputMessage{Operation: "steer", Text: "Please inspect the interface."}, false
+			text := "Please inspect the interface."
+			return &inputMessage{Operation: "steer", Text: &text}, false
 		}
 		return nil, false
 	}
@@ -198,6 +212,53 @@ func TestBridgeForwardsApprovalAndCancelsOnEOF(t *testing.T) {
 	checkEvents(t, cancelled, "cancelled", "thread", "delta", "done")
 }
 
+func TestBridgeAnswersApprovalBeforeSteerReply(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "approval before steer reply", StateDir: state}
+	messages := scriptedTurn(t, start, func(message outputMessage) (*inputMessage, bool) {
+		switch message.Type {
+		case "delta":
+			text := "Review the command first."
+			return &inputMessage{Operation: "steer", Text: &text}, false
+		case "approval":
+			allow := true
+			return &inputMessage{Operation: "decision", ID: message.ID, Allow: &allow}, false
+		default:
+			return nil, false
+		}
+	})
+	checkEvents(t, messages, "success", "thread", "delta", "tool", "approval", "decision_received", "done")
+	if messages[4].ID != messages[3].ID {
+		t.Fatalf("decision receipt addressed the wrong request: %+v", messages[4])
+	}
+}
+
+func TestBridgeCancelsAnIncompleteInitialFrame(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	output := newOutputStream(io.Discard, nil)
+	defer output.close()
+	result := make(chan outputMessage, 1)
+	go func() { result <- run(ctx, reader, output) }()
+	// A structurally incomplete frame keeps the reader blocked while stdin
+	// stays open, just as it can during termination of the standalone CLI.
+	if _, err := io.WriteString(writer, `{"op":`); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case terminal := <-result:
+		if terminal.Type != "done" || terminal.Status != "cancelled" {
+			t.Fatalf("incomplete frame cancellation = %+v", terminal)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancellation could not stop an incomplete frame")
+	}
+}
+
 func TestBridgeDoesNotResumeAnUnknownTurn(t *testing.T) {
 	_, state := fakeEnvironment(t)
 	start := inputMessage{Version: 1, Operation: "start", Prompt: "disconnect", StateDir: state}
@@ -246,7 +307,9 @@ func TestBridgeOutputStallCancelsTheOwner(t *testing.T) {
 		t.Fatal("blocked stdout did not cancel the owner")
 	}
 	_ = reader.Close()
-	stream.close()
+	if stream.close() {
+		t.Fatal("a stdout stall was reported as a completed drain")
+	}
 }
 
 func TestBridgeFlushesTerminalFrameWhileReaderMakesProgress(t *testing.T) {
@@ -256,11 +319,8 @@ func TestBridgeFlushesTerminalFrameWhileReaderMakesProgress(t *testing.T) {
 	stream := newOutputStream(writer, nil)
 	stream.write(outputMessage{Type: "delta", Text: "answer"})
 	stream.write(terminal("success", ""))
-	flushed := make(chan struct{})
-	go func() {
-		defer close(flushed)
-		stream.close()
-	}()
+	flushed := make(chan bool, 1)
+	go func() { flushed <- stream.close() }()
 
 	scanner := bufio.NewScanner(reader)
 	for _, want := range []string{"delta", "done"} {
@@ -281,7 +341,10 @@ func TestBridgeFlushesTerminalFrameWhileReaderMakesProgress(t *testing.T) {
 		}
 	}
 	select {
-	case <-flushed:
+	case ok := <-flushed:
+		if !ok {
+			t.Fatal("a progressing reader was reported as stalled")
+		}
 	case <-time.After(outputWriteDeadline):
 		t.Fatal("flush did not finish after the terminal frame")
 	}
@@ -354,7 +417,8 @@ func TestBridgeCancelsWithoutWaitingForSteerReply(t *testing.T) {
 	if err := encoder.Encode(inputMessage{Version: 1, Operation: "start", Prompt: "hold steer", StateDir: state}); err != nil {
 		t.Fatal(err)
 	}
-	if err := encoder.Encode(inputMessage{Operation: "steer", Text: "Wait for confirmation."}); err != nil {
+	text := "Wait for confirmation."
+	if err := encoder.Encode(inputMessage{Operation: "steer", Text: &text}); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.After(3 * time.Second)
@@ -428,6 +492,8 @@ func runFakeCodex() error {
 		}
 	}
 	prompt := ""
+	var questionReplyID uint64
+	var waitingSteerReply *uint64
 	workspace := ""
 	resumed := false
 	for {
@@ -518,6 +584,26 @@ func runFakeCodex() error {
 				return nil
 			}
 			notice("thread/status/changed", map[string]any{"threadId": threadID, "status": map[string]string{"type": "active"}})
+			switch prompt {
+			case "request user input", "request user input then stop", "request secret input", "drop answer transport", "unrelated question":
+				if prompt == "unrelated question" {
+					itemNotice("item/started", "agentMessage", "", "")
+				}
+				questionReplyID = 80
+				if err := sendFakeQuestion(encoder, threadID, turnID, questionReplyID, prompt == "request secret input"); err != nil {
+					return err
+				}
+				if prompt == "drop answer transport" {
+					if err := os.Stdin.Close(); err != nil {
+						return err
+					}
+					// Stay alive so the bridge must handle the failed write,
+					// independently of an App Server exit.
+					time.Sleep(5 * time.Second)
+					return nil
+				}
+				continue
+			}
 			if prompt == "request approval" || prompt == "request approval then interrupt" || prompt == "restricted approval" {
 				itemNotice("item/started", "commandExecution", "inProgress", "")
 				id := uint64(0)
@@ -552,6 +638,19 @@ func runFakeCodex() error {
 			if json.Unmarshal(request.Params, &params) != nil || params.ExpectedTurnID != turnID {
 				return errors.New("incorrect steering correlation")
 			}
+			if prompt == "approval before steer reply" {
+				id := request.ID
+				waitingSteerReply = &id
+				itemNotice("item/completed", "agentMessage", "", "draft")
+				itemNotice("item/started", "commandExecution", "inProgress", "")
+				approvalID := uint64(0)
+				params := map[string]any{
+					"threadId": threadID, "turnId": turnID, "itemId": itemID,
+					"command": "pwd", "cwd": workspace, "startedAtMs": 10,
+				}
+				_ = encoder.Encode(fakeEnvelope{ID: &approvalID, Method: "item/commandExecution/requestApproval", Params: params})
+				continue
+			}
 			if prompt == "hold steer" {
 				if err := os.WriteFile(os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER"), nil, 0o600); err != nil {
 					return err
@@ -566,6 +665,24 @@ func runFakeCodex() error {
 			response(struct{}{})
 			terminalNotice("interrupted")
 		case "":
+			if questionReplyID != 0 {
+				if prompt != "request user input" {
+					return errors.New("received an unwanted answer")
+				}
+				if err := verifyFakeAnswer(request.ID, request.Result, questionReplyID); err != nil {
+					return err
+				}
+				notice("serverRequest/resolved", map[string]any{"threadId": threadID, "requestId": questionReplyID})
+				if questionReplyID == 80 {
+					questionReplyID++
+					if err := sendFakeQuestion(encoder, threadID, turnID, questionReplyID, false); err != nil {
+						return err
+					}
+				} else {
+					terminalNotice("completed")
+				}
+				continue
+			}
 			var result struct {
 				Decision string `json:"decision"`
 			}
@@ -573,6 +690,13 @@ func runFakeCodex() error {
 				return errors.New("uncorrelated approval decision")
 			}
 			if prompt == "restricted approval" && result.Decision == "decline" {
+				continue
+			}
+			if prompt == "approval before steer reply" && waitingSteerReply != nil && result.Decision == "accept" {
+				_ = encoder.Encode(fakeEnvelope{ID: waitingSteerReply, Result: map[string]string{"turnId": turnID}})
+				notice("serverRequest/resolved", map[string]any{"threadId": threadID, "requestId": request.ID})
+				itemNotice("item/completed", "commandExecution", "completed", "")
+				terminalNotice("completed")
 				continue
 			}
 			if (prompt != "request approval" && prompt != "request approval then interrupt") || result.Decision != "accept" {

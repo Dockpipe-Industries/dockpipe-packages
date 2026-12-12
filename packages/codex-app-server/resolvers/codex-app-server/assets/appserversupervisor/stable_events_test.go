@@ -162,7 +162,8 @@ func TestEarlyEventPublicationUsesTurnStartContext(t *testing.T) {
 	s, child, scanner := initializedStableLifecycle(t)
 	policy := selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})
 	thread := startStableFixtureThread(t, s, child, scanner, policy)
-	for len(s.events) < cap(s.events)-1 {
+	// Leave one ordinary slot for turn_started and one reserved terminal slot.
+	for len(s.events) < cap(s.events)-2 {
 		s.events <- providersession.Event{}
 	}
 	ctx, cancel := context.WithCancel(context.Background())

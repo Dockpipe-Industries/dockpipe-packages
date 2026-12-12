@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import tempfile
@@ -74,24 +75,62 @@ def bridge_binary(source, go, environment):
     return binary
 
 
-def installed_tool(name):
-    """Skip relative search paths and executables supplied by the workspace."""
+def trusted_path_directories():
+    """Return canonical external PATH directories, excluding project-controlled entries."""
     workspace = Path.cwd().resolve()
-    filename = name + ".exe" if os.name == "nt" else name
+    directories = []
     for entry in os.get_exec_path():
         directory = Path(entry)
         if not directory.is_absolute():
             continue
-        candidate = directory / filename
         try:
-            resolved = candidate.resolve(strict=True)
-            parent = directory.resolve(strict=True)
+            resolved = directory.resolve(strict=True)
         except (OSError, RuntimeError):
             continue
-        if any(path.is_relative_to(workspace) for path in (candidate, parent, resolved)):
+        if directory.is_relative_to(workspace) or resolved.is_relative_to(workspace) or not resolved.is_dir():
             continue
-        if resolved.is_file() and os.access(resolved, os.X_OK):
-            return str(resolved)
+        if resolved not in directories:
+            directories.append(resolved)
+    return directories
+
+
+def windows_npm_codex_candidates(directory):
+    """Find npm's native optional-package executable without interpreting command shims."""
+    machine = platform.machine().lower()
+    if machine in ("arm64", "aarch64"):
+        target, package = "aarch64-pc-windows-msvc", "codex-win32-arm64"
+    elif machine in ("amd64", "x86_64"):
+        target, package = "x86_64-pc-windows-msvc", "codex-win32-x64"
+    else:
+        return []
+    modules = directory / "node_modules"
+    primary = modules / "@openai" / "codex"
+    roots = [
+        modules / "@openai" / package / "vendor",
+        primary / "node_modules" / "@openai" / package / "vendor",
+        primary / "vendor",
+    ]
+    return [root / target / "bin" / "codex.exe" for root in roots]
+
+
+def installed_tool(name):
+    """Select a canonical executable outside the project, never a shell command shim."""
+    workspace = Path.cwd().resolve()
+    windows = sys.platform == "win32"
+    filename = name + ".exe" if windows else name
+    for directory in trusted_path_directories():
+        candidates = [directory / filename]
+        if windows and name == "codex":
+            candidates.extend(windows_npm_codex_candidates(directory))
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if candidate.is_relative_to(workspace) or resolved.is_relative_to(workspace):
+                continue
+            if resolved.is_file() and os.access(resolved, os.X_OK):
+                return str(resolved)
     raise ValueError(f"No installed {name} executable found outside the workspace.")
 
 
@@ -99,14 +138,15 @@ def main():
     go = installed_tool("go")
     codex = installed_tool("codex")
     environment = os.environ.copy()
+    environment["PATH"] = os.pathsep.join(str(path) for path in trusted_path_directories())
     for key in ("GOARCH", "GOOS", "GOFLAGS", "GOTOOLDIR"):
         environment.pop(key, None)
     environment.update(
         GOENV="off", GOWORK="off", GOTOOLCHAIN="local", GO111MODULE="on", CGO_ENABLED="0"
     )
     binary = bridge_binary(Path(__file__).resolve().parent, os.path.abspath(go), environment)
-    os.environ["DOCKPIPE_AGENTS_CODEX_BIN"] = codex
-    os.execv(binary, [str(binary)])
+    environment["DOCKPIPE_AGENTS_CODEX_BIN"] = codex
+    os.execve(binary, [str(binary)], environment)
 
 
 if __name__ == "__main__":

@@ -194,7 +194,7 @@ func projectInspectionSkills(raw json.RawMessage, workspace string) ([]Inspectio
 }
 
 func validSkillDisplayName(name string) bool {
-	const maxSkillNameCharacters = 64
+	const maxSkillNameCharacters = 128
 	return name != "" && strings.TrimSpace(name) == name && !strings.ContainsAny(name, "\r\n\t") &&
 		validToolText(name, maxSkillNameCharacters*utf8.UTFMax) && utf8.RuneCountInString(name) <= maxSkillNameCharacters
 }

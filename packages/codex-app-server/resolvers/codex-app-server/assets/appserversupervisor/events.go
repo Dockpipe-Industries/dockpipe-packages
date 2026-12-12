@@ -144,6 +144,9 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		if status != s.lifecycle.threadStatus && !validThreadTransition(s.lifecycle.threadStatus, status) {
 			return DisconnectEventOrdering
 		}
+		if s.lifecycle.startPending && status == "idle" {
+			return ""
+		}
 		if s.initialization.StableWire && s.lifecycle.active && status == "idle" {
 			s.lifecycle.deferredIdle = true
 			return ""
@@ -194,6 +197,9 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		}
 		if s.lifecycle.threadStatus != "" && !validThreadTransition(s.lifecycle.threadStatus, status) {
 			return DisconnectEventOrdering
+		}
+		if s.lifecycle.startPending && status == "idle" {
+			return ""
 		}
 		if s.initialization.StableWire && s.lifecycle.active && status == "idle" {
 			s.lifecycle.deferredIdle = true
@@ -367,10 +373,12 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			return reason
 		}
 		s.mu.Lock()
-		if !s.lifecycle.deferredIdle || s.state == providersession.StateDisconnected || s.lifecycle.pending != nil {
+		deferredIdle := s.lifecycle.deferredIdle
+		s.lifecycle.deferredIdle = false
+		if !deferredIdle || s.state == providersession.StateDisconnected ||
+			s.lifecycle.startPending || s.lifecycle.active || s.lifecycle.pending != nil {
 			return ""
 		}
-		s.lifecycle.deferredIdle = false
 		s.lifecycle.threadStatus = "idle"
 		persistIdle = true
 		summary, correlation = "thread_idle", s.eventCorrelation("", "")
@@ -379,6 +387,11 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 	}
 	s.sequence++
 	event := providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.sequence, OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventProgress, Correlation: correlation, Summary: summary}
+	var idleDone chan struct{}
+	if persistIdle {
+		idleDone = make(chan struct{})
+		s.lifecycle.idlePublishing = idleDone
+	}
 	s.mu.Unlock()
 	reason := s.publishOrderedContext(ctx, event, "event", "completed", auditLifecycle(s.State()), func() DisconnectReason {
 		if persistIdle {
@@ -392,6 +405,12 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		return ""
 	})
 	s.mu.Lock()
+	if idleDone != nil {
+		if s.lifecycle.idlePublishing == idleDone {
+			s.lifecycle.idlePublishing = nil
+		}
+		close(idleDone)
+	}
 	return reason
 }
 

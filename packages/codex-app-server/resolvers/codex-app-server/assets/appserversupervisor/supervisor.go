@@ -119,11 +119,7 @@ func (l HostLauncher) validateLaunch() error {
 		return errors.New("direct codex executable is required")
 	}
 	name := strings.ToLower(filepath.Base(l.Executable))
-	// The npm installation exposes a codex symlink. Launch the verified
-	// absolute target without following the original link a second time.
-	npmLauncher := filepath.Join("@openai", "codex", "bin", "codex.js")
-	directScript := filepath.IsAbs(l.Executable) && strings.HasSuffix(filepath.Clean(l.Executable), string(filepath.Separator)+npmLauncher)
-	if name != "codex" && name != "codex.exe" && !directScript {
+	if !allowedCodexTarget(l.Executable) {
 		return errors.New("only the direct codex app-server executable is permitted")
 	}
 	if isShell(name) || len(l.Args) != 2 || l.Args[0] != "app-server" || l.Args[1] != "--stdio" {
@@ -152,7 +148,12 @@ func (l HostLauncher) Start(ctx context.Context) (Child, error) {
 			args = append(args, "-c", "features."+feature+"=false")
 		}
 	}
-	cmd := exec.Command(l.Executable, args...)
+	executable, environment, err := checkedHostLaunch(l.Executable)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(executable, args...)
+	cmd.Env = environment
 	// Bound Wait when a command shim exits but leaves a descendant holding the
 	// private stdio handles. This affects only post-exit pipe drainage.
 	cmd.WaitDelay = hostPipeWaitDelay
@@ -236,6 +237,7 @@ type Supervisor struct {
 	stdout                 io.ReadCloser
 	client                 *protocolClient
 	initializationInfo     InitializationInfo
+	pendingInitialization  *InitializationInfo
 	modelCatalog           *providersession.ModelReasoningCatalog
 	defaultModel           string
 	nativePolicyCatalog    *NativePolicyCatalog
@@ -254,15 +256,16 @@ type Supervisor struct {
 	waitDone               chan struct{}
 	record                 ShutdownRecord
 
-	published      atomic.Uint64
-	publication    sync.Mutex
-	advanced       chan struct{}
-	publishing     *AuditRecord
-	auditFailed    bool
-	disconnectOnce sync.Once
-	shutdownOnce   sync.Once
-	shutdownDone   chan struct{}
-	shutdownErr    error
+	published           atomic.Uint64
+	publication         sync.Mutex
+	advanced            chan struct{}
+	publishing          *AuditRecord
+	auditFailed         bool
+	disconnectOnce      sync.Once
+	disconnectPublished chan struct{}
+	shutdownOnce        sync.Once
+	shutdownDone        chan struct{}
+	shutdownErr         error
 }
 
 // DurableIdentity supplies package-owned opaque references that remain unique
@@ -327,19 +330,20 @@ func newWithStoresAndIdentity(session providersession.SessionRef, launcher Launc
 		return nil, errors.New("safe durable supervisor identity is required")
 	}
 	return &Supervisor{
-		session:          session,
-		launcher:         launcher,
-		deadlines:        deadlines,
-		initialization:   initialization,
-		store:            store,
-		audit:            newAuditJournal(session, identity.RecoveryEvidence, auditStore),
-		state:            providersession.StateReady,
-		events:           make(chan providersession.Event, 16),
-		processRef:       identity.ProcessIncarnationID,
-		connectionRef:    identity.ConnectionID,
-		recoveryEvidence: identity.RecoveryEvidence,
-		shutdownDone:     make(chan struct{}),
-		advanced:         make(chan struct{}),
+		session:             session,
+		launcher:            launcher,
+		deadlines:           deadlines,
+		initialization:      initialization,
+		store:               store,
+		audit:               newAuditJournal(session, identity.RecoveryEvidence, auditStore),
+		state:               providersession.StateReady,
+		events:              make(chan providersession.Event, 16),
+		processRef:          identity.ProcessIncarnationID,
+		connectionRef:       identity.ConnectionID,
+		recoveryEvidence:    identity.RecoveryEvidence,
+		shutdownDone:        make(chan struct{}),
+		disconnectPublished: make(chan struct{}),
+		advanced:            make(chan struct{}),
 	}, nil
 }
 
@@ -453,19 +457,27 @@ func (s *Supervisor) deliverOrdered(ctx context.Context, event providersession.E
 			s.auditFailure()
 			return DisconnectAuditFailure
 		}
-		s.mu.RLock()
+		s.mu.Lock()
 		staleIdle := event.Summary == "thread_idle" && (s.lifecycle.startPending || s.lifecycle.active)
-		if !staleIdle {
+		// Reserve one slot so a terminal event never evicts sequenced progress.
+		if !staleIdle && len(s.events) < cap(s.events)-1 {
 			select {
 			case s.events <- event:
-				s.mu.RUnlock()
+				// An observer of Ready must see the initialized client, while
+				// no caller can enter the lifecycle before durable publication.
+				if event.Summary == "initialized" && s.pendingInitialization != nil && s.state != providersession.StateDisconnected {
+					s.initializationInfo = *s.pendingInitialization
+					s.pendingInitialization = nil
+					s.initialized = true
+				}
+				s.mu.Unlock()
 				s.advanceLocked(event.Sequence)
 				s.publication.Unlock()
 				return ""
 			default:
 			}
 		}
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		s.publication.Unlock()
 		if staleIdle {
 			s.failDelivery(DisconnectPersistenceFailure)
@@ -488,20 +500,12 @@ func (s *Supervisor) advanceLocked(sequence uint64) {
 	s.advanced = make(chan struct{})
 }
 
-// A stalled consumer must never prevent cleanup. Retain terminal evidence
-// in preference to the oldest queued progress report on overflow.
+// Only the publication owner sends to events. Normal delivery always
+// leaves room for one final projection, even with a stalled consumer.
 func (s *Supervisor) deliverTerminal(event providersession.Event) {
 	select {
 	case s.events <- event:
 	default:
-		select {
-		case <-s.events:
-		default:
-		}
-		select {
-		case s.events <- event:
-		default:
-		}
 	}
 }
 
@@ -522,12 +526,8 @@ func (s *Supervisor) failDelivery(reason DisconnectReason) {
 	s.auditFailed = true
 	sequence := s.published.Load() + 1
 	pending := s.publishing
-	// A failed idle snapshot invalidates the provisional idle transition.
-	// Replace it at the next stream position. For other audited events the
-	// failure is distinct and invalidates the gap rather than reusing its ID.
-	if pending != nil && pending.Summary != "thread_idle" {
-		sequence = pending.EventSequence + 1
-	}
+	// This terminal projection invalidates the stream at its next unread
+	// position. The durable journal has an independent committed cursor.
 	s.mu.Lock()
 	s.state = providersession.StateDisconnected
 	s.clearPrivateStateLocked()
@@ -550,15 +550,17 @@ func (s *Supervisor) failDelivery(reason DisconnectReason) {
 func (s *Supervisor) recordDeliveryFailure(record AuditRecord, terminal providersession.Event) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.deadlines.Request)
 	defer cancel()
-	failedSequence := record.EventSequence
 	record.EventSequence = 0
 	record.Outcome = "failed"
 	if err := s.audit.append(ctx, record); err != nil {
 		return
 	}
-	if terminal.Sequence > failedSequence {
-		record.EventSequence = terminal.Sequence
-	}
+	// The original save may have failed before or after installation.
+	// Once the marker succeeds, the journal has serialized both attempts.
+	s.audit.mu.Lock()
+	record.EventSequence = s.audit.document.LastEvent + 1
+	s.audit.mu.Unlock()
+	record.Progress = auditProgress(record.EventSequence)
 	record.Operation, record.Lifecycle, record.Summary = "disconnect", "disconnected", terminal.Summary
 	record.Correlation = providersession.Correlation{}
 	_ = s.audit.append(ctx, record)
@@ -642,6 +644,13 @@ func (s *Supervisor) startReserved(ctx context.Context, emitReady bool) error {
 
 	select {
 	case result := <-launched:
+		if startupCtx.Err() != nil {
+			if result.child != nil {
+				go reapChild(result.child)
+			}
+			s.expireStartup()
+			return ErrStartupDeadline
+		}
 		if result.err != nil || result.child == nil {
 			if result.child == nil {
 				s.mu.Lock()
@@ -681,28 +690,52 @@ func (s *Supervisor) startReserved(ctx context.Context, emitReady bool) error {
 			notificationHandler = inspectionNotifications()
 			requestHandler = nil
 		}
-		client := newProtocolClientWithHandlers(stdin, stdout, s.deadlines.Liveness, s.fail, notificationHandler, requestHandler, s.initialization.StableWire)
+		client := newProtocolClientWithHandlers(stdin, stdout, s.deadlines.Liveness, func(reason DisconnectReason) {
+			if reason == DisconnectRequestDeadline && errors.Is(startupCtx.Err(), context.DeadlineExceeded) {
+				reason = DisconnectStartupDeadline
+			}
+			s.fail(reason)
+		}, notificationHandler, requestHandler, s.initialization.StableWire)
 		s.client = client
 		s.mu.Unlock()
 		go s.waitForChild(result.child, waitDone, client.readDone)
-		info, err := client.initialize(ctx, s.deadlines.Request, s.initialization)
+		info, err := client.initialize(startupCtx, s.deadlines.Request, s.initialization)
+		if startupCtx.Err() != nil {
+			s.expireStartup()
+			return ErrStartupDeadline
+		}
 		if err != nil {
 			s.fail(client.failureReason())
 			return errors.New("app server initialization did not complete")
 		}
+		if emitReady {
+			s.mu.Lock()
+			s.pendingInitialization = &info
+			s.mu.Unlock()
+		}
+		if emitReady && !s.emitContext(startupCtx, providersession.StateReady, "initialized", "initialization", "completed") {
+			if startupCtx.Err() != nil {
+				s.expireStartup()
+				return ErrStartupDeadline
+			}
+			return errors.New("app server audit journal failed during initialization")
+		}
 		s.mu.Lock()
+		if startupCtx.Err() != nil {
+			s.mu.Unlock()
+			s.expireStartup()
+			return ErrStartupDeadline
+		}
 		if s.state == providersession.StateDisconnected {
 			s.mu.Unlock()
 			return errors.New("app server disconnected during initialization")
 		}
-		s.initializationInfo = info
-		s.initialized = true
-		s.mu.Unlock()
-		if emitReady {
-			if !s.emit(providersession.StateReady, "initialized", "initialization", "completed") {
-				return errors.New("app server audit journal failed during initialization")
-			}
+		if !emitReady {
+			// Recovery validates its own snapshot before emitting readiness.
+			s.initializationInfo = info
+			s.initialized = true
 		}
+		s.mu.Unlock()
 		return nil
 	case <-startupCtx.Done():
 		go reapLateLaunch(launched)
@@ -806,6 +839,23 @@ func (s *Supervisor) Shutdown(ctx context.Context) error {
 	}
 }
 
+// WaitDisconnect is the storage barrier for callers removing the attempt
+// directory after Shutdown. Confirmed child exit alone does not imply that
+// the final audit write has finished. Keep the directory on any failure.
+func (s *Supervisor) WaitDisconnect(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.disconnectPublished:
+		s.publication.Lock()
+		defer s.publication.Unlock()
+		if s.auditFailed {
+			return errors.New("disconnect audit is not confirmed")
+		}
+		return nil
+	}
+}
+
 func (s *Supervisor) disconnect(reason DisconnectReason) {
 	s.disconnectOnce.Do(func() {
 		s.mu.Lock()
@@ -827,11 +877,15 @@ func (s *Supervisor) disconnect(reason DisconnectReason) {
 			_ = stdout.Close()
 		}
 		s.startShutdown()
-		s.publish(event, "disconnect", "failed", "disconnected")
+		go func() {
+			defer close(s.disconnectPublished)
+			s.publish(event, "disconnect", "failed", "disconnected")
+		}()
 	})
 }
 
 func (s *Supervisor) clearPrivateStateLocked() {
+	s.pendingInitialization = nil
 	if s.lifecycle.pending != nil && s.lifecycle.pending.timer != nil {
 		s.lifecycle.pending.timer.Stop()
 	}
@@ -845,6 +899,10 @@ func (s *Supervisor) clearPrivateStateLocked() {
 }
 
 func (s *Supervisor) emit(state providersession.State, summary, operation, outcome string) bool {
+	return s.emitContext(context.Background(), state, summary, operation, outcome)
+}
+
+func (s *Supervisor) emitContext(ctx context.Context, state providersession.State, summary, operation, outcome string) bool {
 	s.mu.Lock()
 	if s.state == providersession.StateDisconnected {
 		s.mu.Unlock()
@@ -854,7 +912,7 @@ func (s *Supervisor) emit(state providersession.State, summary, operation, outco
 	s.sequence++
 	event := providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.sequence, OccurredAt: time.Now().UTC(), Session: s.session, Kind: providersession.EventStateChanged, State: state, Summary: summary}
 	s.mu.Unlock()
-	return s.publish(event, operation, outcome, auditLifecycle(state))
+	return s.publishOrderedContext(ctx, event, operation, outcome, auditLifecycle(state), nil) == ""
 }
 
 // emitProgress projects a bounded, provider-neutral event. Its correlation is

@@ -338,3 +338,31 @@ func TestAuditAcceptsFullLengthNativeCorrelationIdentifiers(t *testing.T) {
 		t.Fatalf("accepted native identifiers exceed audit bound: %v", err)
 	}
 }
+
+func TestStoreDirectoryRetryRecommitsExistingAncestorEntries(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "one", "two")
+	failedParent := filepath.Join(root, "one")
+	expected := errors.New("parent sync failed")
+	fail := true
+	seen := map[string]int{}
+	syncDirectory := func(directory string) error {
+		seen[directory]++
+		if directory == failedParent && fail {
+			return expected
+		}
+		return nil
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := makeStoreDirectory(target, syncDirectory); !errors.Is(err, expected) {
+			t.Fatalf("retry %d hid the failed ancestor sync: %v", attempt, err)
+		}
+	}
+	if seen[failedParent] != 2 {
+		t.Fatal("existing directory skipped pending ancestor durability")
+	}
+	fail = false
+	if err := makeStoreDirectory(target, syncDirectory); err != nil {
+		t.Fatal(err)
+	}
+}

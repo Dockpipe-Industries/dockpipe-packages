@@ -24,18 +24,19 @@ const (
 var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
 type inputMessage struct {
-	Version   int    `json:"v"`
-	Operation string `json:"op"`
-	Section   string `json:"section"`
-	Prompt    string `json:"prompt"`
-	Model     string `json:"model"`
-	Reasoning string `json:"reasoning"`
-	Thread    string `json:"thread"`
-	ReadOnly  bool   `json:"read_only"`
-	StateDir  string `json:"state_dir"`
-	ID        string `json:"id"`
-	Text      string `json:"text"`
-	Allow     *bool  `json:"allow"`
+	Version   int     `json:"v"`
+	Operation string  `json:"op"`
+	Section   string  `json:"section"`
+	Prompt    string  `json:"prompt"`
+	Model     string  `json:"model"`
+	Reasoning string  `json:"reasoning"`
+	Thread    string  `json:"thread"`
+	ReadOnly  bool    `json:"read_only"`
+	StateDir  string  `json:"state_dir"`
+	ID        string  `json:"id"`
+	Text      *string `json:"text,omitempty"`
+	Choice    *string `json:"choice,omitempty"`
+	Allow     *bool   `json:"allow"`
 }
 
 func decodeMessage(line []byte) (inputMessage, error) {
@@ -65,14 +66,15 @@ func newScanner(reader io.Reader) *bufio.Scanner {
 }
 
 type outputMessage struct {
-	Type                string   `json:"type"`
-	Thread              string   `json:"thread,omitempty"`
-	Text                string   `json:"text,omitempty"`
-	ID                  string   `json:"id,omitempty"`
-	Input               *uint64  `json:"input,omitempty"`
-	Output              *uint64  `json:"output,omitempty"`
-	Status              string   `json:"status,omitempty"`
-	Efforts             []string `json:"efforts,omitempty"`
+	Type                string            `json:"type"`
+	Thread              string            `json:"thread,omitempty"`
+	Text                string            `json:"text,omitempty"`
+	ID                  string            `json:"id,omitempty"`
+	Input               *uint64           `json:"input,omitempty"`
+	Output              *uint64           `json:"output,omitempty"`
+	Status              string            `json:"status,omitempty"`
+	Efforts             []string          `json:"efforts,omitempty"`
+	Options             *[]questionOption `json:"options,omitempty"`
 	unconfirmedShutdown bool
 }
 
@@ -125,7 +127,7 @@ func (s *outputStream) fail() {
 
 // close flushes the bounded queue while each write meets its deadline. The
 // encoder signals a stall independently so a blocked writer cannot hold exit.
-func (s *outputStream) close() {
+func (s *outputStream) close() bool {
 	s.mutex.Lock()
 	if !s.closed {
 		s.closed = true
@@ -134,7 +136,9 @@ func (s *outputStream) close() {
 	s.mutex.Unlock()
 	select {
 	case <-s.drained:
+		return !s.failed.Load()
 	case <-s.stalled:
+		return false
 	}
 }
 

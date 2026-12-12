@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"dockpipe.packages/codex-app-server/providersession"
 )
@@ -237,6 +238,53 @@ func TestCAS14SelectionPinsOneExactCombination(t *testing.T) {
 	_ = nextEvent(t, s)
 	if event := nextEvent(t, s); event.State != providersession.StateDisconnected || event.Summary != string(DisconnectPolicyMismatch) {
 		t.Fatalf("selection drift = %+v", event)
+	}
+}
+
+func TestPolicySelectionStagesRespectQueuedCallerDeadline(t *testing.T) {
+	s, _, _, _ := initializedSelectedLifecycle(t)
+	operations := map[string]func(context.Context) error{
+		"model": func(ctx context.Context) error {
+			_, err := s.selectModelReasoning(ctx, providersession.ModelReasoningSelection{})
+			return err
+		},
+		"native catalog": func(ctx context.Context) error {
+			_, err := s.projectNativePolicies(ctx, NativePolicyAdvertisement{})
+			return err
+		},
+		"native selection": func(ctx context.Context) error {
+			_, err := s.selectNativePolicies(ctx, NativePolicySelection{})
+			return err
+		},
+		"capability catalog": func(ctx context.Context) error {
+			_, err := s.projectCapabilities(ctx, CapabilityAdvertisement{})
+			return err
+		},
+		"capability selection": func(ctx context.Context) error {
+			_, err := s.selectCapabilities(ctx, CapabilitySelection{})
+			return err
+		},
+	}
+	for name, operation := range operations {
+		t.Run(name, func(t *testing.T) {
+			s.lifecycleMu.Lock()
+			defer s.lifecycleMu.Unlock()
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- operation(ctx) }()
+			select {
+			case err := <-result:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("queued selection = %v", err)
+				}
+			case <-time.After(250 * time.Millisecond):
+				t.Fatal("queued selection did not return by its deadline")
+			}
+			if s.State() != providersession.StateReady {
+				t.Fatalf("queued selection changed live supervisor state to %s", s.State())
+			}
+		})
 	}
 }
 

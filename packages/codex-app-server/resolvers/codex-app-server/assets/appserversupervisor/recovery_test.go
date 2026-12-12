@@ -69,11 +69,12 @@ func saveRecoverySnapshot(t *testing.T, store *memorySnapshotStore, snapshot rec
 
 func saveAuditCursor(t *testing.T, evidence string, session providersession.SessionRef, cursor uint64) *memoryAuditStore {
 	t.Helper()
-	records := make([]AuditRecord, 0, cursor)
+	records := make([]AuditRecord, 0, cursor+1)
 	for sequence := uint64(1); sequence <= cursor; sequence++ {
 		records = append(records, AuditRecord{Version: auditSchemaVersion, Sequence: sequence, EventSequence: sequence, Operation: "event", Outcome: "completed", Lifecycle: "idle", Summary: "thread_idle", Session: session, Correlation: providersession.Correlation{ProcessIncarnationID: "process-old", ConnectionID: "connection-old", SessionID: session.SessionID}, Progress: "low", Latency: "none"})
 	}
-	document := auditDocument{Version: auditSchemaVersion, Evidence: evidence, Session: session, LastEvent: cursor, Segments: []auditSegment{{FirstSequence: 1, LastSequence: cursor, Records: records}}}
+	records = append(records, AuditRecord{Version: auditSchemaVersion, Sequence: cursor + 1, Operation: "persistence", Outcome: "completed", Lifecycle: "idle", Summary: "thread_idle", Session: session, Progress: "low", Latency: "none"})
+	document := auditDocument{Version: auditSchemaVersion, Evidence: evidence, Session: session, LastEvent: cursor, Segments: []auditSegment{{FirstSequence: 1, LastSequence: cursor + 1, Records: records}}}
 	data, err := json.Marshal(document)
 	if err != nil {
 		t.Fatal(err)
@@ -113,6 +114,66 @@ func newStoredIdleSupervisor(t *testing.T, store SnapshotStore) (*Supervisor, pr
 	return s, thread.Session, idle.Sequence, policy
 }
 
+type recoveryFixtureFrame struct {
+	data []byte
+	err  error
+}
+
+func awaitRecoveryFrame[T any](t *testing.T, child *fakeChild, scanner *bufio.Scanner, done <-chan T) []byte {
+	t.Helper()
+	frames := make(chan recoveryFixtureFrame, 1)
+	go func() {
+		if !scanner.Scan() {
+			frames <- recoveryFixtureFrame{err: scanner.Err()}
+			return
+		}
+		frames <- recoveryFixtureFrame{data: append([]byte(nil), scanner.Bytes()...)}
+	}()
+	closePipes := func() {
+		_ = child.stdinR.Close()
+		_ = child.stdoutW.Close()
+	}
+	select {
+	case frame := <-frames:
+		if len(frame.data) == 0 || frame.err != nil {
+			closePipes()
+			t.Fatalf("recovery fixture stream ended: %v", frame.err)
+		}
+		return frame.data
+	case result := <-done:
+		closePipes()
+		t.Fatalf("recovery finished before expected RPC: %+v", result)
+	case <-time.After(2 * time.Second):
+		closePipes()
+		t.Fatal("recovery fixture RPC deadline expired")
+	}
+	return nil
+}
+
+func awaitRecoveryRPC[T any](t *testing.T, child *fakeChild, scanner *bufio.Scanner, done <-chan T, method string, identifier uint64) map[string]any {
+	t.Helper()
+	data := awaitRecoveryFrame(t, child, scanner, done)
+	var request map[string]any
+	if err := json.Unmarshal(data, &request); err != nil || request["method"] != method || request["id"] != float64(identifier) {
+		t.Fatalf("recovery RPC = %s, expected %s/%d, err=%v", data, method, identifier, err)
+	}
+	return request
+}
+
+func awaitRecoveryResult[T any](t *testing.T, child *fakeChild, done <-chan T) T {
+	t.Helper()
+	select {
+	case result := <-done:
+		return result
+	case <-time.After(2 * time.Second):
+		_ = child.stdinR.Close()
+		_ = child.stdoutW.Close()
+		t.Fatal("recovery fixture result deadline expired")
+	}
+	var zero T
+	return zero
+}
+
 func TestRecoveryReconcilesOnlyPersistedIdleSessionOnFreshChild(t *testing.T) {
 	store := &memorySnapshotStore{}
 	prior, session, cursor, policy := newStoredIdleSupervisor(t, store)
@@ -144,29 +205,27 @@ func TestRecoveryReconcilesOnlyPersistedIdleSessionOnFreshChild(t *testing.T) {
 		}{ref, err}
 	}()
 	scanner := bufio.NewScanner(child.stdinR)
-	if !scanner.Scan() {
-		t.Fatal("missing fresh initialize")
-	}
+	initialFrame := awaitRecoveryFrame(t, child, scanner, done)
 	var initialize struct {
 		ID     uint64 `json:"id"`
 		Method string `json:"method"`
 	}
-	if err := json.Unmarshal(scanner.Bytes(), &initialize); err != nil || initialize.Method != "initialize" {
-		t.Fatalf("initialize = %s, %v", scanner.Text(), err)
+	if err := json.Unmarshal(initialFrame, &initialize); err != nil || initialize.Method != "initialize" {
+		t.Fatalf("initialize = %s, %v", string(initialFrame), err)
 	}
 	_, _ = child.stdoutW.Write([]byte(response(initialize.ID, `{"userAgent":"codex/0.144.1","codexHome":"C:/codex","platformFamily":"windows","platformOs":"windows"}`)))
-	if !scanner.Scan() || !strings.Contains(scanner.Text(), `"initialized"`) {
+	if !strings.Contains(string(awaitRecoveryFrame(t, child, scanner, done)), `"initialized"`) {
 		t.Fatal("missing fresh initialized notification")
 	}
-	_ = lifecycleRequest(t, scanner, "model/list", 2)
+	_ = awaitRecoveryRPC(t, child, scanner, done, "model/list", 2)
 	_, _ = child.stdoutW.Write([]byte(response(2, modelCatalogFixture)))
-	request := lifecycleRequest(t, scanner, "thread/read", 3)
+	request := awaitRecoveryRPC(t, child, scanner, done, "thread/read", 3)
 	params := requestParams(t, request)
 	if params["threadId"] != "thread-1" || params["includeTurns"] != false {
 		t.Fatalf("reconciliation params = %#v", request)
 	}
 	_, _ = child.stdoutW.Write([]byte(response(3, `{"thread":{"id":"thread-1","status":"idle"}}`)))
-	result := <-done
+	result := awaitRecoveryResult(t, child, done)
 	if result.err != nil {
 		t.Fatal(result.err)
 	}
@@ -185,10 +244,10 @@ func TestRecoveryReconcilesOnlyPersistedIdleSessionOnFreshChild(t *testing.T) {
 		_, err := recovered.StartPromptTurn(context.Background(), result.ref, policy, "recovered follow-up")
 		turnDone <- err
 	}()
-	turn := lifecycleRequest(t, scanner, "turn/start", 4)
+	turn := awaitRecoveryRPC(t, child, scanner, turnDone, "turn/start", 4)
 	assertSelectedPolicy(t, turn, policy)
 	_, _ = child.stdoutW.Write([]byte(response(4, `{"thread":{"id":"thread-1"},"turn":{"id":"turn-2","status":"inProgress"}}`)))
-	if err := <-turnDone; err != nil {
+	if err := awaitRecoveryResult(t, child, turnDone); err != nil {
 		t.Fatalf("recovered reference has no effective policy: %v", err)
 	}
 }
@@ -204,8 +263,9 @@ func TestCAS14BaselineRecoveryReselectsPolicyBeforeSecondTurn(t *testing.T) {
 	for sequence := uint64(1); sequence <= 7; sequence++ {
 		records = append(records, AuditRecord{Version: auditSchemaVersion, Sequence: sequence, EventSequence: sequence, Operation: "event", Outcome: "completed", Lifecycle: "idle", Summary: "thread_idle", Session: session, Correlation: providersession.Correlation{ProcessIncarnationID: "process-old", ConnectionID: "connection-old", SessionID: session.SessionID}, Progress: "low", Latency: "none"})
 	}
-	records = append(records, AuditRecord{Version: auditSchemaVersion, Sequence: 8, EventSequence: 8, Operation: "disconnect", Outcome: "failed", Lifecycle: "disconnected", Summary: string(DisconnectShutdown), Session: session, Progress: "low", Latency: "none"})
-	document, err := json.Marshal(auditDocument{Version: auditSchemaVersion, Evidence: evidence, Session: session, LastEvent: 8, Segments: []auditSegment{{FirstSequence: 1, LastSequence: 8, Records: records}}})
+	records = append(records, AuditRecord{Version: auditSchemaVersion, Sequence: 8, Operation: "persistence", Outcome: "completed", Lifecycle: "idle", Summary: "thread_idle", Session: session, Progress: "low", Latency: "none"})
+	records = append(records, AuditRecord{Version: auditSchemaVersion, Sequence: 9, EventSequence: 8, Operation: "disconnect", Outcome: "failed", Lifecycle: "disconnected", Summary: string(DisconnectShutdown), Session: session, Progress: "low", Latency: "none"})
+	document, err := json.Marshal(auditDocument{Version: auditSchemaVersion, Evidence: evidence, Session: session, LastEvent: 8, Segments: []auditSegment{{FirstSequence: 1, LastSequence: 9, Records: records}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,22 +291,22 @@ func TestCAS14BaselineRecoveryReselectsPolicyBeforeSecondTurn(t *testing.T) {
 		}{ref: ref, effective: effective, err: err}
 	}()
 	scanner := bufio.NewScanner(child.stdinR)
-	initialize := lifecycleRequest(t, scanner, "initialize", 1)
+	initialize := awaitRecoveryRPC(t, child, scanner, done, "initialize", 1)
 	_ = initialize
 	_, _ = child.stdoutW.Write([]byte(response(1, `{"userAgent":"codex/0.144.1","codexHome":"C:/codex","platformFamily":"windows","platformOs":"windows"}`)))
-	if !scanner.Scan() || !strings.Contains(scanner.Text(), `"initialized"`) {
+	if !strings.Contains(string(awaitRecoveryFrame(t, child, scanner, done)), `"initialized"`) {
 		t.Fatal("missing initialized notification")
 	}
-	_ = lifecycleRequest(t, scanner, "model/list", 2)
+	_ = awaitRecoveryRPC(t, child, scanner, done, "model/list", 2)
 	_, _ = child.stdoutW.Write([]byte(response(2, modelCatalogFixture)))
-	read := lifecycleRequest(t, scanner, "thread/read", 3)
+	read := awaitRecoveryRPC(t, child, scanner, done, "thread/read", 3)
 	assertSelectedPolicy(t, read, policy)
 	params := requestParams(t, read)
 	if params["threadId"] != session.SessionID || params["includeTurns"] != false {
 		t.Fatalf("recovery read params = %#v", params)
 	}
 	_, _ = child.stdoutW.Write([]byte(response(3, `{"thread":{"id":"thread-1","status":"idle"}}`)))
-	recovered := <-done
+	recovered := awaitRecoveryResult(t, child, done)
 	if recovered.err != nil {
 		t.Fatal(recovered.err)
 	}
@@ -261,10 +321,10 @@ func TestCAS14BaselineRecoveryReselectsPolicyBeforeSecondTurn(t *testing.T) {
 		_, err := s.StartPromptTurn(context.Background(), recovered.ref, policy, "second fixture turn")
 		turnDone <- err
 	}()
-	turn := lifecycleRequest(t, scanner, "turn/start", 4)
+	turn := awaitRecoveryRPC(t, child, scanner, turnDone, "turn/start", 4)
 	assertSelectedPolicy(t, turn, policy)
 	_, _ = child.stdoutW.Write([]byte(response(4, `{"thread":{"id":"thread-1"},"turn":{"id":"turn-2","status":"inProgress"}}`)))
-	if err := <-turnDone; err != nil {
+	if err := awaitRecoveryResult(t, child, turnDone); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -605,6 +665,7 @@ func TestIdleContinuationRequiresCurrentSnapshotAndCleanShutdownSuffix(t *testin
 			}
 			s.record.Forced = scenario == "forced"
 			close(s.shutdownDone)
+			close(s.disconnectPublished)
 			err = s.VerifyIdleContinuation(context.Background())
 			if (err == nil) != (scenario == "clean") {
 				t.Fatalf("continuation verification = %v", err)
@@ -742,5 +803,56 @@ func TestPendingTurnAndPolicyChangeInvalidateIdleSnapshot(t *testing.T) {
 	}
 	if reason := s.persistIdle(1); reason != DisconnectPersistenceFailure {
 		t.Fatalf("selection drift during snapshot save was accepted: %s", reason)
+	}
+}
+
+func TestRecoveryRejectsSnapshotWithoutMatchingCompletedPersistence(t *testing.T) {
+	for _, baseline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("baseline-%t", baseline), func(t *testing.T) {
+			policy := recoveryPolicy(t)
+			session := providersession.SessionRef{Provider: "test", SessionID: "thread-1"}
+			evidence := "missing-completion"
+			snapshots := &memorySnapshotStore{}
+			saveRecoverySnapshot(t, snapshots, validRecoverySnapshot(policy, session, evidence))
+			audits := saveAuditCursor(t, evidence, session, 7)
+			data, err := audits.Load(context.Background(), evidence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var document auditDocument
+			if err := json.Unmarshal(data, &document); err != nil {
+				t.Fatal(err)
+			}
+			segment := &document.Segments[len(document.Segments)-1]
+			segment.Records = segment.Records[:len(segment.Records)-1]
+			segment.LastSequence--
+			data, err = json.Marshal(document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := audits.Save(context.Background(), evidence, data); err != nil {
+				t.Fatal(err)
+			}
+			launched := false
+			s, err := NewWithStores(session, fakeLauncher{start: func(context.Context) (Child, error) {
+				launched = true
+				return nil, errors.New("incomplete persistence must not launch")
+			}}, testDeadlines(), testInitialization(), snapshots, audits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := providersession.RecoveryRequest{Session: session, RecoveryEvidence: evidence}
+			if baseline {
+				_, _, err = s.RecoverBaseline(context.Background(), request, policy)
+			} else {
+				_, err = s.Recover(context.Background(), request, policy)
+			}
+			if !errors.Is(err, ErrRecoveryRejected) || launched {
+				t.Fatalf("uncommitted snapshot was adopted: err=%v launched=%t", err, launched)
+			}
+			if event := nextEvent(t, s); event.Kind != providersession.EventRecoveryRequired {
+				t.Fatalf("missing recovery-required notification: %+v", event)
+			}
+		})
 	}
 }

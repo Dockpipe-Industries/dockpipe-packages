@@ -50,16 +50,25 @@ func main() {
 	output := newOutputStream(os.Stdout, stopOutput)
 	result := run(ctx, os.Stdin, output)
 	output.write(result)
-	output.close()
-	if result.unconfirmedShutdown {
+	if flushed := output.close(); !flushed || result.unconfirmedShutdown {
 		os.Exit(1)
 	}
 }
 
 func run(ctx context.Context, input io.Reader, output *outputStream) outputMessage {
 	scanner := newScanner(input)
-	if !scanner.Scan() {
-		return terminal("failure", "A start request is required.")
+	first := make(chan bool, 1)
+	go func() { first <- scanner.Scan() }()
+	select {
+	case <-ctx.Done():
+		return terminal("cancelled", "")
+	case present := <-first:
+		if !present {
+			return terminal("failure", "A start request is required.")
+		}
+	}
+	if ctx.Err() != nil {
+		return terminal("cancelled", "")
 	}
 	request, err := decodeMessage(scanner.Bytes())
 	if err != nil || request.Version != 1 {
@@ -67,7 +76,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	}
 	switch request.Operation {
 	case "start":
-		if request.Section != "" || !validText(request.Prompt) ||
+		if request.Section != "" || request.Choice != nil || !validText(request.Prompt) ||
 			(request.Model != "" && !identifier.MatchString(request.Model)) ||
 			(request.Reasoning != "" && !identifier.MatchString(request.Reasoning)) ||
 			(request.Thread != "" && !identifier.MatchString(request.Thread)) {
@@ -75,7 +84,8 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		}
 	case "inspect":
 		if !appserversupervisor.InspectionSection(request.Section).Supported() || request.Prompt != "" || request.Model != "" ||
-			request.Reasoning != "" || request.Thread != "" || request.ReadOnly || request.ID != "" || request.Text != "" || request.Allow != nil {
+			request.Reasoning != "" || request.Thread != "" || request.ReadOnly || request.ID != "" ||
+			request.Text != nil || request.Choice != nil || request.Allow != nil {
 			return terminal("failure", "Invalid Codex inspection request.")
 		}
 	default:
@@ -263,14 +273,20 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 	var approval *providersession.ApprovalRequest
 	var pending <-chan error
 	var pendingOperation string
+	var decision <-chan error
 	var pendingDecision string
+	var queuedDecision *inputMessage
 	var automaticDenial *providersession.ApprovalRequest
 	var approvalAnswered bool
+	var currentQuestion *question
+	var answer <-chan error
+	var pendingAnswerID string
 	var completed outputMessage
 	var disconnect string
 	var knownIdle bool
 	var cancelRequested bool
 	var cancelling bool
+	var awaitingCancelApproval bool
 	var deferred *inputMessage
 	var idleTimer *time.Timer
 	var idleExpiry <-chan time.Time
@@ -286,15 +302,41 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 	}()
 	signals := ctx.Done()
 
-	for completed.Type == "" || setup != nil || pendingDecision != "" || (!knownIdle && idleExpiry != nil) {
-		if automaticDenial != nil && pending == nil && completed.Type == "" {
+	submitDecision := func(message inputMessage) {
+		if approval == nil || approvalAnswered || message.ID != approval.Correlation.DecisionID || message.Allow == nil {
+			return
+		}
+		if decision != nil {
+			if queuedDecision == nil || queuedDecision.ID != message.ID {
+				queuedDecision = &message
+			}
+			return
+		}
+		decision = a.control(childCtx, active.turn, message, approval)
+		if decision != nil {
+			pendingDecision = message.ID
+			approvalAnswered = true
+		}
+	}
+
+	for completed.Type == "" || setup != nil || pendingDecision != "" || answer != nil || (!knownIdle && idleExpiry != nil) {
+		if cancelRequested && completed.Type == "" && setup == nil && a.supervisor.State() == providersession.StateWaitingForUserInput {
+			completed = terminal("unknown", "Cancellation closed the Codex session while it was waiting for an answer.")
+			break
+		}
+		if automaticDenial != nil && decision == nil && completed.Type == "" {
 			correlation := automaticDenial.Correlation
-			pending = dispatch(func() error {
+			decision = dispatch(func() error {
 				return a.supervisor.Decide(childCtx, providersession.ApprovalDecision{
 					Correlation: correlation, Decision: providersession.DecisionDeny,
 				})
 			})
 			automaticDenial = nil
+		}
+		if queuedDecision != nil && decision == nil && completed.Type == "" && !cancelRequested {
+			message := *queuedDecision
+			queuedDecision = nil
+			submitDecision(message)
 		}
 		if cancelRequested && completed.Type == "" && pendingOperation == "steer" && pending != nil {
 			// An unanswered steer owns the lifecycle lock. Shut down the
@@ -302,13 +344,15 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 			completed = terminal("unknown", "Cancellation closed the Codex session while a steering request was pending.")
 			break
 		}
-		if cancelRequested && approvalAnswered && approval != nil && approvalTimer == nil {
+		if cancelRequested && (awaitingCancelApproval || (approvalAnswered && approval != nil)) && approvalTimer == nil {
 			approvalTimer = time.NewTimer(approvalCancelDeadline)
 			approvalExpiry = approvalTimer.C
 		}
-		if cancelRequested && !cancelling && setup == nil && pending == nil && completed.Type == "" && !approvalAnswered {
+		if cancelRequested && !cancelling && !awaitingCancelApproval && setup == nil && pending == nil && decision == nil &&
+			completed.Type == "" && !approvalAnswered {
 			cancelling = true
 			pending = a.cancel(childCtx, active.turn, approval)
+			pendingOperation = "cancel"
 			approval = nil
 		}
 		select {
@@ -328,10 +372,6 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 				pending = a.control(childCtx, result.turn, *deferred, approval)
 				if pending != nil {
 					pendingOperation = deferred.Operation
-					if deferred.Operation == "decision" {
-						pendingDecision = deferred.ID
-						approvalAnswered = true
-					}
 				}
 			}
 			if result.err != nil && completed.Type == "" {
@@ -355,43 +395,90 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 				}
 				continue
 			}
+			if message.Operation == "decision" {
+				if completed.Type == "" && !cancelRequested {
+					submitDecision(message)
+				}
+				continue
+			}
+			if message.Operation == "answer" {
+				if completed.Type == "" && !cancelRequested && answer == nil && a.supervisor.State() == providersession.StateWaitingForUserInput {
+					response, valid := currentQuestion.response(message)
+					if valid {
+						currentQuestion.answered = true
+						pendingAnswerID = currentQuestion.id
+						answer = a.answer(childCtx, response)
+					}
+				}
+				continue
+			}
 			if setup != nil && deferred == nil {
 				deferred = &message
 			}
-			if setup == nil && completed.Type == "" && pending == nil && !cancelRequested &&
-				(message.Operation != "decision" || !approvalAnswered) {
+			if setup == nil && completed.Type == "" && pending == nil && !cancelRequested {
 				pending = a.control(childCtx, active.turn, message, approval)
 				if pending != nil {
 					pendingOperation = message.Operation
-					if message.Operation == "decision" {
-						pendingDecision = message.ID
-						approvalAnswered = true
-					}
 				}
 			}
 		case err := <-pending:
+			if pendingOperation == "cancel" && errors.Is(err, appserversupervisor.ErrCancellationApprovalPending) {
+				cancelling = false
+				awaitingCancelApproval = approval == nil && automaticDenial == nil
+			}
 			pending = nil
 			pendingOperation = ""
+		case err := <-decision:
+			decision = nil
 			if pendingDecision != "" && err == nil {
 				a.output.write(outputMessage{Type: "decision_received", ID: pendingDecision})
 			}
 			pendingDecision = ""
+		case err := <-answer:
+			answer = nil
+			if err == nil {
+				a.output.write(outputMessage{Type: "answer_received", ID: pendingAnswerID})
+			} else if completed.Type == "" {
+				stopSetup()
+				completed = terminal("unknown", "The Codex answer could not be confirmed.")
+			}
+			if currentQuestion != nil && currentQuestion.id != pendingAnswerID && completed.Type == "" && !cancelRequested {
+				currentQuestion.show(a.output)
+			}
+			pendingAnswerID = ""
 		case event := <-a.supervisor.Events():
 			switch {
 			case event.Kind == providersession.EventApprovalRequested:
+				awaitingCancelApproval = false
 				approval = event.Approval
 				approvalAnswered = false
 				details := a.supervisor.ApprovalPresentation(approval.Correlation)
-				if details == "" || !slices.Contains(approval.AllowedDecisions, providersession.DecisionApprove) {
+				if cancelRequested || details == "" || !slices.Contains(approval.AllowedDecisions, providersession.DecisionApprove) {
 					automaticDenial = approval
 					approval = nil
 				} else {
 					a.output.write(outputMessage{Type: "approval", ID: approval.Correlation.DecisionID, Text: details})
 				}
 			case event.Kind == providersession.EventUserInputRequested:
-				stopSetup()
-				completed = terminal("unknown", "Codex requested interactive input outside this adapter's control contract.")
+				if cancelRequested || completed.Type != "" {
+					continue
+				}
+				question, err := a.loadQuestion(childCtx, *event.UserInput)
+				if err != nil {
+					stopSetup()
+					completed = terminal("unknown", "The Codex question could not be verified.")
+					continue
+				}
+				currentQuestion = question
+				if answer == nil {
+					currentQuestion.show(a.output)
+				}
+			case event.Summary == "user_input_resolved":
+				if currentQuestion != nil && currentQuestion.prompt.Correlation == event.Correlation {
+					currentQuestion = nil
+				}
 			case event.Summary == "approval_resolved":
+				awaitingCancelApproval = false
 				approval = nil
 				approvalAnswered = false
 				if approvalTimer != nil {
@@ -451,7 +538,8 @@ func (a *adapter) finish(active setupResult, completed outputMessage, knownIdle 
 	record := a.supervisor.ShutdownRecord()
 	completed.unconfirmedShutdown = !errors.Is(shutdownErr, appserversupervisor.ErrNotStarted) &&
 		(shutdownErr != nil || (record.ExitedAt.IsZero() && !record.NoChild))
-	canClean := !completed.unconfirmedShutdown
+	canClean := !completed.unconfirmedShutdown &&
+		(errors.Is(shutdownErr, appserversupervisor.ErrNotStarted) || a.supervisor.WaitDisconnect(shutdownCtx) == nil)
 	if !active.attempted {
 		reservationErr, restored := active.claim.finish(shutdownCtx, func() error {
 			if canClean {
@@ -501,8 +589,8 @@ func continuationLost(completed outputMessage) outputMessage {
 func (a *adapter) control(ctx context.Context, turn appserversupervisor.LifecycleReference, message inputMessage, approval *providersession.ApprovalRequest) <-chan error {
 	switch message.Operation {
 	case "steer":
-		if validText(message.Text) && a.supervisor.State() == providersession.StateRunning {
-			return dispatch(func() error { return a.supervisor.SteerPromptTurn(ctx, turn, a.policy, message.Text) })
+		if message.Text != nil && validText(*message.Text) && a.supervisor.State() == providersession.StateRunning {
+			return dispatch(func() error { return a.supervisor.SteerPromptTurn(ctx, turn, a.policy, *message.Text) })
 		}
 	case "decision":
 		if approval == nil || message.ID != approval.Correlation.DecisionID || message.Allow == nil {
