@@ -50,6 +50,14 @@ class PendingDraft:
     run_ids: tuple[str, ...]
 
 
+class ThreadPage(list):
+    """A transient thread lookup page that remains compatible with list callers."""
+
+    def __init__(self, rows=(), *, next_cursor=None):
+        super().__init__(rows)
+        self.next_cursor: str | None = next_cursor
+
+
 class WorkerStartError(ValueError):
     """A failed worker attempt was committed without dispatch."""
 
@@ -73,6 +81,14 @@ def validate_title_search(search):
     validate_text(search, 256)
     if BIDI_CONTROLS.search(search) or any(unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in search):
         raise ValueError("Enter a single-line title without control characters or directional marks.")
+
+
+def validate_thread_cursor(cursor):
+    """Validate an opaque cursor without interpreting, persisting or echoing it."""
+    if not isinstance(cursor, str) or not 1 <= len(cursor) <= 2048:
+        raise ValueError("Invalid provider thread paging information.")
+    if any(not 0x21 <= ord(char) <= 0x7E for char in cursor):
+        raise ValueError("Invalid provider thread paging information.")
 
 
 def inspection_request(section, search, thread):
@@ -181,12 +197,14 @@ class Backend(History):
             raise ValueError(f"Provider {name} is unavailable. Check its installation.")
         return provider
 
-    def inspect(self, provider_id, section, *, search=None, thread=None):
+    def inspect(self, provider_id, section, *, search=None, thread=None, cursor=None):
         """Read provider information transiently, without adopting a native thread.
 
         Thread lists accept an optional 256-byte UTF-8 search. Message inspection
         requires a bounded native thread ID. These inputs are rejected for other
-        sections and never enter conversation history or routing state.
+        sections and never enter conversation history or routing state. Paging
+        is opt-in; first-page requests remain unchanged, and each continuation
+        must still supply its own section, search and native thread identity.
         """
         browsing = section in ("threads", "archived_threads", "thread_messages")
         future = Future()
@@ -204,7 +222,22 @@ class Backend(History):
             if not future.set_running_or_notify_cancel():
                 return
             if event["status"] == "success":
-                future.set_result(options)
+                try:
+                    next_cursor = None
+                    if "next_cursor" in event:
+                        if not browsing or "thread_pages" not in provider.capabilities:
+                            raise ValueError("Unadvertised provider paging information.")
+                        next_cursor = event["next_cursor"]
+                        validate_thread_cursor(next_cursor)
+                        if next_cursor == cursor:
+                            raise ValueError("Repeated provider paging information.")
+                    result = ThreadPage(options, next_cursor=next_cursor) if browsing else options
+                except ValueError:
+                    # Terminal callbacks have no second completion opportunity.
+                    # Settle here, without exposing the rejected opaque token.
+                    future.set_exception(ValueError("Invalid provider thread paging information."))
+                else:
+                    future.set_result(result)
             else:
                 future.set_exception(ValueError("Unable to read provider information."))
 
@@ -215,6 +248,11 @@ class Backend(History):
             if not self.owner or len(self.inspections) >= 4:
                 raise ValueError("No free inspection slots.")
             request = inspection_request(section, search, thread)
+            if cursor is not None:
+                if not browsing or "thread_pages" not in provider.capabilities:
+                    raise ValueError("This provider lookup does not support paging.")
+                validate_thread_cursor(cursor)
+                request["cursor"] = cursor
             turn = Turn(self.workspace, provider, request, receive)
             self.inspections[future] = turn
             future.add_done_callback(lambda result: turn.cancel() if result.cancelled() else None)

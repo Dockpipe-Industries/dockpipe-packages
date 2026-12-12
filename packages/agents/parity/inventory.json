@@ -679,7 +679,7 @@
           "symbol": "ProviderThreadsDialog"
         }
       ],
-      "limitation": "Up to 32 indexed interactive threads in the exact workspace, with title filtering and separate archived results. No pagination."
+      "limitation": "Up to 32 indexed interactive threads per page in the exact workspace, with title filtering and separate archived results."
     },
     {
       "id": "ClientRequest:thread/loaded/list",
@@ -716,7 +716,7 @@
           "symbol": "ProviderThreadsDialog"
         }
       ],
-      "limitation": "Read-only text preview of the latest 64 messages for a matching thread ID and workspace. History must fit the ordinary native frame limit. Idle-state recovery is separate."
+      "limitation": "Read-only text preview of up to 64 messages per page for a matching thread ID and workspace. History must fit the ordinary native frame limit. Idle-state recovery is separate."
     },
     {
       "id": "ClientRequest:thread/resume",

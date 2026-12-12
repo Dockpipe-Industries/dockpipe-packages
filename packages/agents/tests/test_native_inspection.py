@@ -11,7 +11,7 @@ from unittest.mock import patch
 ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
 sys.path.insert(0, str(ASSETS))
 
-from backend import Backend
+from backend import Backend, ThreadPage
 from providers import Provider, load_provider
 
 
@@ -39,16 +39,24 @@ if request != fixture["request"]:
 else:
     for event in fixture["events"]:
         print(json.dumps(event), flush=True)
-    print(json.dumps({"type": "done", "status": "success"}), flush=True)
+    print(json.dumps(fixture.get("done", {"type": "done", "status": "success"})), flush=True)
 ''', encoding="utf-8")
         self.provider = Provider("fixture", "Fixture", (), self.adapter, inspection=SECTIONS)
         self.backend = Backend(self.workspace, self.state, {"fixture": self.provider})
         self.addCleanup(self.backend.close)
         self.cid = self.backend.create()
 
-    def prepare(self, section, events, **arguments):
+    def prepare(self, section, events, *, done=None, **arguments):
         request = {"v": 1, "op": "inspect", "section": section, **arguments}
-        self.fixture.write_text(json.dumps({"request": request, "events": events}), encoding="utf-8")
+        fixture = {"request": request, "events": events}
+        if done is not None:
+            fixture["done"] = done
+        self.fixture.write_text(json.dumps(fixture), encoding="utf-8")
+
+    def enable_paging(self):
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("thread_pages",), self.adapter, inspection=SECTIONS,
+        )
 
     def test_browsing_queries_are_transient_and_results_have_only_id_and_text(self):
         before = "\n".join(self.backend.db.iterdump())
@@ -161,3 +169,91 @@ else:
         path.write_text(json.dumps(descriptor), encoding="utf-8")
         with self.assertRaises(ValueError):
             load_provider(assets)
+
+    def test_paging_preserves_first_page_and_list_compatibility(self):
+        self.enable_paging()
+        before = "\n".join(self.backend.db.iterdump())
+        token = "!" + "~" * 2047
+        rows = [{"type": "option", "id": "native", "text": "First page"}]
+        for section in ("threads", "archived_threads", "thread_messages"):
+            arguments = {"thread": "native"} if section == "thread_messages" else {"search": "title"}
+            if section == "thread_messages":
+                rows = [{"type": "option", "id": "user-1", "text": "First page"}]
+            with self.subTest(section=section):
+                self.prepare(section, rows, done={"type": "done", "status": "success", "next_cursor": token}, **arguments)
+                result = self.backend.inspect("fixture", section, **arguments).result(timeout=4)
+                self.assertIsInstance(result, list)
+                self.assertIsInstance(result, ThreadPage)
+                self.assertEqual(result, [{"id": rows[0]["id"], "text": "First page"}])
+                self.assertEqual(result.next_cursor, token)
+                self.prepare(section, [], cursor=token, **arguments)
+                exhausted = self.backend.inspect("fixture", section, cursor=token, **arguments).result(timeout=4)
+                self.assertEqual(exhausted, [])
+                self.assertIsNone(exhausted.next_cursor)
+        self.assertEqual("\n".join(self.backend.db.iterdump()), before)
+
+    def test_legacy_thread_results_are_pages_without_cursor_and_models_remain_plain_lists(self):
+        for section in ("threads", "models"):
+            self.prepare(section, [])
+            result = self.backend.inspect("fixture", section).result(timeout=4)
+            if section == "threads":
+                self.assertIsInstance(result, ThreadPage)
+                self.assertIsNone(result.next_cursor)
+            else:
+                self.assertIs(type(result), list)
+                self.assertFalse(hasattr(result, "next_cursor"))
+
+    def test_cursor_inputs_require_capability_section_and_valid_thread_route(self):
+        with patch("backend.Turn") as launch:
+            with self.assertRaises(ValueError):
+                self.backend.inspect("fixture", "threads", cursor="opaque")
+            self.enable_paging()
+            for cursor in ("", "space token", "newline\n", "\x7f", "é", "x" * 2049, 1, True, []):
+                with self.subTest(cursor=cursor), self.assertRaises(ValueError):
+                    self.backend.inspect("fixture", "threads", cursor=cursor)
+            with self.assertRaises(ValueError):
+                self.backend.inspect("fixture", "models", cursor="opaque")
+            with self.assertRaises(ValueError):
+                self.backend.inspect("fixture", "thread_messages", cursor="opaque")
+            launch.assert_not_called()
+
+    def test_malformed_or_repeated_reply_cursors_settle_future_without_exposure(self):
+        self.enable_paging()
+        for token in (None, "", "secret token", "secret\n", "é", "x" * 2049, 1, True, {}, "requested"):
+            with self.subTest(token=token):
+                self.prepare("threads", [], cursor="requested", done={"type": "done", "status": "success", "next_cursor": token})
+                future = self.backend.inspect("fixture", "threads", cursor="requested")
+                with self.assertRaises(ValueError) as error:
+                    future.result(timeout=4)
+                self.assertTrue(future.done())
+                self.assertEqual(str(error.exception), "Invalid provider thread paging information.")
+                self.assertFalse(self.backend.inspections)
+
+    def test_unadvertised_or_non_thread_reply_cursor_is_rejected(self):
+        for advertised, section in ((False, "threads"), (True, "models")):
+            with self.subTest(advertised=advertised, section=section):
+                if advertised:
+                    self.enable_paging()
+                self.prepare(section, [], done={"type": "done", "status": "success", "next_cursor": "private-token"})
+                with self.assertRaises(ValueError):
+                    self.backend.inspect("fixture", section).result(timeout=4)
+
+    def test_concurrent_message_pages_keep_native_threads_isolated(self):
+        self.enable_paging()
+        self.adapter.write_text('''import json
+import sys
+
+request = json.loads(sys.stdin.readline())
+print(json.dumps({"type": "option", "id": "user-1", "text": request["thread"]}), flush=True)
+print(json.dumps({"type": "done", "status": "success", "next_cursor": "next-" + request["thread"]}), flush=True)
+''', encoding="utf-8")
+        first = self.backend.inspect("fixture", "thread_messages", thread="native-A", cursor="cursor-A")
+        second = self.backend.inspect("fixture", "thread_messages", thread="native-B", cursor="cursor-B")
+        first_rows = first.result(timeout=4)
+        second_rows = second.result(timeout=4)
+        self.assertEqual(first_rows, [{"id": "user-1", "text": "native-A"}])
+        self.assertEqual(second_rows, [{"id": "user-1", "text": "native-B"}])
+        self.assertEqual(first_rows.next_cursor, "next-native-A")
+        self.assertEqual(second_rows.next_cursor, "next-native-B")
+        self.assertFalse(self.backend.snapshot()["runs"])
+        self.assertFalse(self.backend.inspections)

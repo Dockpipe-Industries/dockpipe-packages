@@ -142,3 +142,99 @@ class ProviderThreadsTests(unittest.TestCase):
         browser.poll_result()
         self.assertIn("No matching", browser.status.text())
         self.assertFalse(browser.preview_button.isEnabled())
+
+    def paged_browser(self):
+        self.provider["capabilities"].append("thread_pages")
+        self.chat.refresh()
+        return self.open_browser()
+
+    def finish_page(self, browser, rows, cursor=None):
+        from backend import ThreadPage
+
+        self.pending[-1].set_result(ThreadPage(rows, next_cursor=cursor))
+        browser.poll_result()
+
+    def test_empty_page_retry_back_and_query_reset(self):
+        browser = self.paged_browser()
+        pages = browser.thread_pages
+        self.finish_page(browser, [], "older")
+        self.assertIn("Older threads", browser.status.text())
+        pages.older.click()
+        self.backend.inspect.assert_called_with("fake", "threads", search="", cursor="older")
+        self.assertFalse(pages.isEnabled())
+        self.pending[-1].set_exception(ValueError("older"))
+        browser.poll_result()
+        self.assertEqual(pages.label.text(), "Page 1")
+        self.assertTrue(pages.older.isEnabled())
+        pages.older.click()
+        self.load_titles(browser)
+        self.assertEqual(pages.label.text(), "Page 2")
+        self.assertFalse(pages.older.isEnabled())
+        pages.newer.click()
+        self.backend.inspect.assert_called_with("fake", "threads", search="")
+        self.finish_page(browser, [], "older")
+        self.assertEqual(browser.threads.count(), 0)
+        self.assertFalse(browser.preview_button.isEnabled())
+        pages.older.click()
+        browser.query.setText("new")
+        self.assertTrue(self.pending[-1].cancelled())
+        self.assertFalse(pages.older.isEnabled())
+        self.assertFalse(pages.newer.isEnabled())
+        browser.archived.click()
+        self.backend.inspect.assert_called_with("fake", "archived_threads", search="new")
+
+    def test_message_navigation_preserves_list_and_resets_on_selection(self):
+        browser = self.paged_browser()
+        titles = [{"id": "a", "text": "A"}, {"id": "b", "text": "B"}]
+        self.finish_page(browser, titles, "list")
+        browser.preview_button.click()
+        recent = [{"id": "assistant-1", "text": "Recent"}]
+        self.finish_page(browser, recent, "previous")
+        pages = browser.message_pages
+        pages.older.click()
+        self.backend.inspect.assert_called_with("fake", "thread_messages", thread="a", cursor="previous")
+        self.finish_page(browser, [{"id": "user-2", "text": "Earlier"}])
+        self.assertEqual(browser.preview.toPlainText(), "You\nEarlier")
+        pages.newer.click()
+        self.backend.inspect.assert_called_with("fake", "thread_messages", thread="a")
+        self.finish_page(browser, recent, "previous")
+        pages.older.click()
+        browser.threads.setCurrentRow(1)
+        self.assertTrue(self.pending[-1].cancelled())
+        self.assertFalse(browser.preview.toPlainText())
+        self.assertFalse(pages.older.isEnabled())
+        browser.preview_button.click()
+        self.finish_page(browser, recent, "other")
+        browser.thread_pages.older.click()
+        self.backend.inspect.assert_called_with("fake", "threads", search="", cursor="list")
+        self.finish_page(browser, [])
+        self.assertFalse(browser.preview.toPlainText())
+        self.assertFalse(pages.older.isEnabled())
+
+    def test_cyclic_cursor_and_bounded_back_navigation(self):
+        browser = self.paged_browser()
+        pages = browser.thread_pages
+        pages.BACK_LIMIT = 2
+        self.finish_page(browser, [], "first")
+        for token in ("second", "third", "first"):
+            pages.older.click()
+            self.finish_page(browser, [], token)
+        self.assertFalse(pages.older.isEnabled())
+        pages.newer.click()
+        self.backend.inspect.assert_called_with("fake", "threads", search="", cursor="second")
+        self.finish_page(browser, [], "third")
+        pages.newer.click()
+        self.backend.inspect.assert_called_with("fake", "threads", search="", cursor="first")
+        self.finish_page(browser, [], "second")
+        self.assertFalse(pages.newer.isEnabled())
+
+    def test_paging_capability_loss_closes_and_discards_pages(self):
+        browser = self.paged_browser()
+        self.finish_page(browser, [], "older")
+        self.provider["capabilities"].remove("thread_pages")
+        self.chat.refresh()
+        self.assertIsNone(self.chat._catalog)
+        self.assertFalse(browser.thread_pages.older.isEnabled())
+        self.chat.catalog_actions["threads"].trigger()
+        self.assertTrue(self.chat._catalog.thread_pages.isHidden())
+        self.assertTrue(self.chat._catalog.message_pages.isHidden())

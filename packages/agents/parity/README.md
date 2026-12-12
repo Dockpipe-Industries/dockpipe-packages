@@ -39,10 +39,10 @@ and terminal_output. These capabilities cover part of the inventory.
 The largest current differences are:
 
 - Provider threads supports read-only browsing of indexed active and archived
-  threads for the current workspace, title search and bounded text previews.
+  threads for the current workspace, title search and paged text previews.
   Local conversations support rename, archive, message search and retention
   cleanup. A selection can become a draft after review. Provider-native fork,
-  archive changes, pagination and global message search remain open.
+  archive changes and global message search remain open.
 - Model text input and capability-gated reasoning choices are validated by the
   adapter against the provider catalog. The picker lists models and their effort options on demand.
 - Context supports reviewed UTF-8 text and one PNG or JPEG for a capable
@@ -153,7 +153,13 @@ the compiled archives.
    thread ID from A must fail without returning any messages.
 5. Archive only the synthetic conversation using the provider in A.
    Confirm the result moves to the archived view and remains readable.
-6. Switch to a provider without the thread browsing capability. Confirm
+6. When the provider advertises `thread_pages`, create more than 32
+   synthetic threads and a preview with more than 64 text messages. Read
+   both pages of titles and compare the combined IDs against the fixture.
+   Navigate both directions in the preview and verify the exact boundary
+   messages, including the original prompt. Change the search and verify
+   that both panes return to the first page.
+7. Switch to a provider without the thread browsing capability. Confirm
    the browser action disappears and no lookup starts on its own.
 
 The current browser reads the provider index. It does not scan the filesystem

@@ -42,9 +42,13 @@ provider on request and can contact its service. Results are transient.
 With a compatible lead, choose **Chat options → Provider catalog → Provider
 threads** to browse its indexed conversations in the current workspace.
 Search by title or switch to archived threads when available. Providers
-with only an archived list open directly in that view. Codex lists up to 32 recent
-matches and may use a prompt excerpt for an untitled thread. Open a result
-to preview up to 64 recent user and assistant messages. Text can be
+with only an archived list open directly in that view. Codex lists up to 32
+matches per page and may use a prompt excerpt for an untitled thread. Open a result
+to preview up to 64 user and assistant messages per page. Use **Older threads**
+or **Earlier messages** to go further back. Each pane remembers the last 128
+steps while browsing. **Search** and **Preview selected thread** return to
+the latest results. Repeat Preview if the thread changes while browsing.
+Text can be
 truncated, and oversized histories may be unavailable. These read-only views
 can contain sensitive text. Agents keeps them out of local history and
 doesn't send them to a model or attach them to your current chat.
@@ -174,6 +178,14 @@ identity before returning any text. Return up to 64 recent user and
 assistant text messages in chronological order with unique IDs such as
 `user-1` and `assistant-2`. Each option allows at most 4096 UTF-8 bytes of
 text. Neither inspection creates a continuation claim.
+
+Providers advertising `thread_pages` can include an opaque `next_cursor` on
+a successful `done` for these three sections. Omit it on the last page.
+Repeat the same lookup with `cursor` to read an older page, even after an
+empty page. Use 1–2048 printable ASCII bytes excluding spaces. Do not repeat
+the input cursor. Keep cursors out of chat history, logs and error messages.
+Codex re-reads and verifies the full native thread before projecting earlier
+messages, so the native frame limit still applies.
 
 One process handles one turn. The first UTF-8 JSON line contains `v: 1`,
 `op: "start"`, `prompt`, `read_only` and the private `state_dir`. Optional

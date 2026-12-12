@@ -537,7 +537,10 @@ class ConversationWindow(AgentsSurface):
             if (
                 identity != conversation.get("id") or lead != conversation.get("lead")
                 or section not in advertised or (section == "models" and not settings_editable)
-                or (section == "threads" and self._catalog.sections != frozenset(provider.get("inspect", ())))
+                or (section == "threads" and (
+                    self._catalog.sections != frozenset(provider.get("inspect", ()))
+                    or self._catalog.paging != ("thread_pages" in provider.get("capabilities", ()))
+                ))
             ):
                 self._close_catalog()
 
