@@ -10,6 +10,8 @@ import time
 
 scenario = os.environ.get("FAKE_CLAUDE_SCENARIO", "success")
 arguments = sys.argv[1:]
+if scenario == "slow_probes" and arguments in (["--version"], ["--help"], ["auth", "status"]):
+    time.sleep(0.25)
 if arguments == ["--version"]:
     print("1.0.0" if scenario == "version" else "2.1.99 (Claude Code)")
     sys.exit(0)
@@ -79,6 +81,18 @@ result = {
 if scenario == "permission":
     result["permission_denials"] = [{"tool_name": "Bash"}]
 event(result)
+if scenario == "trailing_malformed":
+    # Invalid bytes after a valid result must be consumed before success.
+    print("not JSON after result", flush=True)
+if scenario == "trailing_duplicate":
+    event(result)
+if scenario == "trailing_conflict":
+    event({"type": "system", "session_id": "conflicting-session"})
+if scenario == "held_stdout":
+    descendant = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    if pid_file:
+        with open(pid_file + ".child", "w", encoding="utf-8") as stream:
+            stream.write(str(descendant.pid))
 if scenario == "revoked":
     print("secret token must never reach host events", file=sys.stderr)
     sys.exit(1)

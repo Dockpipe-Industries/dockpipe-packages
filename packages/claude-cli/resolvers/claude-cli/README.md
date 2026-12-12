@@ -43,8 +43,14 @@ are outside this version's host contract. An exit without a provider result is
 Malformed frames and frames larger than one MiB fail without forwarding their
 contents. A bounded queue applies output backpressure. If the host stops
 reading, the adapter stops the child and abandons stalled delivery after a
-bounded period without write progress. Terminal delivery requires an open, draining host. Turns have a five-minute
-limit; metadata probes each have a five-second limit.
+bounded period without write progress. Terminal delivery requires an open, draining
+host. Turn processing and host delivery share one five-minute deadline that starts
+after dependency probes complete; each metadata probe has a separate five-second
+limit. The host write-idle limit remains independent of that shared turn budget.
+A successful direct-child exit is insufficient to confirm completion: the adapter
+drains the reader through stdout EOF, including buffered trailing records. If an
+inherited pipe prevents EOF for two seconds after child exit, the outcome is
+`unknown` and the owned process group is cleaned up.
 
 Permissions remain in Claude Code. The adapter explicitly uses `--permission-mode
 default`, without bypass flags or auto-approved tool lists. Existing provider and
@@ -73,7 +79,9 @@ DOCKPIPE_BIN=/absolute/path/to/dockpipe
 The fake installed CLI covers streaming, native resume arguments, model selection,
 usage, tool labels, permission refusal, signed-out and revoked authentication,
 malformed and oversized output, missing executable, unsupported capabilities,
-cancellation, EOF, turn timeout and POSIX process reaping. Fixture success is not
+cancellation, EOF, shared post-probe deadlines, reader/writer startup failures,
+buffered malformed/duplicate/conflicting records after child exit, descendant-held
+stdout, turn timeout and POSIX process reaping. Fixture success is not
 live provider qualification. Authorized live Claude-only chat, interruption,
 resume, supported installed versions, macOS/Windows execution and distribution
 remain acceptance work; no live credentials or model calls were used here.

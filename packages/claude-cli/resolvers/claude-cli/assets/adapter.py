@@ -16,6 +16,7 @@ MAX_LINE_BYTES = 1024 * 1024
 PREFLIGHT_SECONDS = 5
 TURN_SECONDS = 300
 OUTPUT_IDLE_SECONDS = 2
+STREAM_EOF_SECONDS = 2
 
 
 class AdapterError(Exception):
@@ -56,14 +57,29 @@ class StartRequest:
         return cls(prompt, value.get("model"), value.get("thread"), value.get("read_only", False))
 
 
+@dataclass
+class TurnDeadline:
+    """One wall-clock budget shared by turn processing and host delivery."""
+
+    expires: float | None = None
+
+    def start(self):
+        """Start once, after dependency probes have completed."""
+        if self.expires is None:
+            self.expires = time.monotonic() + TURN_SECONDS
+
+    def expired(self):
+        return self.expires is not None and time.monotonic() >= self.expires
+
+
 class HostWriter:
     """Bound delivery without making child cleanup depend on a draining host."""
 
-    def __init__(self, cancelled):
+    def __init__(self, cancelled, deadline=None):
         self.cancelled = cancelled
         self.frames = queue.Queue(maxsize=8)
         self.progress = time.monotonic()
-        self.deadline = time.monotonic() + TURN_SECONDS
+        self.deadline = deadline if deadline is not None else TurnDeadline()
         self.worker = threading.Thread(target=self._write, daemon=True)
         self.worker.start()
 
@@ -90,7 +106,7 @@ class HostWriter:
             if not final:
                 if self.cancelled.is_set():
                     raise AdapterError("Turn cancelled during delivery")
-                if now >= self.deadline:
+                if self.deadline.expired():
                     raise AdapterError("Claude CLI turn timed out")
             if now - max(started, self.progress) >= OUTPUT_IDLE_SECONDS:
                 break
@@ -172,6 +188,14 @@ def stop_process(process):
         process.wait(timeout=2)
 
 
+def close_owned_stream(worker, stream):
+    """Close only when no started worker can still hold the buffered stream lock."""
+    if worker is not None and worker.ident is not None:
+        worker.join(timeout=0.5)
+    if worker is None or not worker.is_alive():
+        stream.close()
+
+
 def probe(executable: list[str], arguments: list[str], cancelled):
     """Run a bounded metadata probe without exposing its output or credentials."""
     process = subprocess.Popen(
@@ -186,9 +210,10 @@ def probe(executable: list[str], arguments: list[str], cancelled):
     def collect():
         output.put(process.stdout.read(MAX_LINE_BYTES + 1))
 
-    collector = threading.Thread(target=collect, daemon=True)
-    collector.start()
+    collector = None
     try:
+        collector = threading.Thread(target=collect, daemon=True)
+        collector.start()
         deadline = time.monotonic() + PREFLIGHT_SECONDS
         while True:
             if cancelled.is_set():
@@ -208,9 +233,7 @@ def probe(executable: list[str], arguments: list[str], cancelled):
         raise AdapterError("Claude CLI dependency check timed out") from None
     finally:
         stop_process(process)
-        collector.join(timeout=0.5)
-        if not collector.is_alive():
-            process.stdout.close()
+        close_owned_stream(collector, process.stdout)
 
 
 def validate_cli(executable: list[str], cancelled, read_only):
@@ -352,8 +375,10 @@ def read_events(stream, events, cancelled):
                 continue
 
 
-def run_turn(executable: list[str], request: StartRequest, cancelled, emit):
+def run_turn(executable: list[str], request: StartRequest, cancelled, emit, deadline=None):
     """Own one Claude process and return one terminal status after cleanup."""
+    deadline = deadline if deadline is not None else TurnDeadline()
+    deadline.start()
     arguments = [
         *executable, "--print", "--input-format", "text", "--output-format", "stream-json",
         "--verbose", "--include-partial-messages", "--permission-mode", "default",
@@ -372,14 +397,17 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit):
         stderr=subprocess.DEVNULL,
         start_new_session=os.name == "posix",
     )
-    events = queue.Queue(maxsize=32)
-    reader = threading.Thread(
-        target=read_events, args=(process.stdout, events, cancelled), daemon=True,
-    )
-    reader.start()
-    normalized = ClaudeEvents(emit, request.thread)
-    deadline = time.monotonic() + TURN_SECONDS
+    reader = None
+    writer = None
     try:
+        events = queue.Queue(maxsize=32)
+        reader = threading.Thread(
+            target=read_events, args=(process.stdout, events, cancelled), daemon=True,
+        )
+        reader.start()
+        normalized = ClaudeEvents(emit, request.thread)
+        eof_deadline = None
+
         def write_prompt():
             try:
                 process.stdin.write(request.prompt.encode("utf-8"))
@@ -392,14 +420,15 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit):
         while True:
             if cancelled.is_set():
                 return "cancelled", "Turn cancelled"
-            if time.monotonic() >= deadline:
+            if deadline.expired():
                 return "failure", "Claude CLI turn timed out"
+            if eof_deadline is None and process.poll() is not None:
+                eof_deadline = time.monotonic() + STREAM_EOF_SECONDS
             try:
                 line = events.get(timeout=0.1)
             except queue.Empty:
-                if normalized.result is not None and process.poll() is not None:
-                    # A descendant can outlive a completed CLI and retain stdout.
-                    break
+                if eof_deadline is not None and time.monotonic() >= eof_deadline:
+                    return "unknown", "Claude CLI stream completion could not be confirmed"
                 continue
             if line is None:
                 raise AdapterError("Claude CLI event exceeded the frame limit")
@@ -424,18 +453,15 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit):
         stop_process(process)
         # A descendant can retain an inherited pipe. Never acquire a buffered
         # stream lock from the main thread while the owning thread is blocked.
-        reader.join(timeout=0.5)
-        writer.join(timeout=0.5)
-        if not reader.is_alive():
-            process.stdout.close()
-        if not writer.is_alive() and not process.stdin.closed:
-            process.stdin.close()
+        close_owned_stream(reader, process.stdout)
+        close_owned_stream(writer, process.stdin)
 
 
 def main(command=None):
     """Serve one Agents v1 turn without invoking a shell or handling credentials."""
     cancelled = threading.Event()
-    output = HostWriter(cancelled)
+    deadline = TurnDeadline()
+    output = HostWriter(cancelled, deadline)
     for signal_name in ("SIGTERM", "SIGINT"):
         signal.signal(getattr(signal, signal_name), lambda *_: cancelled.set())
     try:
@@ -450,10 +476,10 @@ def main(command=None):
         if cancelled.is_set():
             status, text = "cancelled", "Turn cancelled"
         else:
-            status, text = run_turn(command, request, cancelled, output.emit)
+            status, text = run_turn(command, request, cancelled, output.emit, deadline)
     except AdapterError as error:
         status, text = "failure", str(error)
-    except (ValueError, RecursionError, OSError, TypeError, AttributeError, subprocess.TimeoutExpired):
+    except (ValueError, RecursionError, OSError, TypeError, AttributeError, RuntimeError, subprocess.TimeoutExpired):
         status, text = "failure", "Claude CLI protocol or process failure"
     if cancelled.is_set() and status == "failure" and text.startswith("Turn cancelled"):
         status, text = "cancelled", "Turn cancelled"

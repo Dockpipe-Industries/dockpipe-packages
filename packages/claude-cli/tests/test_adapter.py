@@ -22,7 +22,7 @@ spec.loader.exec_module(adapter)
 
 
 class AdapterTests(unittest.TestCase):
-    def run_adapter(self, scenario="success", request=None, cancel=False, close_input=False):
+    def run_adapter(self, scenario="success", request=None, cancel=False, close_input=False, extra_environment=None):
         """Keep host input open until completion, as required by the cancel protocol."""
         with tempfile.TemporaryDirectory() as directory:
             capture = Path(directory) / "capture.json"
@@ -31,6 +31,7 @@ class AdapterTests(unittest.TestCase):
                 "FAKE_CLAUDE_SCENARIO": scenario,
                 "FAKE_CLAUDE_CAPTURE": str(capture),
                 "PYTHONDONTWRITEBYTECODE": "1",
+                **(extra_environment or {}),
             }
             command = [sys.executable, str(Path(__file__).with_name("launch_fixture.py"))]
             if scenario == "missing":
@@ -134,6 +135,104 @@ class AdapterTests(unittest.TestCase):
                     [sys.executable, str(FAKE)], adapter.StartRequest("test"), threading.Event(), mock.Mock()
                 )
             self.assertEqual(status, "failure")
+            self.assert_exited(int(pid_file.read_text()))
+            self.assert_exited(int(pid_file.with_suffix(".child").read_text()))
+
+    def test_dependency_probes_do_not_consume_the_shared_turn_budget(self):
+        events, _ = self.run_adapter(
+            "slow_probes", extra_environment={"FAKE_CLAUDE_TURN_SECONDS": "0.5"},
+        )
+        self.assertEqual(events[-1]["status"], "success")
+
+    def test_host_delivery_uses_the_same_started_deadline(self):
+        deadline = adapter.TurnDeadline()
+        with mock.patch.object(adapter.os, "write", side_effect=lambda _fd, frame: len(frame)):
+            with mock.patch.object(adapter.sys, "stdout") as output:
+                output.fileno.return_value = 1
+                writer = adapter.HostWriter(threading.Event(), deadline)
+                self.assertIs(writer.deadline, deadline)
+                deadline.expires = time.monotonic() - 1
+                with self.assertRaisesRegex(adapter.AdapterError, "turn timed out"):
+                    writer.emit("delta", text="late")
+                writer.finish("failure", "Turn timed out")
+
+    def test_thread_start_failures_reap_and_close_successfully_spawned_children(self):
+        original_popen = subprocess.Popen
+        original_start = threading.Thread.start
+        for operation, failed_start in (("probe", 1), ("turn", 1), ("turn", 2)):
+            with self.subTest(operation=operation, failed_start=failed_start):
+                processes = []
+                starts = 0
+
+                def record_process(*args, **kwargs):
+                    process = original_popen(*args, **kwargs)
+                    processes.append(process)
+                    return process
+
+                def start_or_fail(worker):
+                    nonlocal starts
+                    starts += 1
+                    if starts == failed_start:
+                        raise RuntimeError("injected thread startup failure")
+                    original_start(worker)
+
+                command = [sys.executable, "-c", "import time; time.sleep(30)"]
+                with mock.patch.object(adapter.subprocess, "Popen", side_effect=record_process):
+                    with mock.patch.object(threading.Thread, "start", autospec=True, side_effect=start_or_fail):
+                        with self.assertRaisesRegex(RuntimeError, "injected thread startup"):
+                            if operation == "probe":
+                                adapter.probe(command, [], threading.Event())
+                            else:
+                                adapter.run_turn(command, adapter.StartRequest("test"), threading.Event(), mock.Mock())
+                self.assertEqual(len(processes), 1)
+                self.assertIsNotNone(processes[0].poll())
+                self.assertTrue(processes[0].stdout.closed)
+                if processes[0].stdin is not None:
+                    self.assertTrue(processes[0].stdin.closed)
+
+    def test_buffered_records_after_child_exit_are_drained_before_success(self):
+        original_reader = adapter.read_events
+
+        def delayed_reader(stream, events, cancelled):
+            class DelayedStream:
+                def __init__(self):
+                    self.after_result = False
+
+                def readline(self, maximum):
+                    if self.after_result:
+                        time.sleep(0.3)
+                    line = stream.readline(maximum)
+                    try:
+                        self.after_result = json.loads(line).get("type") == "result"
+                    except (ValueError, AttributeError):
+                        self.after_result = False
+                    return line
+
+            original_reader(DelayedStream(), events, cancelled)
+
+        for scenario in ("trailing_malformed", "trailing_duplicate", "trailing_conflict"):
+            with self.subTest(scenario=scenario):
+                with mock.patch.dict(os.environ, {"FAKE_CLAUDE_SCENARIO": scenario}):
+                    with mock.patch.object(adapter, "read_events", side_effect=delayed_reader):
+                        with self.assertRaises((adapter.AdapterError, ValueError)):
+                            adapter.run_turn(
+                                [sys.executable, str(FAKE)], adapter.StartRequest("test"),
+                                threading.Event(), mock.Mock(),
+                            )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX inherited pipe cleanup")
+    def test_descendant_held_stdout_is_unknown_and_cleaned_up(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "pid"
+            environment = {"FAKE_CLAUDE_SCENARIO": "held_stdout", "FAKE_CLAUDE_PID": str(pid_file)}
+            with mock.patch.dict(os.environ, environment):
+                with mock.patch.object(adapter, "STREAM_EOF_SECONDS", 0.2):
+                    status, text = adapter.run_turn(
+                        [sys.executable, str(FAKE)], adapter.StartRequest("test"),
+                        threading.Event(), mock.Mock(),
+                    )
+            self.assertEqual(status, "unknown")
+            self.assertIn("completion could not be confirmed", text)
             self.assert_exited(int(pid_file.read_text()))
             self.assert_exited(int(pid_file.with_suffix(".child").read_text()))
 
