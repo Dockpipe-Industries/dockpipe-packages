@@ -1,0 +1,392 @@
+"""Workspace history. Only the chat owner may reconcile interrupted runs."""
+
+from contextlib import closing
+from dataclasses import dataclass
+from heapq import heappop, heappush
+from itertools import groupby
+import re
+import sqlite3
+import threading
+import time
+import uuid
+
+
+LIVE = ("running", "approval", "question", "cancelling")
+SEARCH_LIMIT = 50
+SEARCH_QUERY_LIMIT = 200
+SEARCH_ROWS = 40_000
+SEARCH_CHARACTERS = 16_000_000
+SEARCH_SECONDS = 2
+
+
+@dataclass(frozen=True)
+class MessageSearchHit:
+    conversation: str
+    title: str
+    archived: bool
+    run: str
+    sequence: int
+    trailing_characters: int
+    match: str
+    excerpt: str
+
+
+@dataclass(frozen=True)
+class MessageSearchResult:
+    hits: tuple[MessageSearchHit, ...]
+    limited: bool
+
+
+def validate_search_query(query):
+    """Validate the complete query in Unicode characters."""
+    if not isinstance(query, str) or not query.strip() or len(query) > SEARCH_QUERY_LIMIT or "\0" in query:
+        raise ValueError(f"Enter up to {SEARCH_QUERY_LIMIT} characters of text to find.")
+
+
+def _match_excerpt(text, start, end):
+    first = max(0, start - 55)
+    last = min(len(text), end + 55)
+    excerpt = " ".join(text[first:last].split())
+    return ("…" if first else "") + excerpt + ("…" if last < len(text) else "")
+
+
+class History:
+    def __init__(self, state, owner):
+        self.lock = threading.RLock()
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._history_path = state / "history.sqlite3"
+        self.db = sqlite3.connect(self._history_path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                updated REAL NOT NULL,
+                lead TEXT NOT NULL,
+                both INTEGER DEFAULT 0,
+                archived INTEGER DEFAULT 0,
+                draft TEXT DEFAULT '',
+                models TEXT DEFAULT '{}',
+                reasoning TEXT DEFAULT '{}'
+            );
+            CREATE TABLE IF NOT EXISTS threads (
+                conversation TEXT REFERENCES conversations ON DELETE CASCADE,
+                provider TEXT NOT NULL,
+                read_only INTEGER NOT NULL,
+                thread TEXT NOT NULL,
+                PRIMARY KEY (conversation, provider, read_only),
+                UNIQUE (provider, thread)
+            );
+            CREATE TABLE IF NOT EXISTS runs (
+                id TEXT PRIMARY KEY,
+                conversation TEXT REFERENCES conversations ON DELETE CASCADE,
+                provider TEXT NOT NULL,
+                status TEXT NOT NULL,
+                parent TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                approval_id TEXT DEFAULT '',
+                approval_text TEXT DEFAULT '',
+                input INTEGER,
+                output INTEGER,
+                cached_input INTEGER,
+                reasoning_output INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS conversation_runs ON runs(conversation);
+            CREATE TABLE IF NOT EXISTS messages (
+                sequence INTEGER PRIMARY KEY,
+                run TEXT REFERENCES runs ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                text TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS run_messages ON messages(run);
+            CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT);
+        """)
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_info(runs)")}
+            if "source" not in columns:
+                self.db.execute("ALTER TABLE runs ADD COLUMN source TEXT DEFAULT 'legacy'")
+                self.db.execute("UPDATE runs SET source='worker' WHERE parent!=''")
+            if "read_only" not in columns:
+                self.db.execute("ALTER TABLE runs ADD COLUMN read_only INTEGER DEFAULT 1")
+            for field in ("cached_input", "reasoning_output"):
+                if field not in columns:
+                    # NULL preserves unknown usage in history created before
+                    # providers supplied these included token subsets.
+                    self.db.execute(f"ALTER TABLE runs ADD COLUMN {field} INTEGER")
+
+        if owner:
+            with self.db:
+                self.db.execute("""
+                    UPDATE runs SET status='unknown', approval_id='', approval_text=''
+                    WHERE status IN ('running','approval','question','cancelling')
+                """)
+
+    def conversation(self, cid):
+        row = self.db.execute("SELECT * FROM conversations WHERE id=?", (cid,)).fetchone()
+        if row is None:
+            raise ValueError("Conversation no longer exists.")
+        return row
+
+    def run(self, rid):
+        row = self.db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
+        if row is None:
+            raise ValueError("Run no longer exists.")
+        return row
+
+    def preference(self, key):
+        row = self.db.execute("SELECT value FROM preferences WHERE key=?", (key,)).fetchone()
+        return row[0] if row else ""
+
+    def set_preference(self, key, value):
+        self.db.execute("INSERT OR REPLACE INTO preferences VALUES (?,?)", (key, value))
+
+    def focus(self, cid, run_id=""):
+        with self.lock, self.db:
+            self.conversation(cid)
+            if run_id and self.run(run_id)["conversation"] != cid:
+                raise ValueError("The task is no longer in this conversation.")
+            self.set_preference("focus", cid + ":" + run_id)
+            self.set_preference("focus_id", uuid.uuid4().hex)
+
+    def _focus_request(self):
+        row = self.db.execute("""
+            SELECT value, (SELECT value FROM preferences WHERE key='focus_id')
+            FROM preferences WHERE key='focus'
+        """).fetchone()
+        return tuple(row) if row else ("", None)
+
+    def take_focus(self, *, strict=False):
+        """Consume the latest queued dashboard link.
+
+        For a manual switch, strict mode consumes only the link observed at the
+        start of the claim and lets storage contention block the switch.
+        """
+        try:
+            with self.lock, self.db:
+                observed = self._focus_request()
+                if not observed[0]:
+                    return ""
+                self.db.execute("BEGIN IMMEDIATE")
+                current = self._focus_request()
+                if not current[0] or (strict and current != observed):
+                    return ""
+                self.set_preference("focus", "")
+                self.db.execute("DELETE FROM preferences WHERE key='focus_id'")
+                return tuple(current[0].split(":", 1))
+        except sqlite3.OperationalError as error:
+            message = str(error).lower()
+            if not strict and ("locked" in message or "busy" in message):
+                return ""
+            raise
+
+    def selected_run(self, cid, run_id):
+        with self.lock:
+            run = self.run(run_id)
+            if run["conversation"] != cid:
+                raise ValueError("The task is no longer in this conversation.")
+            return dict(run)
+
+    def last_prompt(self, cid):
+        with self.lock:
+            row = self.db.execute("""
+                SELECT objective FROM runs WHERE conversation=? AND source='prompt'
+                ORDER BY rowid DESC LIMIT 1
+            """, (cid,)).fetchone()
+            return row[0] if row else ""
+
+    def add_run(self, cid, provider, prompt, parent="", source="prompt", read_only=False):
+        rid = uuid.uuid4().hex
+        self.db.execute("""
+            INSERT INTO runs (id,conversation,provider,status,parent,objective,source,read_only)
+            VALUES (?,?,?,'running',?,?,?,?)
+        """, (rid, cid, provider, parent, prompt, source, read_only))
+        self.db.execute("UPDATE conversations SET updated=? WHERE id=?", (time.time(), cid))
+        self.append(rid, "user", prompt)
+        return rid
+
+    def append(self, rid, role, text):
+        self.db.execute(
+            "INSERT INTO messages (run,role,text) VALUES (?,?,?)",
+            (rid, role, text),
+        )
+
+    def search_messages(self, query, cancelled=None):
+        """Find literal text in local messages, newest first, using a bounded read-only connection.
+
+        The optional event lets a caller abandon the query. Results cover archived and
+        open chats. Assistant fragments are joined for matching only when they would
+        be contiguous in that conversation's transcript.
+        """
+        validate_search_query(query)
+        # Searching in reverse finds the latest ending occurrence, including overlaps.
+        pattern = re.compile(re.escape(query[::-1]), re.IGNORECASE)
+        deadline = time.monotonic() + SEARCH_SECONDS
+        hits = []
+        limited = False
+        scanned = 0
+        continuations = {}
+
+        def cancelled_or_expired():
+            return (cancelled is not None and cancelled.is_set()) or time.monotonic() >= deadline
+
+        uri = self._history_path.resolve().as_uri() + "?mode=ro"
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as search:
+                search.set_progress_handler(cancelled_or_expired, 1000)
+                search.row_factory = sqlite3.Row
+                rows = search.execute("""
+                    SELECT sequence, run, role, text, conversation, title, archived
+                    FROM messages
+                    JOIN runs ON runs.id=messages.run
+                    JOIN conversations ON conversations.id=runs.conversation
+                    ORDER BY sequence DESC LIMIT ?
+                """, (SEARCH_ROWS + 1,))
+                for index, row in enumerate(rows):
+                    scanned += len(row["text"])
+                    if index == SEARCH_ROWS or scanned > SEARCH_CHARACTERS or cancelled_or_expired():
+                        limited = True
+                        break
+
+                    cid = row["conversation"]
+                    if row["role"] == "assistant":
+                        previous_run, prefix, found = continuations.get(cid, ("", (), False))
+                        if previous_run != row["run"]:
+                            prefix, found = (), False
+                        if found:
+                            continue
+                    else:
+                        prefix = ()
+                        continuations.pop(cid, None)
+
+                    fragment = row["text"]
+                    candidate = fragment + "".join(part[1] for part in prefix)
+                    match = pattern.search(candidate[::-1])
+                    found = match is not None
+                    if found:
+                        match_start = len(candidate) - match.end()
+                        match_end = len(candidate) - match.start()
+                        end = match_end
+                        for sequence, part, full_length in ((row["sequence"], fragment, len(fragment)), *prefix):
+                            if end <= len(part):
+                                hit = MessageSearchHit(
+                                    cid, row["title"], bool(row["archived"]), row["run"],
+                                    sequence, full_length - end, candidate[match_start:match_end],
+                                    _match_excerpt(candidate, match_start, match_end),
+                                )
+                                heappush(hits, (sequence, hit))
+                                if len(hits) > SEARCH_LIMIT:
+                                    heappop(hits)
+                                    limited = True
+                                break
+                            end -= len(part)
+
+                    if row["role"] == "assistant":
+                        remaining = len(query) - 1
+                        next_prefix = []
+                        if not found:
+                            for sequence, part, full_length in ((row["sequence"], fragment, len(fragment)), *prefix):
+                                if remaining <= 0:
+                                    break
+                                if part:
+                                    next_prefix.append((sequence, part[:remaining], full_length))
+                                    remaining -= len(part)
+                        continuations[cid] = row["run"], tuple(next_prefix), found
+        except sqlite3.OperationalError:
+            if not cancelled_or_expired():
+                raise
+            limited = True
+        newest_first = tuple(hit for _, hit in sorted(hits, reverse=True))
+        return MessageSearchResult(newest_first, limited)
+
+    def messages(self, cid, before=None):
+        """Return one bounded chronological page, with a cursor for older text."""
+        with self.lock:
+            rows = self.db.execute("""
+                SELECT sequence, role, provider, text, run, parent, source
+                FROM messages JOIN runs ON runs.id=messages.run
+                WHERE conversation=? AND (? IS NULL OR sequence < ?)
+                ORDER BY sequence DESC LIMIT 4001
+            """, (cid, before, before))
+            result = []
+            size = 0
+            for row in rows:
+                size += len(row["text"])
+                if len(result) == 4000 or size > 2_000_000:
+                    if not result:
+                        raise ValueError("A stored message exceeds the transcript display limit.")
+                    result[-1]["has_earlier"] = True
+                    break
+                message = dict(row)
+                message["first_sequence"] = message.pop("sequence")
+                message["last_sequence"] = message["first_sequence"]
+                result.append(message)
+            result.reverse()
+            grouped = []
+            for (_, role), parts in groupby(result, key=lambda row: (row["run"], row["role"])):
+                if role != "assistant":
+                    grouped.extend(parts)
+                    continue
+                first = next(parts)
+                parts = list(parts)
+                if parts:
+                    first["last_sequence"] = parts[-1]["last_sequence"]
+                    first["text"] = "".join([first["text"], *(part["text"] for part in parts)])
+                grouped.append(first)
+            return grouped
+
+    def live(self, cid):
+        return self.db.execute("""
+            SELECT * FROM runs WHERE conversation=?
+            AND status IN ('running','approval','question','cancelling')
+        """, (cid,)).fetchall()
+
+    def snapshot_rows(self):
+        conversations = []
+        for row in self.db.execute("SELECT * FROM conversations ORDER BY updated DESC"):
+            item = dict(row)
+            item["both"] = bool(item["both"])
+            item["archived"] = bool(item["archived"])
+            conversations.append(item)
+        runs = self.db.execute("""
+            SELECT * FROM runs
+            WHERE status IN ('running','approval','question','cancelling')
+               OR rowid IN (
+                    SELECT rowid FROM runs
+                    WHERE status NOT IN ('running','approval','question','cancelling')
+                    ORDER BY rowid DESC LIMIT 100
+               )
+            ORDER BY status IN ('running','approval','question','cancelling') DESC, rowid DESC
+        """)
+        return conversations, [dict(row) for row in runs]
+
+    def dashboard_rows(self, *, recent, show_titles):
+        """Do not load composer, routing, approval or objective text for widgets."""
+        fields = "id, lead, updated"
+        if show_titles:
+            fields += ", title"
+        query = f"SELECT {fields} FROM conversations WHERE archived=0"
+        if recent:
+            query += " ORDER BY updated DESC LIMIT 20"
+        conversations = [dict(row) for row in self.db.execute(query)]
+        if recent:
+            return conversations, []
+        # All live tasks are visible. Only eligible terminal alerts share
+        # the dashboard limit, independently of the chat activity history.
+        runs = self.db.execute("""
+            SELECT r.id, r.conversation, r.provider, r.parent, r.status, r.input, r.output
+            FROM runs AS r
+            JOIN conversations AS c ON c.id=r.conversation
+            WHERE c.archived=0 AND (
+                r.status IN ('running','approval','question','cancelling')
+                OR r.rowid IN (
+                    SELECT alert.rowid FROM runs AS alert
+                    JOIN conversations AS chat ON chat.id=alert.conversation
+                    WHERE chat.archived=0 AND alert.status IN ('failure','unknown')
+                    ORDER BY alert.rowid DESC LIMIT 100
+                )
+            )
+            ORDER BY r.status IN ('running','approval','question','cancelling') DESC, r.rowid DESC
+        """)
+        return conversations, [dict(row) for row in runs]

@@ -1,0 +1,285 @@
+"""Read-only conversation transcript with incremental streaming updates."""
+
+from PySide6.QtGui import QFont, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QTextBrowser, QVBoxLayout
+
+from ui_common import BACKEND_ERRORS, plain_label, provider_name
+
+
+class Transcript(QTextBrowser):
+    """Render attributed messages while keeping the reader's scroll position."""
+
+    def __init__(self):
+        super().__init__()
+        self.setAccessibleName("Conversation transcript")
+        self.setOpenLinks(False)
+        self.setOpenExternalLinks(False)
+        self.document().setDocumentMargin(14)
+        self._conversation = None
+        self._messages = []
+        self._names = ()
+        self._workers = set()
+        self._last_text_start = 0
+        self.selection_generation = 0
+        self.updating_messages = False
+        self._loader = None
+        self.earlier_button = QPushButton("Transcript starts partway through history · View earlier text…", self)
+        self.earlier_button.hide()
+        self.earlier_button.clicked.connect(self._earlier)
+
+    def set_history_loader(self, loader):
+        self._loader = loader
+
+    def _earlier(self):
+        if not self._loader or not self._messages or not self._messages[0].get("has_earlier"):
+            return
+        dialog = EarlierMessages(
+            self, self._loader, self._conversation, self._messages[0]["first_sequence"],
+            self._provider_details,
+        )
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def update_messages(self, conversation, messages, providers, workers):
+        """Apply streaming updates and report whether the content changed."""
+        names = tuple(sorted((provider_id, provider.get("name", ""))
+                             for provider_id, provider in providers.items()))
+        previous_workers = self._workers
+        self._workers = workers
+        same_view = conversation == self._conversation and self._names == names and workers == previous_workers
+        if same_view and self._messages == messages:
+            return False
+
+        self._conversation = conversation
+        self._provider_details = providers
+        self.earlier_button.setVisible(bool(self._loader and messages and messages[0].get("has_earlier")))
+        scroll = self.verticalScrollBar()
+        position = scroll.value()
+        follow = position >= scroll.maximum() - 12
+        self.updating_messages = True
+        try:
+            self._render_messages(messages, providers, same_view)
+        finally:
+            self.updating_messages = False
+        self._messages = [message.copy() for message in messages]
+        self._names = names
+        scroll.setValue(scroll.maximum() if follow or not same_view else position)
+        return True
+
+    def _render_messages(self, messages, providers, same_view):
+        count = len(self._messages)
+        cursor = QTextCursor(self.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        selected = self.textCursor()
+        selection_start, selection_end = selected.anchor(), selected.position()
+        appended = False
+
+        if same_view and count and len(messages) >= count and messages[:count - 1] == self._messages[:-1]:
+            last_message = messages[count - 1]
+            previous = self._messages[-1]
+            if last_message == previous:
+                self._append_messages(cursor, messages[count:], providers)
+                appended = True
+            elif self._same_message(last_message, previous):
+                appended = self._update_last_message(cursor, last_message, previous)
+                self._append_messages(cursor, messages[count:], providers)
+            else:
+                self._rebuild(messages, providers)
+        else:
+            self._rebuild(messages, providers)
+
+        if appended and selection_start != selection_end:
+            # Qt can grow a selection at the end of the document when new text arrives.
+            current = self.textCursor()
+            if current.anchor() != selection_start or current.position() != selection_end:
+                current.setPosition(selection_start)
+                current.setPosition(selection_end, QTextCursor.MoveMode.KeepAnchor)
+                self.setTextCursor(current)
+
+    def _rebuild(self, messages, providers):
+        self.selection_generation += 1
+        self.clear()
+        cursor = QTextCursor(self.document())
+        if messages:
+            self._append_messages(cursor, messages, providers)
+            return
+
+        label = (
+            "Start the conversation with a message below."
+            if self._conversation
+            else "Select a conversation or start a new chat."
+        )
+        cursor.insertText(label, self._body_format())
+
+    def _append_messages(self, cursor, messages, providers):
+        cursor.beginEditBlock()
+        for message in messages:
+            role = message.get("role", "system")
+            sender = self._sender(message, providers)
+            if message.get("has_earlier") and role == "assistant":
+                sender += " · Earlier text may be on the preceding page"
+            title = QTextCharFormat()
+            title.setFontWeight(QFont.Weight.DemiBold)
+            title.setForeground(self.palette().color(QPalette.ColorRole.Text))
+
+            title_block = QTextBlockFormat()
+            title_block.setTopMargin(12 if cursor.position() else 3)
+            if cursor.position():
+                cursor.insertBlock(title_block, title)
+            else:
+                cursor.setBlockFormat(title_block)
+            cursor.insertText(sender, title)
+
+            body_block = QTextBlockFormat()
+            body_block.setTopMargin(4)
+            body = self._body_format()
+            if role == "tool":
+                body.setFontFamilies(["monospace"])
+            cursor.insertBlock(body_block, body)
+            self._last_text_start = cursor.position()
+            cursor.insertText(message.get("text", ""), body)
+        cursor.endEditBlock()
+
+    def _update_last_message(self, cursor, message, previous):
+        old_text = previous.get("text", "")
+        new_text = message.get("text", "")
+        body = cursor.charFormat()
+        suffix = new_text[len(old_text):]
+        if new_text.startswith(old_text):
+            # The existing trailing CR already rendered the paragraph break.
+            if old_text.endswith("\r") and suffix.startswith("\n"):
+                suffix = suffix[1:]
+            cursor.insertText(suffix, body)
+            return True
+
+        self.selection_generation += 1
+        cursor.setPosition(self._last_text_start, QTextCursor.MoveMode.KeepAnchor)
+        cursor.insertText(new_text, body)
+        return False
+
+    @staticmethod
+    def _same_message(first, second):
+        fields = ("role", "provider", "run", "parent", "first_sequence", "has_earlier")
+        return all(first.get(field) == second.get(field) for field in fields)
+
+    def _sender(self, message, providers):
+        role = message.get("role")
+        provider_id = message.get("provider")
+        name = provider_name(providers, provider_id)
+        is_worker = bool(message.get("parent")) or message.get("run") in self._workers
+        if role == "user":
+            if is_worker:
+                return f"Worker objective · {name}"
+            return f"You · To {name}" if provider_id else "You"
+        if role == "system":
+            return f"{name} · Status" if provider_id else "Agents"
+        if role == "tool":
+            return f"{name} · Tool"
+        if is_worker:
+            return f"{name} · Worker"
+        return name
+
+    def _body_format(self):
+        body = QTextCharFormat()
+        body.setForeground(self.palette().color(QPalette.ColorRole.Text))
+        return body
+
+    def select_last_message_match(self, hit):
+        """Select a verified search hit in the last message on this page."""
+        if not self._messages:
+            return False
+        message = self._messages[-1]
+        if message.get("last_sequence") != hit.sequence or message.get("run") != hit.run:
+            return False
+
+        text = message["text"]
+        end = len(text) - hit.trailing_characters
+        start = end - len(hit.match)
+        if start < 0 or text[start:end] != hit.match:
+            return False
+
+        # QTextCursor offsets count UTF-16 units and Qt normalizes CRLF to one block break.
+        # A match can start on the LF half of a single rendered CRLF break.
+        if start and text[start - 1:start + 1] == "\r\n":
+            start -= 1
+        start_position = self._last_text_start + self._document_length(text[:start])
+        end_position = self._last_text_start + self._document_length(text[:end])
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(start_position)
+        cursor.setPosition(end_position, QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
+        self.setFocus()
+        return True
+
+    @staticmethod
+    def _document_length(text):
+        return len(text.replace("\r\n", "\n").encode("utf-16-le")) // 2
+
+
+class EarlierMessages(QDialog):
+    """Browse earlier local history without growing the live transcript."""
+
+    def __init__(self, parent, loader, conversation, before, providers, match=None):
+        super().__init__(parent)
+        self.setWindowTitle("Message match" if match else "Earlier messages")
+        self.resize(720, 540)
+        self.loader = loader
+        self.conversation = conversation
+        self.providers = providers
+        self.cursors = []
+        self.next_cursor = None
+        layout = QVBoxLayout(self)
+        self.status = plain_label("", "muted")
+        layout.addWidget(self.status)
+        self.page = Transcript()
+        layout.addWidget(self.page, 1)
+        controls = QHBoxLayout()
+        self.older = QPushButton("Earlier")
+        self.newer = QPushButton("Newer")
+        close = QPushButton("Return to chat")
+        self.older.clicked.connect(self._older)
+        self.newer.clicked.connect(self._newer)
+        close.clicked.connect(self.accept)
+        controls.addWidget(self.older)
+        controls.addWidget(self.newer)
+        controls.addStretch()
+        controls.addWidget(close)
+        layout.addLayout(controls)
+        self.older.setEnabled(False)
+        self.newer.setEnabled(False)
+        self.open_error = self._show_page([before])
+        if match and not self.open_error and not self.page.select_last_message_match(match):
+            self.open_error = "The matched message is no longer available."
+            self.status.setText(self.open_error)
+
+    def _older(self):
+        if self.next_cursor is not None:
+            self._show_page([*self.cursors, self.next_cursor])
+
+    def _newer(self):
+        if len(self.cursors) > 1:
+            self._show_page(self.cursors[:-1])
+
+    def _show_page(self, cursors):
+        try:
+            messages = self.loader(self.conversation, before=cursors[-1])
+        except BACKEND_ERRORS as error:
+            problem = f"Could not load earlier messages · {error}"
+            self.status.setText(problem)
+            return problem
+        if not messages:
+            problem = "Earlier messages are no longer available."
+            self.status.setText(problem)
+            return problem
+        self.cursors = cursors
+        self.next_cursor = None
+        if messages[0].get("has_earlier"):
+            self.next_cursor = messages[0]["first_sequence"]
+        self.page.update_messages(self.conversation, messages, self.providers, set())
+        self.older.setEnabled(self.next_cursor is not None)
+        self.newer.setEnabled(len(self.cursors) > 1)
+        self.status.setText("Replies can continue across page boundaries.")
+        return ""

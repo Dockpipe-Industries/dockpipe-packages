@@ -1,0 +1,94 @@
+"""Message input, context preview, and explicit sharing confirmation."""
+
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QTextCursor
+from PySide6.QtWidgets import (
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QInputDialog,
+    QMessageBox,
+    QPlainTextEdit,
+    QVBoxLayout,
+)
+
+from ui_common import plain_label
+
+
+MAX_ATTACHMENT_BYTES = 32 * 1024
+
+
+class Composer(QPlainTextEdit):
+    """Draft input with explicit text-only attachment and preview affordances."""
+
+    def __init__(self):
+        super().__init__()
+        self.setAccessibleName("Message")
+        self.setPlaceholderText("Message the lead agent")
+        self.setMinimumHeight(72)
+        self.setMaximumHeight(150)
+
+    def attach_file(self):
+        """Preview a small UTF-8 file before copying its contents to the draft."""
+        path, _ = QFileDialog.getOpenFileName(self, "Attach a text file")
+        if not path:
+            return
+
+        try:
+            selected = Path(path)
+            if not selected.is_file():
+                raise ValueError("Select a regular text file.")
+            with selected.open("rb") as stream:
+                data = stream.read(MAX_ATTACHMENT_BYTES + 1)
+            if len(data) > MAX_ATTACHMENT_BYTES:
+                raise ValueError("Choose a text file smaller than 32 KiB.")
+            contents = data.decode("utf-8")
+            if "\0" in contents:
+                raise ValueError("Choose a text file.")
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Could not attach file", str(error))
+            return
+
+        if confirm_text(self, "Attach text file", selected.name, contents, "Add to draft"):
+            self._insert_context(selected.name, contents)
+
+    def add_context(self):
+        """Let the user review pasted context before adding it to the draft."""
+        contents, accepted = QInputDialog.getMultiLineText(self, "Add context", "Paste or type context")
+        if accepted and contents.strip():
+            self._insert_context("Context", contents)
+
+    def _insert_context(self, source, contents):
+        self.moveCursor(QTextCursor.MoveOperation.End)
+        if self.toPlainText().strip():
+            self.insertPlainText("\n\n")
+        self.insertPlainText(f"{source}\n{contents}")
+        self.setFocus()
+
+
+def confirm_text(parent, title, description, content, action):
+    """Show the exact reviewed text and make cancellation the default action."""
+    dialog = QDialog(parent)
+    dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    dialog.setWindowTitle(title)
+    dialog.resize(560, 400)
+    layout = QVBoxLayout(dialog)
+    label = plain_label(description)
+    label.setWordWrap(True)
+    layout.addWidget(label)
+    editor = QPlainTextEdit(content)
+    editor.setAccessibleName("Content preview")
+    editor.setReadOnly(True)
+    layout.addWidget(editor, 1)
+
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+    confirm = buttons.addButton(action, QDialogButtonBox.ButtonRole.AcceptRole)
+    cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+    confirm.setAutoDefault(False)
+    cancel.setDefault(True)
+    confirm.clicked.connect(dialog.accept)
+    cancel.clicked.connect(dialog.reject)
+    layout.addWidget(buttons, alignment=Qt.AlignmentFlag.AlignRight)
+    return dialog.exec() == QDialog.DialogCode.Accepted

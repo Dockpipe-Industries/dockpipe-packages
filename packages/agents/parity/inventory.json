@@ -1,0 +1,1849 @@
+{
+  "v": 1,
+  "reference": {
+    "codex_version": "0.144.1",
+    "observed_date": "2026-12-12",
+    "cli_source": "Installed codex --version and codex --help (no auth/model invocation)",
+    "schema_source": "Installed codex app-server generate-json-schema, default nonexperimental generation; external generated schema directory",
+    "desktop_version": "Not captured; desktop feature matrix is an acceptance checklist, not a verified version inventory",
+    "negotiation": "Supervisor initialize/initialized plus validated model/policy/capability catalogs; optional capabilities are not inferred from schema presence",
+    "native_ui_parity": "unqualified"
+  },
+  "schema": {
+    "ClientRequest.json": {
+      "sha256": "5be9bf8117c33b8d1c20a25cd72eaea9122899cd527744ffaac1d12e3f0ba0fb",
+      "methods": [
+        "account/login/cancel",
+        "account/login/start",
+        "account/logout",
+        "account/rateLimitResetCredit/consume",
+        "account/rateLimits/read",
+        "account/read",
+        "account/sendAddCreditsNudgeEmail",
+        "account/usage/read",
+        "account/workspaceMessages/read",
+        "app/list",
+        "command/exec",
+        "command/exec/resize",
+        "command/exec/terminate",
+        "command/exec/write",
+        "config/batchWrite",
+        "config/mcpServer/reload",
+        "config/read",
+        "config/value/write",
+        "configRequirements/read",
+        "experimentalFeature/enablement/set",
+        "experimentalFeature/list",
+        "externalAgentConfig/detect",
+        "externalAgentConfig/import",
+        "externalAgentConfig/import/readHistories",
+        "feedback/upload",
+        "fs/copy",
+        "fs/createDirectory",
+        "fs/getMetadata",
+        "fs/readDirectory",
+        "fs/readFile",
+        "fs/remove",
+        "fs/unwatch",
+        "fs/watch",
+        "fs/writeFile",
+        "fuzzyFileSearch",
+        "hooks/list",
+        "initialize",
+        "marketplace/add",
+        "marketplace/remove",
+        "marketplace/upgrade",
+        "mcpServer/oauth/login",
+        "mcpServer/resource/read",
+        "mcpServer/tool/call",
+        "mcpServerStatus/list",
+        "model/list",
+        "modelProvider/capabilities/read",
+        "permissionProfile/list",
+        "plugin/install",
+        "plugin/installed",
+        "plugin/list",
+        "plugin/read",
+        "plugin/share/checkout",
+        "plugin/share/delete",
+        "plugin/share/list",
+        "plugin/share/save",
+        "plugin/share/updateTargets",
+        "plugin/skill/read",
+        "plugin/uninstall",
+        "review/start",
+        "skills/config/write",
+        "skills/extraRoots/set",
+        "skills/list",
+        "thread/approveGuardianDeniedAction",
+        "thread/archive",
+        "thread/compact/start",
+        "thread/delete",
+        "thread/fork",
+        "thread/goal/clear",
+        "thread/goal/get",
+        "thread/goal/set",
+        "thread/inject_items",
+        "thread/list",
+        "thread/loaded/list",
+        "thread/metadata/update",
+        "thread/name/set",
+        "thread/read",
+        "thread/resume",
+        "thread/rollback",
+        "thread/shellCommand",
+        "thread/start",
+        "thread/unarchive",
+        "thread/unsubscribe",
+        "turn/interrupt",
+        "turn/start",
+        "turn/steer",
+        "windowsSandbox/readiness",
+        "windowsSandbox/setupStart"
+      ]
+    },
+    "ServerRequest.json": {
+      "sha256": "356862470133e0179625d46b6060f4db195b14ed9e2e5804d6402658791ed791",
+      "methods": [
+        "account/chatgptAuthTokens/refresh",
+        "applyPatchApproval",
+        "attestation/generate",
+        "execCommandApproval",
+        "item/commandExecution/requestApproval",
+        "item/fileChange/requestApproval",
+        "item/permissions/requestApproval",
+        "item/tool/call",
+        "item/tool/requestUserInput",
+        "mcpServer/elicitation/request"
+      ]
+    },
+    "ClientNotification.json": {
+      "sha256": "4446a1ae8626aa55d812836bfc2dae24213500d87c4759af2698f6199ea5b59f",
+      "methods": [
+        "initialized"
+      ]
+    },
+    "ServerNotification.json": {
+      "sha256": "f81a1c37bf45dad5beeede09f096b6051a5610979342fbc08b38561c1264b6be",
+      "methods": [
+        "account/login/completed",
+        "account/rateLimits/updated",
+        "account/updated",
+        "app/list/updated",
+        "command/exec/outputDelta",
+        "configWarning",
+        "deprecationNotice",
+        "error",
+        "externalAgentConfig/import/completed",
+        "externalAgentConfig/import/progress",
+        "fs/changed",
+        "fuzzyFileSearch/sessionCompleted",
+        "fuzzyFileSearch/sessionUpdated",
+        "guardianWarning",
+        "hook/completed",
+        "hook/started",
+        "item/agentMessage/delta",
+        "item/autoApprovalReview/completed",
+        "item/autoApprovalReview/started",
+        "item/commandExecution/outputDelta",
+        "item/commandExecution/terminalInteraction",
+        "item/completed",
+        "item/fileChange/outputDelta",
+        "item/fileChange/patchUpdated",
+        "item/mcpToolCall/progress",
+        "item/plan/delta",
+        "item/reasoning/summaryPartAdded",
+        "item/reasoning/summaryTextDelta",
+        "item/reasoning/textDelta",
+        "item/started",
+        "mcpServer/oauthLogin/completed",
+        "mcpServer/startupStatus/updated",
+        "model/rerouted",
+        "model/safetyBuffering/updated",
+        "model/verification",
+        "process/exited",
+        "process/outputDelta",
+        "remoteControl/status/changed",
+        "serverRequest/resolved",
+        "skills/changed",
+        "thread/archived",
+        "thread/closed",
+        "thread/compacted",
+        "thread/deleted",
+        "thread/goal/cleared",
+        "thread/goal/updated",
+        "thread/name/updated",
+        "thread/realtime/closed",
+        "thread/realtime/error",
+        "thread/realtime/itemAdded",
+        "thread/realtime/outputAudio/delta",
+        "thread/realtime/sdp",
+        "thread/realtime/started",
+        "thread/realtime/transcript/delta",
+        "thread/realtime/transcript/done",
+        "thread/settings/updated",
+        "thread/started",
+        "thread/status/changed",
+        "thread/tokenUsage/updated",
+        "thread/unarchived",
+        "turn/completed",
+        "turn/diff/updated",
+        "turn/moderationMetadata",
+        "turn/plan/updated",
+        "turn/started",
+        "warning",
+        "windows/worldWritableWarning",
+        "windowsSandbox/setupCompleted"
+      ]
+    },
+    "v2/ModelListResponse.json": {
+      "sha256": "489cc4a0e0be1875865b029c99adb4938f1a9e064a5cf0535d4a54ebd690f80c",
+      "methods": []
+    },
+    "v2/ThreadStartResponse.json": {
+      "sha256": "185c3a50c61ae83bc8ac9556e06c2bb759be5a7182017e1121d5992d7c2d2eca",
+      "methods": []
+    },
+    "v2/ThreadListResponse.json": {
+      "sha256": "f1023c4753f7c8471dd8ac0d75f5867ef6e64294d4119e50c6c0b2793abca4b5",
+      "methods": []
+    },
+    "v2/ThreadReadResponse.json": {
+      "sha256": "72eda7e776a6a30f52bc161cd25703e1fd4fb60ed92969b9ddb3978bbae4ae21",
+      "methods": []
+    }
+  },
+  "protocol": [
+    {
+      "id": "ClientRequest:account/login/cancel",
+      "schema_file": "ClientRequest.json",
+      "operation": "account/login/cancel"
+    },
+    {
+      "id": "ClientRequest:account/login/start",
+      "schema_file": "ClientRequest.json",
+      "operation": "account/login/start"
+    },
+    {
+      "id": "ClientRequest:account/logout",
+      "schema_file": "ClientRequest.json",
+      "operation": "account/logout"
+    },
+    {
+      "id": "ClientRequest:account/rateLimitResetCredit/consume",
+      "schema_file": "ClientRequest.json",
+      "operation": "account/rateLimitResetCredit/consume"
+    },
+    {
+      "id": "ClientRequest:account/rateLimits/read",
+      "schema_file": "ClientRequest.json",
+      "operation": "account/rateLimits/read",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "class ProviderCatalogDialog"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"account/rateLimits/read\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"inspect\""
+        }
+      ],
+      "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
+    },
+    {
+      "id": "ClientRequest:account/read",
+      "schema_file": "ClientRequest.json",
+      "operation": "account/read",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "class ProviderCatalogDialog"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection_projection.go",
+          "literal": "\"account/read\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"inspect\""
+        }
+      ],
+      "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
+    },
+    {
+      "id": "ClientRequest:account/sendAddCreditsNudgeEmail",
+      "schema_file": "ClientRequest.json",
+      "operation": "account/sendAddCreditsNudgeEmail"
+    },
+    {
+      "id": "ClientRequest:account/usage/read",
+      "schema_file": "ClientRequest.json",
+      "operation": "account/usage/read"
+    },
+    {
+      "id": "ClientRequest:account/workspaceMessages/read",
+      "schema_file": "ClientRequest.json",
+      "operation": "account/workspaceMessages/read"
+    },
+    {
+      "id": "ClientRequest:app/list",
+      "schema_file": "ClientRequest.json",
+      "operation": "app/list"
+    },
+    {
+      "id": "ClientRequest:command/exec",
+      "schema_file": "ClientRequest.json",
+      "operation": "command/exec"
+    },
+    {
+      "id": "ClientRequest:command/exec/resize",
+      "schema_file": "ClientRequest.json",
+      "operation": "command/exec/resize"
+    },
+    {
+      "id": "ClientRequest:command/exec/terminate",
+      "schema_file": "ClientRequest.json",
+      "operation": "command/exec/terminate"
+    },
+    {
+      "id": "ClientRequest:command/exec/write",
+      "schema_file": "ClientRequest.json",
+      "operation": "command/exec/write"
+    },
+    {
+      "id": "ClientRequest:config/batchWrite",
+      "schema_file": "ClientRequest.json",
+      "operation": "config/batchWrite"
+    },
+    {
+      "id": "ClientRequest:config/mcpServer/reload",
+      "schema_file": "ClientRequest.json",
+      "operation": "config/mcpServer/reload"
+    },
+    {
+      "id": "ClientRequest:config/read",
+      "schema_file": "ClientRequest.json",
+      "operation": "config/read",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "class ProviderCatalogDialog"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"config/read\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"inspect\""
+        }
+      ],
+      "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
+    },
+    {
+      "id": "ClientRequest:config/value/write",
+      "schema_file": "ClientRequest.json",
+      "operation": "config/value/write"
+    },
+    {
+      "id": "ClientRequest:configRequirements/read",
+      "schema_file": "ClientRequest.json",
+      "operation": "configRequirements/read"
+    },
+    {
+      "id": "ClientRequest:experimentalFeature/enablement/set",
+      "schema_file": "ClientRequest.json",
+      "operation": "experimentalFeature/enablement/set"
+    },
+    {
+      "id": "ClientRequest:experimentalFeature/list",
+      "schema_file": "ClientRequest.json",
+      "operation": "experimentalFeature/list"
+    },
+    {
+      "id": "ClientRequest:externalAgentConfig/detect",
+      "schema_file": "ClientRequest.json",
+      "operation": "externalAgentConfig/detect"
+    },
+    {
+      "id": "ClientRequest:externalAgentConfig/import",
+      "schema_file": "ClientRequest.json",
+      "operation": "externalAgentConfig/import"
+    },
+    {
+      "id": "ClientRequest:externalAgentConfig/import/readHistories",
+      "schema_file": "ClientRequest.json",
+      "operation": "externalAgentConfig/import/readHistories"
+    },
+    {
+      "id": "ClientRequest:feedback/upload",
+      "schema_file": "ClientRequest.json",
+      "operation": "feedback/upload"
+    },
+    {
+      "id": "ClientRequest:fs/copy",
+      "schema_file": "ClientRequest.json",
+      "operation": "fs/copy"
+    },
+    {
+      "id": "ClientRequest:fs/createDirectory",
+      "schema_file": "ClientRequest.json",
+      "operation": "fs/createDirectory"
+    },
+    {
+      "id": "ClientRequest:fs/getMetadata",
+      "schema_file": "ClientRequest.json",
+      "operation": "fs/getMetadata"
+    },
+    {
+      "id": "ClientRequest:fs/readDirectory",
+      "schema_file": "ClientRequest.json",
+      "operation": "fs/readDirectory"
+    },
+    {
+      "id": "ClientRequest:fs/readFile",
+      "schema_file": "ClientRequest.json",
+      "operation": "fs/readFile"
+    },
+    {
+      "id": "ClientRequest:fs/remove",
+      "schema_file": "ClientRequest.json",
+      "operation": "fs/remove"
+    },
+    {
+      "id": "ClientRequest:fs/unwatch",
+      "schema_file": "ClientRequest.json",
+      "operation": "fs/unwatch"
+    },
+    {
+      "id": "ClientRequest:fs/watch",
+      "schema_file": "ClientRequest.json",
+      "operation": "fs/watch"
+    },
+    {
+      "id": "ClientRequest:fs/writeFile",
+      "schema_file": "ClientRequest.json",
+      "operation": "fs/writeFile"
+    },
+    {
+      "id": "ClientRequest:fuzzyFileSearch",
+      "schema_file": "ClientRequest.json",
+      "operation": "fuzzyFileSearch"
+    },
+    {
+      "id": "ClientRequest:hooks/list",
+      "schema_file": "ClientRequest.json",
+      "operation": "hooks/list"
+    },
+    {
+      "id": "ClientRequest:initialize",
+      "schema_file": "ClientRequest.json",
+      "operation": "initialize",
+      "status": "implemented",
+      "ui": "Start a conversation",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/protocol.go",
+          "literal": "\"initialize\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ClientRequest:marketplace/add",
+      "schema_file": "ClientRequest.json",
+      "operation": "marketplace/add"
+    },
+    {
+      "id": "ClientRequest:marketplace/remove",
+      "schema_file": "ClientRequest.json",
+      "operation": "marketplace/remove"
+    },
+    {
+      "id": "ClientRequest:marketplace/upgrade",
+      "schema_file": "ClientRequest.json",
+      "operation": "marketplace/upgrade"
+    },
+    {
+      "id": "ClientRequest:mcpServer/oauth/login",
+      "schema_file": "ClientRequest.json",
+      "operation": "mcpServer/oauth/login"
+    },
+    {
+      "id": "ClientRequest:mcpServer/resource/read",
+      "schema_file": "ClientRequest.json",
+      "operation": "mcpServer/resource/read"
+    },
+    {
+      "id": "ClientRequest:mcpServer/tool/call",
+      "schema_file": "ClientRequest.json",
+      "operation": "mcpServer/tool/call"
+    },
+    {
+      "id": "ClientRequest:mcpServerStatus/list",
+      "schema_file": "ClientRequest.json",
+      "operation": "mcpServerStatus/list"
+    },
+    {
+      "id": "ClientRequest:model/list",
+      "schema_file": "ClientRequest.json",
+      "operation": "model/list",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "class ProviderCatalogDialog"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"model/list\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"inspect\""
+        }
+      ],
+      "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
+    },
+    {
+      "id": "ClientRequest:modelProvider/capabilities/read",
+      "schema_file": "ClientRequest.json",
+      "operation": "modelProvider/capabilities/read"
+    },
+    {
+      "id": "ClientRequest:permissionProfile/list",
+      "schema_file": "ClientRequest.json",
+      "operation": "permissionProfile/list"
+    },
+    {
+      "id": "ClientRequest:plugin/install",
+      "schema_file": "ClientRequest.json",
+      "operation": "plugin/install"
+    },
+    {
+      "id": "ClientRequest:plugin/installed",
+      "schema_file": "ClientRequest.json",
+      "operation": "plugin/installed"
+    },
+    {
+      "id": "ClientRequest:plugin/list",
+      "schema_file": "ClientRequest.json",
+      "operation": "plugin/list"
+    },
+    {
+      "id": "ClientRequest:plugin/read",
+      "schema_file": "ClientRequest.json",
+      "operation": "plugin/read"
+    },
+    {
+      "id": "ClientRequest:plugin/share/checkout",
+      "schema_file": "ClientRequest.json",
+      "operation": "plugin/share/checkout"
+    },
+    {
+      "id": "ClientRequest:plugin/share/delete",
+      "schema_file": "ClientRequest.json",
+      "operation": "plugin/share/delete"
+    },
+    {
+      "id": "ClientRequest:plugin/share/list",
+      "schema_file": "ClientRequest.json",
+      "operation": "plugin/share/list"
+    },
+    {
+      "id": "ClientRequest:plugin/share/save",
+      "schema_file": "ClientRequest.json",
+      "operation": "plugin/share/save"
+    },
+    {
+      "id": "ClientRequest:plugin/share/updateTargets",
+      "schema_file": "ClientRequest.json",
+      "operation": "plugin/share/updateTargets"
+    },
+    {
+      "id": "ClientRequest:plugin/skill/read",
+      "schema_file": "ClientRequest.json",
+      "operation": "plugin/skill/read"
+    },
+    {
+      "id": "ClientRequest:plugin/uninstall",
+      "schema_file": "ClientRequest.json",
+      "operation": "plugin/uninstall"
+    },
+    {
+      "id": "ClientRequest:review/start",
+      "schema_file": "ClientRequest.json",
+      "operation": "review/start"
+    },
+    {
+      "id": "ClientRequest:skills/config/write",
+      "schema_file": "ClientRequest.json",
+      "operation": "skills/config/write"
+    },
+    {
+      "id": "ClientRequest:skills/extraRoots/set",
+      "schema_file": "ClientRequest.json",
+      "operation": "skills/extraRoots/set"
+    },
+    {
+      "id": "ClientRequest:skills/list",
+      "schema_file": "ClientRequest.json",
+      "operation": "skills/list",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "class ProviderCatalogDialog"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"skills/list\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"inspect\""
+        }
+      ],
+      "limitation": "Explicit bounded inspection only. Live-provider and desktop evidence pending."
+    },
+    {
+      "id": "ClientRequest:thread/approveGuardianDeniedAction",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/approveGuardianDeniedAction"
+    },
+    {
+      "id": "ClientRequest:thread/archive",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/archive"
+    },
+    {
+      "id": "ClientRequest:thread/compact/start",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/compact/start"
+    },
+    {
+      "id": "ClientRequest:thread/delete",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/delete"
+    },
+    {
+      "id": "ClientRequest:thread/fork",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/fork"
+    },
+    {
+      "id": "ClientRequest:thread/goal/clear",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/goal/clear"
+    },
+    {
+      "id": "ClientRequest:thread/goal/get",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/goal/get"
+    },
+    {
+      "id": "ClientRequest:thread/goal/set",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/goal/set"
+    },
+    {
+      "id": "ClientRequest:thread/inject_items",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/inject_items"
+    },
+    {
+      "id": "ClientRequest:thread/list",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/list",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Provider threads",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection_threads.go",
+          "literal": "\"thread/list\""
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
+          "symbol": "ProviderThreadsDialog"
+        }
+      ],
+      "limitation": "Up to 32 indexed interactive threads per page in the exact workspace, with title filtering and separate archived results."
+    },
+    {
+      "id": "ClientRequest:thread/loaded/list",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/loaded/list"
+    },
+    {
+      "id": "ClientRequest:thread/metadata/update",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/metadata/update"
+    },
+    {
+      "id": "ClientRequest:thread/name/set",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/name/set"
+    },
+    {
+      "id": "ClientRequest:thread/read",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/read",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Provider threads",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/recovery.go",
+          "literal": "\"thread/read\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection_threads.go",
+          "literal": "\"thread/read\""
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
+          "symbol": "ProviderThreadsDialog"
+        }
+      ],
+      "limitation": "Read-only text preview of up to 64 messages per page for a matching thread ID and workspace. History must fit the ordinary native frame limit. Idle-state recovery is separate."
+    },
+    {
+      "id": "ClientRequest:thread/resume",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/resume",
+      "status": "implemented",
+      "ui": "Open local chat > Send follow-up",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/recovery.go",
+          "literal": "\"thread/resume\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ClientRequest:thread/rollback",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/rollback"
+    },
+    {
+      "id": "ClientRequest:thread/shellCommand",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/shellCommand"
+    },
+    {
+      "id": "ClientRequest:thread/start",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/start",
+      "status": "implemented",
+      "ui": "Chats > New > Send",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/lifecycle.go",
+          "literal": "\"thread/start\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ClientRequest:thread/unarchive",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/unarchive"
+    },
+    {
+      "id": "ClientRequest:thread/unsubscribe",
+      "schema_file": "ClientRequest.json",
+      "operation": "thread/unsubscribe"
+    },
+    {
+      "id": "ClientRequest:turn/interrupt",
+      "schema_file": "ClientRequest.json",
+      "operation": "turn/interrupt",
+      "status": "implemented",
+      "ui": "Stop or Activity > Cancel",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/cancellation.go",
+          "literal": "\"turn/interrupt\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ClientRequest:turn/start",
+      "schema_file": "ClientRequest.json",
+      "operation": "turn/start",
+      "status": "implemented",
+      "ui": "Composer > Send",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/lifecycle.go",
+          "literal": "\"turn/start\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ClientRequest:turn/steer",
+      "schema_file": "ClientRequest.json",
+      "operation": "turn/steer",
+      "status": "implemented",
+      "ui": "Activity > Steer",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/lifecycle.go",
+          "literal": "\"turn/steer\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ClientRequest:windowsSandbox/readiness",
+      "schema_file": "ClientRequest.json",
+      "operation": "windowsSandbox/readiness"
+    },
+    {
+      "id": "ClientRequest:windowsSandbox/setupStart",
+      "schema_file": "ClientRequest.json",
+      "operation": "windowsSandbox/setupStart"
+    },
+    {
+      "id": "ServerRequest:account/chatgptAuthTokens/refresh",
+      "schema_file": "ServerRequest.json",
+      "operation": "account/chatgptAuthTokens/refresh"
+    },
+    {
+      "id": "ServerRequest:applyPatchApproval",
+      "schema_file": "ServerRequest.json",
+      "operation": "applyPatchApproval",
+      "status": "version-gated",
+      "limitation": "Experimental or legacy schema surface; disabled by default or unsupported in the narrow adapter. Requires explicit reviewed negotiation."
+    },
+    {
+      "id": "ServerRequest:attestation/generate",
+      "schema_file": "ServerRequest.json",
+      "operation": "attestation/generate"
+    },
+    {
+      "id": "ServerRequest:execCommandApproval",
+      "schema_file": "ServerRequest.json",
+      "operation": "execCommandApproval",
+      "status": "version-gated",
+      "limitation": "Experimental or legacy schema surface; disabled by default or unsupported in the narrow adapter. Requires explicit reviewed negotiation."
+    },
+    {
+      "id": "ServerRequest:item/commandExecution/requestApproval",
+      "schema_file": "ServerRequest.json",
+      "operation": "item/commandExecution/requestApproval",
+      "status": "implemented",
+      "ui": "Activity > pending approval > Allow/Deny",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/approval.go",
+          "literal": "\"item/commandExecution/requestApproval\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ServerRequest:item/fileChange/requestApproval",
+      "schema_file": "ServerRequest.json",
+      "operation": "item/fileChange/requestApproval",
+      "status": "implemented",
+      "ui": "Activity > pending approval > Allow/Deny",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/approval.go",
+          "literal": "\"item/fileChange/requestApproval\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ServerRequest:item/permissions/requestApproval",
+      "schema_file": "ServerRequest.json",
+      "operation": "item/permissions/requestApproval"
+    },
+    {
+      "id": "ServerRequest:item/tool/call",
+      "schema_file": "ServerRequest.json",
+      "operation": "item/tool/call"
+    },
+    {
+      "id": "ServerRequest:item/tool/requestUserInput",
+      "schema_file": "ServerRequest.json",
+      "operation": "item/tool/requestUserInput",
+      "status": "version-gated",
+      "limitation": "Codex 0.144.1 disables default_mode_request_user_input by default. One non-secret text or single-choice question per request on writable turns. Multiple, custom Other and secret questions remain unsupported.",
+      "ui": "Activity > Answer question > Review answer > Send answer",
+      "test": "tests/test_sessions.py test_question_answer_is_transient_and_single_use",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_question.py",
+          "symbol": "QuestionDialog"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
+          "symbol": "answer"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/approval.go",
+          "literal": "item/tool/requestUserInput"
+        }
+      ]
+    },
+    {
+      "id": "ServerRequest:mcpServer/elicitation/request",
+      "schema_file": "ServerRequest.json",
+      "operation": "mcpServer/elicitation/request"
+    },
+    {
+      "id": "ClientNotification:initialized",
+      "schema_file": "ClientNotification.json",
+      "operation": "initialized",
+      "status": "implemented",
+      "ui": "Start a conversation",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/protocol.go",
+          "literal": "\"initialized\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ServerNotification:account/login/completed",
+      "schema_file": "ServerNotification.json",
+      "operation": "account/login/completed"
+    },
+    {
+      "id": "ServerNotification:account/rateLimits/updated",
+      "schema_file": "ServerNotification.json",
+      "operation": "account/rateLimits/updated"
+    },
+    {
+      "id": "ServerNotification:account/updated",
+      "schema_file": "ServerNotification.json",
+      "operation": "account/updated"
+    },
+    {
+      "id": "ServerNotification:app/list/updated",
+      "schema_file": "ServerNotification.json",
+      "operation": "app/list/updated"
+    },
+    {
+      "id": "ServerNotification:command/exec/outputDelta",
+      "schema_file": "ServerNotification.json",
+      "operation": "command/exec/outputDelta"
+    },
+    {
+      "id": "ServerNotification:configWarning",
+      "schema_file": "ServerNotification.json",
+      "operation": "configWarning"
+    },
+    {
+      "id": "ServerNotification:deprecationNotice",
+      "schema_file": "ServerNotification.json",
+      "operation": "deprecationNotice"
+    },
+    {
+      "id": "ServerNotification:error",
+      "schema_file": "ServerNotification.json",
+      "operation": "error"
+    },
+    {
+      "id": "ServerNotification:externalAgentConfig/import/completed",
+      "schema_file": "ServerNotification.json",
+      "operation": "externalAgentConfig/import/completed"
+    },
+    {
+      "id": "ServerNotification:externalAgentConfig/import/progress",
+      "schema_file": "ServerNotification.json",
+      "operation": "externalAgentConfig/import/progress"
+    },
+    {
+      "id": "ServerNotification:fs/changed",
+      "schema_file": "ServerNotification.json",
+      "operation": "fs/changed"
+    },
+    {
+      "id": "ServerNotification:fuzzyFileSearch/sessionCompleted",
+      "schema_file": "ServerNotification.json",
+      "operation": "fuzzyFileSearch/sessionCompleted"
+    },
+    {
+      "id": "ServerNotification:fuzzyFileSearch/sessionUpdated",
+      "schema_file": "ServerNotification.json",
+      "operation": "fuzzyFileSearch/sessionUpdated"
+    },
+    {
+      "id": "ServerNotification:guardianWarning",
+      "schema_file": "ServerNotification.json",
+      "operation": "guardianWarning"
+    },
+    {
+      "id": "ServerNotification:hook/completed",
+      "schema_file": "ServerNotification.json",
+      "operation": "hook/completed"
+    },
+    {
+      "id": "ServerNotification:hook/started",
+      "schema_file": "ServerNotification.json",
+      "operation": "hook/started"
+    },
+    {
+      "id": "ServerNotification:item/agentMessage/delta",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/agentMessage/delta",
+      "status": "implemented",
+      "ui": "Transcript",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"item/agentMessage/delta\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ServerNotification:item/autoApprovalReview/completed",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/autoApprovalReview/completed"
+    },
+    {
+      "id": "ServerNotification:item/autoApprovalReview/started",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/autoApprovalReview/started"
+    },
+    {
+      "id": "ServerNotification:item/commandExecution/outputDelta",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/commandExecution/outputDelta",
+      "status": "implemented",
+      "ui": "Chat options > Command output",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"item/commandExecution/outputDelta\""
+        }
+      ],
+      "limitation": "Opt-in read-only command output, bounded and omitted from saved messages."
+    },
+    {
+      "id": "ServerNotification:item/commandExecution/terminalInteraction",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/commandExecution/terminalInteraction"
+    },
+    {
+      "id": "ServerNotification:item/completed",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/completed",
+      "status": "implemented",
+      "ui": "Transcript completion fallback",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"item/completed\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ServerNotification:item/fileChange/outputDelta",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/fileChange/outputDelta"
+    },
+    {
+      "id": "ServerNotification:item/fileChange/patchUpdated",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/fileChange/patchUpdated"
+    },
+    {
+      "id": "ServerNotification:item/mcpToolCall/progress",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/mcpToolCall/progress"
+    },
+    {
+      "id": "ServerNotification:item/plan/delta",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/plan/delta",
+      "status": "version-gated",
+      "limitation": "Experimental or legacy schema surface; disabled by default or unsupported in the narrow adapter. Requires explicit reviewed negotiation."
+    },
+    {
+      "id": "ServerNotification:item/reasoning/summaryPartAdded",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/reasoning/summaryPartAdded"
+    },
+    {
+      "id": "ServerNotification:item/reasoning/summaryTextDelta",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/reasoning/summaryTextDelta"
+    },
+    {
+      "id": "ServerNotification:item/reasoning/textDelta",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/reasoning/textDelta"
+    },
+    {
+      "id": "ServerNotification:item/started",
+      "schema_file": "ServerNotification.json",
+      "operation": "item/started",
+      "status": "implemented",
+      "ui": "Activity tool label",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"item/started\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ServerNotification:mcpServer/oauthLogin/completed",
+      "schema_file": "ServerNotification.json",
+      "operation": "mcpServer/oauthLogin/completed"
+    },
+    {
+      "id": "ServerNotification:mcpServer/startupStatus/updated",
+      "schema_file": "ServerNotification.json",
+      "operation": "mcpServer/startupStatus/updated"
+    },
+    {
+      "id": "ServerNotification:model/rerouted",
+      "schema_file": "ServerNotification.json",
+      "operation": "model/rerouted"
+    },
+    {
+      "id": "ServerNotification:model/safetyBuffering/updated",
+      "schema_file": "ServerNotification.json",
+      "operation": "model/safetyBuffering/updated"
+    },
+    {
+      "id": "ServerNotification:model/verification",
+      "schema_file": "ServerNotification.json",
+      "operation": "model/verification"
+    },
+    {
+      "id": "ServerNotification:process/exited",
+      "schema_file": "ServerNotification.json",
+      "operation": "process/exited"
+    },
+    {
+      "id": "ServerNotification:process/outputDelta",
+      "schema_file": "ServerNotification.json",
+      "operation": "process/outputDelta"
+    },
+    {
+      "id": "ServerNotification:remoteControl/status/changed",
+      "schema_file": "ServerNotification.json",
+      "operation": "remoteControl/status/changed"
+    },
+    {
+      "id": "ServerNotification:serverRequest/resolved",
+      "schema_file": "ServerNotification.json",
+      "operation": "serverRequest/resolved",
+      "status": "implemented",
+      "ui": "Review agent request > matching resolution clears the pending approval",
+      "limitation": "Correlated approval resolution only. Native proof pending.",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"serverRequest/resolved\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/main.go",
+          "literal": "\"approval_resolved\""
+        }
+      ]
+    },
+    {
+      "id": "ServerNotification:skills/changed",
+      "schema_file": "ServerNotification.json",
+      "operation": "skills/changed"
+    },
+    {
+      "id": "ServerNotification:thread/archived",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/archived"
+    },
+    {
+      "id": "ServerNotification:thread/closed",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/closed"
+    },
+    {
+      "id": "ServerNotification:thread/compacted",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/compacted"
+    },
+    {
+      "id": "ServerNotification:thread/deleted",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/deleted"
+    },
+    {
+      "id": "ServerNotification:thread/goal/cleared",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/goal/cleared"
+    },
+    {
+      "id": "ServerNotification:thread/goal/updated",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/goal/updated"
+    },
+    {
+      "id": "ServerNotification:thread/name/updated",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/name/updated"
+    },
+    {
+      "id": "ServerNotification:thread/realtime/closed",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/realtime/closed"
+    },
+    {
+      "id": "ServerNotification:thread/realtime/error",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/realtime/error"
+    },
+    {
+      "id": "ServerNotification:thread/realtime/itemAdded",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/realtime/itemAdded"
+    },
+    {
+      "id": "ServerNotification:thread/realtime/outputAudio/delta",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/realtime/outputAudio/delta"
+    },
+    {
+      "id": "ServerNotification:thread/realtime/sdp",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/realtime/sdp"
+    },
+    {
+      "id": "ServerNotification:thread/realtime/started",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/realtime/started"
+    },
+    {
+      "id": "ServerNotification:thread/realtime/transcript/delta",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/realtime/transcript/delta"
+    },
+    {
+      "id": "ServerNotification:thread/realtime/transcript/done",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/realtime/transcript/done"
+    },
+    {
+      "id": "ServerNotification:thread/settings/updated",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/settings/updated"
+    },
+    {
+      "id": "ServerNotification:thread/started",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/started",
+      "status": "implemented",
+      "ui": "Local chat native session reference",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"thread/started\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ServerNotification:thread/status/changed",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/status/changed",
+      "status": "implemented",
+      "ui": "Internal verified-idle continuation",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"thread/status/changed\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ServerNotification:thread/tokenUsage/updated",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/tokenUsage/updated",
+      "status": "implemented",
+      "ui": "Activity usage summary",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"thread/tokenUsage/updated\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ServerNotification:thread/unarchived",
+      "schema_file": "ServerNotification.json",
+      "operation": "thread/unarchived"
+    },
+    {
+      "id": "ServerNotification:turn/completed",
+      "schema_file": "ServerNotification.json",
+      "operation": "turn/completed",
+      "status": "implemented",
+      "ui": "Transcript and Activity status",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"turn/completed\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ServerNotification:turn/diff/updated",
+      "schema_file": "ServerNotification.json",
+      "operation": "turn/diff/updated",
+      "status": "implemented",
+      "ui": "Transcript tool text preview",
+      "limitation": "Bounded readonly text preview is routed through tool activity; no interactive plan editing, diff apply/revert or native evidence.",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"turn/diff/updated\""
+        }
+      ]
+    },
+    {
+      "id": "ServerNotification:turn/moderationMetadata",
+      "schema_file": "ServerNotification.json",
+      "operation": "turn/moderationMetadata"
+    },
+    {
+      "id": "ServerNotification:turn/plan/updated",
+      "schema_file": "ServerNotification.json",
+      "operation": "turn/plan/updated",
+      "status": "implemented",
+      "ui": "Transcript tool text preview",
+      "limitation": "Bounded readonly text preview is routed through tool activity; no interactive plan editing, diff apply/revert or native evidence.",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"turn/plan/updated\""
+        }
+      ]
+    },
+    {
+      "id": "ServerNotification:turn/started",
+      "schema_file": "ServerNotification.json",
+      "operation": "turn/started",
+      "status": "implemented",
+      "ui": "Activity running status",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"turn/started\""
+        }
+      ],
+      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+    },
+    {
+      "id": "ServerNotification:warning",
+      "schema_file": "ServerNotification.json",
+      "operation": "warning"
+    },
+    {
+      "id": "ServerNotification:windows/worldWritableWarning",
+      "schema_file": "ServerNotification.json",
+      "operation": "windows/worldWritableWarning"
+    },
+    {
+      "id": "ServerNotification:windowsSandbox/setupCompleted",
+      "schema_file": "ServerNotification.json",
+      "operation": "windowsSandbox/setupCompleted"
+    }
+  ],
+  "workflows": [
+    {
+      "id": "desktop:chat",
+      "operation": "thread/start + turn/start",
+      "status": "implemented",
+      "ui": "New > Composer > Send",
+      "test": "README.md native matrix: chat",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_send"
+        }
+      ],
+      "supported_route": "thread/start + turn/start",
+      "limitation": "Source/fixture route exists; requires native real-provider transcript and restart evidence."
+    },
+    {
+      "id": "desktop:accounts",
+      "operation": "account/read + account/login/start + account/logout",
+      "ui": "Account status (read only)",
+      "test": "README.md native matrix: accounts",
+      "supported_route": "account/read",
+      "limitation": "Provider-owned terminal login required; no account switcher or UI auth refresh."
+    },
+    {
+      "id": "desktop:models-reasoning",
+      "operation": "model/list + turn/start effort",
+      "ui": "Model field > Browse",
+      "test": "README.md native matrix: models-reasoning",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_select_reasoning"
+        }
+      ],
+      "supported_route": "model/list + turn/start effort",
+      "limitation": "The catalog filters effort by model. Manual entry and the separate reasoning menu are checked together by the adapter before provider dispatch. Native evidence pending.",
+      "status": "implemented"
+    },
+    {
+      "id": "desktop:projects",
+      "operation": "thread/start cwd",
+      "ui": "Workspace supplied by launcher",
+      "test": "README.md native matrix: projects",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/providers.py",
+          "symbol": "dockpipe"
+        }
+      ],
+      "supported_route": "thread/start cwd",
+      "limitation": "No Codex project import, project switcher or workspace-wide index."
+    },
+    {
+      "id": "desktop:threads",
+      "operation": "thread/list + thread/read + thread/fork",
+      "ui": "Chats and Chat options > Provider catalog > Provider threads",
+      "test": "README.md native matrix: threads",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_threads.py",
+          "symbol": "set_threads"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
+          "symbol": "ProviderThreadsDialog"
+        }
+      ],
+      "supported_route": "Workspace thread list, archived list, title search and read-only transcript preview. Local conversations support a selection-to-draft fork.",
+      "limitation": "The browser is limited to recent indexed threads and text previews. Native fork, rollback and history import are unavailable."
+    },
+    {
+      "id": "desktop:search",
+      "operation": "thread/list + fuzzyFileSearch",
+      "ui": "Search chats, Find in transcript, Search workspace messages and Provider threads",
+      "test": "README.md native matrix: search",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_threads.py",
+          "symbol": "_refresh"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/history.py",
+          "symbol": "search_messages"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
+          "symbol": "ProviderThreadsDialog"
+        }
+      ],
+      "supported_route": "Local titles, current transcript page, workspace message search and provider title search for this workspace",
+      "limitation": "No provider-wide message search, cross-workspace search or fuzzy-file search."
+    },
+    {
+      "id": "desktop:archive",
+      "operation": "thread/archive + thread/unarchive",
+      "ui": "Chat options > Archive",
+      "test": "README.md native matrix: archive",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_toggle_archive"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
+          "symbol": "ProviderThreadsDialog"
+        }
+      ],
+      "supported_route": "Local archive and retention, plus read-only browsing of archived provider threads",
+      "limitation": "Archive and cleanup actions affect local conversations only. Provider archive and unarchive actions are unavailable."
+    },
+    {
+      "id": "desktop:multimodal",
+      "operation": "turn/start image input",
+      "ui": "Context > Send images (Send image for single-image providers)",
+      "test": "README.md native matrix: multimodal",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_send_image"
+        }
+      ],
+      "supported_route": "Up to four reviewed PNG or JPEG images in order with a text prompt to the selected lead",
+      "limitation": "Up to 512 KiB and 16,777,216 pixels in total, 4096 × 4096 per image. No audio or image steering controls."
+    },
+    {
+      "id": "desktop:context",
+      "operation": "turn/start text input",
+      "ui": "Add context and Attach text file",
+      "test": "README.md native matrix: context",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_composer.py",
+          "symbol": "add_context"
+        }
+      ],
+      "supported_route": "turn/start text input",
+      "limitation": "Reviewed plaintext copying exists; structured file references and provider-native context missing."
+    },
+    {
+      "id": "desktop:plans",
+      "operation": "turn/plan/updated + item/plan/delta",
+      "ui": "Transcript plan update text preview",
+      "test": "README.md native matrix: plans",
+      "supported_route": "turn/plan/updated",
+      "limitation": "Bounded plan updates now appear as tool text. Interactive plan actions, rich structure and native end-to-end proof remain missing."
+    },
+    {
+      "id": "desktop:review",
+      "operation": "review/start",
+      "ui": "No review action",
+      "test": "README.md native matrix: review",
+      "limitation": "Need review scope selection, result display and native verification."
+    },
+    {
+      "id": "desktop:tools-terminal",
+      "operation": "item/commandExecution/outputDelta + command/exec",
+      "ui": "Chat options > Command output",
+      "test": "README.md native matrix: tools-terminal",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_terminal.py",
+          "symbol": "TerminalDialog"
+        }
+      ],
+      "supported_route": "Command output deltas and completed command summaries in a transient read-only viewer",
+      "limitation": "Output is bounded. No independent terminal session, resize or stdin controls."
+    },
+    {
+      "id": "desktop:files-diffs",
+      "operation": "turn/diff/updated + fs/readFile",
+      "ui": "Transcript diff update text preview",
+      "test": "README.md native matrix: files-diffs",
+      "supported_route": "turn/diff/updated",
+      "limitation": "Bounded diff preview text is routed through tool activity. Full file viewer, reviewed apply/revert and native proof remain missing."
+    },
+    {
+      "id": "desktop:approvals",
+      "operation": "item/commandExecution/requestApproval + item/fileChange/requestApproval",
+      "ui": "Activity > Allow/Deny",
+      "test": "README.md native matrix: approvals",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_run_panel.py",
+          "symbol": "RunPanel"
+        }
+      ],
+      "supported_route": "item/commandExecution/requestApproval + item/fileChange/requestApproval",
+      "limitation": "Basic correlated decisions wired; richer action/scope rendering, permissions requests and multi-question input remain gaps."
+    },
+    {
+      "id": "desktop:skills",
+      "operation": "skills/list + skills/config/write",
+      "ui": "Skills list",
+      "test": "README.md native matrix: skills",
+      "supported_route": "skills/list",
+      "limitation": "Configuration and selection remain unavailable."
+    },
+    {
+      "id": "desktop:plugins",
+      "operation": "plugin/list + plugin/install + marketplace/add",
+      "ui": "Configured names and status only",
+      "test": "README.md native matrix: plugins",
+      "supported_route": "Configured plugin names and status",
+      "limitation": "No install, marketplace or removal actions."
+    },
+    {
+      "id": "desktop:mcp",
+      "operation": "mcpServerStatus/list + mcpServer/oauth/login",
+      "ui": "Configured names and status only",
+      "test": "README.md native matrix: mcp",
+      "supported_route": "Configured MCP names and status",
+      "limitation": "No authentication or elicitation controls."
+    },
+    {
+      "id": "desktop:automations",
+      "operation": "No stable automation CRUD method in captured schema",
+      "status": "unavailable-upstream",
+      "ui": "No automation control",
+      "test": "README.md native matrix: automations",
+      "limitation": "Unavailable through captured stable protocol; use a separately authorized scheduler integration. This is not a claim that Codex Desktop lacks automations."
+    },
+    {
+      "id": "desktop:remote",
+      "operation": "remoteControl/status/changed",
+      "ui": "No remote control",
+      "test": "README.md native matrix: remote",
+      "limitation": "No native remote endpoint/session workflow; CLI --remote remains outside Agents."
+    },
+    {
+      "id": "desktop:subagents",
+      "operation": "turn/start + provider-native collaboration items",
+      "ui": "Delegate a task",
+      "test": "README.md native matrix: subagents",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_delegate"
+        }
+      ],
+      "supported_route": "Package-managed read-only worker requests",
+      "limitation": "Package-owned readonly workers are separate provider calls, not provider-native subagent parity."
+    },
+    {
+      "id": "desktop:notifications",
+      "operation": "turn/completed + account/rateLimits/updated",
+      "ui": "Attention dashboard",
+      "test": "README.md native matrix: notifications",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_activity.py",
+          "symbol": "DashboardWidget"
+        }
+      ],
+      "supported_route": "Needs attention dashboard view",
+      "limitation": "Local attention views exist; desktop system notifications and upstream rate-limit notifications not qualified."
+    },
+    {
+      "id": "desktop:usage",
+      "operation": "thread/tokenUsage/updated + account/usage/read",
+      "ui": "Activity usage summary",
+      "test": "README.md native matrix: usage",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_run_panel.py",
+          "symbol": "RunPanel"
+        }
+      ],
+      "supported_route": "thread/tokenUsage/updated and on-demand account rate limits",
+      "limitation": "Input, output, cached input and reasoning token counts when reported. No calculated cost or complete billing history."
+    },
+    {
+      "id": "desktop:settings",
+      "operation": "config/read + config/value/write + configRequirements/read",
+      "ui": "Workspace settings > Set default lead",
+      "test": "README.md native matrix: settings",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_set_default_lead"
+        }
+      ],
+      "limitation": "Local lead/model/reasoning choices and archived-chat retention review exist; no full provider config or managed-requirement editor."
+    },
+    {
+      "id": "cli:resume",
+      "surface": "cli",
+      "operation": "codex resume / thread/resume",
+      "ui": "Open local chat > follow-up",
+      "test": "README.md native matrix: resume",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_send"
+        }
+      ],
+      "limitation": "Verified idle-state resume only; no arbitrary native picker/import."
+    },
+    {
+      "id": "cli:exec-review",
+      "surface": "cli",
+      "operation": "codex exec + codex review",
+      "ui": "Chat text transport only",
+      "test": "README.md native matrix: exec-review",
+      "limitation": "No CLI command facade or review workflow; preserve structured operation boundaries."
+    },
+    {
+      "id": "cli:auth-doctor",
+      "surface": "cli",
+      "operation": "codex login/logout/doctor",
+      "ui": "Provider terminal",
+      "test": "README.md native matrix: auth-doctor",
+      "limitation": "User-owned CLI supplies these commands; Agents lacks guided auth/health interaction."
+    },
+    {
+      "id": "cli:diff-apply",
+      "surface": "cli",
+      "operation": "codex apply",
+      "ui": "No apply control",
+      "test": "README.md native matrix: diff-apply",
+      "limitation": "No reviewed patch selection/application; arbitrary shell execution is not a parity route."
+    },
+    {
+      "id": "cli:cloud-remote",
+      "surface": "cli",
+      "operation": "codex cloud + codex remote-control + --remote",
+      "status": "version-gated",
+      "ui": "No remote entry point",
+      "test": "README.md native matrix: cloud-remote",
+      "limitation": "CLI help labels cloud/remote-control experimental; requires gated upstream contract and native qualification."
+    },
+    {
+      "id": "cli:extensions",
+      "surface": "cli",
+      "operation": "codex mcp + codex plugin + codex features",
+      "ui": "No extension entry point",
+      "test": "README.md native matrix: extensions",
+      "limitation": "External CLI management remains available separately; no Agents controls."
+    },
+    {
+      "id": "cli:policy",
+      "surface": "cli",
+      "operation": "codex sandbox + --config + --enable/--disable",
+      "ui": "Restricted bridge policy",
+      "test": "README.md native matrix: policy",
+      "limitation": "Generic CLI overrides are intentionally not passed through; expose only reviewed supported policy choices."
+    },
+    {
+      "status": "implemented",
+      "id": "desktop:local-fork",
+      "operation": "Local reviewed transcript selection > new unsent draft",
+      "ui": "Chat options > Fork selected text into new draft",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_fork_selection"
+        }
+      ],
+      "test": "README.md native matrix: local-fork",
+      "limitation": "Copies only selected text after review; no provider history fork and no automatic submission."
+    },
+    {
+      "status": "implemented",
+      "id": "desktop:local-retention",
+      "operation": "Local archived-chat preview and deletion",
+      "ui": "Workspace settings > Review archived chat cleanup",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_review_retention"
+        }
+      ],
+      "test": "README.md native matrix: local-retention",
+      "limitation": "Explicitly local cleanup; provider-native records remain separately managed."
+    },
+    {
+      "status": "implemented",
+      "id": "desktop:transcript-search",
+      "operation": "Local current-transcript find",
+      "ui": "Chat options > Find in transcript",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_focus_transcript_search"
+        }
+      ],
+      "test": "README.md native matrix: transcript-search",
+      "limitation": "Searches loaded local transcript only; no provider-global history search."
+    },
+    {
+      "status": "implemented",
+      "id": "desktop:reasoning-choice",
+      "operation": "Validated turn/start effort",
+      "ui": "Chat options > Reasoning effort",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_select_reasoning"
+        }
+      ],
+      "test": "README.md native matrix: reasoning-choice",
+      "limitation": "Capability-gated source route with provider validation; native model/effort acceptance remains pending."
+    },
+    {
+      "id": "desktop:plan-preview",
+      "surface": "desktop",
+      "status": "implemented",
+      "operation": "turn/plan/updated",
+      "ui": "Chat options > Review plans and diffs",
+      "test": "README.md native matrix: plan-preview",
+      "limitation": "Bounded readonly preview only, not full interactive workflow parity. Native evidence pending.",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"turn/plan/updated\""
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_activity_preview.py",
+          "literal": "def activity_previews("
+        }
+      ],
+      "portable_test": "packages/agents/tests/test_ui_activity_preview.py"
+    },
+    {
+      "id": "desktop:diff-preview",
+      "surface": "desktop",
+      "status": "implemented",
+      "operation": "turn/diff/updated",
+      "ui": "Chat options > Review plans and diffs",
+      "test": "README.md native matrix: diff-preview",
+      "limitation": "Bounded readonly preview only, not full interactive workflow parity. Native evidence pending.",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"turn/diff/updated\""
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_activity_preview.py",
+          "literal": "def activity_previews("
+        }
+      ],
+      "portable_test": "packages/agents/tests/test_ui_activity_preview.py"
+    }
+  ],
+  "defaults": {
+    "protocol": {
+      "surface": "protocol",
+      "status": "missing",
+      "owner": "Agents + codex-app-server maintainers (#52)",
+      "source": "reference.schema_source; row schema_file method union and recorded canonical digest",
+      "version": "codex-cli 0.144.1",
+      "test": "python3 -B packages/agents/parity/check.py --schema-dir <generated-schema> --codex-version 0.144.1; then execute the mapped native workflow from README.md",
+      "native_evidence": "pending",
+      "follow_up": "https://github.com/Dockpipe-Industries/dockpipe-packages/issues/52",
+      "limitation": "Schema presence or parsing does not prove a user-facing route; native proof pending.",
+      "anchors": [],
+      "ui": "No dedicated Agents control; implement capability-gated route in #52"
+    },
+    "workflows": {
+      "surface": "desktop",
+      "status": "missing",
+      "owner": "Agents maintainers (#52); codex-app-server owns native protocol mapping",
+      "source": "Installed codex 0.144.1 --help; Agents source anchors; App Server methods listed separately. Desktop native reference version not captured.",
+      "version": "CLI/protocol 0.144.1; desktop reference unqualified",
+      "native_evidence": "pending",
+      "follow_up": "https://github.com/Dockpipe-Industries/dockpipe-packages/issues/52",
+      "anchors": []
+    }
+  }
+}

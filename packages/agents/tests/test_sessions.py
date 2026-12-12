@@ -1,0 +1,789 @@
+"""Exercise the orchestration contract with independent subprocesses and durable history."""
+
+from contextlib import closing
+import json
+import os
+import sqlite3
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
+sys.path.insert(0, str(ASSETS))
+
+from backend import Backend, PartialStartError, PendingReceipt, validate_model
+from providers import Provider, load_provider
+from turn import Turn, decode
+from windows import register, snapshot
+
+
+class ConversationTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.workspace = Path(directory.name) / "project"
+        self.workspace.mkdir()
+        self.state = Path(directory.name) / "history"
+        self.providers = {}
+        for name in ("first", "second"):
+            self.providers[name] = Provider(
+                name, name.title(), ("model", "resume", "approval", "read_only", "steer", "question"),
+                Path(__file__).resolve().with_name("worker.py"),
+                inspection=("models", "account"),
+            )
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.addCleanup(lambda: self.backend.close())
+        self.cid = self.backend.create()
+
+    def release_fixture_writer(self):
+        if sys.platform != "linux" or not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
+            writer = self.backend.snapshot()["uncertain_writer"]
+            self.assertTrue(writer)
+            self.backend.confirm_writer_stopped(writer)
+
+    def requests(self, provider):
+        return [json.loads(p.read_text()) for p in (self.state / ("provider-" + provider)).glob("*.json")]
+
+    def wait(self, status, count=1):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            runs = self.backend.snapshot()["runs"]
+            selected = [run for run in runs if run["status"] == status]
+            if len(selected) == count:
+                return selected
+            time.sleep(0.01)
+        self.fail(f"Did not reach {status}: {runs}")
+
+    def test_inspect_is_opt_in_cancellable_and_transient(self):
+        with self.assertRaises(ValueError):
+            self.backend.inspect("first", "plugins")
+        future = self.backend.inspect("first", "models")
+        self.assertEqual(future.result(timeout=5)[0]["efforts"], ["high"])
+        self.assertTrue(self.backend.inspect("first", "account").cancel())
+        self.assertFalse(self.backend.snapshot()["runs"])
+        self.assertFalse(self.requests("first"))
+
+    def test_correlated_thread_survives_cancellation(self):
+        self.backend.send(self.cid, "thread after cancel")
+        run = self.wait("running")[0]
+        deadline = time.monotonic() + 5
+        while not self.requests_ready() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(self.requests_ready())
+        self.backend.cancel(run["id"])
+        self.wait("cancelled")
+        self.assertEqual(self.backend.run(run["id"])["source"], "prompt")
+        self.assertEqual(self.backend.last_prompt(self.cid), "thread after cancel")
+        thread = self.backend.db.execute("SELECT thread FROM threads").fetchone()[0]
+        self.release_fixture_writer()
+        self.backend.send(self.cid, "continue")
+        self.wait("success")
+        self.assertTrue(any(request.get("thread") == thread for request in self.requests("first")))
+
+    def requests_ready(self):
+        return any((self.state / "provider-first").glob("*.json"))
+
+    def test_pinned_provider_model_requires_new_conversation(self):
+        fixture = self.providers["first"]
+        self.providers["codex"] = Provider("codex", "Codex", fixture.capabilities, fixture.adapter)
+        self.backend.edit(self.cid, lead="codex")
+        self.backend.send(self.cid, "start", model="selected")
+        self.wait("success")
+        self.assertEqual(self.backend.snapshot()["conversations"][0]["bound_models"], ["codex"])
+        with self.assertRaises(ValueError):
+            self.backend.edit(self.cid, reasoning={"codex": "low"})
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "conflicting", model="other")
+        self.release_fixture_writer()
+        self.backend.send(self.cid, "same", model="selected")
+        self.wait("success", 2)
+
+    def test_missing_thread_evidence_cannot_confirm_success(self):
+        self.backend.send(self.cid, "unlinked")
+        self.wait("unknown")
+        self.assertIn("native thread", self.backend.messages(self.cid)[-1]["text"])
+
+    def test_unclosed_provider_stream_is_unknown(self):
+        self.backend.send(self.cid, "leak")
+        self.wait("unknown")
+
+    def test_only_one_writer_across_conversations(self):
+        self.backend.send(self.cid, "hold")
+        with self.assertRaisesRegex(ValueError, "workspace"):
+            self.backend.send(self.backend.create(), "conflict")
+
+    def test_resume_and_separate_read_only_conversations(self):
+        self.backend.send(self.cid, "private", model="one")
+        self.wait("success")
+        self.assertFalse(self.requests("second"))
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "shared", broadcast=True)
+        self.wait("success", 3)
+        self.release_fixture_writer()
+        self.backend.send(self.cid, "continue")
+        self.wait("success", 4)
+
+        other = self.requests("second")
+        self.assertEqual(len(other), 1)
+        self.assertEqual(other[0]["prompt"], "shared")
+        self.assertTrue(other[0]["read_only"])
+        first = {r["prompt"].splitlines()[0]: r for r in self.requests("first")}
+        self.assertEqual(first["private"]["model"], "one")
+        self.assertNotIn("thread", first["shared"])
+        threads = dict(self.backend.db.execute(
+            "SELECT read_only,thread FROM threads WHERE provider='first'"
+        ))
+        self.assertNotEqual(threads[0], threads[1])
+        self.assertEqual(first["continue"]["thread"], threads[0])
+
+    def test_worker_summary_inherits_read_only_and_limits_report(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "compare", broadcast=True)
+        self.wait("success", 2)
+        self.backend.delegate(self.cid, "second", "inspect")
+        worker = next(run for run in self.wait("success", 3) if run["parent"])
+        with self.backend.db:
+            self.backend.append(worker["id"], "assistant", "large" * 25000)
+        preview = self.backend.preview_summary(self.cid)
+        self.assertIn("[truncated]", preview)
+        self.backend.summarize(self.cid, preview)
+        self.wait("success", 4)
+        self.assertTrue(all(request["read_only"] for request in self.requests("first")))
+        self.assertEqual(self.backend.last_prompt(self.cid), "compare")
+
+    def test_failed_worker_does_not_leave_a_running_task(self):
+        self.backend.edit(self.cid, draft="retain unsent text")
+        with patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
+            with self.assertRaises(ValueError):
+                self.backend.send(self.cid, "start")
+        self.wait("failure")
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "retain unsent text")
+        self.assertFalse(self.backend.snapshot()["uncertain_writer"])
+        self.assertFalse(self.backend.turns)
+
+    def test_invalid_model_and_invalid_utf8_are_rejected(self):
+        with self.assertRaises(ValueError):
+            self.backend.edit(self.cid, models={"codex": "bad model"})
+        with self.assertRaises(ValueError):
+            decode(b'{"type":"done","status":"success","text":"\\ud800"}\n')
+
+    def test_third_provider_allows_individual_workers_but_not_broadcast(self):
+        self.backend.edit(self.cid, both=True)
+        self.providers["third"] = Provider("third", "Third", ("read_only",), self.providers["first"].adapter)
+        self.assertEqual(self.backend.worker_options(self.cid), ["first", "second", "third"])
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "review", broadcast=True)
+        self.backend.send(self.cid, "single")
+        self.wait("success")
+        self.backend.delegate(self.cid, "second", "check")
+        self.wait("success", 2)
+        self.backend.delegate(self.cid, "third", "verify")
+        self.wait("success", 3)
+
+    def test_failed_worker_start_consumes_committed_proposal(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "split")
+        lead = self.wait("approval")[0]
+        with patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
+            with self.assertRaises(ValueError):
+                self.backend.decide(lead["id"], lead["approval_id"], True)
+        self.assertNotIn(lead["id"], self.backend.proposals)
+        self.wait("failure")
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.assertEqual(self.backend.run(lead["id"])["status"], "success")
+
+    def test_history_cap_preserves_pending_requests_and_stored_worker_eligibility(self):
+        other = self.backend.create()
+        with self.backend.db:
+            lead = self.backend.add_run(self.cid, "first", "lead")
+            for index in range(8):
+                self.backend.add_run(self.cid, "second", f"child {index}", parent=lead)
+            for index in range(101):
+                self.backend.add_run(other, "second", f"done {index}")
+            self.backend.db.execute("UPDATE runs SET status='success'")
+            for index in range(101):
+                rid = self.backend.add_run(other, "first", f"pending {index}")
+                self.backend.db.execute("UPDATE runs SET status='approval' WHERE id=?", (rid,))
+        runs = self.backend.snapshot()["runs"]
+        self.assertEqual(sum(row["status"] == "approval" for row in runs), 101)
+        self.assertEqual(sum(row["status"] == "success" for row in runs), 100)
+        self.assertTrue(self.backend.can_summarize(self.cid))
+        self.assertTrue(self.backend.worker_budget_reached(self.cid))
+        self.assertFalse(self.backend.can_delegate(self.cid))
+        with self.assertRaisesRegex(ValueError, "budget"):
+            self.backend.delegate(self.cid, "first", "ninth worker")
+
+    def test_unsent_summary_can_be_reviewed_again_without_replaying_unknown_runs(self):
+        self.backend.send(self.cid, "lead")
+        self.wait("success")
+        self.release_fixture_writer()
+        self.backend.delegate(self.cid, "first", "report")
+        self.wait("success", 2)
+        preview = self.backend.preview_summary(self.cid)
+        with patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
+            with self.assertRaises(ValueError):
+                self.backend.summarize(self.cid, preview)
+        failed = self.wait("failure")[0]
+        self.assertEqual(failed["source"], "unsent_summary")
+        self.assertTrue(self.backend.can_summarize(self.cid))
+        self.assertEqual(self.backend.preview_summary(self.cid), preview)
+        with self.backend.db:
+            self.backend.db.execute(
+                "UPDATE runs SET source='summary', status='unknown' WHERE id=?", (failed["id"],)
+            )
+        self.assertFalse(self.backend.can_summarize(self.cid))
+
+    def test_restore_skips_only_proven_unsent_prompts(self):
+        self.backend.send(self.cid, "first sent", read_only=True)
+        self.wait("success")
+        with patch("turn.subprocess.Popen", side_effect=OSError("cannot launch")):
+            self.backend.send(self.cid, "no process", read_only=True)
+            self.wait("failure")
+        with patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
+            with self.assertRaises(ValueError):
+                self.backend.send(self.cid, "no thread", read_only=True)
+        failures = self.wait("failure", 2)
+        self.assertEqual([run["source"] for run in failures], ["unsent_prompt", "unsent_prompt"])
+        self.assertEqual(self.backend.last_prompt(self.cid), "first sent")
+        transcript = str(self.backend.messages(self.cid))
+        self.assertIn("no process", transcript)
+        self.assertIn("no thread", transcript)
+
+        with self.backend.lock, self.backend.db:
+            rid, turn = self.backend._schedule(
+                self.cid, self.providers["first"], "sent but failed", {"read_only": True}
+            )
+            self.backend.turns[rid] = turn
+            self.backend._event(rid, {"type": "done", "status": "failure", "launch_failed": True})
+        self.assertEqual(self.backend.last_prompt(self.cid), "sent but failed")
+
+    def test_prelaunch_cancellation_preserves_last_prompt_and_worker_reports(self):
+        self.backend.send(self.cid, "sent lead")
+        self.wait("success")
+        self.release_fixture_writer()
+        self.backend.delegate(self.cid, "first", "report")
+        self.wait("success", 2)
+        preview = self.backend.preview_summary(self.cid)
+
+        for summary in (False, True):
+            with self.subTest(summary=summary):
+                release = threading.Event()
+                staged = []
+
+                def create_held_turn(workspace, provider, request, callback):
+                    turn = Turn(workspace, provider, request, callback)
+
+                    def run_after_release():
+                        release.wait()
+                        turn._run()
+
+                    turn.worker = threading.Thread(target=run_after_release, daemon=True)
+                    staged.append(turn)
+                    return turn
+
+                try:
+                    with patch("backend.Turn", side_effect=create_held_turn), patch("turn.subprocess.Popen") as launch:
+                        if summary:
+                            self.backend.summarize(self.cid, preview)
+                        else:
+                            self.backend.send(self.cid, "never dispatched")
+                        run = self.wait("running")[0]
+                        self.backend.cancel(run["id"])
+                        release.set()
+                        staged[0].worker.join(timeout=2)
+                        self.assertFalse(staged[0].worker.is_alive())
+                        launch.assert_not_called()
+                finally:
+                    release.set()
+                    for turn in staged:
+                        turn.worker.join(timeout=2)
+                cancelled = self.backend.run(run["id"])
+                self.assertEqual(cancelled["status"], "cancelled")
+                self.assertEqual(cancelled["source"], "unsent_summary" if summary else "unsent_prompt")
+                self.assertEqual(self.backend.last_prompt(self.cid), "sent lead")
+                self.assertEqual(self.backend.preview_summary(self.cid), preview)
+                self.assertTrue(self.backend.can_summarize(self.cid))
+                self.assertFalse(self.backend.preference("workspace_writer"))
+
+    def test_summary_launch_failure_preserves_reports_for_review(self):
+        self.backend.send(self.cid, "lead")
+        self.wait("success")
+        self.release_fixture_writer()
+        self.backend.delegate(self.cid, "first", "report")
+        self.wait("success", 2)
+        preview = self.backend.preview_summary(self.cid)
+        with patch("turn.subprocess.Popen", side_effect=OSError("cannot launch")):
+            self.backend.summarize(self.cid, preview)
+            failed = self.wait("failure")[0]
+        self.assertEqual(failed["source"], "unsent_summary")
+        self.assertTrue(self.backend.can_summarize(self.cid))
+        self.assertEqual(self.backend.preview_summary(self.cid), preview)
+        self.assertIn("Cannot start provider.", str(self.backend.messages(self.cid)))
+
+    def test_adapter_failure_cannot_claim_summary_was_unsent(self):
+        # Wire fields cannot confer host-owned launch evidence.
+        for status in ("failure", "unknown", "cancelled"):
+            with self.subTest(status=status), self.backend.lock, self.backend.db:
+                request = {"read_only": True}
+                rid, turn = self.backend._schedule(
+                    self.cid, self.providers["first"], "reports", request, source="summary"
+                )
+                self.backend.turns[rid] = turn
+                self.backend._event(rid, {
+                    "type": "done", "status": status, "launch_failed": True, "cancelled_before_launch": True,
+                })
+                self.assertEqual(self.backend.run(rid)["source"], "summary")
+
+    def test_final_proposal_line_is_independent_of_delta_size(self):
+        objective = "Inspect the configuration and report any differences. " + "é" * 100
+        proposal = json.dumps({"delegate": "second", "objective": objective})
+        with self.backend.db:
+            rid = self.backend.add_run(self.cid, "first", "request")
+            self.backend.append(rid, "assistant", "First line\n")
+            for character in proposal + "\n  ":
+                self.backend.append(rid, "assistant", character)
+            self.assertEqual(self.backend._final_answer_line(rid), proposal)
+            self.backend.append(rid, "assistant", "x" * 70000)
+            self.assertEqual(self.backend._final_answer_line(rid), "")
+
+    def test_transcript_pages_can_reassemble_fragmented_reply(self):
+        with self.backend.db:
+            rid = self.backend.add_run(self.cid, "first", "original prompt")
+            self.backend.append(rid, "assistant", "start")
+            for _ in range(4000):
+                self.backend.append(rid, "assistant", "x")
+        page = self.backend.messages(self.cid)
+        self.assertEqual(len(page), 1)
+        self.assertTrue(page[0]["has_earlier"])
+        previous = self.backend.messages(self.cid, before=page[0]["first_sequence"])
+        self.assertEqual(previous[0]["text"], "original prompt")
+        self.assertFalse(previous[0].get("has_earlier"))
+        self.assertEqual(previous[1]["text"] + page[0]["text"], "start" + "x" * 4000)
+
+    def test_delegate_requires_confirmation_and_guards_summary(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "split")
+        run = self.wait("approval")[0]
+        self.assertFalse(self.requests("second"))
+        self.backend.edit(self.cid, draft="retain")
+        self.backend.decide(run["id"], run["approval_id"], True)
+        self.wait("success", 2)
+        with self.assertRaises(ValueError):
+            self.backend.decide(run["id"], run["approval_id"], True)
+        request = self.requests("second")[0]
+        self.assertEqual(request["prompt"], "Inspect only this.")
+        self.assertNotIn("thread", request)
+        self.assertTrue(request["read_only"])
+
+        preview = self.backend.preview_summary(self.cid)
+        self.assertIn("answer from provider-second", preview)
+        with self.assertRaises(ValueError):
+            self.backend.summarize(self.cid, "stale preview")
+        self.release_fixture_writer()
+        self.backend.summarize(self.cid, preview)
+        self.wait("success", 3)
+        self.assertEqual(self.backend.snapshot()["conversations"][0]["draft"], "retain")
+
+    def test_parallel_cancellation_and_routing_guard(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "hold")
+        lead = self.wait("running")[0]
+        self.backend.delegate(self.cid, "second", "hold")
+        self.backend.delegate(self.cid, "first", "hold")
+        self.wait("running", 3)
+        with self.assertRaises(ValueError):
+            self.backend.edit(self.cid, lead="second")
+        with self.assertRaises(ValueError):
+            self.backend.delete(self.cid)
+        self.backend.cancel(lead["id"])
+        self.wait("cancelled", 3)
+
+    def test_question_answer_is_transient_and_single_use(self):
+        self.backend.send(self.cid, "ask")
+        run = self.wait("question")[0]
+        self.assertEqual(run["question_text"], "Transient question?")
+        self.assertTrue(self.backend.live(self.cid))
+        self.assertEqual(self.backend.selected_run(self.cid, run["id"]), run)
+        observer = Backend(self.workspace, self.state, self.providers, owner=False)
+        try:
+            self.assertNotIn("question_text", observer.snapshot()["runs"][0])
+            self.assertNotIn("question_text", observer.selected_run(self.cid, run["id"]))
+        finally:
+            observer.close()
+        for text in ("   ", "é" * 2049, "bad\x00answer"):
+            with self.assertRaises(ValueError):
+                self.backend.answer(run["id"], "q1", text=text)
+        with self.assertRaises(ValueError):
+            self.backend.answer(run["id"], "stale", text="transient response")
+        self.backend.answer(run["id"], "q1", text="transient response")
+        with self.assertRaises(ValueError):
+            self.backend.answer(run["id"], "q1", text="transient response")
+        self.wait("success")
+        transcript = str(self.backend.messages(self.cid))
+        self.assertIn("Adapter sent the answer", transcript)
+        self.assertNotIn("transient response", transcript)
+        self.assertNotIn("Transient question?", transcript)
+        self.assertFalse(self.backend.questions)
+
+    def test_question_choice_uses_only_original_options_after_commit(self):
+        self.backend.send(self.cid, "select one")
+        run = self.wait("question")[0]
+        run["question_options"][0]["id"] = "forged"
+        for choice in ("", "forged", "Second"):
+            with self.assertRaises(ValueError):
+                self.backend.answer(run["id"], "q1", choice=choice)
+        with self.assertRaises(ValueError):
+            self.backend.answer(run["id"], "q1", choice="opt2", text="extra")
+        turn = self.backend.turns[run["id"]]
+        with patch.object(turn, "control") as dispatch:
+            with (
+                patch.object(self.backend, "append", side_effect=sqlite3.OperationalError("busy")),
+                self.assertRaises(sqlite3.OperationalError),
+            ):
+                self.backend.answer(run["id"], "q1", choice="opt2")
+            dispatch.assert_not_called()
+        self.backend.answer(run["id"], "q1", choice="opt2")
+        self.wait("success")
+
+    def test_answer_commits_consumption_before_dispatch(self):
+        self.backend.send(self.cid, "ask")
+        run = self.wait("question")[0]
+        turn = self.backend.turns[run["id"]]
+        original_control = turn.control
+        answer = "transient response"
+
+        def observe_committed_answer(command):
+            with closing(sqlite3.connect(self.state / "history.sqlite3")) as observer:
+                status = observer.execute(
+                    "SELECT status FROM runs WHERE id=?", (run["id"],)
+                ).fetchone()[0]
+                messages = [row[0] for row in observer.execute(
+                    "SELECT text FROM messages WHERE run=? ORDER BY sequence", (run["id"],)
+                )]
+            self.assertEqual(status, "running")
+            self.assertIn("Answer submitted. Delivery unconfirmed.", messages)
+            self.assertNotIn(answer, "".join(messages))
+            self.assertEqual(command["text"], answer)
+            original_control(command)
+
+        with patch.object(turn, "control", side_effect=observe_committed_answer) as dispatch:
+            self.backend.answer(run["id"], "q1", text=answer)
+            dispatch.assert_called_once()
+        self.wait("success")
+
+    def test_stop_invalidates_question(self):
+        self.backend.send(self.cid, "ask")
+        run = self.wait("question")[0]
+        self.backend.cancel(run["id"])
+        with self.assertRaises(ValueError):
+            self.backend.answer(run["id"], "q1", text="too late")
+        self.wait("cancelled")
+        self.assertFalse(self.backend.questions)
+
+    def test_malformed_question_options_fail_closed(self):
+        option = {"id": "one", "label": "First"}
+        for options in (None, [option, option], [{"label": "no id"}], [option] * 17):
+            event = {"type": "question", "text": "Which?", "id": "q1", "options": options}
+            with self.assertRaises(ValueError):
+                decode((json.dumps(event) + "\n").encode())
+
+    def test_native_approval_and_mismatched_resume(self):
+        self.backend.send(self.cid, "approve")
+        run = self.wait("approval")[0]
+        with self.assertRaises(ValueError):
+            self.backend.decide(run["id"], "invalid", True)
+        self.backend.decide(run["id"], "a", True)
+        self.wait("success")
+        self.assertTrue(any("Adapter sent Allow" in row["text"] for row in self.backend.messages(self.cid)))
+        self.release_fixture_writer()
+        self.backend.send(self.cid, "mismatch")
+        self.wait("unknown")
+        self.assertEqual(len(self.requests("first")), 2)
+
+    def test_unknown_writer_blocks_new_writes_across_restart(self):
+        self.backend.send(self.cid, "broken")
+        run = self.wait("unknown")[0]
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.assertEqual(self.backend.snapshot()["uncertain_writer"], run["id"])
+        other = self.backend.create()
+        with self.assertRaisesRegex(ValueError, "workspace"):
+            self.backend.send(other, "unsafe")
+        with self.assertRaises(ValueError):
+            self.backend.confirm_writer_stopped("another-run")
+        self.backend.send(other, "safe", read_only=True)
+        self.wait("success")
+        self.backend.confirm_writer_stopped(run["id"])
+        self.backend.send(other, "new turn")
+        self.wait("success", 2)
+
+    def test_history_failure_cannot_dispatch_approval(self):
+        self.backend.send(self.cid, "approve")
+        run = self.wait("approval")[0]
+        turn = self.backend.turns[run["id"]]
+        with patch.object(turn, "control") as dispatch:
+            with patch.object(self.backend, "append", side_effect=sqlite3.OperationalError("busy")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.backend.decide(run["id"], "a", True)
+            dispatch.assert_not_called()
+        self.assertEqual(self.backend.run(run["id"])["status"], "approval")
+        self.backend.decide(run["id"], "a", True)
+        self.wait("success")
+
+    def test_receipt_commit_failure_retains_observation_for_terminal_record(self):
+        self.backend.db.execute("PRAGMA busy_timeout=0")
+        for choice, kind, expected in (
+            ("Allow", "decision_received", "Adapter sent Allow for request r1."),
+            ("Answer", "answer_received", "Adapter sent the answer."),
+        ):
+            with self.subTest(choice=choice):
+                with self.backend.db:
+                    rid, turn = self.backend._schedule(
+                        self.cid, self.providers["first"], "fixture", {"read_only": True}
+                    )
+                self.backend.turns[rid] = turn
+                self.backend.pending_receipts[rid] = {"r1": PendingReceipt(choice)}
+                with closing(sqlite3.connect(self.state / "history.sqlite3")) as reader:
+                    reader.execute("BEGIN")
+                    reader.execute("SELECT id FROM runs").fetchall()
+                    with self.assertRaisesRegex(ValueError, "Could not record"):
+                        self.backend._record(rid, {"type": kind, "id": "r1"})
+                    self.assertTrue(self.backend.pending_receipts[rid]["r1"].observed)
+                self.backend._record(rid, {"type": "done", "status": "unknown"})
+                messages = [row["text"] for row in self.backend.messages(self.cid) if row["run"] == rid]
+                self.assertIn(expected, messages)
+                self.assertNotIn("No adapter receipt", str(messages))
+                self.assertNotIn(rid, self.backend.pending_receipts)
+
+    def test_terminal_closes_outstanding_receipts(self):
+        self.backend.send(self.cid, "approve")
+        run = self.wait("approval")[0]
+        self.backend.decide(run["id"], "a", False)
+        self.wait("failure")
+        self.assertTrue(any("No adapter receipt arrived" in row["text"]
+                            for row in self.backend.messages(self.cid)))
+
+    def test_output_during_cancellation_is_retained(self):
+        self.backend.send(self.cid, "hold")
+        run = self.wait("running")[0]
+        with self.backend.lock:
+            self.backend.cancel(run["id"])
+            self.backend._event(run["id"], {"type": "delta", "text": "final output"})
+        self.wait("cancelled")
+        self.assertTrue(any(row["text"] == "final output" for row in self.backend.messages(self.cid)))
+
+    def test_rejected_prompt_does_not_change_codex_model(self):
+        self.providers["codex"] = Provider(
+            "codex", "Codex", ("model",), Path(__file__).with_name("worker.py"),
+        )
+        self.backend.edit(self.cid, lead="codex", models={"codex": "old"})
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, " ", model="new")
+        self.assertEqual(self.backend.snapshot()["conversations"][0]["models"], {"codex": "old"})
+
+    def test_claude_model_validation_matches_local_adapter(self):
+        validate_model("claude", "provider/model:1.0")
+        for model in ("not a model", "--option", "x" * 257):
+            with self.assertRaises(ValueError):
+                validate_model("claude", model)
+
+    def test_blank_proposal_never_asks_for_approval(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "blank delegation")
+        self.wait("success")
+        self.assertFalse(self.backend.proposals)
+
+    def test_orphan_decision_is_rejected_before_history_changes(self):
+        with self.backend.db:
+            rid = self.backend.add_run(self.cid, "first", "approval")
+            self.backend.db.execute(
+                "UPDATE runs SET status='approval', approval_id='orphan' WHERE id=?", (rid,)
+            )
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.backend.decide(rid, "orphan", True)
+        self.assertEqual(self.backend.run(rid)["status"], "approval")
+
+    def test_steering_is_not_sent_when_storage_rejects_history(self):
+        self.backend.send(self.cid, "hold")
+        run = self.wait("running")[0]
+        with self.backend.lock:
+            turn = self.backend.turns[run["id"]]
+            with patch.object(turn, "control") as dispatch:
+                with patch.object(self.backend, "append", side_effect=sqlite3.OperationalError("busy")):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        self.backend.steer(run["id"], "instruction")
+                dispatch.assert_not_called()
+        self.backend.cancel(run["id"])
+        self.wait("cancelled")
+
+    def test_partial_broadcast_reports_unstarted_provider_and_consumes_draft(self):
+        from turn import Turn
+        self.backend.edit(self.cid, both=True, draft="compare")
+
+        def unavailable():
+            raise RuntimeError("worker unavailable")
+
+        def create_turn(workspace, provider, request, callback):
+            turn = Turn(workspace, provider, request, callback)
+            if provider.id == "second":
+                turn.worker.start = unavailable
+            return turn
+
+        with patch("backend.Turn", side_effect=create_turn):
+            with self.assertRaisesRegex(PartialStartError, "second"):
+                self.backend.send(self.cid, "compare", broadcast=True)
+        self.wait("success")
+        self.wait("failure")
+        self.assertFalse(self.backend.conversation(self.cid)["draft"])
+
+    def test_draft_update_failure_prevents_dispatch(self):
+        self.backend.edit(self.cid, draft="unsent")
+        self.backend.db.execute("""
+            CREATE TRIGGER reject_draft BEFORE UPDATE OF draft ON conversations
+            BEGIN SELECT RAISE(ABORT, 'cannot save draft'); END
+        """)
+        staged = []
+        schedule = self.backend._schedule
+
+        def capture_worker(*args, **kwargs):
+            rid, turn = schedule(*args, **kwargs)
+            staged.append(turn.worker)
+            return rid, turn
+
+        with patch.object(self.backend, "_schedule", side_effect=capture_worker), patch("turn.subprocess.Popen") as launch:
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.backend.send(self.cid, "unsent")
+            self.assertEqual(len(staged), 1)
+            staged[0].join(timeout=2)
+            self.assertFalse(staged[0].is_alive())
+            launch.assert_not_called()
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "unsent")
+        self.assertFalse(self.backend.turns)
+        self.assertFalse(self.backend.snapshot()["runs"])
+        self.assertFalse(self.backend.preference("workspace_writer"))
+
+    def test_single_read_only_request_uses_reviewed_prompt(self):
+        self.backend.send(self.cid, "review only", read_only=True)
+        self.wait("success")
+        self.assertEqual(self.requests("first")[0]["prompt"], "review only")
+
+    def test_stateless_provider_cannot_create_a_resume_binding(self):
+        fixture = self.providers["first"]
+        self.providers["first"] = Provider("first", "First", ("read_only",), fixture.adapter)
+        for count in (1, 2):
+            self.backend.send(self.cid, "fresh", read_only=True)
+            self.wait("success", count)
+        self.assertFalse(self.backend.db.execute("SELECT * FROM threads").fetchall())
+
+    def test_failed_proposal_denial_commit_can_be_retried(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "split")
+        run = self.wait("approval")[0]
+        self.backend.db.execute("PRAGMA busy_timeout=0")
+        with closing(sqlite3.connect(self.state / "history.sqlite3")) as observer:
+            observer.execute("BEGIN")
+            observer.execute("SELECT * FROM runs").fetchall()
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                self.backend.decide(run["id"], run["approval_id"], False)
+            self.assertIn(run["id"], self.backend.proposals)
+            pending = self.backend.run(run["id"])
+            self.assertEqual(pending["status"], "approval")
+            self.assertEqual(pending["approval_id"], run["approval_id"])
+        self.backend.decide(run["id"], run["approval_id"], False)
+        self.assertEqual(self.backend.run(run["id"])["status"], "success")
+        self.assertNotIn(run["id"], self.backend.proposals)
+        self.assertEqual(str(self.backend.messages(self.cid)).count("Deny worker request"), 1)
+
+    def test_failed_proposal_cancellation_can_be_retried(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "split")
+        run = self.wait("approval")[0]
+        self.backend.db.execute("""
+            CREATE TRIGGER reject_cancel BEFORE UPDATE OF status ON runs
+            BEGIN SELECT RAISE(ABORT, 'cannot cancel'); END
+        """)
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.backend.cancel(run["id"])
+            self.assertIn(run["id"], self.backend.proposals)
+        finally:
+            self.backend.db.execute("DROP TRIGGER reject_cancel")
+        self.backend.cancel(run["id"])
+        self.wait("cancelled")
+
+    def test_writer_identity_survives_transcript_deletion(self):
+        self.backend.send(self.cid, "broken")
+        run = self.wait("unknown")[0]
+        self.backend.edit(self.cid, archived=True)
+        self.backend.delete(self.cid)
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        snapshot = self.backend.snapshot()
+        self.assertEqual(snapshot["uncertain_writer"], run["id"])
+        self.assertEqual(snapshot["writer_details"]["conversation"], self.cid)
+        self.assertEqual(snapshot["writer_details"]["provider"], "first")
+        self.assertIn("UTC", snapshot["writer_details"]["started"])
+        self.backend.confirm_writer_stopped(run["id"])
+        self.assertEqual(self.backend.snapshot()["writer_details"], {})
+
+    def test_recovery_does_not_replay(self):
+        with self.backend.db:
+            self.backend.add_run(self.cid, "first", "interrupted")
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.wait("unknown")
+        self.assertFalse(self.requests("first"))
+        self.backend.send(self.cid, "broken")
+        self.wait("unknown", 2)
+
+    def test_provider_loss_and_no_fallback(self):
+        self.backend.edit(self.cid, both=True)
+        del self.providers["second"]
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "both", broadcast=True)
+        self.backend.send(self.cid, "lead only")
+        self.wait("success")
+        self.providers.clear()
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "do not retry")
+        self.assertEqual(len(self.requests("first")), 1)
+
+    def test_local_history_removal_and_workspace_isolation(self):
+        self.backend.edit(self.cid, title="Title", draft="Draft", archived=True)
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "archived")
+        self.backend.delete(self.cid)
+        self.assertEqual(self.backend.snapshot()["conversations"], [])
+        with self.assertRaises(ValueError):
+            Backend(self.workspace, self.workspace / "private", self.providers)
+
+    def test_dashboard_registration_validates_process_and_launch_id(self):
+        with patch("windows.process_token", return_value="boot:42"):
+            with patch.dict(os.environ, {"DOCKPIPE_SURFACE_LAUNCH_ID": "opaque-12"}):
+                with register(self.state, "attention", "xcb"):
+                    item = snapshot(self.state)["resources"][0]
+                    self.assertEqual(item["launch_id"], "opaque-12")
+                    self.assertEqual(item["details"], {})
+                    self.assertEqual(item["actions"], [])
+                    self.assertEqual(item["display"]["process_id"], os.getpid())
+                    with patch("windows.process_token", return_value="boot:99"):
+                        self.assertFalse(snapshot(self.state)["resources"])
+        self.assertFalse(snapshot(self.state)["resources"])
+
+    def test_malformed_protocol_and_untrusted_command(self):
+        for frame in (b"[]\n", b'{"type":"done"}\n', b'{"type":"usage","input":-1}\n'):
+            with self.assertRaises(ValueError):
+                decode(frame)
+        (self.state / "adapter.py").touch()
+        (self.state / "agents-provider.json").write_text(
+            json.dumps({"v": 1, "command": ["sh", "other"]})
+        )
+        with self.assertRaises(ValueError):
+            load_provider(self.state)

@@ -1,0 +1,269 @@
+# Agents
+
+Agents adds a workspace chat page and three activity views to Dockpipe. Install
+[Codex App Server](../codex-app-server) or [Claude CLI](../claude-cli) to send a
+message. Install both for explicit handoffs, comparison and cross-provider tasks.
+The existing [agent](../agent) container workflows are separate.
+
+## Run from the catalog checkout
+
+Use the absolute CLI selected by the repository lock, Bash and Python 3.10+
+with PySide6 Essentials 6.8+ on PATH. Sign in separately through each provider's
+CLI. Codex also requires the Go toolchain. This source distribution contains
+no provider binaries, installers, authentication or generated conversation data.
+
+```bash
+for package in agents codex-app-server claude-cli
+do
+  "$DOCKPIPE_BIN" package compile resolvers --workdir "$PWD" --from "$PWD/packages/$package" --force
+done
+"$DOCKPIPE_BIN" package compile workflows --workdir "$PWD" --from "$PWD/packages/agents" --force
+"$DOCKPIPE_BIN" --workflow agents.chat
+```
+
+For an unrelated workspace install the compiled resolver and workflow archives
+through the Dockpipe store. Only enable trusted packages and workspaces. Resolver
+profiles and project sources can select host code, including the provider adapter.
+Reopen chat after changing installed resolvers, CLI versions or sign-in state.
+Opening a page does not start either provider.
+
+## Use the desktop
+
+The **Agents** entry uses the existing package surface. Choose **Actions → Open chat**,
+then **New**. Select a lead and optionally enter its model. Use **Chat options**
+for reasoning effort when supported. **Browse models** lists models and their reasoning
+options when the lead advertises discovery. If the picker cannot verify the
+default model’s reasoning options, choose a listed model and a compatible
+effort to replace an explicit selection. Once a Codex thread is bound, start
+a new conversation to change its model or effort. Account, rate limit, skill and
+configured plugin and MCP views are read-only. Each lookup launches the selected
+provider on request and can contact its service. Results are transient.
+
+With a compatible lead, choose **Chat options → Provider catalog → Provider
+threads** to browse its indexed conversations in the current workspace.
+Search by title or switch to archived threads when available. Providers
+with only an archived list open directly in that view. Codex lists up to 32
+matches per page and may use a prompt excerpt for an untitled thread. Open a result
+to preview up to 64 user and assistant messages per page. Use **Older threads**
+or **Earlier messages** to go further back. Each pane remembers the last 128
+steps while browsing. **Search** and **Preview selected thread** return to
+the latest results. Repeat Preview if the thread changes while browsing.
+Text can be
+truncated, and oversized histories may be unavailable. These read-only views
+can contain sensitive text. Agents keeps them out of local history and
+doesn't send them to a model or attach them to your current chat.
+
+Enter a prompt and choose **Context → Send images** for up to four still
+PNG or JPEG files. Leads that accept only one file show **Send image**.
+Each image can be up to 4096 × 4096 pixels. All images together must fit
+within 16,777,216 pixels and 512 KiB, both before and after preparation.
+Agents re-encodes the pixels and shows the prepared images in send order.
+Select each numbered tab to review its image. Verify the message and
+destination before sending. The selected model must accept images. Only
+the lead receives the attachments. Local history retains the text prompt and
+an attachment notice. Restoring the prompt restores text alone. The provider
+may retain the images as part of its native thread.
+
+**Chat options → Command output** shows read-only output by run for providers
+that offer it. Output can include sensitive information. Agents holds previews
+in memory for up to 16 recently active runs across chats, with at most 64 KiB
+of text per run plus a truncation notice. Clear the current chat's output in
+the viewer or exit Agents to clear all previews. Later output can still appear.
+The viewer sends no commands. A provider can independently include command
+results in its transcript or assistant messages.
+
+**Chat options → Review plans and diffs** opens the plan steps and patch
+previews already received from Codex. The viewer is read-only. A preview may
+be truncated and does not establish which changes reached disk.
+
+Send with Ctrl+Enter, search the current
+transcript page with Ctrl+F and search thread names with Ctrl+Shift+F.
+Use **Workspace settings → Search workspace messages** (Ctrl+Shift+H)
+to search local text in open and archived chats.
+It returns up to 50 matches, newest first, and stops after 40,000 fragments,
+16 million characters or two seconds. Search terms stay on this device.
+The live view shows up to 4,000 stored fragments or two million characters. Use
+**View earlier text** to page through older local messages. Reviewing a
+text attachment or a selected passage lets you put it into an unsent draft.
+The selected Dockpipe workspace determines the working directory and history.
+
+| Workflow | Purpose |
+| --- | --- |
+| `agents.chat` | Stream messages, inspect tools, review approvals, steer and stop tasks |
+| `agents.active` | See live turns and delegated work with token counts when reported |
+| `agents.attention` | See all pending decisions and the latest 100 failed or unknown runs across unarchived chats |
+| `agents.recent` | Return to the 20 most recent unarchived conversations |
+
+To add an activity view on Linux/X11, choose **Agents → Actions → Active agents**
+and leave the window running. In **Dashboard → Add widget**, select **Active agents**
+under live package displays and choose **Add widget**. Repeat for **Needs attention**
+or **Recent conversations**. The package
+reports a process ID and boot/start token only for an XCB display. The host
+verifies window ownership. Other platforms use standalone Qt windows. A dashboard
+selection queues the exact conversation and run for chat to pick up when visible.
+One instance of each view is allowed per workspace. Chat titles are hidden in
+dashboard lists by default. Close views before uninstalling.
+
+## Routing and permissions
+
+A lead receives new prompts. If every selected adapter fails or stops before
+launch, Agents restores the unsent prompt text unless you edited the draft.
+If history is busy, leave the chat open while Agents retries the save.
+Closing before the retry succeeds can leave the run marked unknown on
+reopen. The original prompt remains in the transcript. Reattach any images
+before resending. Partial delivery never restores the message
+automatically. Only one writable turn can run per workspace.
+Switching lead preserves separate native threads.
+
+If a writable provider exits without confirming shutdown, Agents reserves the
+workspace across restarts. Read-only work remains available. Check the provider
+session and its processes. Once you know the previous writer has stopped, use
+**Workspace settings → Confirm previous writer stopped** for the displayed run.
+Confirming releases the reservation and never resends the prompt.
+
+On POSIX hosts with non-reaping exit observation, Agents owns a private process
+group for the adapter and its inherited commands. Stop requests cancellation
+first, then terminates the group if necessary. Linux also checks the private
+session through /proc before releasing a writer. A command in another process
+group in that session keeps the reservation. This check assumes a visible
+process table and trusted providers. Commands that detach into another session
+are outside its scope. When session observation is unavailable, including on
+Windows and macOS, verify shutdown manually before releasing a writer.
+Read-only comparisons remain available.
+
+**Enable multiple providers** allows individually reviewed workers from any
+available provider with read-only support. **Send to both** requires exactly
+two available providers and starts two billable read-only turns after a preview. Each provider
+has a separate read-only thread so it cannot inherit a writable conversation.
+A missing provider never causes automatic failover. A thread that cannot be
+verified may require a fresh conversation. An unknown outcome is never replayed.
+
+**Activity → Delegate** starts a fresh read-only worker with just the reviewed
+objective. A lead can also propose a worker by returning a final JSON line with
+`delegate` and `objective` fields. Agents asks for a one-use decision before
+dispatch. A child cannot delegate again or inherit an approval. There are four
+concurrent slots and at most eight children per lead turn. Stop a worker, its
+running parent tree or all tasks in the conversation. **Summarize worker results**
+sends the reviewed reports to the lead only after checking that the preview is
+current. After a confirmed cancellation or an explicit summary failure,
+review the reports again before retrying. An unknown outcome blocks a retry.
+The summary inherits the lead turn's access mode. The review marks truncated
+objectives and reports. Each provider's account, context files, model billing
+and policies still apply. Read-only capabilities differ between resolvers.
+
+The user's Dockpipe package scope for `dockpipe.agents` holds SQLite history,
+drafts, task objectives, tool messages, approvals and provider continuation
+evidence. This is local, unencrypted data. Never paste credentials. Deleting a
+chat or cleaning up archived conversations removes its local history and thread
+references. It does not purge provider transcripts, separate audit records,
+backups or underlying storage pages. Uninstallation retains durable state.
+
+Archived chat cleanup uses the last saved update, including archiving, a
+rename, a draft change or a routing edit. Review the list before deleting.
+Older versions did not record every edit time, so check older chat titles
+carefully. A changed selection requires a new review.
+
+## Provider contract
+
+Dockpipe catalog discovery filters `agents.chat` resolvers. Each exports
+`assets/agents-provider.json` with version `v: 1`, stable `id`, display
+`name`, `requires`, `capabilities` and `command: ["python3", "adapter.py"]`.
+Agents resolves the assets through Dockpipe and runs the fixed adapter with the
+current Python interpreter. No shell command is accepted from the descriptor.
+
+The optional `default_effort` names the reasoning effort used when an adapter
+receives no explicit choice. For a model that excludes this effort, select an
+advertised setting before applying it.
+
+An optional `inspect` list advertises one or more of `models`, `account`, `usage`,
+`skills`, `mcp`, `plugins`, `threads`, `archived_threads` and `thread_messages`.
+A separate process receives a single
+`{"v":1,"op":"inspect","section":"models"}` request and emits `option` records
+with `id`, `text` and optional `efforts`, followed by `done`. Lookups are limited
+to 160 seconds including adapter startup, 1 MiB and 1,000 rows.
+
+For `threads` and `archived_threads`, the optional single-line `search`
+string filters titles in the workspace and is limited to 256 UTF-8 bytes. Each lookup
+returns up to 32 options with the native thread ID, a one-line title and
+an update timestamp on the next line. Each native thread ID must match
+`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` in full. For `thread_messages`, supply the
+selected ID as `thread`. Providers must check the workspace and thread
+identity before returning any text. Return up to 64 recent user and
+assistant text messages in chronological order. Message IDs must be unique,
+at most 128 characters and match `(?:user|assistant)-[1-9][0-9]*` in full
+(e.g. `user-1` and `assistant-2`). Each option allows at most 4096 UTF-8 bytes of
+text. Neither inspection creates a continuation claim.
+
+Providers advertising `thread_pages` can include an opaque `next_cursor` on
+a successful `done` for these three sections. Omit it on the last page.
+Repeat the same lookup with `cursor` to read an older page, even after an
+empty page. Use 1–2048 printable ASCII bytes excluding spaces. Do not repeat
+the input cursor. Keep cursors out of chat history, logs and error messages.
+Codex re-reads and verifies the full native thread before projecting earlier
+messages, so the native frame limit still applies.
+
+One process handles one turn. The first UTF-8 JSON line contains `v: 1`,
+`op: "start"`, `prompt`, `read_only` and the private `state_dir`. Optional
+fields are `model`, `reasoning` and the exact native `thread`. Keep stdin open.
+A resolver advertising `resume` must emit a `thread` event with the native
+thread ID in the `thread` field (1–1024 characters) before each successful
+`done`, including on resumed turns. The ID must match any supplied `thread`.
+Missing confirmation leaves the outcome unknown.
+Controls use `op` values `cancel`, `steer` with `text`, or `decision` with
+`id` and boolean `allow`. Each event carries a `type`. Both `delta` and `tool`
+require a nonempty `text` string. An `approval` requires nonempty `text` and an
+`id` of 1–512 characters. Allow at most one pending request per turn at a
+time, whether it is an approval or a question. Use a unique ID for every
+request across both kinds for the entire turn, even after an answer or denial.
+An optional `decision_received` receipt with the same `id` confirms that the
+adapter sent the decision. The provider can still reject the action.
+A single terminal `done` must carry a `status` of
+`success`, `failure`, `cancelled` or `unknown`. The client limits output
+to 256 KiB per line, 8 MiB and 50,000 events per turn. Timeout is 30 minutes
+with five seconds for graceful cancellation and six seconds overall for
+confirmation. Providers may impose lower limits.
+
+A provider advertising `image` accepts an optional `image` field on start
+with a canonical base64 PNG or JPEG data URL. A provider advertising both
+`image` and `images` also accepts an ordered `images` array of two to four
+such URLs in place of `image`. Never send both fields. The complete request
+including attachments must fit in 1 MiB. Agents requests `terminal_output: true` on
+start only from providers advertising `terminal_output`. Only those runs
+can emit `terminal` events with a nonempty `text` field. A `usage` event requires
+integer token counts `input` and `output` and may
+include `cached_input` and `reasoning_output` as additional details of the
+reported input and output counts. Agents does not add these to the totals.
+
+A writable provider advertising `question` can ask one non-secret question at
+a time. Codex CLI 0.144.1 lists `default_mode_request_user_input` as under
+development and disabled by default. Agents respects the native configuration.
+When a question arrives, choose **Answer question…**, review your answer, then choose **Send
+answer**. Leave private credentials out. Agents keeps the prompt and answer
+out of its history and dashboard. The provider receives the answer and may
+retain or repeat it in its own output.
+
+The `question` event carries `id`, `text` and up to 16 `options` with opaque
+IDs, labels and optional descriptions. Question IDs, question text, option IDs
+and nonempty descriptions must be nonblank printable text of at most 512
+UTF-8 bytes each. Labels follow the same rules with a 128-byte limit. Agents
+uses Python’s `str.isprintable()`, which rejects tabs and newlines. Option IDs
+must be unique. Labels must also be unique after `strip().casefold()`.
+
+The `answer` control includes the same
+request ID and either a `choice` ID or, for an empty list, nonblank `text`
+up to 4096 UTF-8 bytes. The `answer_received` receipt confirms dispatch and must include the
+same question `id` as the answer.
+An expired question cannot be answered or replayed.
+
+## Verification
+
+```bash
+"$DOCKPIPE_BIN" package test --workdir "$PWD" --only agents
+```
+
+The hook checks isolated compiled archives, user-store removal and state retention,
+provider combinations, subprocess
+fixtures and the [Codex inventory](parity/README.md). PySide6 enables the
+offscreen Qt tests. Without it, those tests report a skip. [Epic #46](https://github.com/Dockpipe-Industries/dockpipe-packages/issues/46)
+tracks remaining live-provider, native desktop, packaging and feature coverage.
+The current interface covers a subset of the Codex feature inventory.
