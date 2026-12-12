@@ -13,6 +13,7 @@ import (
 
 const (
 	maxInspectionThreads       = 32
+	maxInspectionSearchThreads = 8
 	maxInspectionThreadTitle   = 256
 	maxInspectionThreadPreview = 160
 	maxInspectionMessageBytes  = 4096
@@ -33,11 +34,17 @@ func (s *Supervisor) inspectThreadList(ctx context.Context,
 	request InspectionRequest,
 	cursor string,
 ) (InspectionPage, error) {
-	params := map[string]any{
-		"cwd": workspace, "limit": maxInspectionThreads, "useStateDbOnly": true,
-		"sortKey": "updated_at", "sortDirection": "desc", "archived": request.Section == InspectArchivedThreads,
+	searchMessages := request.Section == InspectSearchThreads || request.Section == InspectSearchArchivedThreads
+	limit := maxInspectionThreads
+	if searchMessages {
+		limit = maxInspectionSearchThreads
 	}
-	if request.Search != "" {
+	archived := request.Section == InspectArchivedThreads || request.Section == InspectSearchArchivedThreads
+	params := map[string]any{
+		"cwd": workspace, "limit": limit, "useStateDbOnly": true,
+		"sortKey": "updated_at", "sortDirection": "desc", "archived": archived,
+	}
+	if request.Search != "" && !searchMessages {
 		params["searchTerm"] = request.Search
 	}
 	if cursor != "" {
@@ -47,20 +54,26 @@ func (s *Supervisor) inspectThreadList(ctx context.Context,
 	if err != nil {
 		return InspectionPage{}, err
 	}
-	page, err := projectInspectionThreads(result, workspace)
-	if err == nil && cursor != "" && page.NextCursor == cursor {
+	page, err := projectInspectionThreads(result, workspace, limit)
+	if err != nil {
+		return InspectionPage{}, err
+	}
+	if cursor != "" && page.NextCursor == cursor {
 		return InspectionPage{}, errInspectionResponse
 	}
-	return page, err
+	if searchMessages {
+		return s.searchInspectedThreads(ctx, client, workspace, request.Search, page)
+	}
+	return page, nil
 }
 
-func projectInspectionThreads(raw json.RawMessage, workspace string) (InspectionPage, error) {
+func projectInspectionThreads(raw json.RawMessage, workspace string, limit int) (InspectionPage, error) {
 	var response struct {
 		Data       []json.RawMessage `json:"data"`
 		NextCursor *string           `json:"nextCursor"`
 	}
 	if !utf8.Valid(raw) || !uniqueJSONObjectKeys(raw, "data", "nextCursor") || json.Unmarshal(raw, &response) != nil ||
-		response.Data == nil || len(response.Data) > maxInspectionThreads {
+		response.Data == nil || len(response.Data) > limit {
 		return InspectionPage{}, errInspectionResponse
 	}
 	var nextCursor string
@@ -116,32 +129,44 @@ func inspectionThreadTitle(text string, maximum int) string {
 
 func (s *Supervisor) inspectThreadMessages(ctx context.Context,
 	client *protocolClient,
-	workspace, threadID string,
+	workspace string,
+	request InspectionRequest,
 	cursor inspectionHistoryCursor,
 ) (InspectionPage, error) {
-	metadata, err := s.lifecycleRequest(ctx, client, "thread/read", map[string]any{"threadId": threadID, "includeTurns": false})
+	turns, err := s.readInspectionThreadHistory(ctx, client, workspace, request.Thread)
 	if err != nil {
 		return InspectionPage{}, err
 	}
+	return projectInspectionThreadMessages(turns, workspace, request.Thread, request.Search, cursor)
+}
+
+func (s *Supervisor) readInspectionThreadHistory(ctx context.Context,
+	client *protocolClient,
+	workspace, threadID string,
+) (json.RawMessage, error) {
+	metadata, err := s.lifecycleRequest(ctx, client, "thread/read", map[string]any{"threadId": threadID, "includeTurns": false})
+	if err != nil {
+		return nil, err
+	}
 	thread, err := scopedInspectionThread(metadata, workspace, threadID)
 	if err != nil {
-		return InspectionPage{}, err
+		return nil, err
 	}
 	if len(thread.Turns) != 0 {
 		var turns []json.RawMessage
 		if json.Unmarshal(thread.Turns, &turns) != nil || turns == nil || len(turns) != 0 {
-			return InspectionPage{}, errInspectionResponse
+			return nil, errInspectionResponse
 		}
 	}
 	history, err := s.lifecycleRequest(ctx, client, "thread/read", map[string]any{"threadId": threadID, "includeTurns": true})
 	if err != nil {
-		return InspectionPage{}, err
+		return nil, err
 	}
 	thread, err = scopedInspectionThread(history, workspace, threadID)
 	if err != nil {
-		return InspectionPage{}, err
+		return nil, err
 	}
-	return projectInspectionThreadMessages(thread.Turns, workspace, threadID, cursor)
+	return thread.Turns, nil
 }
 
 func scopedInspectionThread(raw json.RawMessage, workspace, threadID string) (inspectionThread, error) {
@@ -172,38 +197,36 @@ type inspectionMessage struct {
 }
 
 func projectInspectionThreadMessages(raw json.RawMessage,
-	workspace, threadID string,
+	workspace, threadID, search string,
 	cursor inspectionHistoryCursor,
 ) (InspectionPage, error) {
 	digest := sha256.Sum256(raw)
 	if cursor.end != 0 && cursor.digest != digest {
 		return InspectionPage{}, ErrInspectionCursor
 	}
-	var turns []json.RawMessage
-	if json.Unmarshal(raw, &turns) != nil || turns == nil {
-		return InspectionPage{}, errInspectionResponse
-	}
 	var recent [maxInspectionRows]inspectionMessage
+	foldedSearch := inspectionSimpleFold(search)
 	count := 0
-	for _, entry := range turns {
-		var turn struct {
-			Items []json.RawMessage `json:"items"`
-		}
-		if !uniqueJSONObjectKeys(entry, "items") || json.Unmarshal(entry, &turn) != nil || turn.Items == nil {
-			return InspectionPage{}, errInspectionResponse
-		}
-		for _, item := range turn.Items {
-			message, err := inspectionThreadMessage(item)
-			if err != nil {
-				return InspectionPage{}, err
+	err := visitInspectionThreadMessages(raw, func(message inspectionMessage) {
+		keep := cursor.end == 0 || count < cursor.end
+		if search != "" {
+			start, end, matched := findInspectionMatch(message.text, foldedSearch)
+			if !matched {
+				return
 			}
-			if message.text != "" {
-				if cursor.end == 0 || count < cursor.end {
-					recent[count%len(recent)] = message
-				}
-				count++
+			if keep {
+				message.text = cropInspectionMatch(message.text, start, end, maxInspectionMessageBytes)
 			}
+		} else if keep {
+			message.text = truncateInspectionMessage(message.text)
 		}
+		if keep {
+			recent[count%len(recent)] = message
+		}
+		count++
+	})
+	if err != nil {
+		return InspectionPage{}, err
 	}
 	end := count
 	if cursor.end != 0 {
@@ -220,9 +243,36 @@ func projectInspectionThreadMessages(raw json.RawMessage,
 		page.Options = append(page.Options, InspectionOption{ID: fmt.Sprintf("%s-%d", message.role, position), Text: message.text})
 	}
 	if first > 0 {
-		page.NextCursor = encodeInspectionHistoryCursor(workspace, threadID, digest, first)
+		page.NextCursor = encodeInspectionHistoryCursor(workspace, threadID, search, digest, first)
 	}
 	return page, nil
+}
+
+// visitInspectionThreadMessages validates all turns and text items before the
+// caller can return a projected page. Keep complete text until it is matched.
+func visitInspectionThreadMessages(raw json.RawMessage, visit func(inspectionMessage)) error {
+	var turns []json.RawMessage
+	if !utf8.Valid(raw) || json.Unmarshal(raw, &turns) != nil || turns == nil {
+		return errInspectionResponse
+	}
+	for _, entry := range turns {
+		var turn struct {
+			Items []json.RawMessage `json:"items"`
+		}
+		if !uniqueJSONObjectKeys(entry, "items") || json.Unmarshal(entry, &turn) != nil || turn.Items == nil {
+			return errInspectionResponse
+		}
+		for _, item := range turn.Items {
+			message, err := inspectionThreadMessage(item)
+			if err != nil {
+				return err
+			}
+			if message.text != "" {
+				visit(message)
+			}
+		}
+	}
+	return nil
 }
 
 func inspectionThreadMessage(raw json.RawMessage) (inspectionMessage, error) {
@@ -251,16 +301,20 @@ func inspectionThreadMessage(raw json.RawMessage) (inspectionMessage, error) {
 	if strings.TrimSpace(message.text) == "" {
 		return inspectionMessage{}, nil
 	}
-	if len(message.text) > maxInspectionMessageBytes {
-		const marker = "\n[Message truncated]"
-		remaining := maxInspectionMessageBytes - len(marker)
-		prefix := inspectionTextPrefix(message.text, remaining)
-		if strings.TrimSpace(prefix) == "" {
-			prefix = inspectionTextPrefix(strings.TrimLeftFunc(message.text, unicode.IsSpace), remaining)
-		}
-		message.text = prefix + marker
-	}
 	return message, nil
+}
+
+func truncateInspectionMessage(text string) string {
+	if len(text) <= maxInspectionMessageBytes {
+		return text
+	}
+	const marker = "\n[Message truncated]"
+	remaining := maxInspectionMessageBytes - len(marker)
+	prefix := inspectionTextPrefix(text, remaining)
+	if strings.TrimSpace(prefix) == "" {
+		prefix = inspectionTextPrefix(strings.TrimLeftFunc(text, unicode.IsSpace), remaining)
+	}
+	return prefix + marker
 }
 
 func inspectionUserMessageText(raw json.RawMessage) (string, error) {

@@ -135,6 +135,9 @@ func runFakeInspection() error {
 			return err
 		}
 	}
+	if strings.HasPrefix(mode, "content-search-") {
+		return runFakeContentSearch(mode)
+	}
 	wantMethods := map[string][]string{
 		"models": {"model/list"}, "models-oversized": {"model/list"}, "auth-request": {"model/list"}, "cancel-wait": {"model/list"},
 		"account": {"account/read"}, "usage": {"account/read", "account/rateLimits/read"}, "usage-signed-out": {"account/read"},

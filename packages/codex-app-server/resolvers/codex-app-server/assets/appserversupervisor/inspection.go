@@ -22,15 +22,18 @@ const (
 type InspectionSection string
 
 const (
-	InspectModels          InspectionSection = "models"
-	InspectAccount         InspectionSection = "account"
-	InspectUsage           InspectionSection = "usage"
-	InspectSkills          InspectionSection = "skills"
-	InspectMCP             InspectionSection = "mcp"
-	InspectPlugins         InspectionSection = "plugins"
-	InspectThreads         InspectionSection = "threads"
-	InspectArchivedThreads InspectionSection = "archived_threads"
-	InspectThreadMessages  InspectionSection = "thread_messages"
+	InspectModels                InspectionSection = "models"
+	InspectAccount               InspectionSection = "account"
+	InspectUsage                 InspectionSection = "usage"
+	InspectSkills                InspectionSection = "skills"
+	InspectMCP                   InspectionSection = "mcp"
+	InspectPlugins               InspectionSection = "plugins"
+	InspectThreads               InspectionSection = "threads"
+	InspectArchivedThreads       InspectionSection = "archived_threads"
+	InspectThreadMessages        InspectionSection = "thread_messages"
+	InspectSearchThreads         InspectionSection = "search_threads"
+	InspectSearchArchivedThreads InspectionSection = "search_archived_threads"
+	InspectSearchMessages        InspectionSection = "search_messages"
 )
 
 var (
@@ -44,7 +47,8 @@ var (
 func (s InspectionSection) Supported() bool {
 	switch s {
 	case InspectModels, InspectAccount, InspectUsage, InspectSkills, InspectMCP, InspectPlugins,
-		InspectThreads, InspectArchivedThreads, InspectThreadMessages:
+		InspectThreads, InspectArchivedThreads, InspectThreadMessages,
+		InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages:
 		return true
 	default:
 		return false
@@ -53,7 +57,18 @@ func (s InspectionSection) Supported() bool {
 
 func (s InspectionSection) supportsPages() bool {
 	switch s {
-	case InspectThreads, InspectArchivedThreads, InspectThreadMessages:
+	case InspectThreads, InspectArchivedThreads, InspectThreadMessages,
+		InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages:
+		return true
+	default:
+		return false
+	}
+}
+
+// SupportsSearch reports whether a section takes a title or message filter.
+func (s InspectionSection) SupportsSearch() bool {
+	switch s {
+	case InspectThreads, InspectArchivedThreads, InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages:
 		return true
 	default:
 		return false
@@ -69,14 +84,25 @@ type InspectionRequest struct {
 
 // Validate validates filters before a native inspection process is started.
 func (request InspectionRequest) Validate() error {
+	if request.Section.SupportsSearch() &&
+		(!validToolText(request.Search, 256) || strings.ContainsAny(request.Search, "\r\n\t\u2028\u2029")) {
+		return errInspectionResponse
+	}
 	switch request.Section {
 	case InspectThreads, InspectArchivedThreads:
-		if request.Thread != "" || !validToolText(request.Search, 256) ||
-			strings.ContainsAny(request.Search, "\r\n\t\u2028\u2029") {
+		if request.Thread != "" {
+			return errInspectionResponse
+		}
+	case InspectSearchThreads, InspectSearchArchivedThreads:
+		if request.Thread != "" || strings.TrimSpace(request.Search) == "" {
 			return errInspectionResponse
 		}
 	case InspectThreadMessages:
 		if !validID(request.Thread) || request.Search != "" {
+			return errInspectionResponse
+		}
+	case InspectSearchMessages:
+		if !validID(request.Thread) || strings.TrimSpace(request.Search) == "" {
 			return errInspectionResponse
 		}
 	default:
@@ -127,9 +153,9 @@ func InspectPageWithRequest(parent context.Context,
 		return InspectionPage{}, ErrInspectionCursor
 	}
 	var historyCursor inspectionHistoryCursor
-	if request.Section == InspectThreadMessages && cursor != "" {
+	if cursor != "" && (request.Section == InspectThreadMessages || request.Section == InspectSearchMessages) {
 		var err error
-		historyCursor, err = decodeInspectionHistoryCursor(cursor, cleanWorkspace, request.Thread)
+		historyCursor, err = decodeInspectionHistoryCursor(cursor, cleanWorkspace, request.Thread, request.Search)
 		if err != nil {
 			return InspectionPage{}, err
 		}
@@ -151,6 +177,9 @@ func InspectPageWithRequest(parent context.Context,
 	err = supervisor.Start(ctx)
 	if err == nil {
 		page, err = supervisor.inspect(ctx, cleanWorkspace, request, cursor, historyCursor)
+	}
+	if err == nil {
+		err = ctx.Err()
 	}
 	shutdownCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
 	defer stop()
@@ -209,10 +238,10 @@ func (s *Supervisor) inspect(ctx context.Context,
 		return InspectionPage{}, ErrLifecycleUnavailable
 	}
 	switch request.Section {
-	case InspectThreads, InspectArchivedThreads:
+	case InspectThreads, InspectArchivedThreads, InspectSearchThreads, InspectSearchArchivedThreads:
 		return s.inspectThreadList(ctx, client, workspace, request, cursor)
-	case InspectThreadMessages:
-		return s.inspectThreadMessages(ctx, client, workspace, request.Thread, historyCursor)
+	case InspectThreadMessages, InspectSearchMessages:
+		return s.inspectThreadMessages(ctx, client, workspace, request, historyCursor)
 	}
 	options, err := s.inspectMetadata(ctx, client, workspace, request.Section)
 	return InspectionPage{Options: options}, err

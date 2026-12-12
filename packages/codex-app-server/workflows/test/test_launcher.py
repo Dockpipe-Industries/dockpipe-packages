@@ -1,5 +1,6 @@
 """Verify that a project cannot supply the launcher's dependency probes."""
 
+import json
 import os
 from pathlib import Path
 import sys
@@ -11,6 +12,16 @@ ASSETS = Path(__file__).resolve().parents[2] / "resolvers/codex-app-server/asset
 sys.path.insert(0, str(ASSETS))
 
 import adapter
+
+
+class DescriptorTests(unittest.TestCase):
+    def test_content_search_is_capability_gated_without_new_legacy_sections(self):
+        descriptor = json.loads((ASSETS / "agents-provider.json").read_text(encoding="utf-8"))
+        self.assertIn("thread_search", descriptor["capabilities"])
+        self.assertEqual(descriptor["inspect"], [
+            "models", "account", "usage", "skills", "mcp", "plugins",
+            "threads", "archived_threads", "thread_messages",
+        ])
 
 
 class LauncherTests(unittest.TestCase):
