@@ -13,4 +13,4 @@ import adapter
 if __name__ == "__main__":
     if "FAKE_CLAUDE_TURN_SECONDS" in os.environ:
         adapter.TURN_SECONDS = float(os.environ["FAKE_CLAUDE_TURN_SECONDS"])
-    adapter.main([sys.executable, str(tests / "fake_claude.py")])
+    sys.exit(adapter.main([sys.executable, str(tests / "fake_claude.py")]))

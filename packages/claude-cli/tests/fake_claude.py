@@ -89,8 +89,10 @@ if scenario == "trailing_duplicate":
 if scenario == "trailing_conflict":
     event({"type": "system", "session_id": "conflicting-session"})
 if scenario == "closed_stdout_wait":
-    sys.stdout.close()
+    sys.stdout.flush()
+    os.close(sys.stdout.fileno())
     time.sleep(0.5)
+    os._exit(0)
 if scenario == "flood_after_exit":
     child_code = (
         "import json,time\n"

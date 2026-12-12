@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -92,6 +93,7 @@ class HostWriter:
         self.cancelled = cancelled
         self.frames = queue.Queue(maxsize=8)
         self.progress = time.monotonic()
+        self.delivery_failed = False
         self.deadline = deadline if deadline is not None else TurnDeadline()
         self.worker = threading.Thread(target=self._write, daemon=True)
         self.worker.start()
@@ -110,6 +112,7 @@ class HostWriter:
                     remaining = remaining[count:]
                     self.progress = time.monotonic()
         except OSError:
+            self.delivery_failed = True
             self.cancelled.set()
 
     def _enqueue(self, frame, final=False, final_deadline=None):
@@ -143,14 +146,16 @@ class HostWriter:
             self._enqueue((frame + "\n").encode("utf-8"), final=True, final_deadline=final_deadline)
             self._enqueue(None, final=True, final_deadline=final_deadline)
         except AdapterError:
-            return
+            return False
         started = time.monotonic()
         while self.worker.is_alive():
             if time.monotonic() >= final_deadline:
-                return
+                return False
             if time.monotonic() - max(started, self.progress) >= OUTPUT_IDLE_SECONDS:
-                return
+                return False
             self.worker.join(timeout=0.05)
+
+        return not self.delivery_failed
 
 
 def installed_cli():
@@ -187,97 +192,166 @@ def supports_nonreaping_wait():
     return all(hasattr(os, name) for name in ("waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT", "CLD_EXITED"))
 
 
+class ExitObserver:
+    """Observe an owned POSIX child without reaping its group leader."""
+
+    def __init__(self, process):
+        self.process = process
+        self.kqueue = None
+        self.exited = False
+        self.status = None
+        self.waitid = supports_nonreaping_wait()
+        if self.waitid:
+            try:
+                self.poll()
+                return
+            except OSError as error:
+                if error.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EINVAL):
+                    raise
+                self.waitid = False
+        names = ("kqueue", "kevent", "KQ_FILTER_PROC", "KQ_NOTE_EXIT", "KQ_EV_ADD", "KQ_EV_ONESHOT")
+        if not all(hasattr(select, name) for name in names):
+            raise AdapterError("This runtime lacks nonreaping Claude process-exit observation")
+        observer = select.kqueue()
+        try:
+            registration = select.kevent(
+                process.pid, filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT,
+            )
+            observer.control([registration], 0, 0)
+        except Exception:
+            observer.close()
+            raise AdapterError("Could not register Claude process-exit observation") from None
+        self.kqueue = observer
+
+    def poll(self, timeout=0):
+        """Return exit evidence; kqueue waits block for the requested bounded interval."""
+        if self.exited:
+            return True
+        if self.waitid:
+            result = os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if result is not None:
+                self.exited = True
+                self.status = result.si_status if result.si_code == os.CLD_EXITED else -result.si_status
+            elif timeout:
+                time.sleep(timeout)
+            return self.exited
+        events = self.kqueue.control(None, 1, timeout)
+        self.exited = any(
+            event.ident == self.process.pid and event.filter == select.KQ_FILTER_PROC
+            and event.fflags & select.KQ_NOTE_EXIT
+            for event in events
+        )
+        return self.exited
+
+    def close(self):
+        if self.kqueue is not None:
+            self.kqueue.close()
+            self.kqueue = None
+
+
+def prepare_exit_observer(process):
+    """Register before output readers or prompt dispatch; probes may use bounded waits."""
+    if os.name != "posix" or hasattr(process, "exit_observer"):
+        return
+    process.exit_observer = None
+    try:
+        process.exit_observer = ExitObserver(process)
+    except AdapterError:
+        pass
+
+
 def process_exit(process):
-    """Observe exit without releasing the POSIX leader's process-group identity."""
+    """Observe exit without releasing the POSIX process-group identity."""
     if process.returncode is not None:
         return process.returncode
     if os.name != "posix":
         return process.poll()
-    if not supports_nonreaping_wait():
-        return None
-    if getattr(process, "nonreaping_unavailable", False):
-        return None
-    try:
-        result = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-    except OSError as error:
-        if error.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EINVAL):
-            process.nonreaping_unavailable = True
-            return None
-        raise
-    if result is None:
-        return None
-    if result.si_code == os.CLD_EXITED:
-        return result.si_status
-    return -result.si_status
+    observer = getattr(process, "exit_observer", None)
+    if observer is not None and observer.poll():
+        # Kqueue confirms exit; its raw wait status is obtained only after cleanup.
+        return observer.status if observer.status is not None else 0
+    return None
 
 
 def stop_process(process):
-    """Signal the owned group while its leader is unreaped, then reap exactly once."""
-    if os.name != "posix":
-        if process.poll() is None:
-            process.terminate()
-        try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=2)
-        return
-    # A reaped leader no longer reserves its numeric group ID. Never signal it.
-    if process.returncode is not None:
-        return
-    # Verify that an externally reaped child cannot leave a stale group handle.
+    """Retain group identity through signalling; never signal after a successful wait."""
+    observer = getattr(process, "exit_observer", None)
     try:
-        process_exit(process)
-    except ChildProcessError:
-        process.wait(timeout=0)
-        return
-    except OSError:
-        # An observation failure does not release our unreaped child identity.
-        pass
-    try:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        grace = time.monotonic() + 1
-        while time.monotonic() < grace:
-            if process_exit(process) is not None:
-                break
-            time.sleep(0.01)
-    finally:
+        if process.returncode is not None:
+            return
+        if os.name != "posix":
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+            return
+        if observer is None:
+            # No nonreaping observation: allow natural exit first. A successful
+            # timed wait consumes the leader and permanently forbids group signals.
+            try:
+                process.wait(timeout=1)
+                return
+            except subprocess.TimeoutExpired:
+                pass
         try:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                os.killpg(process.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+            grace = time.monotonic() + 1
+            while time.monotonic() < grace:
+                remaining = max(0, grace - time.monotonic())
+                if observer is not None:
+                    if observer.poll(timeout=min(0.05, remaining)):
+                        break
+                else:
+                    time.sleep(min(0.05, remaining))
         finally:
-            # No group signals may be sent after this wait releases the leader's PID.
-            process.wait(timeout=2)
+            try:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            finally:
+                process.wait(timeout=2)
+    finally:
+        if observer is not None:
+            observer.close()
 
 
 def wait_for_exit(process, cancelled, expires):
-    """Confirm exit with cancellation checks, preserving POSIX group ownership."""
-    if os.name == "posix" and (not supports_nonreaping_wait() or getattr(process, "nonreaping_unavailable", False)):
-        # Without WNOWAIT, clean up the still-reserved group before any reap.
-        # A child interrupted by cleanup cannot be mistaken for a zero exit.
-        stop_process(process)
-        if cancelled.is_set():
-            raise AdapterError("Turn cancelled while awaiting Claude CLI exit")
-        return process.returncode
+    """Allow bounded natural exit, checking cancellation without cleanup-as-success."""
+    observer = getattr(process, "exit_observer", None)
     while True:
         if cancelled.is_set():
             raise AdapterError("Turn cancelled while awaiting Claude CLI exit")
-        if time.monotonic() >= expires:
+        remaining = expires - time.monotonic()
+        if remaining <= 0:
             raise AdapterError("Claude CLI did not exit before its deadline")
-        status = process_exit(process)
-        if status is not None:
-            return status
-        if getattr(process, "nonreaping_unavailable", False):
-            stop_process(process)
-            if cancelled.is_set():
-                raise AdapterError("Turn cancelled while awaiting Claude CLI exit")
+        if os.name == "posix" and observer is None:
+            try:
+                # This fallback is used by metadata probes only. A reaped child
+                # cannot be group-signalled later, even if descendants survived.
+                status = process.wait(timeout=min(0.05, remaining))
+                if cancelled.is_set():
+                    raise AdapterError("Turn cancelled while awaiting Claude CLI exit")
+                return status
+            except subprocess.TimeoutExpired:
+                continue
+        if observer is not None:
+            if observer.poll(timeout=min(0.05, remaining)):
+                # Natural exit has been observed while retaining the group. Clean
+                # descendants before the final wait obtains the exact exit status.
+                stop_process(process)
+                return process.returncode
+        elif process.poll() is not None:
             return process.returncode
-        cancelled.wait(timeout=0.01)
+        else:
+            cancelled.wait(timeout=min(0.05, remaining))
 
 
 def close_owned_stream(worker, stream):
@@ -304,6 +378,7 @@ def probe(executable: list[str], arguments: list[str], cancelled):
 
     collector = None
     try:
+        prepare_exit_observer(process)
         collector = threading.Thread(target=collect, daemon=True)
         collector.start()
         deadline = time.monotonic() + PREFLIGHT_SECONDS
@@ -443,6 +518,19 @@ def watch_control(cancelled):
         return
 
 
+class StreamQueue(queue.Queue):
+    """Bounded frames plus the reader's independently observed clean EOF time."""
+
+    def __init__(self):
+        super().__init__(maxsize=32)
+        self.eof_at = None
+        self.eof_observed = threading.Event()
+
+    def confirm_eof(self):
+        self.eof_at = time.monotonic()
+        self.eof_observed.set()
+
+
 def read_events(stream, events, cancelled):
     """Bound each CLI frame and use backpressure instead of an unbounded event queue."""
     completion = CLEAN_EOF
@@ -450,6 +538,7 @@ def read_events(stream, events, cancelled):
         while not cancelled.is_set():
             line = stream.readline(MAX_LINE_BYTES + 1)
             if not line:
+                events.confirm_eof()
                 break
             if len(line) > MAX_LINE_BYTES:
                 line = None
@@ -498,7 +587,10 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
     reader = None
     writer = None
     try:
-        events = queue.Queue(maxsize=32)
+        prepare_exit_observer(process)
+        if os.name == "posix" and process.exit_observer is None:
+            raise AdapterError("This runtime cannot safely observe Claude turn completion")
+        events = StreamQueue()
         reader = threading.Thread(
             target=read_events, args=(process.stdout, events, cancelled), daemon=True,
         )
@@ -523,7 +615,9 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
             if eof_deadline is None and process_exit(process) is not None:
                 eof_deadline = time.monotonic() + STREAM_EOF_SECONDS
             if eof_deadline is not None and time.monotonic() >= eof_deadline:
-                return "unknown", "Claude CLI stream completion could not be confirmed"
+                timely_eof = events.eof_observed.is_set() and events.eof_at <= eof_deadline
+                if not timely_eof:
+                    return "unknown", "Claude CLI stream completion could not be confirmed"
             try:
                 line = events.get(timeout=0.1)
             except queue.Empty:
@@ -537,10 +631,10 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
             normalized.accept(json.loads(line))
         try:
             returncode = wait_for_exit(process, cancelled, min(time.monotonic() + 2, deadline.expires))
-        except AdapterError:
+        except (AdapterError, OSError):
             if cancelled.is_set():
                 return "cancelled", "Turn cancelled"
-            raise
+            return "unknown", "Claude CLI natural exit could not be confirmed"
         if not normalized.result or not normalized.reported_thread:
             return "unknown", "Claude CLI exited without session or terminal evidence"
         if cancelled.is_set():
@@ -589,8 +683,8 @@ def main(command=None):
         status, text = "failure", "Claude CLI protocol or process failure"
     if cancelled.is_set() and status == "failure" and text.startswith("Turn cancelled"):
         status, text = "cancelled", "Turn cancelled"
-    output.finish(status, text)
+    return 0 if output.finish(status, text) else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
