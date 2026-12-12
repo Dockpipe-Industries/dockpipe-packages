@@ -241,6 +241,43 @@ func TestCAS14SelectionPinsOneExactCombination(t *testing.T) {
 	}
 }
 
+func TestPolicyCancellationBeforeDispatchKeepsSessionAndPins(t *testing.T) {
+	t.Run("model catalog", func(t *testing.T) {
+		s, _, _, _ := initializedUnselectedLifecycle(t)
+		err := cancelWhileWaitingForWriter(t, s, func(ctx context.Context) error {
+			_, err := s.Catalog(ctx)
+			return err
+		})
+		if !errors.Is(err, ErrClaimRejected) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("model catalog cancellation = %v", err)
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if s.modelCatalog != nil || s.effectivePolicy != nil {
+			t.Fatal("cancelled model lookup left policy state")
+		}
+	})
+	t.Run("read-only configuration", func(t *testing.T) {
+		s, _, _ := initializedStableLifecycle(t)
+		policy, err := AgentLifecyclePolicy(t.TempDir(), PinnedModel, PinnedReasoningEffort, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = cancelWhileWaitingForWriter(t, s, func(ctx context.Context) error {
+			_, err := s.SelectAgentPolicy(ctx, policy)
+			return err
+		})
+		if !errors.Is(err, ErrClaimRejected) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("read-only configuration cancellation = %v", err)
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if s.lifecycle.readOnlyWorkspace != "" || s.effectivePolicy != nil {
+			t.Fatal("cancelled configuration read left policy state")
+		}
+	})
+}
+
 func TestCancelledComposedPolicyCommitDoesNotPinModel(t *testing.T) {
 	s, catalog := discoverModelCatalog(t, modelCatalogFixture)
 	client, ready := s.lifecycleReady()
@@ -372,7 +409,7 @@ func TestSelectAgentPolicyRejectsUnsupportedPairsBeforePinning(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s, _, _, policy := initializedUnselectedLifecycle(t)
 			change(&policy)
-			client, _ := s.lifecycleReady()
+			client := requireLifecycleClient(t, s)
 			before := protocolRequestID(client)
 			if _, err := s.SelectAgentPolicy(context.Background(), policy); !errors.Is(err, ErrModelPolicyRejected) {
 				t.Fatalf("unsupported policy error = %v", err)
@@ -417,7 +454,7 @@ func TestReadOnlySelectionRejectsDispatchInAnotherWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	client := s.client
+	client := requireLifecycleClient(t, s)
 	before := protocolRequestID(client)
 	policy.Workspace = t.TempDir()
 	if _, err := s.StartThread(context.Background(), policy); !errors.Is(err, ErrLifecycleRejected) {

@@ -63,8 +63,8 @@ func TestClaimFinalizationRefusesLateHookAndWaitsForRunningHook(t *testing.T) {
 		t.Fatal("cleanup raced the active hook")
 	default:
 	}
-	committed, pending := running.close()
-	if !committed || !pending {
+	committed, pending := running.seal()
+	if !committed || pending == nil {
 		t.Fatal("an irreversible operation in progress was not reported")
 	}
 	complete()
@@ -72,5 +72,68 @@ func TestClaimFinalizationRefusesLateHookAndWaitsForRunningHook(t *testing.T) {
 	case <-cleanup:
 	case <-time.After(time.Second):
 		t.Fatal("late hook completion did not release its reservation")
+	}
+}
+
+func TestClaimFinalizationBoundsBlockedCleanupAndKeepsTheLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "thread.idle")
+	initial := idleClaim{Evidence: "prior", Model: "model", Reasoning: "medium"}
+	if _, err := publishIdle(path, initial); err != nil {
+		t.Fatal(err)
+	}
+	reservation, err := reserveIdle(path, "current", inputMessage{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reservation.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	if err := reservation.consume(); err != nil {
+		t.Fatal(err)
+	}
+
+	syncEntered := make(chan struct{})
+	releaseSync := make(chan struct{})
+	synced := make(chan error, 1)
+	reservation.syncDirectory = func(string) error {
+		close(syncEntered)
+		<-releaseSync
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	go func() {
+		<-syncEntered
+		cancel()
+	}()
+	var tracker *dispatchClaim
+	_, finished := tracker.finish(ctx, func() error {
+		err := reservation.finish(true)
+		synced <- err
+		return err
+	})
+	if finished {
+		t.Fatal("cleanup returned before its blocked directory sync settled")
+	}
+	if concurrent, err := reserveIdle(path, "concurrent", inputMessage{}); err == nil {
+		_ = concurrent.finish(true)
+		t.Error("cleanup released the lock before its directory sync")
+	}
+	close(releaseSync)
+	select {
+	case err := <-synced:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cleanup did not release the reservation")
+	}
+	restored, err := reserveIdle(path, "next", inputMessage{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.finish(true)
+	if restored.claim != initial {
+		t.Fatalf("rollback restored different evidence: %+v", restored.claim)
 	}
 }

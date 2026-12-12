@@ -241,7 +241,7 @@ func (a *adapter) setup(ctx context.Context, prompt string) setupResult {
 		err := claim.prepare(prepareCtx, a.reservation)
 		cancel()
 		if err != nil {
-			claim.close()
+			claim.seal()
 			return setupResult{turn: thread, err: err, claim: claim}
 		}
 	}
@@ -256,13 +256,11 @@ func (a *adapter) setup(ctx context.Context, prompt string) setupResult {
 		defer complete()
 		return a.reservation.consume()
 	})
-	commitStarted, commitRunning := claim.close()
+	commitStarted, _ := claim.seal()
 	if turn.Session.SessionID == "" {
 		turn.Session = thread.Session
 	}
-	// A timed-out filesystem commit can outlive the request. It may have
-	// moved the claim out of the recoverable namespace before process exit.
-	attempted := commitStarted && (!errors.Is(err, appserversupervisor.ErrClaimRejected) || (a.reservation != nil && commitRunning))
+	attempted := commitStarted && !errors.Is(err, appserversupervisor.ErrClaimRejected)
 	return setupResult{
 		turn: turn, attempted: attempted, err: err, claim: claim,
 	}
@@ -545,44 +543,49 @@ func (a *adapter) finish(active setupResult, completed outputMessage, knownIdle 
 		(shutdownErr != nil || (record.ExitedAt.IsZero() && !record.NoChild))
 	canClean := !completed.unconfirmedShutdown &&
 		(errors.Is(shutdownErr, appserversupervisor.ErrNotStarted) || a.supervisor.WaitDisconnect(shutdownCtx) == nil)
-	if !active.attempted {
-		reservationErr, _ := active.claim.finish(shutdownCtx, func() error {
-			if canClean {
-				discardAttempt(a.state, a.claim.Directory)
-			}
-			return a.reservation.finish(true)
-		})
-		if reservationErr != nil {
-			return continuationLost(completed)
-		}
-		return completed
-	}
 	reservationErr, finalized := active.claim.finish(shutdownCtx, func() error {
-		if canClean && a.reservation != nil && a.reservation.phase == claimConsumed {
-			discardAttempt(a.state, a.reservation.claim.Directory)
-		}
-		return a.reservation.finish(false)
+		return a.finalizeContinuation(shutdownCtx, active, completed, knownIdle, canClean, shutdownErr)
 	})
-	if completed.Status == "unknown" || active.turn.Session.SessionID == "" {
-		if canClean && finalized {
-			discardAttempt(a.state, a.claim.Directory)
-		}
-		return completed
-	}
-	if !finalized || reservationErr != nil || shutdownErr != nil || !knownIdle || a.supervisor.VerifyIdleContinuation(shutdownCtx) != nil {
-		if canClean && finalized {
-			discardAttempt(a.state, a.claim.Directory)
-		}
+	if reservationErr != nil || !finalized {
 		return continuationLost(completed)
+	}
+	return completed
+}
+
+func (a *adapter) finalizeContinuation(ctx context.Context, active setupResult, completed outputMessage, knownIdle, canClean bool, shutdownErr error) error {
+	if !active.attempted {
+		if canClean {
+			discardAttempt(a.state, a.claim.Directory)
+		}
+		return a.reservation.finish(true)
+	}
+	if canClean && a.reservation != nil && a.reservation.phase == claimConsumed {
+		discardAttempt(a.state, a.reservation.claim.Directory)
+	}
+	reservationErr := a.reservation.finish(false)
+	if completed.Status == "unknown" || active.turn.Session.SessionID == "" {
+		if canClean {
+			discardAttempt(a.state, a.claim.Directory)
+		}
+		return reservationErr
+	}
+	if reservationErr != nil || shutdownErr != nil || !knownIdle || a.supervisor.VerifyIdleContinuation(ctx) != nil {
+		if canClean {
+			discardAttempt(a.state, a.claim.Directory)
+		}
+		return errors.New("Codex continuation could not be verified")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	path := claimPath(a.state, a.policy.Workspace, active.turn.Session.SessionID)
 	if published, err := publishIdle(path, a.claim); err != nil {
 		if canClean && !published {
 			discardAttempt(a.state, a.claim.Directory)
 		}
-		return continuationLost(completed)
+		return err
 	}
-	return completed
+	return nil
 }
 
 func continuationLost(completed outputMessage) outputMessage {

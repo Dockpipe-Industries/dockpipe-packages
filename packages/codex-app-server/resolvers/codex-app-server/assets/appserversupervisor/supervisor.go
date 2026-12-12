@@ -22,6 +22,7 @@ import (
 var (
 	ErrAlreadyStarted  = errors.New("app server supervisor cannot restart a child")
 	ErrNotStarted      = errors.New("app server supervisor has not started a child")
+	ErrStartupShutdown = errors.New("shutdown interrupted app server startup")
 	ErrStartupDeadline = errors.New("app server startup deadline expired")
 	ErrKillDeadline    = errors.New("app server child did not exit after kill deadline")
 )
@@ -229,6 +230,7 @@ type Supervisor struct {
 	mu                     sync.RWMutex
 	lifecycleMu            lifecycleGate
 	started                bool
+	startupCancel          context.CancelCauseFunc
 	initialized            bool
 	state                  providersession.State
 	sequence               uint64
@@ -656,11 +658,32 @@ func (s *Supervisor) reserveStartup() bool {
 }
 
 func (s *Supervisor) startReserved(ctx context.Context, emitReady bool) error {
-	startupCtx, cancel := context.WithTimeout(ctx, s.deadlines.Startup)
+	parent, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	startupCtx, cancel := context.WithTimeout(parent, s.deadlines.Startup)
 	defer cancel()
+	s.mu.Lock()
+	if s.state == providersession.StateDisconnected {
+		s.record.NoChild = true
+		s.mu.Unlock()
+		return ErrStartupShutdown
+	}
+	s.startupCancel = stop
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.startupCancel = nil
+		s.mu.Unlock()
+	}()
+
 	launched := make(chan launchResult, 1)
 	go func() {
 		child, err := s.launcher.Start(startupCtx)
+		if child == nil {
+			s.mu.Lock()
+			s.record.NoChild = true
+			s.mu.Unlock()
+		}
 		launched <- launchResult{child: child, err: err}
 	}()
 
@@ -670,15 +693,10 @@ func (s *Supervisor) startReserved(ctx context.Context, emitReady bool) error {
 			if result.child != nil {
 				go reapChild(result.child)
 			}
-			s.expireStartup()
-			return ErrStartupDeadline
+			return s.startupFailure(startupCtx)
 		}
 		if result.err != nil || result.child == nil {
-			if result.child == nil {
-				s.mu.Lock()
-				s.record.NoChild = true
-				s.mu.Unlock()
-			} else {
+			if result.child != nil {
 				go reapChild(result.child)
 			}
 			s.disconnect(DisconnectStartupFailure)
@@ -700,8 +718,7 @@ func (s *Supervisor) startReserved(ctx context.Context, emitReady bool) error {
 		if s.state == providersession.StateDisconnected || startupCtx.Err() != nil {
 			s.mu.Unlock()
 			go reapChild(result.child)
-			s.expireStartup()
-			return ErrStartupDeadline
+			return s.startupFailure(startupCtx)
 		}
 		s.child, s.stdin, s.stdout = result.child, stdin, stdout
 		s.waitDone = make(chan struct{})
@@ -723,8 +740,7 @@ func (s *Supervisor) startReserved(ctx context.Context, emitReady bool) error {
 		go s.waitForChild(result.child, waitDone, client.readDone)
 		info, err := client.initialize(startupCtx, s.deadlines.Request, s.initialization)
 		if startupCtx.Err() != nil {
-			s.expireStartup()
-			return ErrStartupDeadline
+			return s.startupFailure(startupCtx)
 		}
 		if err != nil {
 			s.fail(client.failureReason())
@@ -744,16 +760,14 @@ func (s *Supervisor) startReserved(ctx context.Context, emitReady bool) error {
 				return nil
 			}
 			if startupCtx.Err() != nil {
-				s.expireStartup()
-				return ErrStartupDeadline
+				return s.startupFailure(startupCtx)
 			}
 			return errors.New("app server audit journal failed during initialization")
 		}
 		s.mu.Lock()
 		if startupCtx.Err() != nil {
 			s.mu.Unlock()
-			s.expireStartup()
-			return ErrStartupDeadline
+			return s.startupFailure(startupCtx)
 		}
 		if s.state == providersession.StateDisconnected {
 			s.mu.Unlock()
@@ -766,16 +780,19 @@ func (s *Supervisor) startReserved(ctx context.Context, emitReady bool) error {
 		return nil
 	case <-startupCtx.Done():
 		go reapLateLaunch(launched)
-		s.expireStartup()
-		return ErrStartupDeadline
+		return s.startupFailure(startupCtx)
 	}
 }
 
-func (s *Supervisor) expireStartup() {
+func (s *Supervisor) startupFailure(ctx context.Context) error {
+	if errors.Is(context.Cause(ctx), ErrStartupShutdown) {
+		return ErrStartupShutdown
+	}
 	s.mu.Lock()
 	s.state = providersession.StateDisconnected
 	s.mu.Unlock()
 	go s.disconnect(DisconnectStartupDeadline)
+	return ErrStartupDeadline
 }
 
 func reapLateLaunch(launched <-chan launchResult) {
@@ -886,6 +903,9 @@ func (s *Supervisor) WaitDisconnect(ctx context.Context) error {
 func (s *Supervisor) disconnect(reason DisconnectReason) {
 	s.disconnectOnce.Do(func() {
 		s.mu.Lock()
+		if reason == DisconnectShutdown && s.startupCancel != nil {
+			s.startupCancel(ErrStartupShutdown)
+		}
 		if s.child != nil && s.record.RequestedAt.IsZero() {
 			s.record.RequestedAt = time.Now().UTC()
 		}

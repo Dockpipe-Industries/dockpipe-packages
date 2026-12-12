@@ -52,7 +52,7 @@ func recoveryPolicy(t *testing.T) LifecyclePolicy { return testLifecyclePolicy(t
 
 func validRecoverySnapshot(policy LifecyclePolicy, session providersession.SessionRef, evidence string) recoverySnapshot {
 	key := policy.key()
-	return recoverySnapshot{Version: snapshotVersion, Evidence: evidence, Session: session, Policy: hex.EncodeToString(key[:]), Lifecycle: "idle", Process: "process-old", Connection: "connection-old", EventCursor: 7, NextCursor: 8, SafeSummary: "thread_idle"}
+	return recoverySnapshot{Version: snapshotVersion, Evidence: evidence, Session: session, Policy: hex.EncodeToString(key[:]), Lifecycle: "idle", Process: "process-old", Connection: "connection-old", EventCursor: 7, NextCursor: 8, SafeSummary: "thread_idle", PersistenceConfirmed: true}
 }
 
 func saveRecoverySnapshot(t *testing.T, store *memorySnapshotStore, snapshot recoverySnapshot) {
@@ -414,14 +414,14 @@ func TestRecoveryReconciliationFailuresDisconnect(t *testing.T) {
 				done <- err
 			}()
 			scanner := bufio.NewScanner(child.stdinR)
-			scanner.Scan()
+			_ = awaitRecoveryRPC(t, child, scanner, done, "initialize", 1)
 			_, _ = child.stdoutW.Write([]byte(response(1, `{"userAgent":"codex/0.144.1","codexHome":"C:/codex","platformFamily":"windows","platformOs":"windows"}`)))
-			scanner.Scan()
-			_ = lifecycleRequest(t, scanner, "model/list", 2)
+			_ = awaitRecoveryFrame(t, child, scanner, done)
+			_ = awaitRecoveryRPC(t, child, scanner, done, "model/list", 2)
 			_, _ = child.stdoutW.Write([]byte(response(2, modelCatalogFixture)))
-			_ = lifecycleRequest(t, scanner, "thread/read", 3)
+			_ = awaitRecoveryRPC(t, child, scanner, done, "thread/read", 3)
 			action(t, child)
-			if err := <-done; !errors.Is(err, ErrRecoveryRejected) {
+			if err := awaitRecoveryResult(t, child, done); !errors.Is(err, ErrRecoveryRejected) {
 				t.Fatalf("recover error = %v", err)
 			}
 			if event := nextEvent(t, s); event.State != providersession.StateDisconnected {
@@ -443,13 +443,13 @@ func TestRecoveryReconciliationFailuresDisconnect(t *testing.T) {
 			done <- err
 		}()
 		scanner := bufio.NewScanner(child.stdinR)
-		scanner.Scan()
+		_ = awaitRecoveryRPC(t, child, scanner, done, "initialize", 1)
 		_, _ = child.stdoutW.Write([]byte(response(1, `{"userAgent":"codex/0.144.1","codexHome":"C:/codex","platformFamily":"windows","platformOs":"windows"}`)))
-		scanner.Scan()
-		_ = lifecycleRequest(t, scanner, "model/list", 2)
+		_ = awaitRecoveryFrame(t, child, scanner, done)
+		_ = awaitRecoveryRPC(t, child, scanner, done, "model/list", 2)
 		_, _ = child.stdoutW.Write([]byte(response(2, modelCatalogFixture)))
-		_ = lifecycleRequest(t, scanner, "thread/read", 3)
-		if err := <-done; !errors.Is(err, ErrRecoveryRejected) {
+		_ = awaitRecoveryRPC(t, child, scanner, done, "thread/read", 3)
+		if err := awaitRecoveryResult(t, child, done); !errors.Is(err, ErrRecoveryRejected) {
 			t.Fatal(err)
 		}
 		if event := nextEvent(t, s); event.Summary != string(DisconnectRequestDeadline) {
@@ -474,7 +474,7 @@ func TestFileSnapshotStoreUsesFinalBoundedAtomicFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path+".tmp-interrupted", []byte("partial"), 0o600); err != nil {
+	if err := os.WriteFile(path+".tmp-1", []byte("partial"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	data, err = store.Load(context.Background(), "recovery-safe")
@@ -552,7 +552,9 @@ func TestPersistenceCompletionIsRecordedOnlyAfterSnapshotSave(t *testing.T) {
 		t.Run(fmt.Sprintf("failure-%t", failSave), func(t *testing.T) {
 			store := &checkedSnapshotStore{}
 			s := idlePersistenceFixture(t, store)
+			saves := 0
 			store.check = func(ctx context.Context) error {
+				saves++
 				if _, ok := ctx.Deadline(); !ok {
 					t.Fatal("snapshot save has no deadline")
 				}
@@ -560,7 +562,11 @@ func TestPersistenceCompletionIsRecordedOnlyAfterSnapshotSave(t *testing.T) {
 				defer s.audit.mu.Unlock()
 				records := s.audit.document.Segments[0].Records
 				last := records[len(records)-1]
-				if last.Operation != "persistence" || last.Outcome != "accepted" {
+				expected := "accepted"
+				if saves > 1 {
+					expected = "completed"
+				}
+				if last.Operation != "persistence" || last.Outcome != expected {
 					t.Fatalf("save preceded attempt evidence: %+v", last)
 				}
 				if failSave {
@@ -763,7 +769,15 @@ func TestRecoveryReservesStartupBeforeJournalOrCursorAdoption(t *testing.T) {
 					done <- err
 				}
 			}()
-			<-store.entered
+			release := sync.OnceFunc(func() { close(store.release) })
+			t.Cleanup(release)
+			select {
+			case <-store.entered:
+			case err := <-done:
+				t.Fatalf("recovery finished before snapshot load: %v", err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("snapshot load fixture deadline expired")
+			}
 			if err := s.Start(context.Background()); !errors.Is(err, ErrAlreadyStarted) {
 				t.Fatalf("Start stole recovery ownership: %v", err)
 			}
@@ -779,9 +793,14 @@ func TestRecoveryReservesStartupBeforeJournalOrCursorAdoption(t *testing.T) {
 			if !unchanged || s.audit.document.Version != 0 {
 				t.Fatal("losing startup call changed winning recovery state")
 			}
-			close(store.release)
-			if err := <-done; !errors.Is(err, ErrRecoveryRejected) {
-				t.Fatalf("fixture recovery result = %v", err)
+			release()
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrRecoveryRejected) {
+					t.Fatalf("fixture recovery result = %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("recovery did not settle after releasing snapshot load")
 			}
 		})
 	}
@@ -854,5 +873,95 @@ func TestRecoveryRejectsSnapshotWithoutMatchingCompletedPersistence(t *testing.T
 				t.Fatalf("missing recovery-required notification: %+v", event)
 			}
 		})
+	}
+}
+
+// This store exposes the installed completion record while reporting that its
+// directory durability was not confirmed, matching FileAuditStore's boundary.
+type installedCompletionFailureStore struct {
+	memoryAuditStore
+}
+
+func (s *installedCompletionFailureStore) Save(ctx context.Context, evidence string, data []byte) error {
+	if err := s.memoryAuditStore.Save(ctx, evidence, data); err != nil {
+		return err
+	}
+	var document auditDocument
+	if err := json.Unmarshal(data, &document); err != nil {
+		return err
+	}
+	for _, segment := range document.Segments {
+		for _, record := range segment.Records {
+			if record.Operation == "persistence" && record.Outcome == "completed" {
+				return &AuditInstallError{Err: errors.New("completion directory sync failed")}
+			}
+		}
+	}
+	return nil
+}
+
+func TestRecoveryRejectsInstalledButUnconfirmedCompletion(t *testing.T) {
+	for _, baseline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("baseline-%t", baseline), func(t *testing.T) {
+			store := &memorySnapshotStore{}
+			original := idlePersistenceFixture(t, store)
+			audits := &installedCompletionFailureStore{}
+			original.audit.store = audits
+			if reason := original.persistIdle(1); reason != DisconnectAuditFailure {
+				t.Fatalf("completion sync failure = %s", reason)
+			}
+			data, err := store.Load(context.Background(), original.recoveryEvidence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := parseSnapshot(data, original.recoveryEvidence)
+			if err != nil || snapshot.PersistenceConfirmed {
+				t.Fatalf("failed completion was confirmed: %+v, %v", snapshot, err)
+			}
+			starts := 0
+			replacement, err := NewWithStores(original.session, fakeLauncher{start: func(context.Context) (Child, error) {
+				starts++
+				return nil, errors.New("must not launch")
+			}}, testDeadlines(), testInitialization(), store, audits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := providersession.RecoveryRequest{Session: original.session, RecoveryEvidence: original.recoveryEvidence}
+			if baseline {
+				_, _, err = replacement.RecoverBaseline(context.Background(), request, recoveryPolicy(t))
+			} else {
+				_, err = replacement.Recover(context.Background(), request, recoveryPolicy(t))
+			}
+			if !errors.Is(err, ErrRecoveryRejected) || starts != 0 {
+				t.Fatalf("unconfirmed completion admitted recovery: err=%v starts=%d", err, starts)
+			}
+		})
+	}
+}
+
+func TestRecoveryPolicyCancellationDisconnectsInitializedChild(t *testing.T) {
+	child := newFakeChild()
+	s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, testDeadlines())
+	started := make(chan error, 1)
+	go func() { started <- s.Start(context.Background()) }()
+	scanner := bufio.NewScanner(child.stdinR)
+	_ = awaitRecoveryRPC(t, child, scanner, started, "initialize", 1)
+	_, _ = child.stdoutW.Write([]byte(response(1, `{"userAgent":"codex/0.144.1","codexHome":"C:/codex","platformFamily":"windows","platformOs":"windows"}`)))
+	_ = awaitRecoveryFrame(t, child, scanner, started)
+	if err := awaitRecoveryResult(t, child, started); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.selectRecoveryPolicy(ctx, recoveryPolicy(t)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled policy selection = %v", err)
+	}
+	if s.State() != providersession.StateDisconnected {
+		t.Fatal("cancelled recovery left the transport live")
+	}
+	select {
+	case <-s.shutdownDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled recovery did not finish child cleanup")
 	}
 }

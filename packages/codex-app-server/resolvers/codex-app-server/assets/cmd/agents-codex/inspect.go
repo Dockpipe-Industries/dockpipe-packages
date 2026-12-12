@@ -8,12 +8,15 @@ import (
 	"dockpipe.packages/codex-app-server/appserversupervisor"
 )
 
-func inspect(parent context.Context, input *bufio.Scanner, workspace, executable string, section appserversupervisor.InspectionSection, output *outputStream) outputMessage {
+func inspect(parent context.Context, input *bufio.Scanner, workspace, executable string, section appserversupervisor.InspectionSection, output *outputStream) (result outputMessage) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	go readInspectionCancellation(input, cancel)
 
 	options, err := appserversupervisor.Inspect(ctx, executable, workspace, section)
+	defer func() {
+		result.unconfirmedShutdown = errors.Is(err, appserversupervisor.ErrInspectionShutdownUnconfirmed)
+	}()
 	switch {
 	case errors.Is(ctx.Err(), context.Canceled):
 		return terminal("cancelled", "")

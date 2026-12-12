@@ -469,8 +469,8 @@ func (i CancellationIntent) Validate() error {
 	if err := i.Session.Validate(); err != nil {
 		return err
 	}
-	if strings.TrimSpace(i.Correlation.SessionID) == "" || strings.TrimSpace(i.Correlation.InteractionID) == "" {
-		return errors.New("session and interaction are required for cancellation")
+	if i.Correlation.SessionID != i.Session.SessionID || strings.TrimSpace(i.Correlation.InteractionID) == "" {
+		return errors.New("matching session and interaction are required for cancellation")
 	}
 	switch i.Reason {
 	case CancellationReasonUserRequested, CancellationReasonSafetyStop, CancellationReasonDeadline:

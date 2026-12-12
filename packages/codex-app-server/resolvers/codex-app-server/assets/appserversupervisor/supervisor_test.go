@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -205,19 +206,35 @@ func TestStartupDeadlineProjectsDisconnected(t *testing.T) {
 	close(release)
 }
 
+type exitOnCloseChild struct {
+	*fakeChild
+}
+
+func (c exitOnCloseChild) Stdin() io.WriteCloser          { return c }
+func (c exitOnCloseChild) Write(data []byte) (int, error) { return c.stdinW.Write(data) }
+func (c exitOnCloseChild) Close() error {
+	err := c.stdinW.Close()
+	c.exit(nil)
+	return err
+}
+
 func TestCleanShutdownClosesPrivateStdinWithoutKill(t *testing.T) {
 	child := newFakeChild()
-	s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, testDeadlines())
+	s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) {
+		return exitOnCloseChild{child}, nil
+	}}, testDeadlines())
 	if err := startInitialized(t, s, child, ""); err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan error, 1)
-	go func() { done <- s.Shutdown(context.Background()) }()
-	if _, err := io.ReadAll(child.stdinR); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
-	child.exit(nil)
-	if err := <-done; err != nil {
+	if child.killed() != 0 {
+		t.Fatal("child did not exit on stdin close")
+	}
+	if _, err := io.ReadAll(child.stdinR); err != nil {
 		t.Fatal(err)
 	}
 	requireDisconnected(t, s, DisconnectShutdown)
@@ -304,7 +321,12 @@ func TestHostLauncherRecognizesResolvedNpmEntrypoint(t *testing.T) {
 		Executable: filepath.Join(root, "@openai", "codex", "bin", "codex.js"),
 		Args:       []string{"app-server", "--stdio"},
 	}
-	if err := launcher.validateLaunch(); err != nil {
+	err := launcher.validateLaunch()
+	if runtime.GOOS == "windows" {
+		if err == nil {
+			t.Fatal("accepted JavaScript launcher on Windows")
+		}
+	} else if err != nil {
 		t.Fatal(err)
 	}
 	launcher.Executable = filepath.Join(root, "another", "bin", "codex.js")

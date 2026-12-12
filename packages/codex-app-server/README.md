@@ -31,12 +31,16 @@ A turn takes a per-thread operating-system lock before startup. The original
 claim remains available through preflight and preparation. If preparation is
 interrupted, the next invocation can reopen the prepared claim under the same
 lock and must still verify the native idle thread. The bridge consumes the
-claim at the prompt write boundary. If the final commit is still in progress
-when the transport times out, dispatch is uncertain and the bridge cannot
-promise continuation. After dispatch, a successor claim
+claim at the prompt write boundary. If the transport confirms that no write
+started, the bridge restores the prior claim after any pending commit finishes.
+If cleanup exceeds the shutdown deadline, it reports lost continuation.
+A timeout during the write leaves delivery uncertain and closes the session.
+After dispatch, a successor claim
 requires a terminal event, a correlated idle notification, and a durable clean
 child shutdown. A loss of continuation is reported alongside the confirmed
-turn outcome. Agents supplies a private
+turn outcome. Recovery requires an idle snapshot with a confirmed completion
+audit. Earlier development snapshots without this marker cannot resume.
+Agents supplies a private
 `state_dir` outside the workspace. Standalone use defaults to the user's
 Dockpipe configuration directory.
 
@@ -72,6 +76,11 @@ questions, secret prompts and custom Other answers are unsupported. Stopping
 a pending question never fabricates a response. The adapter respects the
 native configuration. In Codex CLI 0.144.1, `codex features list` reports
 `default_mode_request_user_input` under development and off by default.
+
+Plan previews use a `Plan update v1` heading and one line per step. An optional
+`Explanation` line separates the steps from the remaining literal text. Older
+unversioned updates are displayed literally. The model catalog advertises
+`high` as the adapter's default effort through `agents-provider.json`.
 
 ## Provider inspection
 

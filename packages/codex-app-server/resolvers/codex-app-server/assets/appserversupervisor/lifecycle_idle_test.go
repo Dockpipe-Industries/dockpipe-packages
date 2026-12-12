@@ -135,9 +135,8 @@ func TestDeferredIdleIsPublishedOnceAfterNewStartClaimIsRejected(t *testing.T) {
 		t.Fatalf("deferred idle = %+v, expected cursor after %+v", idle, terminal)
 	}
 	sendNotification(t, child, "thread/status/changed", `{"threadId":"thread-1","status":"idle"}`)
-	select {
-	case event := <-s.Events():
-		t.Fatalf("duplicate idle or disconnect after claim rejection: %+v", event)
-	case <-time.After(25 * time.Millisecond):
+	sendNotification(t, child, "thread/status/changed", `{"threadId":"thread-1","status":"active"}`)
+	if event := nextEvent(t, s); event.Summary != "thread_active" {
+		t.Fatalf("duplicate idle or disconnect before the next active status: %+v", event)
 	}
 }

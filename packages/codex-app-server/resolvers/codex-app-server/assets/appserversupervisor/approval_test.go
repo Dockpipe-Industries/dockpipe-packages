@@ -229,6 +229,36 @@ func TestNativePermissionRequestWithNullableInactiveFieldsIsDenyOnly(t *testing.
 	assertNativeDenial(t, s, scanner, event.Approval.Correlation, 18, map[string]any{"permissions": map[string]any{}})
 }
 
+func TestPermissionProfilesOutsideDeclaredScopeAreDenied(t *testing.T) {
+	for _, profile := range []string{
+		`{"fileSystem":{"read":["/private/example"]}}`,
+		`{"fileSystem":{"write":["/elsewhere"]}}`,
+		`{"network":{"enabled":true}}`,
+		`{"fileSystem":{"entries":[{"access":"read","path":{"type":"special","value":{"kind":"root"}}}]}}`,
+	} {
+		t.Run(profile, func(t *testing.T) {
+			s, child, scanner, _, _ := startApprovalTurn(t)
+			params := `{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1","permissions":` + profile + `}`
+			event := approvalRequest(t, s, child, 18, "item/permissions/requestApproval", params)
+			if !slices.Equal(event.Approval.AllowedDecisions, []string{providersession.DecisionDeny}) {
+				t.Fatalf("out-of-scope request was not deny-only: %+v", event.Approval)
+			}
+			assertNativeDenial(t, s, scanner, event.Approval.Correlation, 18, map[string]any{"permissions": map[string]any{}})
+		})
+	}
+}
+
+func TestMalformedPermissionProfilesAreRejected(t *testing.T) {
+	for _, profile := range []string{
+		`null`, `{"fileSystem":{"read":"not an array"}}`, `{"network":{"enabled":"not a boolean"}}`,
+		`{"fileSystem":{"entries":[{"access":"read","path":{"type":"special","value":[]}}]}}`,
+	} {
+		if validPermissionProfile(json.RawMessage(profile)) {
+			t.Fatalf("malformed permission profile accepted: %s", profile)
+		}
+	}
+}
+
 func assertNativeDenial(t *testing.T, s *Supervisor, scanner *bufio.Scanner, correlation providersession.Correlation, id uint64, want map[string]any) {
 	t.Helper()
 	done := make(chan error, 1)
@@ -303,6 +333,134 @@ func TestDecisionDeliveryAuditHonorsCallerContext(t *testing.T) {
 			})
 		})
 	})
+}
+
+func TestPendingExpiryCancelsBothTypesOfQueuedResponse(t *testing.T) {
+	t.Run("approval", func(t *testing.T) {
+		s, child, scanner, _, _ := startApprovalTurn(t)
+		event := approvalRequest(t, s, child, 21, "item/commandExecution/requestApproval",
+			`{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1"}`)
+		assertExpiryCancelsQueuedResponse(t, s, scanner, event.Approval.Correlation, ErrDecisionUnavailable, func() error {
+			return s.Decide(context.Background(), providersession.ApprovalDecision{
+				Correlation: event.Approval.Correlation, Decision: providersession.DecisionApprove,
+			})
+		})
+	})
+	t.Run("user input", func(t *testing.T) {
+		s, _, scanner, request, prompt := startUserInputRequest(t)
+		assertExpiryCancelsQueuedResponse(t, s, scanner, request.Correlation, ErrUserInputResponseUnavailable, func() error {
+			return s.RespondUserInput(context.Background(), providersession.UserInputResponse{
+				Correlation: request.Correlation, PromptRef: request.PromptRef,
+				SelectedOptionRefs: []string{prompt.Options[0].OptionRef},
+			})
+		})
+	})
+}
+
+func assertExpiryCancelsQueuedResponse(t *testing.T, s *Supervisor, scanner *bufio.Scanner, correlation providersession.Correlation, expected error, respond func() error) {
+	t.Helper()
+	client, ready := s.lifecycleReady()
+	if !ready {
+		t.Fatal("fixture lost its transport")
+	}
+	client.writer <- struct{}{}
+	var releaseWriter sync.Once
+	defer releaseWriter.Do(func() { <-client.writer })
+
+	gate := &approvalAuditGate{entered: make(chan struct{}), release: make(chan struct{})}
+	var releaseAudit sync.Once
+	defer releaseAudit.Do(func() { close(gate.release) })
+	s.audit.mu.Lock()
+	gate.AuditStore = s.audit.store
+	s.audit.store = gate
+	s.audit.mu.Unlock()
+
+	result := make(chan error, 1)
+	go func() { result <- respond() }()
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		s.mu.RLock()
+		pending := s.lifecycle.pending
+		queued := pending != nil && pending.decisionInFlight
+		s.mu.RUnlock()
+		if queued {
+			break
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatal("response did not reach the occupied writer")
+		}
+	}
+	go s.expirePending(correlation)
+	select {
+	case <-gate.entered:
+	case <-time.After(time.Second):
+		t.Fatal("expiry did not start auditing")
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, expected) {
+			t.Fatalf("expiry did not reject the response: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expiry waited for its audit before cancelling the writer")
+	}
+	releaseWriter.Do(func() { <-client.writer })
+	releaseAudit.Do(func() { close(gate.release) })
+	if event := nextEvent(t, s); event.Summary != string(DisconnectRequestDeadline) {
+		t.Fatalf("unexpected expiry event: %+v", event)
+	}
+	if scanner.Scan() {
+		t.Fatalf("expired response reached Codex: %s", scanner.Text())
+	}
+}
+
+func TestNativeDenialAcknowledgmentDoesNotPublishRunning(t *testing.T) {
+	s, child, scanner, _, _ := startApprovalTurn(t)
+	event := approvalRequest(t, s, child, 22, "item/commandExecution/requestApproval",
+		`{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1"}`)
+	client, ready := s.lifecycleReady()
+	if !ready {
+		t.Fatal("fixture lost its transport")
+	}
+	gate := &approvalAuditGate{entered: make(chan struct{}), release: make(chan struct{})}
+	var releaseAudit sync.Once
+	defer releaseAudit.Do(func() { close(gate.release) })
+	s.audit.mu.Lock()
+	gate.AuditStore = s.audit.store
+	s.audit.store = gate
+	s.audit.mu.Unlock()
+	result := make(chan error, 1)
+	go func() {
+		result <- s.Decide(context.Background(), providersession.ApprovalDecision{
+			Correlation: event.Approval.Correlation, Decision: providersession.DecisionDeny,
+		})
+	}()
+	if !scanner.Scan() || !strings.Contains(scanner.Text(), "decline") {
+		t.Fatal("denial did not reach Codex")
+	}
+	select {
+	case <-gate.entered:
+	case <-time.After(time.Second):
+		t.Fatal("denial delivery did not start auditing")
+	}
+	sendNotification(t, child, "serverRequest/resolved", `{"threadId":"thread-1","requestId":22}`)
+	select {
+	case <-client.done:
+	case <-time.After(time.Second):
+		t.Fatal("denial acknowledgement did not close the transport")
+	}
+	releaseAudit.Do(func() { close(gate.release) })
+	if event := nextEvent(t, s); event.State != providersession.StateDisconnected || event.Summary != string(DisconnectApprovalDenied) {
+		t.Fatalf("denial acknowledgement published another state: %+v", event)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func assertBoundedDeliveryAudit(t *testing.T, s *Supervisor, scanner *bufio.Scanner, expected error, deliver func(context.Context) error) {

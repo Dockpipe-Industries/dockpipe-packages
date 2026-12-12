@@ -28,7 +28,7 @@ func TestInspectProjectsOnlyAllowedMetadata(t *testing.T) {
 		{section: "usage", labels: []string{"Primary window (300 min) · 75% remaining", "Secondary window · 9% remaining"}},
 		{section: "skills", labels: []string{"Fixture Skill · Enabled", qualifiedSkillName + " · Enabled"}},
 		{section: "mcp", labels: []string{"-fixture-server · Enabled", "_fixture-unavailable · Disabled"}},
-		{section: "plugins", labels: []string{"fixture-plugin · Enabled"}},
+		{section: "plugins", labels: []string{"-leading · Disabled", "_fixture-plugin · Enabled"}},
 	}
 	for _, test := range cases {
 		t.Run(test.section, func(t *testing.T) {
@@ -242,7 +242,10 @@ func fakeInspectionReply(request fakeRequest, mode, privateMarker string) (any, 
 			"mcp_servers": map[string]any{
 				"-fixture-server": map[string]any{"url": privateMarker}, "_fixture-unavailable": map[string]any{"enabled": false, "command": privateMarker},
 			},
-			"plugins": map[string]any{"fixture-plugin@fixture-private-marketplace": map[string]any{"enabled": true, "path": privateMarker}},
+			"plugins": map[string]any{
+				"_fixture-plugin@-fixture-private-marketplace": map[string]any{"enabled": true, "path": privateMarker},
+				"-leading@_fixture-private-marketplace":        map[string]any{"enabled": false},
+			},
 		}}, nil
 	default:
 		return nil, errors.New("unknown inspection method")

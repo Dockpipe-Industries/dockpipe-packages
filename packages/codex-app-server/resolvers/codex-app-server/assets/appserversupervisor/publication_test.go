@@ -25,9 +25,15 @@ func TestShutdownWhileLaunchIsPendingReapsLateChild(t *testing.T) {
 	if err := s.Shutdown(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	close(release)
-	if err := <-started; err == nil {
-		t.Fatal("late child installed")
+	select {
+	case err := <-started:
+		close(release)
+		if !errors.Is(err, ErrStartupShutdown) {
+			t.Fatalf("pending startup = %v", err)
+		}
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("shutdown did not cancel startup")
 	}
 	select {
 	case <-child.wait:
@@ -324,7 +330,7 @@ func TestStartupBoundsHandshakeAndReadyPersistence(t *testing.T) {
 func TestShutdownReturnsConfirmedExitWhileDisconnectAuditStalls(t *testing.T) {
 	child := newFakeChild()
 	s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) {
-		return child, nil
+		return exitOnCloseChild{child}, nil
 	}}, testDeadlines())
 	if err := startInitialized(t, s, child, ""); err != nil {
 		t.Fatal(err)
@@ -332,11 +338,6 @@ func TestShutdownReturnsConfirmedExitWhileDisconnectAuditStalls(t *testing.T) {
 	store := &stalledJournalStore{release: make(chan struct{})}
 	defer close(store.release)
 	s.audit.store = store
-	go func() {
-		var data [1]byte
-		_, _ = child.stdinR.Read(data[:])
-		child.exit(nil)
-	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	if err := s.Shutdown(ctx); err != nil || !s.ShutdownRecord().ExitSuccessful {
@@ -458,5 +459,29 @@ func TestDisconnectClosesOperationAuditAdmissionAndDrainsExistingWrites(t *testi
 	}
 	if appendOperation() {
 		t.Fatal("late operation wrote after disconnect")
+	}
+}
+
+func TestLateNilLaunchConfirmsNoChild(t *testing.T) {
+	release := make(chan struct{})
+	deadlines := testDeadlines()
+	deadlines.Startup = 30 * time.Millisecond
+	s := newTestSupervisor(t, fakeLauncher{start: func(ctx context.Context) (Child, error) {
+		<-release
+		return nil, ctx.Err()
+	}}, deadlines)
+	err := s.Start(context.Background())
+	pending := s.ShutdownRecord()
+	close(release)
+	if !errors.Is(err, ErrStartupDeadline) || pending.NoChild {
+		t.Fatalf("unconfirmed launch: %v %+v", err, pending)
+	}
+	deadline := time.After(time.Second)
+	for !s.ShutdownRecord().NoChild {
+		select {
+		case <-deadline:
+			t.Fatal("nil result was never recorded")
+		case <-time.After(time.Millisecond):
+		}
 	}
 }

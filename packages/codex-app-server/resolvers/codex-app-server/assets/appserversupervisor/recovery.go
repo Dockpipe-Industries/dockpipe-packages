@@ -6,12 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 
 	"dockpipe.packages/codex-app-server/providersession"
 )
@@ -55,8 +53,6 @@ func (f FileSnapshotStore) Load(ctx context.Context, evidence string) ([]byte, e
 	return data, nil
 }
 
-var snapshotTemporaryFiles atomic.Uint64
-
 func (f FileSnapshotStore) Save(ctx context.Context, evidence string, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -74,11 +70,11 @@ func (f FileSnapshotStore) Save(ctx context.Context, evidence string, data []byt
 	if err := MakeStoreDirectory(filepath.Dir(path)); err != nil {
 		return err
 	}
-	temporary := path + fmt.Sprintf(".tmp-%d", snapshotTemporaryFiles.Add(1))
-	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	file, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	temporary := file.Name()
 	if _, err = file.Write(data); err == nil {
 		err = file.Sync()
 	}
@@ -110,16 +106,17 @@ func (f FileSnapshotStore) path(evidence string) (string, error) {
 }
 
 type recoverySnapshot struct {
-	Version     int                        `json:"version"`
-	Evidence    string                     `json:"evidence"`
-	Session     providersession.SessionRef `json:"session"`
-	Policy      string                     `json:"policy_fingerprint"`
-	Lifecycle   string                     `json:"lifecycle_class"`
-	Process     string                     `json:"prior_process_incarnation"`
-	Connection  string                     `json:"prior_connection"`
-	EventCursor uint64                     `json:"event_cursor"`
-	NextCursor  uint64                     `json:"next_event_cursor"`
-	SafeSummary string                     `json:"safe_summary"`
+	Version              int                        `json:"version"`
+	Evidence             string                     `json:"evidence"`
+	Session              providersession.SessionRef `json:"session"`
+	Policy               string                     `json:"policy_fingerprint"`
+	Lifecycle            string                     `json:"lifecycle_class"`
+	Process              string                     `json:"prior_process_incarnation"`
+	Connection           string                     `json:"prior_connection"`
+	EventCursor          uint64                     `json:"event_cursor"`
+	NextCursor           uint64                     `json:"next_event_cursor"`
+	SafeSummary          string                     `json:"safe_summary"`
+	PersistenceConfirmed bool                       `json:"persistence_confirmed"`
 }
 
 func (s *Supervisor) persistIdle(eventCursor uint64) DisconnectReason {
@@ -173,6 +170,20 @@ func (s *Supervisor) persistIdleContext(parent context.Context, eventCursor uint
 	if !s.ownsIdleSnapshot(snapshot, policyKey, selectedPolicyKey) {
 		return DisconnectPersistenceFailure
 	}
+	// A readable audit replacement may still have failed its directory sync.
+	// Publish eligibility separately, only after the append confirms durability.
+	snapshot.PersistenceConfirmed = true
+	data, err = json.Marshal(snapshot)
+	if err != nil || len(data) == 0 || len(data) > maxSnapshotBytes {
+		return DisconnectPersistenceFailure
+	}
+	if err := store.Save(ctx, snapshot.Evidence, data); err != nil {
+		return DisconnectPersistenceFailure
+	}
+	if !s.ownsIdleSnapshot(snapshot, policyKey, selectedPolicyKey) {
+		return DisconnectPersistenceFailure
+	}
+
 	return ""
 }
 
@@ -236,7 +247,7 @@ func (s *Supervisor) recover(ctx context.Context, request providersession.Recove
 	}
 	snapshot, err := parseSnapshot(data, request.RecoveryEvidence)
 	policyKey := policy.key()
-	if err != nil || snapshot.Session != request.Session || snapshot.Policy != hex.EncodeToString(policyKey[:]) || snapshot.Process == process || snapshot.Connection == connection {
+	if err != nil || !snapshot.PersistenceConfirmed || snapshot.Session != request.Session || snapshot.Policy != hex.EncodeToString(policyKey[:]) || snapshot.Process == process || snapshot.Connection == connection {
 		s.recoveryRequired("snapshot_rejected")
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
 	}
@@ -266,7 +277,7 @@ func (s *Supervisor) recover(ctx context.Context, request providersession.Recove
 	if err := s.startReserved(ctx, false); err != nil {
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
 	}
-	effective, err := s.SelectAgentPolicy(ctx, policy)
+	effective, err := s.selectRecoveryPolicy(ctx, policy)
 	if err != nil {
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
 	}
@@ -333,6 +344,16 @@ func (s *Supervisor) recover(ctx context.Context, request providersession.Recove
 	return s.lifecycleReference(""), effective, nil
 }
 
+// selectRecoveryPolicy owns the new child until recovery succeeds. Cancellation
+// from the normal policy selector therefore requires local teardown here.
+func (s *Supervisor) selectRecoveryPolicy(ctx context.Context, policy LifecyclePolicy) (providersession.EffectivePolicySnapshot, error) {
+	effective, err := s.SelectAgentPolicy(ctx, policy)
+	if err != nil {
+		s.fail(DisconnectLifecycleRejected)
+	}
+	return effective, err
+}
+
 // Recover reselects the persisted effective policy on a fresh child and requires
 // the exact retained idle cursor. It never accepts a subsequent shutdown suffix.
 func (s *Supervisor) Recover(ctx context.Context, request providersession.RecoveryRequest, policy LifecyclePolicy) (LifecycleReference, error) {
@@ -371,7 +392,7 @@ func (s *Supervisor) VerifyIdleContinuation(ctx context.Context) error {
 		return err
 	}
 	snapshot, err := parseSnapshot(data, evidence)
-	if err != nil || snapshot.Session != session || snapshot.Process != process || snapshot.Connection != connection {
+	if err != nil || !snapshot.PersistenceConfirmed || snapshot.Session != session || snapshot.Process != process || snapshot.Connection != connection {
 		return errors.New("idle continuation snapshot is not current")
 	}
 	candidate := newAuditJournal(session, evidence, journal.store)

@@ -2,7 +2,6 @@ package appserversupervisor
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	"dockpipe.packages/codex-app-server/providersession"
@@ -86,13 +85,10 @@ func TestCAS14BaselineOneShotPromptReturnsOnlyCompletedTransientText(t *testing.
 	sendNotification(t, child, "item/completed", `{"threadId":"thread-1","turnId":"turn-1","item":{"id":"item-1","type":"agentMessage","status":"completed","text":"fixture answer"}}`)
 	sendNotification(t, child, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`)
 
-	for {
-		event := nextEvent(t, s)
-		if strings.Contains(event.Summary, "fixture answer") || strings.Contains(event.Summary, prompt) {
-			t.Fatalf("transient content leaked into neutral event: %+v", event)
-		}
-		if event.Summary == "turn_completed" {
-			break
+	expectedSummaries := []string{"initialized", "turn_started", "turn_started", "item_started", "item_completed", "turn_completed"}
+	for _, want := range expectedSummaries {
+		if event := nextEvent(t, s); event.Summary != want {
+			t.Fatalf("neutral event summary = %q, want %q", event.Summary, want)
 		}
 	}
 	if text, ok := s.CompletedTurnText(); !ok || text != "fixture answer" {

@@ -403,3 +403,28 @@ func TestExistingStoreDoesNotSyncUnrelatedAncestorEntries(t *testing.T) {
 		t.Fatal("existing directory introduced an ancestor sync obligation")
 	}
 }
+
+func TestAuditSaveIgnoresInterruptedTemporaryFile(t *testing.T) {
+	store := FileAuditStore{Root: t.TempDir()}
+	evidence := "orphaned-temporary-file"
+	path, err := store.path(evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphan := []byte("interrupted prior process")
+	if err := os.WriteFile(path+".tmp-1", orphan, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	session := providersession.SessionRef{Provider: "test", SessionID: "session"}
+	journal := newAuditJournal(session, evidence, store)
+	if err := journal.append(context.Background(), auditTestRecord(session, 1)); err != nil {
+		t.Fatalf("orphaned temporary file blocked new save: %v", err)
+	}
+	if _, err := store.Load(context.Background(), evidence); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path + ".tmp-1")
+	if err != nil || string(data) != string(orphan) {
+		t.Fatalf("new save overwrote orphaned file: %q, %v", data, err)
+	}
+}

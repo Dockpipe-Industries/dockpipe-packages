@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -225,21 +226,30 @@ func (c *protocolClient) write(ctx context.Context, value map[string]any, before
 	select {
 	case c.writer <- struct{}{}:
 	case <-c.done:
-		return errors.New("transport failed")
+		return errors.Join(ErrClaimRejected, errors.New("transport failed"))
 	case <-ctx.Done():
-		c.fail(DisconnectRequestDeadline)
-		return ctx.Err()
+		return errors.Join(ErrClaimRejected, ctx.Err())
 	}
-	// Only this caller can dispatch. A claim worker that outlives its
-	// deadline cannot send a prompt or release the transport writer.
 	if err := c.prepareWrite(ctx, beforeWrite); err != nil {
 		<-c.writer
 		return err
 	}
+
+	// Only one side may take the frame. Once the worker owns it, a
+	// deadline means delivery is uncertain and the session must close.
+	var taken atomic.Bool
 	result := make(chan error, 1)
 	go func() {
 		defer func() { <-c.writer }()
 		frame := append(data, '\n')
+		select {
+		case <-c.done:
+			return
+		default:
+		}
+		if ctx.Err() != nil || taken.Swap(true) {
+			return
+		}
 		written, err := c.stdin.Write(frame)
 		if err == nil && written != len(frame) {
 			err = io.ErrShortWrite
@@ -247,17 +257,23 @@ func (c *protocolClient) write(ctx context.Context, value map[string]any, before
 		result <- err
 	}()
 	select {
-	case err := <-result:
-		if err != nil {
-			c.fail(DisconnectTransportClosed)
-		}
-		return err
+	case err = <-result:
 	case <-c.done:
-		return errors.New("transport failed")
+		err = errors.New("transport failed")
 	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	if !taken.Swap(true) {
+		return errors.Join(ErrClaimRejected, err)
+	}
+	if ctx.Err() != nil {
 		c.fail(DisconnectRequestDeadline)
 		return ctx.Err()
 	}
+	if err != nil {
+		c.fail(DisconnectTransportClosed)
+	}
+	return err
 }
 
 // ErrClaimRejected proves that the start request never reached stdin.
@@ -269,7 +285,7 @@ func (c *protocolClient) prepareWrite(ctx context.Context, beforeWrite []func() 
 	}
 	select {
 	case <-c.done:
-		return errors.New("transport failed")
+		return errors.Join(ErrClaimRejected, errors.New("transport failed"))
 	default:
 	}
 	for _, claim := range beforeWrite {
