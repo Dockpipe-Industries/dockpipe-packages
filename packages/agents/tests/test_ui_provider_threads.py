@@ -2,7 +2,7 @@
 
 from concurrent.futures import Future
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_ui_surfaces import QApplication, FakeBackend, QTest, Qt, create_window
 
@@ -357,6 +357,165 @@ class ProviderThreadsTests(unittest.TestCase):
         browser.query.setText("release")
         browser.search_button.click()
         self.backend.inspect.assert_called_with("fake", "search_archived_threads", search="release")
+
+    def action_browser(self, *, paged=False):
+        self.provider["capabilities"].append("thread_actions")
+        if paged:
+            self.provider["capabilities"].append("thread_pages")
+        self.backend.thread_action = Mock(side_effect=lambda *args, **kwargs: Future())
+        self.chat.refresh()
+        return self.open_browser()
+
+    def test_archive_confirms_exact_native_row_and_uses_current_page_cursor(self):
+        before = self.backend.snapshot()["conversations"]
+        browser = self.action_browser(paged=True)
+        browser.query.setText(" release ")
+        browser.search_button.click()
+        self.finish_page(browser, [{"id": "first", "text": "First title\n2026-01-01T12:00:00Z"}], "second-page")
+        browser.thread_pages.older.click()
+        selected = "Release title\n2026-01-02T12:00:00Z"
+        self.finish_page(browser, [{"id": "native-2", "text": selected}], "third-page")
+        self.assertTrue(browser.rename_button.isVisible())
+
+        with patch("ui_provider_threads.confirm_text", return_value=False) as confirm:
+            browser.archive_button.click()
+        self.backend.thread_action.assert_not_called()
+        self.assertIn("provider’s thread index", confirm.call_args.args[2])
+        self.assertIn("Local chats", confirm.call_args.args[2])
+        self.assertIn("Other open provider sessions", confirm.call_args.args[2])
+        self.assertIn("Provider · Fake provider", confirm.call_args.args[3])
+        self.assertIn("Native thread · native-2", confirm.call_args.args[3])
+        self.assertIn("Current title or preview · Release title", confirm.call_args.args[3])
+        self.assertIn("Updated at (UTC) · 2026-01-02T12:00:00Z", confirm.call_args.args[3])
+
+        with patch("ui_provider_threads.confirm_text", return_value=True):
+            browser.archive_button.click()
+        self.backend.thread_action.assert_called_once_with(
+            "fake", "archive", "native-2", selected, name=None, search="release", cursor="second-page",
+        )
+        self.assertFalse(browser.archive_button.isEnabled())
+        self.assertFalse(browser.rename_button.isEnabled())
+        self.assertFalse(browser.threads.isEnabled())
+        self.assertFalse(browser.thread_pages.isEnabled())
+        self.assertIn("continue after this window closes", browser.status.text())
+        browser._action_future.set_result(None)
+        browser.poll_result()
+        self.backend.inspect.assert_called_with("fake", "threads", search="release")
+        self.assertEqual(browser.thread_pages.label.text(), "Page 1")
+        self.assertEqual(browser.threads.count(), 0)
+        self.assertEqual(self.backend.snapshot()["conversations"], before)
+
+    def test_restore_failure_clears_stale_rows_and_requires_explicit_search(self):
+        browser = self.action_browser()
+        browser.archived.click()
+        self.load_titles(browser)
+        self.assertEqual(browser.archive_button.text(), "Restore…")
+        self.assertTrue(browser.rename_button.isHidden())
+        before = self.backend.inspect.call_count
+        with patch("ui_provider_threads.confirm_text", return_value=True):
+            browser.archive_button.click()
+        self.backend.thread_action.assert_called_once_with(
+            "fake", "restore", "t1", "Same title\n2026-01-01T12:00:00Z", name=None, search="", cursor=None,
+        )
+        browser._action_future.set_exception(ValueError("private provider details"))
+        browser.poll_result()
+        self.assertEqual(browser.threads.count(), 0)
+        self.assertFalse(browser.archive_button.isEnabled())
+        self.assertEqual(self.backend.inspect.call_count, before)
+        self.assertIn("Search again to verify", browser.status.text())
+        self.assertNotIn("private provider details", browser.status.text())
+        browser.search_button.click()
+        self.backend.inspect.assert_called_with("fake", "archived_threads", search="")
+
+    def test_rename_requires_a_valid_title_and_same_selection_after_review(self):
+        browser = self.action_browser()
+        self.load_titles(browser)
+
+        with (
+            patch("ui_provider_threads.QInputDialog.getText", return_value=(" invalid ", True)),
+            patch("ui_provider_threads.confirm_text") as confirm,
+        ):
+            browser.rename_button.click()
+        confirm.assert_not_called()
+        self.backend.thread_action.assert_not_called()
+
+        def change_selected_thread(*_):
+            browser.threads.setCurrentRow(1)
+            return True
+
+        with (
+            patch("ui_provider_threads.QInputDialog.getText", return_value=("Renamed thread", True)),
+            patch("ui_provider_threads.confirm_text", side_effect=change_selected_thread) as confirm,
+        ):
+            browser.rename_button.click()
+        self.assertIn("New title · Renamed thread", confirm.call_args.args[3])
+        self.backend.thread_action.assert_not_called()
+        self.assertIn("selected thread or page changed", browser.status.text())
+
+        with (
+            patch("ui_provider_threads.QInputDialog.getText", return_value=("Renamed thread", True)),
+            patch("ui_provider_threads.confirm_text", return_value=True),
+        ):
+            browser.rename_button.click()
+        self.backend.thread_action.assert_called_once_with(
+            "fake", "rename", "t2", "Same title\n2026-01-01T12:00:00Z",
+            name="Renamed thread", search="", cursor=None,
+        )
+
+    def test_message_mode_and_missing_scope_hide_thread_actions(self):
+        self.provider["capabilities"].append("thread_search")
+        browser = self.action_browser()
+        self.load_titles(browser)
+        self.assertTrue(browser.archive_button.isEnabled())
+        browser.search_mode.setCurrentIndex(browser.search_mode.findData("messages"))
+        self.assertTrue(browser.archive_button.isHidden())
+        self.assertTrue(browser.rename_button.isHidden())
+        browser.reject()
+
+        self.provider["inspect"].remove("archived_threads")
+        self.chat.refresh()
+        self.chat.catalog_actions["threads"].trigger()
+        limited = self.chat._catalog
+        self.load_titles(limited)
+        self.assertTrue(limited.archive_button.isHidden())
+        self.assertTrue(limited.rename_button.isHidden())
+
+    def test_closing_browser_does_not_cancel_inflight_provider_action(self):
+        browser = self.action_browser()
+        self.load_titles(browser)
+        with patch("ui_provider_threads.confirm_text", return_value=True):
+            browser.archive_button.click()
+        pending = browser._action_future
+        browser.reject()
+        self.assertFalse(pending.cancelled())
+        self.assertIsNone(self.chat._catalog)
+        pending.set_result(None)
+        browser.poll_result()
+        self.backend.inspect.assert_called_once()
+
+    def test_capability_loss_during_review_prevents_dispatch(self):
+        browser = self.action_browser()
+        self.load_titles(browser)
+
+        def lose_ability(*_):
+            self.provider["capabilities"].remove("thread_actions")
+            return True
+
+        with patch("ui_provider_threads.confirm_text", side_effect=lose_ability):
+            browser.archive_button.click()
+        self.backend.thread_action.assert_not_called()
+        self.assertIsNone(self.chat._catalog)
+
+    def test_synchronous_guard_explains_why_no_provider_action_started(self):
+        browser = self.action_browser()
+        self.load_titles(browser)
+        self.backend.thread_action.side_effect = ValueError("This thread is linked to a local chat.")
+        with patch("ui_provider_threads.confirm_text", return_value=True):
+            browser.archive_button.click()
+        self.assertEqual(browser.status.text(), "This thread is linked to a local chat.")
+        self.assertFalse(browser._writing)
+        self.assertIsNone(browser._action_future)
+        self.backend.inspect.assert_called_once()
 
     def test_message_hits_highlight_only_the_body_and_clear_when_switching_preview(self):
         browser = self.message_search_browser()

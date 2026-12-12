@@ -3,6 +3,7 @@
 from concurrent.futures import Future
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime
 import base64
 import binascii
 import json
@@ -217,6 +218,32 @@ def validated_images(images):
     return selected
 
 
+def validate_thread_name(name):
+    """Return an unchanged, already normalized printable native thread name."""
+    validate_text(name, 256)
+    if not name or not name.isprintable() or name != " ".join(name.split()):
+        raise ValueError("Enter a printable thread name with single spaces, up to 256 UTF-8 bytes.")
+    return name
+
+
+def validate_thread_expected(expected):
+    """Validate the exact projected title and UTC update time reviewed by a user."""
+    validate_text(expected, 277)
+    parts = expected.split("\n")
+    if len(parts) != 2:
+        raise ValueError("Refresh the native thread list before changing a thread.")
+    title, timestamp = parts
+    validate_text(title, 256)
+    if not title or not title.isprintable() or title != title.strip():
+        raise ValueError("Refresh the native thread list before changing a thread.")
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", timestamp):
+        raise ValueError("Refresh the native thread list before changing a thread.")
+    try:
+        datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        raise ValueError("Refresh the native thread list before changing a thread.") from None
+
+
 def validate_model(provider_id, model):
     validate_text(model, 256)
     if provider_id == "codex" and model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", model):
@@ -246,6 +273,7 @@ class Backend(History):
         self.providers = providers
         self.turns = {}
         self.inspections = {}
+        self._active_thread_action = None
         self._closing_worker = None
         self._closing = False
         self.proposals = {}
@@ -381,6 +409,139 @@ class Backend(History):
                 timer.cancel()
                 turn.cancel()
                 raise ValueError("Could not start the provider lookup.") from error
+            return future
+
+    def thread_action(self,
+        provider_id,
+        action,
+        thread,
+        expected,
+        *,
+        name=None,
+        search="",
+        cursor=None):
+        """Perform one reviewed native metadata change without editing local history.
+
+        Mutation ownership lasts through native cleanup, even if its Future is
+        cancelled or expires. Other metadata reads remain available. An uncertain
+        result requires a new lookup and explicit review before another change.
+        """
+        if action not in ("archive", "restore", "rename"):
+            raise ValueError("Unsupported native thread action.")
+        if not isinstance(thread, str) or not THREAD_ID.fullmatch(thread):
+            raise ValueError("Select a valid native thread identity.")
+        validate_thread_expected(expected)
+        if action == "rename":
+            name = validate_thread_name(name)
+        elif name is not None:
+            raise ValueError("Only rename accepts a thread name.")
+        validate_title_search(search)
+        search = search.strip()
+        if cursor is not None:
+            validate_thread_cursor(cursor)
+
+        future = Future()
+        completion_lock = threading.Lock()
+        completion_claimed = False
+
+        def claim_completion():
+            nonlocal completion_claimed
+            with completion_lock:
+                if completion_claimed:
+                    return False
+                completion_claimed = True
+                return future.set_running_or_notify_cancel()
+
+        def expire():
+            if claim_completion():
+                try:
+                    future.set_exception(ValueError("Thread change timed out. Refresh before making another change."))
+                finally:
+                    turn.cancel()
+
+        def cancel_action(result):
+            if result.cancelled():
+                timer.cancel()
+                turn.cancel()
+
+        def receive(event):
+            if event["type"] != "done":
+                raise ValueError("Unexpected native thread action response.")
+            with self.lock:
+                self.inspections.pop(future, None)
+                if self._active_thread_action is future:
+                    self._active_thread_action = None
+            timer.cancel()
+            if time.monotonic() >= deadline:
+                expire()
+                return
+            if not claim_completion():
+                return
+            if event["status"] == "success":
+                if event.get("thread") == thread and event.get("id") == action:
+                    future.set_result(None)
+                else:
+                    future.set_exception(ValueError("Thread change was not confirmed. Refresh before making another change."))
+            elif event["status"] == "failure":
+                future.set_exception(ValueError("Provider rejected the thread change before dispatch."))
+            else:
+                future.set_exception(ValueError("Thread change was not confirmed. Refresh before making another change."))
+
+        with self.lock:
+            provider = self._provider(provider_id)
+            if (
+                "thread_actions" not in provider.capabilities
+                or not {"threads", "archived_threads"}.issubset(provider.inspection)
+            ):
+                raise ValueError("This provider does not support native thread actions.")
+            if not self.owner or self._closing or self.storage_failure:
+                raise ValueError("Open an available chat owner before changing native threads.")
+            busy = self.db.execute("""
+                SELECT 1 FROM runs
+                WHERE status IN ('running','approval','question','cancelling') LIMIT 1
+            """).fetchone()
+            if self.turns or busy or self._uncertain_writer() or self._active_thread_action is not None:
+                raise ValueError("Wait for current work and native cleanup before changing a thread.")
+            if len(self.inspections) >= 4:
+                raise ValueError("No free metadata operation slots.")
+            if action == "archive":
+                bound = self.db.execute(
+                    "SELECT 1 FROM threads WHERE provider=? AND thread=? LIMIT 1", (provider_id, thread)
+                ).fetchone()
+                if bound:
+                    raise ValueError("A local conversation uses this native thread. Preserve its continuation.")
+            request = {
+                "v": 1,
+                "op": "thread_action",
+                "action": action,
+                "thread": thread,
+                "expected": expected,
+            }
+            if name is not None:
+                request["name"] = name
+            if search:
+                request["search"] = search
+            if cursor is not None:
+                request["cursor"] = cursor
+            deadline = time.monotonic() + MAX_INSPECTION_SECONDS
+            turn = Turn(self.workspace, provider, request, receive, inspection_deadline=deadline)
+            timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
+            timer.daemon = True
+            self.inspections[future] = turn
+            self._active_thread_action = future
+            future.add_done_callback(cancel_action)
+            try:
+                timer.start()
+                turn.worker.start()
+            except RuntimeError as error:
+                timer.cancel()
+                turn.cancel()
+                if turn.worker.ident is None:
+                    self.inspections.pop(future, None)
+                    self._active_thread_action = None
+                    raise ValueError("Could not start the native thread change.") from error
+                if claim_completion():
+                    future.set_exception(ValueError("Thread change startup was not confirmed. Refresh before making another change."))
             return future
 
     def _default(self):
@@ -592,6 +753,8 @@ class Backend(History):
         return targets
 
     def _reserve(self, count):
+        if self._active_thread_action is not None:
+            raise ValueError("Wait for the native thread change and cleanup before starting a turn.")
         if self.storage_failure:
             raise ValueError(self.storage_failure)
         if not self.owner or len(self.turns) + count > MAX_WORKERS:

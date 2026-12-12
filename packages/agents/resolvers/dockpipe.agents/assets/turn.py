@@ -174,7 +174,7 @@ class Turn:
         self.owns_group = os.name == "posix" and hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
         self.request = request
         self.received_thread = False
-        self.inspection = request.get("op") == "inspect"
+        self.inspection = request.get("op") in ("inspect", "thread_action")
         self.callback = callback
         self.process = None
         # Host-owned evidence; adapter events cannot assert non-dispatch.
@@ -219,9 +219,9 @@ class Turn:
             if self.writer_shutdown.is_set() or self.completion_received:
                 return False
             operation = message.get("op")
-            if operation == "inspect" and self._inspection_stopped_locked():
+            if operation in ("inspect", "thread_action") and self._inspection_stopped_locked():
                 return False
-            if operation in ("start", "inspect"):
+            if operation in ("start", "inspect", "thread_action"):
                 self.dispatch_started = True
             return True
 

@@ -1,0 +1,311 @@
+"""Verify reviewed native metadata changes remain separate from chat history."""
+
+from concurrent.futures import CancelledError
+from dataclasses import replace
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+
+ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
+sys.path.insert(0, str(ASSETS))
+
+from backend import Backend, validate_thread_name
+from providers import Provider
+
+
+EXPECTED = "Reviewed title\n2026-12-12T10:20:30Z"
+
+
+class ThreadActionTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        self.state = self.root / "history"
+        self.fixture = self.root / "fixture.json"
+        self.entered = self.root / "entered"
+        self.cancelled = self.root / "cancelled"
+        self.release = self.root / "release"
+        self.adapter = self.root / "adapter.py"
+        self.adapter.write_text('''import json
+from pathlib import Path
+import sys
+import time
+
+root = Path(__file__).parent
+fixture = json.loads((root / "fixture.json").read_text(encoding="utf-8"))
+request = json.loads(sys.stdin.readline())
+if request != fixture["request"]:
+    print(json.dumps({"type": "done", "status": "failure"}), flush=True)
+    sys.exit()
+(root / "entered").touch()
+if fixture["mode"] == "cancel":
+    command = json.loads(sys.stdin.readline())
+    if command == {"op": "cancel"}:
+        (root / "cancelled").touch()
+    while not (root / "release").exists():
+        time.sleep(0.005)
+    print(json.dumps({"type": "done", "status": "cancelled"}), flush=True)
+else:
+    for event in fixture["events"]:
+        print(json.dumps(event), flush=True)
+    if fixture["mode"] == "hold":
+        while not (root / "release").exists():
+            time.sleep(0.005)
+''', encoding="utf-8")
+        self.provider = Provider("fixture", "Fixture", ("thread_actions", "read_only"), self.adapter, inspection=("threads", "archived_threads", "models"))
+        self.providers = {"fixture": self.provider}
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.addCleanup(self.backend.close)
+        self.cid = self.backend.create()
+        self.addCleanup(self.release.touch)
+
+    def configure(self, action="archive", *, mode="normal", events=None, **fields):
+        request = {"v": 1, "op": "thread_action", "action": action, "thread": "native", "expected": EXPECTED, **fields}
+        if events is None:
+            events = [{"type": "done", "status": "success", "thread": "native", "id": action}]
+        self.fixture.write_text(json.dumps({"request": request, "mode": mode, "events": events}), encoding="utf-8")
+
+    def wait_file(self, path):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if path.exists():
+                return
+            time.sleep(0.005)
+        self.fail(f"fixture did not reach {path.name}")
+
+    def wait_cleanup(self, turn):
+        self.release.touch()
+        turn.worker.join(timeout=3)
+        self.assertFalse(turn.worker.is_alive(), "metadata worker did not clean up")
+        self.assertIsNone(self.backend._active_thread_action)
+        self.assertFalse(self.backend.inspections)
+
+    def test_wire_actions_are_correlated_transient_and_preserve_reviewed_name(self):
+        before = "\n".join(self.backend.db.iterdump())
+        for action in ("archive", "restore", "rename"):
+            with self.subTest(action=action):
+                fields = {"search": "title", "cursor": "page!cursor"}
+                arguments = {"search": " title ", "cursor": "page!cursor"}
+                if action == "rename":
+                    fields["name"] = "Reviewed new name"
+                    arguments["name"] = fields["name"]
+                self.configure(action, **fields)
+                result = self.backend.thread_action("fixture", action, "native", EXPECTED, **arguments)
+                self.assertIsNone(result.result(timeout=4))
+        self.assertEqual("\n".join(self.backend.db.iterdump()), before)
+        self.assertFalse((self.state / "provider-fixture").exists())
+        self.assertFalse(self.backend.turns)
+        self.assertIsNone(self.backend._active_thread_action)
+
+    def test_names_must_already_be_normalized_printable_and_byte_bounded(self):
+        for name in (None, "", " ", " leading", "trailing ", "two  spaces", "line\nline", "tab\tname", "bad\x00name", "é" * 129):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                validate_thread_name(name)
+        self.assertEqual(validate_thread_name("é" * 128), "é" * 128)
+        self.assertEqual(validate_thread_name("Exact reviewed name"), "Exact reviewed name")
+
+    def test_invalid_inputs_are_rejected_before_launch(self):
+        cases = [
+            ("delete", "native", EXPECTED, {}),
+            ("rename", "native", EXPECTED, {}),
+            ("archive", "native", EXPECTED, {"name": "not allowed"}),
+            ("archive", "../outside", EXPECTED, {}),
+            ("archive", "native", "missing timestamp", {}),
+            ("archive", "native", "Title\n2026-02-30T10:20:30Z", {}),
+            ("archive", "native", "Title\n2026-12-12T10:20:30.000Z", {}),
+            ("archive", "native", "é" * 129 + "\n2026-12-12T10:20:30Z", {}),
+            ("archive", "native", EXPECTED, {"search": "bad\nquery"}),
+            ("archive", "native", EXPECTED, {"cursor": "bad cursor"}),
+        ]
+        with patch("backend.Turn") as launch:
+            for action, thread, expected, arguments in cases:
+                with self.subTest(action=action, expected=expected), self.assertRaises(ValueError):
+                    self.backend.thread_action("fixture", action, thread, expected, **arguments)
+            launch.assert_not_called()
+
+    def test_owner_capability_both_lists_live_work_and_uncertain_writer_are_required(self):
+        with patch("backend.Turn") as launch:
+            for provider in (
+                replace(self.provider, capabilities=()),
+                replace(self.provider, inspection=("threads",)),
+                replace(self.provider, inspection=("archived_threads",)),
+            ):
+                self.providers["fixture"] = provider
+                with self.assertRaises(ValueError):
+                    self.backend.thread_action("fixture", "archive", "native", EXPECTED)
+            self.providers["fixture"] = self.provider
+            self.backend.owner = False
+            with self.assertRaises(ValueError):
+                self.backend.thread_action("fixture", "archive", "native", EXPECTED)
+            self.backend.owner = True
+            with self.backend.db:
+                run = self.backend.add_run(self.cid, "fixture", "live")
+            with self.assertRaises(ValueError):
+                self.backend.thread_action("fixture", "archive", "native", EXPECTED)
+            with self.backend.db:
+                self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (run,))
+                self.backend.set_preference("workspace_writer", "uncertain")
+            with self.assertRaises(ValueError):
+                self.backend.thread_action("fixture", "archive", "native", EXPECTED)
+            launch.assert_not_called()
+
+    def test_archive_rejects_thread_bound_to_local_continuation(self):
+        with self.backend.db:
+            self.backend.db.execute("INSERT INTO threads VALUES (?,?,?,?)", (self.cid, "fixture", False, "native"))
+        before = "\n".join(self.backend.db.iterdump())
+        with patch("backend.Turn") as launch, self.assertRaisesRegex(ValueError, "local conversation"):
+            self.backend.thread_action("fixture", "archive", "native", EXPECTED)
+        launch.assert_not_called()
+        self.assertEqual("\n".join(self.backend.db.iterdump()), before)
+
+    def test_action_exclusivity_lasts_until_native_cleanup(self):
+        self.configure(mode="hold")
+        result = self.backend.thread_action("fixture", "archive", "native", EXPECTED)
+        self.wait_file(self.entered)
+        turn = self.backend.inspections[result]
+        for read_only in (False, True):
+            with self.subTest(read_only=read_only), self.assertRaises(ValueError):
+                self.backend.send(self.cid, "new prompt", read_only=read_only)
+        with self.assertRaises(ValueError):
+            self.backend.thread_action("fixture", "restore", "other", EXPECTED)
+        self.assertFalse(result.done())
+        self.release.touch()
+        self.assertIsNone(result.result(timeout=4))
+        self.wait_cleanup(turn)
+        self.assertFalse(self.backend.snapshot()["runs"])
+
+    def test_success_must_match_identity_and_other_events_cannot_confirm_action(self):
+        for events in (
+            [{"type": "done", "status": "success", "thread": "other", "id": "archive"}],
+            [{"type": "done", "status": "success", "thread": "native", "id": "restore"}],
+            [{"type": "option", "id": "native", "text": "not an action receipt"}],
+            [{"type": "done", "status": "unknown"}],
+            [{"type": "done", "status": "cancelled"}],
+        ):
+            with self.subTest(events=events):
+                self.configure(events=events)
+                result = self.backend.thread_action("fixture", "archive", "native", EXPECTED)
+                with self.assertRaisesRegex(ValueError, "Refresh"):
+                    result.result(timeout=4)
+                self.assertIsNone(self.backend._active_thread_action)
+        self.configure(events=[{"type": "done", "status": "failure"}])
+        with self.assertRaisesRegex(ValueError, "before dispatch"):
+            self.backend.thread_action("fixture", "archive", "native", EXPECTED).result(timeout=4)
+
+    def test_cancel_keeps_exclusivity_until_cleanup_and_read_only_inspect_remains_available(self):
+        self.configure(mode="cancel")
+        result = self.backend.thread_action("fixture", "archive", "native", EXPECTED)
+        self.wait_file(self.entered)
+        turn = self.backend.inspections[result]
+        self.assertTrue(result.cancel())
+        self.wait_file(self.cancelled)
+        with self.assertRaises(CancelledError):
+            result.result()
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "read-only prompt", read_only=True)
+        self.fixture.write_text(json.dumps({
+            "request": {"v": 1, "op": "inspect", "section": "models"},
+            "mode": "normal", "events": [{"type": "done", "status": "success"}],
+        }), encoding="utf-8")
+        self.assertEqual(self.backend.inspect("fixture", "models").result(timeout=4), [])
+        self.wait_cleanup(turn)
+
+    def test_timeout_requires_refresh_without_releasing_cleanup_ownership(self):
+        callbacks = []
+        real_timer = threading.Timer
+
+        class ManualTimer:
+            daemon = True
+
+            def __init__(self, callback):
+                callbacks.append(callback)
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                pass
+
+        def timer(seconds, callback):
+            if seconds > 100:
+                return ManualTimer(callback)
+            return real_timer(seconds, callback)
+
+        self.configure(mode="cancel")
+        with patch("backend.threading.Timer", side_effect=timer):
+            result = self.backend.thread_action("fixture", "archive", "native", EXPECTED)
+            self.wait_file(self.entered)
+            turn = self.backend.inspections[result]
+            callbacks[0]()
+            with self.assertRaisesRegex(ValueError, "timed out.*Refresh"):
+                result.result(timeout=1)
+            with self.assertRaises(ValueError):
+                self.backend.thread_action("fixture", "archive", "native", EXPECTED)
+            self.wait_file(self.cancelled)
+            self.wait_cleanup(turn)
+
+    def test_close_cancels_metadata_action_and_retains_owner_until_cleanup(self):
+        self.configure(mode="cancel")
+        result = self.backend.thread_action("fixture", "archive", "native", EXPECTED)
+        self.wait_file(self.entered)
+        turn = self.backend.inspections[result]
+        with patch("backend.INSPECTION_CLOSE_SECONDS", 0.05):
+            self.backend.close()
+        self.assertTrue(result.cancelled())
+        self.assertIs(self.backend._active_thread_action, result)
+        self.wait_file(self.cancelled)
+        self.wait_cleanup(turn)
+
+    def test_worker_start_failure_before_launch_releases_action_slot(self):
+        from turn import Turn
+
+        def create_turn(*args, **kwargs):
+            turn = Turn(*args, **kwargs)
+
+            def unavailable():
+                raise RuntimeError("fixture cannot start worker")
+
+            turn.worker.start = unavailable
+            return turn
+
+        with patch("backend.Turn", side_effect=create_turn), self.assertRaisesRegex(ValueError, "Could not start"):
+            self.backend.thread_action("fixture", "archive", "native", EXPECTED)
+        self.assertIsNone(self.backend._active_thread_action)
+        self.assertFalse(self.backend.inspections)
+        self.assertFalse(self.entered.exists())
+
+    def test_late_worker_start_failure_keeps_slot_until_actual_cleanup(self):
+        from turn import Turn
+
+        self.configure(mode="cancel")
+
+        def create_turn(*args, **kwargs):
+            turn = Turn(*args, **kwargs)
+            original_start = turn.worker.start
+
+            def started_then_failed():
+                original_start()
+                self.wait_file(self.entered)
+                raise RuntimeError("worker.start failed after launching")
+
+            turn.worker.start = started_then_failed
+            return turn
+
+        with patch("backend.Turn", side_effect=create_turn):
+            result = self.backend.thread_action("fixture", "archive", "native", EXPECTED)
+        turn = self.backend.inspections[result]
+        with self.assertRaisesRegex(ValueError, "startup.*Refresh"):
+            result.result(timeout=1)
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "read-only prompt", read_only=True)
+        self.wait_file(self.cancelled)
+        self.wait_cleanup(turn)

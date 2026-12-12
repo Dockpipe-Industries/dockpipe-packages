@@ -40,6 +40,11 @@ class HistoryPages(QWidget):
             return self._back[-1]
         return self._next
 
+    @property
+    def current_cursor(self):
+        """Cursor used for the currently displayed, successfully loaded page."""
+        return self._current
+
     def accept(self, direction, next_cursor):
         if direction > 0:
             self._back.append(self._current)

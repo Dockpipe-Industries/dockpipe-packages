@@ -620,6 +620,10 @@ class ConversationWindow(AgentsSurface):
                     self._catalog.sections != frozenset(provider.get("inspect", ()))
                     or self._catalog.paging != ("thread_pages" in provider.get("capabilities", ()))
                     or self._catalog.message_search != ProviderThreadsDialog.supports_message_search(provider)
+                    or self._catalog.thread_actions != (
+                        callable(getattr(self.backend, "thread_action", None))
+                        and ProviderThreadsDialog.supports_thread_actions(provider)
+                    )
                 ))
             ):
                 self._close_catalog()
@@ -647,7 +651,16 @@ class ConversationWindow(AgentsSurface):
 
         self._close_catalog()
         if section == "threads":
-            dialog = ProviderThreadsDialog(provider, self.backend.inspect, self)
+            action = getattr(self.backend, "thread_action", None)
+
+            def change_thread(*args, **kwargs):
+                if not self.refresh() or self._catalog is not dialog:
+                    raise ValueError("The active provider thread browser changed.")
+                return action(*args, **kwargs)
+
+            dialog = ProviderThreadsDialog(
+                provider, self.backend.inspect, self, thread_action=change_thread if callable(action) else None,
+            )
             self._show_catalog(dialog, conversation["id"], lead, section)
             return
         try:

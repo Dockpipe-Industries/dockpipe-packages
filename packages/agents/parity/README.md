@@ -34,15 +34,16 @@ model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
 resume, cancel, model, reasoning, read_only, steer, approval, question, question_forms, image,
-images, thread_pages, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
+images, thread_pages, thread_actions, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
-- Provider threads supports read-only browsing of indexed active and archived
+- Provider threads supports browsing of indexed active and archived
   threads for the current workspace, title and message search and paged text previews.
   Local conversations support rename, archive, message search and retention
-  cleanup. A selection can become a draft after review. Provider-native fork,
-  archive changes and cross-workspace search remain open.
+  cleanup. A selection can become a draft after review. Title search offers
+  provider rename, archive and restore after confirmation. Provider-native
+  fork and cross-workspace search remain open.
 - Model text input and capability-gated reasoning choices are validated by the
   adapter against the provider catalog. The picker lists models and their effort options on demand.
 - Context supports reviewed UTF-8 text and up to four PNG or JPEG images for
@@ -153,8 +154,13 @@ the compiled archives.
    activity list and native continuation must remain unchanged.
 4. From B, verify the same title is absent. A direct inspection using the
    thread ID from A must fail without returning any messages.
-5. Archive only the synthetic conversation using the provider in A.
-   Confirm the result moves to the archived view and remains readable.
+5. With `thread_actions` and a synthetic thread unbound to the local store,
+   cancel a rename in A. Verify the name did not change. Confirm a rename,
+   verify the new title, then archive the thread from **Titles**.
+   Confirm the result moves to **Archived only** and remains readable.
+   Restore it and check the title and original messages. Verify that
+   stale selections and direct actions from B fail without changing A,
+   and that the local chat and its draft remain unchanged.
 6. When the provider advertises `thread_pages`, create more than 32
    synthetic threads and a preview with more than 64 text messages. Read
    both pages of titles and compare the combined IDs against the fixture.

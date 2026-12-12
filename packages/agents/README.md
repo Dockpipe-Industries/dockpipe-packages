@@ -48,9 +48,22 @@ to preview up to 64 user and assistant messages per page. Use **Older threads**
 or **Earlier messages** to go further back. Each pane remembers the last 128
 steps while browsing. **Search** and **Preview selected thread** return to
 the latest results. Repeat Preview if the thread changes while browsing.
-Text can be truncated, and oversized histories may be unavailable. These read-only views
+Text can be truncated, and oversized histories may be unavailable. These previews
 can contain sensitive text. Agents keeps them out of local history and
 doesn't send them to a model or attach them to your current chat.
+
+When the provider supports thread changes, use **Titles** to select an
+active thread and choose **Rename…** or **Archive…**. Turn on **Archived
+only** to **Restore…** a thread. Review the provider, thread ID, title or
+preview and update time. These actions change provider history, which
+other applications may share. Close any external session using that
+thread. **Chat options → Archive** still affects only the local chat.
+
+Finish running turns before making a change. Agents protects threads
+linked to its local conversations from provider archiving. If the title
+or page changes, search and review again. Closing the browser cannot undo
+a dispatched change. After any uncertain result, check both active and
+archived threads before trying another action.
 
 To find text inside indexed provider conversations, switch from **Titles**
 to **Messages** and enter a phrase. Codex scans up to eight threads per
@@ -269,6 +282,18 @@ empty page. Use 1–2048 printable ASCII bytes excluding spaces. Do not repeat
 the input cursor. Keep cursors out of chat history, logs and error messages.
 Codex re-reads and verifies the full native thread before projecting earlier
 messages, so the native frame limit still applies.
+
+Providers with `thread_actions` advertise both `threads` and
+`archived_threads`. A dedicated process receives `v: 1` and
+`op: "thread_action"` with `action` (`rename`, `archive` or `restore`),
+the selected `thread` ID and `expected` (the displayed title or preview,
+one LF, then its UTC timestamp). The optional `search` and `cursor` refer
+to the original title-list page. A rename also requires `name`, a
+printable title of up to 256 UTF-8 bytes with normalized spacing.
+Revalidate the identity, workspace, list entry and inactive status
+before writing. Return only `done`. Success must include the exact
+`thread` ID and the requested action as `id`. Use `unknown` if the
+provider might have changed the thread without confirming the result.
 
 One process handles one turn. The first UTF-8 JSON line contains `v: 1`,
 `op: "start"`, `prompt`, `read_only` and the private `state_dir`. Optional
