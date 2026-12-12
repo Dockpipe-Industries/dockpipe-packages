@@ -1,6 +1,7 @@
 """Conversation routing, supervised turns and explicit delegation."""
 
 from concurrent.futures import Future
+from copy import deepcopy
 import json
 import re
 import sqlite3
@@ -61,6 +62,7 @@ class Backend(History):
         self.storage_failure = ""
         self.seen_decisions = {}
         self.pending_receipts = {}
+        self.questions = {}
 
     def _provider(self, name):
         provider = self.providers.get(name)
@@ -135,6 +137,12 @@ class Backend(History):
             if self.storage_failure:
                 raise ValueError(self.storage_failure)
             conversations, runs = self.snapshot_rows()
+            for run in runs:
+                question = self.questions.get(run["id"])
+                if self.owner and run["status"] == "question" and question:
+                    run["question_id"] = question["id"]
+                    run["question_text"] = question["text"]
+                    run["question_options"] = deepcopy(question["options"])
             pinned = {row[0] for row in self.db.execute(
                 "SELECT DISTINCT conversation FROM threads WHERE provider='codex'"
             )}
@@ -505,6 +513,7 @@ class Backend(History):
                 raise ValueError("Could not record the provider event.") from error
             with self.lock:
                 self.turns.pop(rid, None)
+                self.questions.pop(rid, None)
                 self.seen_decisions.pop(rid, None)
                 self.pending_receipts.pop(rid, None)
                 self.proposals.pop(rid, None)
@@ -520,7 +529,10 @@ class Backend(History):
                 if not turn.request["read_only"] and status != "unknown" and turn.writer_stopped:
                     self._release_writer(rid)
                 for request_id, choice in self.pending_receipts.get(rid, {}).items():
-                    self.append(rid, "system", f"No adapter receipt arrived for {choice} on request {request_id}.")
+                    if choice == "Answer":
+                        self.append(rid, "system", "No adapter receipt arrived for the answer.")
+                    else:
+                        self.append(rid, "system", f"No adapter receipt arrived for {choice} on request {request_id}.")
                 provider = self.providers[run["provider"]]
                 if status == "success" and "resume" in provider.capabilities and not turn.received_thread:
                     status = "unknown"
@@ -533,10 +545,11 @@ class Backend(History):
                 if status == "success" and run["status"] == "running":
                     self._propose(run)
                 self.turns.pop(rid, None)
+                self.questions.pop(rid, None)
                 self.seen_decisions.pop(rid, None)
                 self.pending_receipts.pop(rid, None)
                 return
-            if run["status"] == "cancelling" and kind == "approval":
+            if run["status"] == "cancelling" and kind in ("approval", "question"):
                 return
             if kind == "thread" and not run["parent"]:
                 if "resume" not in self.providers[run["provider"]].capabilities:
@@ -557,16 +570,28 @@ class Backend(History):
             elif kind == "usage":
                 self.db.execute("UPDATE runs SET input=?,output=? WHERE id=?",
                                 (event["input"], event["output"], rid))
-            elif kind == "decision_received":
-                choice = self.pending_receipts.get(rid, {}).pop(event["id"], None)
-                if not choice:
-                    raise ValueError("Unexpected decision receipt.")
-                self.append(rid, "system", f"Adapter sent {choice} for request {event['id']}.")
-            elif kind == "approval":
+            elif kind in ("decision_received", "answer_received"):
+                receipts = self.pending_receipts.get(rid, {})
+                choice = receipts.get(event["id"])
+                if not choice or (choice == "Answer") != (kind == "answer_received"):
+                    raise ValueError("Unexpected control receipt.")
+                del receipts[event["id"]]
+                if kind == "answer_received":
+                    self.append(rid, "system", "Adapter sent the answer.")
+                else:
+                    self.append(rid, "system", f"Adapter sent {choice} for request {event['id']}.")
+            elif kind in ("approval", "question"):
                 seen = self.seen_decisions.setdefault(rid, set())
                 if event["id"] in seen or run["status"] != "running":
                     raise ValueError("Stale or overlapping decision.")
                 seen.add(event["id"])
+                if kind == "question":
+                    provider = self.providers[run["provider"]]
+                    if self.turns[rid].request["read_only"] or "question" not in provider.capabilities:
+                        raise ValueError("Questions require an interactive writable provider.")
+                    self.db.execute("UPDATE runs SET status='question' WHERE id=?", (rid,))
+                    self.questions[rid] = event
+                    return
                 if self.turns[rid].request["read_only"]:
                     self.turns[rid].control({"op": "decision", "id": event["id"], "allow": False})
                     self.pending_receipts.setdefault(rid, {})[event["id"]] = "Deny"
@@ -574,6 +599,44 @@ class Backend(History):
                 self.db.execute("""
                     UPDATE runs SET status='approval',approval_id=?,approval_text=? WHERE id=?
                 """, (event["id"], event["text"], rid))
+
+    def answer(self, run_id, question_id, *, choice="", text=""):
+        with self.lock, self.db:
+            question = self.questions.get(run_id)
+            turn = self.turns.get(run_id)
+            if (
+                not self.owner or self.storage_failure or not turn or not question
+                or question["id"] != question_id or self.run(run_id)["status"] != "question"
+            ):
+                raise ValueError("This question has expired.")
+
+            command = {"op": "answer", "id": question_id}
+            if question["options"]:
+                if text != "" or not any(option["id"] == choice for option in question["options"]):
+                    raise ValueError("Select one of the offered choices.")
+                command["choice"] = choice
+            else:
+                validate_text(text, 4096)
+                if choice != "" or not text.strip():
+                    raise ValueError("Enter a nonblank answer.")
+                command["text"] = text
+
+            # Persist consumption before dispatch. Only the transient command
+            # carries the answer, never the transcript or dashboard.
+            self.db.execute("UPDATE runs SET status='running' WHERE id=?", (run_id,))
+            self.append(run_id, "system", "Answer submitted. Delivery unconfirmed.")
+            self.db.commit()
+            del self.questions[run_id]
+            receipts = self.pending_receipts.setdefault(run_id, {})
+            receipts[question_id] = "Answer"
+            try:
+                turn.control(command)
+            except ValueError as error:
+                del receipts[question_id]
+                turn.cancel()
+                self.append(run_id, "system", "Could not queue the answer. Requested cancellation.")
+                self.db.commit()
+                raise ValueError("Could not queue the answer. Requested cancellation.") from error
 
     def decide(self, run_id, approval_id, allow):
         with self.lock, self.db:

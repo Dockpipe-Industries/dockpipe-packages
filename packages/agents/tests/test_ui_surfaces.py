@@ -27,6 +27,7 @@ from backend import Backend, PartialStartError
 from providers import Provider
 from ui_activity import ITEM_DATA
 from ui_main import create_window
+from ui_question import QuestionDialog
 
 
 class FakeBackend:
@@ -34,6 +35,7 @@ class FakeBackend:
         self.focused = None
         self.calls = []
         self.inspections = []
+        self.answers = []
         self.read_only_calls = []
         self.state = {
             "workspace": "/workspaces/sample",
@@ -149,6 +151,16 @@ class FakeBackend:
 
     def steer(self, run_id, text):
         self.calls.append(("steer", run_id, text))
+
+    def answer(self, run_id, question_id, *, choice="", text=""):
+        run = next(item for item in self.state["runs"] if item["id"] == run_id)
+        if run["status"] != "question" or run.get("question_id") != question_id:
+            raise ValueError("This question has expired.")
+        if bool(choice) == bool(text):
+            raise ValueError("Choose exactly one answer format.")
+        self.answers.append((run_id, question_id, choice, text))
+        run["question_id"] = ""
+        run["status"] = "running"
 
     def add_run(self, conversation_id, **overrides):
         run = {
@@ -673,6 +685,148 @@ class AgentsSurfaceTests(unittest.TestCase):
         attention.refresh()
         self.assertFalse(chat.run_panel.review.isVisible())
         self.assertEqual(attention.activity.topLevelItemCount(), 0)
+
+    def test_dashboard_question_is_private_until_review_and_choice_requires_confirmation(self):
+        conversation_id = self.backend.create()
+        parent = self.backend.add_run(conversation_id)
+        question = self.backend.add_run(
+            conversation_id,
+            status="question",
+            parent=parent["id"],
+            question_id="question-1",
+            question_text="<Choose a reviewed location>",
+            question_options=[
+                {"id": "selected", "label": "Current workspace", "description": "Use the approved directory."},
+                {"id": "other", "label": "Another workspace"},
+            ],
+        )
+        attention = self.show_view("attention")
+        chat = self.show_view("chat", conversation_id)
+        item = attention.activity.topLevelItem(0)
+        self.assertEqual(item.text(2), "Answer needed")
+        for column in range(attention.activity.columnCount()):
+            self.assertNotIn("reviewed location", item.text(column))
+            self.assertNotIn("Current workspace", item.text(column))
+
+        self.assertTrue(chat.run_panel.select_run(parent["id"]))
+        QTest.mouseClick(attention.open_button, Qt.MouseButton.LeftButton)
+        chat.refresh()
+        self.assertEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), question["id"])
+        self.assertTrue(chat.run_panel.answer_button.isVisible())
+        self.assertFalse(chat.run_panel.steer.isVisible())
+        observations = {}
+
+        def choose_answer():
+            dialog = QApplication.activeModalWidget()
+            try:
+                observations["dialog"] = isinstance(dialog, QuestionDialog)
+                observations["review_disabled"] = not dialog.review_button.isEnabled()
+                QTest.keyClick(dialog.choices, Qt.Key.Key_Down)
+                observations["description"] = dialog.description.text()
+                dialog.review_button.click()
+                observations["answer_before_send"] = list(self.backend.answers)
+                observations["preview"] = dialog.preview.toPlainText()
+                dialog.choices.setCurrentIndex(1)
+                dialog.send_button.click()
+                observations["changed_choice_not_sent"] = not self.backend.answers
+                observations["changed_choice_requires_review"] = dialog.pages.currentWidget() is dialog.entry
+                dialog.choices.setCurrentIndex(0)
+                dialog.review_button.click()
+                dialog.send_button.click()
+            finally:
+                if QApplication.activeModalWidget() is dialog:
+                    dialog.reject()
+
+        QTimer.singleShot(0, choose_answer)
+        QTest.mouseClick(chat.run_panel.answer_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(observations, {
+            "dialog": True,
+            "review_disabled": True,
+            "description": "Use the approved directory.",
+            "answer_before_send": [],
+            "preview": "Current workspace",
+            "changed_choice_not_sent": True,
+            "changed_choice_requires_review": True,
+        })
+        self.assertEqual(self.backend.answers, [(question["id"], "question-1", "selected", "")])
+        chat.refresh()
+        attention.refresh()
+        self.assertEqual(attention.activity.topLevelItemCount(), 0)
+        self.assertFalse(chat.run_panel.answer_button.isVisible())
+
+    def test_question_text_limit_and_confirmed_text_stay_out_of_chat_draft(self):
+        conversation_id = self.backend.create()
+        question = self.backend.add_run(
+            conversation_id,
+            status="question",
+            question_id="question-1",
+            question_text="Which convention should I follow?",
+            question_options=[],
+        )
+        chat = self.show_view("chat", conversation_id)
+        observations = {}
+
+        def type_answer():
+            dialog = QApplication.activeModalWidget()
+            try:
+                dialog.editor.setPlainText("é" * 2049)
+                observations["oversized"] = not dialog.review_button.isEnabled()
+                dialog.editor.setPlainText("  ")
+                observations["blank"] = not dialog.review_button.isEnabled()
+                dialog.editor.setPlainText("Use the project convention.")
+                dialog.review_button.click()
+                observations["pending"] = list(self.backend.answers)
+                dialog.send_button.click()
+            finally:
+                if QApplication.activeModalWidget() is dialog:
+                    dialog.reject()
+
+        QTimer.singleShot(0, type_answer)
+        QTest.mouseClick(chat.run_panel.answer_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(observations, {"oversized": True, "blank": True, "pending": []})
+        self.assertEqual(self.backend.answers, [(question["id"], "question-1", "", "Use the project convention.")])
+        self.assertNotIn("Use the project convention.", chat.transcript.toPlainText())
+        self.assertEqual(chat.composer.toPlainText(), "")
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "")
+
+    def test_stop_or_expiry_prevents_sending_a_reviewed_question_answer(self):
+        conversation_id = self.backend.create()
+        question = self.backend.add_run(
+            conversation_id,
+            status="question",
+            question_id="first-question",
+            question_text="Pick a direction",
+            question_options=[],
+        )
+        chat = self.show_view("chat", conversation_id)
+        self.assertTrue(chat.stop.isVisible())
+        self.assertTrue(chat.run_panel.stop.isVisible())
+        observations = {}
+
+        def expire_during_review():
+            dialog = QApplication.activeModalWidget()
+            try:
+                dialog.editor.setPlainText("Discard after expiry")
+                dialog.review_button.click()
+                question["question_id"] = "replacement-question"
+                chat.refresh()
+                observations["message"] = dialog.status.text()
+                observations["preview"] = dialog.preview.toPlainText()
+                observations["disabled"] = not dialog.send_button.isEnabled()
+                dialog.send_button.click()
+            finally:
+                dialog.reject()
+
+        QTimer.singleShot(0, expire_during_review)
+        QTest.mouseClick(chat.run_panel.answer_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(observations, {
+            "message": "This question is no longer active.",
+            "preview": "",
+            "disabled": True,
+        })
+        self.assertEqual(self.backend.answers, [])
+        QTest.mouseClick(chat.run_panel.stop, Qt.MouseButton.LeftButton)
+        self.assertIn(("cancel", question["id"]), self.backend.calls)
 
     def test_failed_draft_save_blocks_switch_until_retry_succeeds(self):
         original = self.backend.create()

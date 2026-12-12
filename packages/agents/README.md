@@ -76,10 +76,12 @@ Confirming releases the reservation and never resends the prompt.
 
 On POSIX hosts with non-reaping exit observation, Agents owns a private process
 group for the adapter and its inherited commands. Stop requests cancellation
-first, then terminates the group if necessary. Commands that independently
-detach into another session are outside this guarantee. On Windows and hosts
-without non-reaping observation, check the native session before releasing a
-writable provider reservation. Read-only comparisons remain available.
+first, then terminates the group if necessary. Linux also checks the private
+session through /proc before releasing a writer. A command in another process
+group in that session keeps the reservation. This check assumes a visible
+process table and trusted providers. Commands that detach into another session
+are outside its scope. When session observation is unavailable, including on
+Windows and macOS, verify shutdown manually before releasing a writer. Read-only comparisons remain available.
 **Enable multiple providers** permits a worker from the other provider. **Send
 to both** starts two billable read-only turns after a preview. Each provider
 has a separate read-only thread so it cannot inherit a writable conversation.
@@ -129,6 +131,20 @@ decision. The provider can still reject the action. The terminal status
 is `success`, `failure`, `cancelled` or `unknown`. The client limits output
 to 256 KiB per line, 8 MiB and 50,000 events per turn. Timeout is 30 minutes
 with a five-second cancellation grace period. Providers may impose lower limits.
+
+A writable provider advertising `question` can ask one non-secret question at
+a time. Codex CLI 0.144.1 lists `default_mode_request_user_input` as under
+development and disabled by default. Agents respects the native configuration.
+When a question arrives, choose **Answer question…**, review your answer, then choose **Send
+answer**. Leave private credentials out. Agents keeps the prompt and answer
+out of its history and dashboard. The provider receives the answer and may
+retain or repeat it in its own output.
+
+The `question` event carries `id`, `text` and up to 16 `options` with opaque
+IDs, labels and optional descriptions. The `answer` control includes the same
+request ID and either a `choice` ID or, for an empty list, nonblank `text`
+up to 4096 UTF-8 bytes. The `answer_received` receipt confirms dispatch.
+An expired question cannot be answered or replayed.
 
 ## Verification
 

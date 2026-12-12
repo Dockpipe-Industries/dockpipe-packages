@@ -14,7 +14,16 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ui_common import BACKEND_ERRORS, AgentsSurface, LIVE_STATUSES, plain_label, provider_name, status_label, usage_label
+from ui_common import (
+    BACKEND_ERRORS,
+    LIVE_STATUSES,
+    REQUEST_STATUSES,
+    AgentsSurface,
+    plain_label,
+    provider_name,
+    status_label,
+    usage_label,
+)
 
 
 ITEM_DATA = Qt.ItemDataRole.UserRole
@@ -159,7 +168,7 @@ class DashboardWidget(AgentsSurface):
         if self.view == "recent":
             return self._recent_rows(conversations, providers)
 
-        statuses = LIVE_STATUSES if self.view == "active" else {"approval", "failure", "unknown"}
+        statuses = LIVE_STATUSES if self.view == "active" else REQUEST_STATUSES | {"failure", "unknown"}
         rows = []
         for run in snapshot.get("runs", []):
             conversation = conversations.get(run["conversation"])

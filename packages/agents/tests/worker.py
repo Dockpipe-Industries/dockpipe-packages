@@ -12,6 +12,12 @@ def emit(kind, **values):
     print(json.dumps({"type": kind, **values}), flush=True)
 
 
+if sys.argv[1:] == ["separate-group-child"]:
+    os.setpgid(0, 0)
+    print("ready", flush=True)
+    time.sleep(3)
+    sys.exit()
+
 request = json.loads(sys.stdin.readline())
 if request.get("op") == "inspect":
     assert set(request) == {"v", "op", "section"}
@@ -53,6 +59,21 @@ if prompt == "continuous output":
     emit("done", status="success")
     sys.exit()
 
+if prompt == "separate process group":
+    import subprocess
+
+    # Keep the same session but close every provider pipe.
+    child = subprocess.Popen(
+        [sys.executable, __file__, "separate-group-child"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    with child.stdout:
+        assert child.stdout.readline() == b"ready\n"
+    emit("done", status="success")
+    sys.exit()
+
 if prompt in ("leak", "clean eof"):
     if prompt == "leak":
         import subprocess
@@ -71,6 +92,21 @@ if prompt == "hold":
         if command["op"] == "cancel":
             emit("done", status="cancelled")
             sys.exit()
+elif prompt in ("ask", "select one"):
+    options = []
+    expected = {"op": "answer", "id": "q1", "text": "transient response"}
+    if prompt == "select one":
+        options = [{"id": "opt1", "label": "First"}, {"id": "opt2", "label": "Second"}]
+        expected = {"op": "answer", "id": "q1", "choice": "opt2"}
+    emit("question", id="q1", text="Transient question?", options=options)
+    answer = json.loads(sys.stdin.readline())
+    if answer == {"op": "cancel"}:
+        emit("done", status="cancelled")
+        sys.exit()
+    if answer != expected:
+        emit("done", status="failure")
+        sys.exit()
+    emit("answer_received", id="q1")
 elif prompt == "approve":
     emit("approval", id="a", text="Read selected file?")
     decision = json.loads(sys.stdin.readline())

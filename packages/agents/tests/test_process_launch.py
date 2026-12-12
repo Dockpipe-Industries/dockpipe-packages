@@ -132,6 +132,16 @@ class TurnProcessTests(unittest.TestCase):
                 self.assertTrue(turn.forced_kill)
                 self.assertFalse(turn.writer_stopped)
 
+    @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "WNOWAIT"), "Linux session observation")
+    def test_separate_group_with_closed_pipes_keeps_writer_reserved(self):
+        request = {
+            "v": 1, "op": "start", "state_dir": str(self.workspace),
+            "prompt": "separate process group",
+        }
+        turn, events = self.run_turn(request)
+        self.assertEqual(events[-1]["status"], "success")
+        self.assertFalse(turn.writer_stopped)
+
     def test_uncontained_writer_exit_is_not_confirmed_for_generic_provider(self):
         request = {
             "v": 1, "op": "start", "state_dir": str(self.workspace),
@@ -157,7 +167,7 @@ class TurnProcessTests(unittest.TestCase):
         self.assertEqual(leaking_events[0], expected_thread)
         self.assertEqual(clean_events[-1]["status"], "success")
         self.assertEqual(leaking_events[-1]["status"], "unknown")
-        self.assertEqual(clean.writer_stopped, clean.owns_group)
+        self.assertEqual(clean.writer_stopped, clean.owns_group and sys.platform == "linux")
         self.assertFalse(leaking.writer_stopped)
         self.assertTrue(leaking.forced_kill)
         self.assertFalse(leaking.reader.is_alive())

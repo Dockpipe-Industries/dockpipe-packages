@@ -7,7 +7,7 @@ import time
 import uuid
 
 
-LIVE = ("running", "approval", "cancelling")
+LIVE = ("running", "approval", "question", "cancelling")
 
 
 class History:
@@ -72,7 +72,7 @@ class History:
             with self.db:
                 self.db.execute("""
                     UPDATE runs SET status='unknown', approval_id='', approval_text=''
-                    WHERE status IN ('running','approval','cancelling')
+                    WHERE status IN ('running','approval','question','cancelling')
                 """)
 
     def conversation(self, cid):
@@ -175,7 +175,7 @@ class History:
     def live(self, cid):
         return self.db.execute("""
             SELECT * FROM runs WHERE conversation=?
-            AND status IN ('running','approval','cancelling')
+            AND status IN ('running','approval','question','cancelling')
         """, (cid,)).fetchall()
 
     def snapshot_rows(self):
@@ -187,7 +187,7 @@ class History:
             conversations.append(item)
         runs = self.db.execute("""
             SELECT * FROM runs
-            ORDER BY status IN ('running','approval','cancelling') DESC, rowid DESC
+            ORDER BY status IN ('running','approval','question','cancelling') DESC, rowid DESC
             LIMIT 100
         """)
         return conversations, [dict(row) for row in runs]

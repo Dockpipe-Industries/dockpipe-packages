@@ -855,9 +855,24 @@
       "id": "ServerRequest:item/tool/requestUserInput",
       "schema_file": "ServerRequest.json",
       "operation": "item/tool/requestUserInput",
-      "status": "missing",
-      "limitation": "The supervisor recognizes the request. The bridge terminates with an unknown outcome because the control protocol lacks question replies.",
-      "ui": "No question dialog"
+      "status": "version-gated",
+      "limitation": "Codex 0.144.1 disables default_mode_request_user_input by default. One non-secret text or single-choice question per request on writable turns. Multiple, custom Other and secret questions remain unsupported.",
+      "ui": "Activity > Answer question > Review answer > Send answer",
+      "test": "tests/test_sessions.py test_question_answer_is_transient_and_single_use",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_question.py",
+          "symbol": "QuestionDialog"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
+          "symbol": "answer"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/approval.go",
+          "literal": "item/tool/requestUserInput"
+        }
+      ]
     },
     {
       "id": "ServerRequest:mcpServer/elicitation/request",

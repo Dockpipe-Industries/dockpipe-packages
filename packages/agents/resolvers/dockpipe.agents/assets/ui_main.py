@@ -23,7 +23,15 @@ from backend import PartialStartError
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
 from ui_activity_preview import ActivityPreviewDialog, activity_previews
 from ui_catalog import CATALOG_EFFORT_LABELS, CATALOG_SECTIONS, EFFORT_LABELS, ProviderCatalogDialog
-from ui_common import BACKEND_ERRORS, AgentsSurface, LIVE_STATUSES, plain_label, provider_name
+from ui_common import (
+    BACKEND_ERRORS,
+    LIVE_STATUSES,
+    REQUEST_STATUSES,
+    STOPPABLE_STATUSES,
+    AgentsSurface,
+    plain_label,
+    provider_name,
+)
 from ui_composer import Composer, confirm_text
 from ui_find import TranscriptSearch
 from ui_run_panel import RunPanel
@@ -172,6 +180,7 @@ class ConversationWindow(AgentsSurface):
 
         self.run_panel = RunPanel()
         self.run_panel.execute.connect(self._run_action)
+        self.run_panel.answer.connect(self._answer_question)
         self.run_panel.delegate.connect(self._delegate)
         self.run_panel.hide()
         self.show_activity.toggled.connect(self.run_panel.setVisible)
@@ -322,14 +331,14 @@ class ConversationWindow(AgentsSurface):
             self._activity_previews = activity_previews(self._messages, self._providers)
             self.transcript_search.refresh_matches()
 
-        new_approval = self.run_panel.update_runs(conversation, self._runs, self._providers, can_delegate)
+        new_request = self.run_panel.update_runs(conversation, self._runs, self._providers, can_delegate)
         linked_run = bool(run_to_focus) and link_resolved and self.run_panel.select_run(run_to_focus)
         if linked_run:
             self._linked_run = run_to_focus
             self._pending_focus = None
             if self.flash.text().startswith("The requested run could not be loaded"):
                 self.flash.hide()
-        if new_approval or linked_run:
+        if new_request or linked_run:
             self.show_activity.setChecked(True)
         self._refresh_actions(conversation)
 
@@ -583,10 +592,9 @@ class ConversationWindow(AgentsSurface):
             self._catalog.reject()
 
     def _refresh_actions(self, conversation):
-        pending = [run for run in self._runs if run["status"] == "approval"]
+        pending_count = sum(run["status"] in REQUEST_STATUSES for run in self._runs)
         live = any(run["status"] in LIVE_STATUSES for run in self._runs)
-        approval_count = len(pending)
-        self.show_activity.setText(f"Activity ({approval_count})" if approval_count else "Activity")
+        self.show_activity.setText(f"Activity ({pending_count})" if pending_count else "Activity")
         self.show_activity.setEnabled(bool(conversation))
         if not conversation:
             self.show_activity.setChecked(False)
@@ -1047,7 +1055,7 @@ class ConversationWindow(AgentsSurface):
 
     @staticmethod
     def _can_cancel(run):
-        return run["status"] in {"running", "approval"}
+        return run["status"] in STOPPABLE_STATUSES
 
     def _stop_all(self):
         runs = [run for run in self._runs if self._can_cancel(run)]
@@ -1063,6 +1071,9 @@ class ConversationWindow(AgentsSurface):
             "steer": self.backend.steer,
         }
         self._perform(actions[operation], *args)
+
+    def _answer_question(self, run_id, question_id, choice, text):
+        self._perform(self.backend.answer, run_id, question_id, choice=choice, text=text)
 
     def _delegate(self):
         conversation = self._conversation()

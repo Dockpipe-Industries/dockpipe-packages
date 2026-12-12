@@ -29,7 +29,7 @@ class ConversationTests(unittest.TestCase):
         self.providers = {}
         for name in ("first", "second"):
             self.providers[name] = Provider(
-                name, name.title(), ("model", "resume", "approval", "read_only", "steer"),
+                name, name.title(), ("model", "resume", "approval", "read_only", "steer", "question"),
                 Path(__file__).resolve().with_name("worker.py"),
                 inspection=("models", "account"),
             )
@@ -38,7 +38,7 @@ class ConversationTests(unittest.TestCase):
         self.cid = self.backend.create()
 
     def release_fixture_writer(self):
-        if os.name != "posix" or not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
+        if sys.platform != "linux" or not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
             writer = self.backend.snapshot()["uncertain_writer"]
             self.assertTrue(writer)
             self.backend.confirm_writer_stopped(writer)
@@ -206,6 +206,65 @@ class ConversationTests(unittest.TestCase):
             self.backend.delete(self.cid)
         self.backend.cancel(lead["id"])
         self.wait("cancelled", 3)
+
+    def test_question_answer_is_transient_and_single_use(self):
+        self.backend.send(self.cid, "ask")
+        run = self.wait("question")[0]
+        self.assertEqual(run["question_text"], "Transient question?")
+        self.assertTrue(self.backend.live(self.cid))
+        observer = Backend(self.workspace, self.state, self.providers, owner=False)
+        try:
+            self.assertNotIn("question_text", observer.snapshot()["runs"][0])
+        finally:
+            observer.close()
+        for text in ("   ", "é" * 2049, "bad\x00answer"):
+            with self.assertRaises(ValueError):
+                self.backend.answer(run["id"], "q1", text=text)
+        with self.assertRaises(ValueError):
+            self.backend.answer(run["id"], "stale", text="transient response")
+        self.backend.answer(run["id"], "q1", text="transient response")
+        with self.assertRaises(ValueError):
+            self.backend.answer(run["id"], "q1", text="transient response")
+        self.wait("success")
+        transcript = str(self.backend.messages(self.cid))
+        self.assertIn("Adapter sent the answer", transcript)
+        self.assertNotIn("transient response", transcript)
+        self.assertNotIn("Transient question?", transcript)
+        self.assertFalse(self.backend.questions)
+
+    def test_question_choice_uses_only_original_options_after_commit(self):
+        self.backend.send(self.cid, "select one")
+        run = self.wait("question")[0]
+        run["question_options"][0]["id"] = "forged"
+        for choice in ("", "forged", "Second"):
+            with self.assertRaises(ValueError):
+                self.backend.answer(run["id"], "q1", choice=choice)
+        with self.assertRaises(ValueError):
+            self.backend.answer(run["id"], "q1", choice="opt2", text="extra")
+        turn = self.backend.turns[run["id"]]
+        with patch.object(turn, "control") as dispatch:
+            with patch.object(self.backend, "append", side_effect=sqlite3.OperationalError("busy")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.backend.answer(run["id"], "q1", choice="opt2")
+            dispatch.assert_not_called()
+        self.backend.answer(run["id"], "q1", choice="opt2")
+        self.wait("success")
+
+    def test_stop_invalidates_question(self):
+        self.backend.send(self.cid, "ask")
+        run = self.wait("question")[0]
+        self.backend.cancel(run["id"])
+        with self.assertRaises(ValueError):
+            self.backend.answer(run["id"], "q1", text="too late")
+        self.wait("cancelled")
+        self.assertFalse(self.backend.questions)
+
+    def test_malformed_question_options_fail_closed(self):
+        option = {"id": "one", "label": "First"}
+        for options in (None, [option, option], [{"label": "no id"}], [option] * 17):
+            event = {"type": "question", "text": "Which?", "id": "q1", "options": options}
+            with self.assertRaises(ValueError):
+                decode((json.dumps(event) + "\n").encode())
 
     def test_native_approval_and_mismatched_resume(self):
         self.backend.send(self.cid, "approve")

@@ -33,8 +33,8 @@ The supervisor negotiates initialize/initialized and validates provider-backed
 model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
-resume, cancel, model, reasoning, read_only, steer and approval. The inventory deliberately
-does not equate those seven declarations with the entire App Server or Codex UI.
+resume, cancel, model, reasoning, read_only, steer, approval and question. The inventory deliberately
+does not equate those eight declarations with the entire App Server or Codex UI.
 
 The largest current differences are:
 
@@ -49,7 +49,7 @@ The largest current differences are:
   output, interactive diff/plan actions, review flows, cache accounting, costs
   and detailed usage. Rate limits are available for supported accounts.
 - Approval decisions have a source route, but complete action/scope rendering,
-  richer permission requests, questions and MCP elicitation need work.
+  richer permission requests, multi-question forms and MCP elicitation need work.
 - Package-owned readonly workers are separate provider calls; they do not establish
   provider-native subagent parity.
 - Account switching, skills configuration, plugin installation, MCP management, automation scheduling, remote work and

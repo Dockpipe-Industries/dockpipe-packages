@@ -9,11 +9,14 @@ from PySide6.QtWidgets import QLabel, QWidget
 
 BACKEND_ERRORS = (OSError, ValueError, sqlite3.Error)
 
-LIVE_STATUSES = frozenset({"running", "cancelling", "approval"})
+REQUEST_STATUSES = frozenset({"approval", "question"})
+STOPPABLE_STATUSES = REQUEST_STATUSES | {"running"}
+LIVE_STATUSES = STOPPABLE_STATUSES | {"cancelling"}
 STATUS_LABELS = {
     "running": "Running",
     "cancelling": "Stopping",
     "approval": "Decision needed",
+    "question": "Answer needed",
     "failure": "Failed",
     "cancelled": "Stopped",
     "success": "Completed",

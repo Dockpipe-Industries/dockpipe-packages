@@ -6,6 +6,7 @@ from pathlib import Path
 import queue
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -22,6 +23,34 @@ TERMINAL = {"success", "failure", "cancelled", "unknown"}
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 
+def display_field(value, limit):
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and value.isprintable()
+        and len(value.encode("utf-8")) <= limit
+    )
+
+
+def validate_question(event):
+    options = event.get("options")
+    if not display_field(event.get("text"), 512) or not isinstance(options, list) or len(options) > 16:
+        raise ValueError("Invalid provider question.")
+    identifiers = set()
+    labels = set()
+    for option in options:
+        if not isinstance(option, dict) or not display_field(option.get("id"), 512):
+            raise ValueError("Expected a question option identity.")
+        label = option.get("label")
+        description = option.get("description", "")
+        if not display_field(label, 128) or (description != "" and not display_field(description, 512)):
+            raise ValueError("Invalid question option.")
+        if option["id"] in identifiers or label.strip().casefold() in labels:
+            raise ValueError("Ambiguous question options.")
+        identifiers.add(option["id"])
+        labels.add(label.strip().casefold())
+
+
 def decode(line, inspection=False):
     if not line.endswith(b"\n") or len(line) > MAX_LINE:
         raise ValueError("Incomplete or oversized provider event.")
@@ -31,7 +60,7 @@ def decode(line, inspection=False):
         raise ValueError("Expected a provider event.")
 
     kind = event.get("type")
-    allowed = ("thread", "delta", "tool", "approval", "decision_received", "usage", "done")
+    allowed = ("thread", "delta", "tool", "approval", "decision_received", "question", "answer_received", "usage", "done")
     if inspection:
         allowed = ("option", "done")
     if not isinstance(kind, str) or kind not in allowed:
@@ -51,6 +80,10 @@ def decode(line, inspection=False):
             raise ValueError("Invalid provider option.")
         return {"type": "option", "id": event["id"], "text": event["text"], "efforts": efforts}
 
+    if kind in ("question", "answer_received") and not display_field(event.get("id"), 512):
+        raise ValueError("Expected a question identity.")
+    if kind == "question":
+        validate_question(event)
     if kind == "thread" and not 0 < len(event.get("thread", "")) <= 1024:
         raise ValueError("Expected a thread identity.")
     if kind in ("approval", "decision_received") and not 0 < len(event.get("id", "")) <= 512:
@@ -65,6 +98,34 @@ def decode(line, inspection=False):
             if type(count) is not int or not 0 <= count < 2**63:
                 raise ValueError("Invalid token usage.")
     return event
+
+
+def session_drained(leader):
+    """Check the entire private session while its exited leader pins the ID."""
+    if sys.platform != "linux":
+        return False
+
+    try:
+        if os.getsid(leader) != leader or os.readlink("/proc/self") != str(os.getpid()):
+            return False
+        observed_leader = False
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if not entry.name.isdecimal():
+                    continue
+                pid = int(entry.name)
+                if pid == leader:
+                    observed_leader = True
+                    continue
+                try:
+                    if os.getsid(pid) == leader:
+                        return False
+                except ProcessLookupError:
+                    # This process exited between enumeration and observation.
+                    continue
+        return observed_leader
+    except OSError:
+        return False
 
 
 class Turn:
@@ -176,8 +237,10 @@ class Turn:
                     os.killpg(self.process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+            contained = self.inspection or (
+                self.owns_group and self.process.returncode is None and session_drained(self.process.pid)
+            )
             code = self.process.wait(timeout=5)
-            contained = self.owns_group or self.inspection
             self.writer_stopped = contained and code == 0 and not self.forced_kill
             return code
 
