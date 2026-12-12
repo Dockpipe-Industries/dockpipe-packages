@@ -54,7 +54,7 @@ class FakeBackend:
     def snapshot(self):
         return copy.deepcopy(self.state)
 
-    def take_focus(self):
+    def take_focus(self, *, strict=False):
         focused = self.focused
         self.focused = None
         return focused
@@ -1174,6 +1174,8 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.backend.history[deleted] = [{"role": "assistant", "text": "Deleted transcript"}]
         chat = self.show_view("chat", deleted)
         chat.composer.setPlainText("Draft to delete")
+        chat._pending_focus = (deleted, "")
+        self.backend.focus(remaining)
 
         with (
             patch.object(chat, "_confirm", return_value=True),
@@ -1189,6 +1191,8 @@ class AgentsSurfaceTests(unittest.TestCase):
             self.assertNotIn("Deleted transcript", chat.transcript.toPlainText())
             self.assertFalse(chat._draft_pending)
             self.assertFalse(chat._draft_timer.isActive())
+            self.assertIsNone(chat._pending_focus)
+            self.assertEqual(self.backend.focused, (remaining, ""))
             self.assertIn("database is locked", chat.flash.text())
             self.assertTrue(chat._save_draft())
             edit.assert_not_called()
@@ -1240,6 +1244,82 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.refresh()
         self.assertEqual(chat.conversation_id, chosen)
         self.assertEqual(chat.composer.toPlainText(), "Draft for the chosen chat")
+
+    def test_manual_selection_supersedes_link_still_queued_by_dashboard(self):
+        original = self.backend.create()
+        queued = self.backend.create()
+        chosen = self.backend.create()
+        chat = self.show_view("chat", original)
+        self.backend.focus(queued)
+
+        self.assertTrue(chat._open_thread(chosen))
+        self.assertIsNone(chat._pending_focus)
+        self.assertIsNone(self.backend.focused)
+        chat.refresh()
+        self.assertEqual(chat.conversation_id, chosen)
+
+    def test_manual_selection_preserves_link_queued_after_claim(self):
+        original = self.backend.create()
+        queued = self.backend.create()
+        chosen = self.backend.create()
+        chat = self.show_view("chat", original)
+        self.backend.focus(queued)
+        snapshot = self.backend.snapshot
+
+        def queue_new_link():
+            self.backend.focus(queued)
+            return snapshot()
+
+        with patch.object(self.backend, "snapshot", side_effect=queue_new_link):
+            self.assertTrue(chat._open_thread(chosen))
+        self.assertEqual(chat.conversation_id, chosen)
+        self.assertEqual(self.backend.focused, (queued, ""))
+        chat.refresh()
+        self.assertEqual(chat.conversation_id, queued)
+
+    def test_failed_manual_switch_preserves_claimed_dashboard_link(self):
+        original = self.backend.create()
+        queued = self.backend.create()
+        chosen = self.backend.create()
+        chat = self.show_view("chat", original)
+        self.backend.focus(queued)
+
+        with patch.object(self.backend, "snapshot", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertFalse(chat._open_thread(chosen))
+        self.assertEqual(chat.conversation_id, original)
+        self.assertEqual(chat._pending_focus, (queued, ""))
+        chat.refresh()
+        self.assertEqual(chat.conversation_id, queued)
+
+    def test_locked_dashboard_queue_makes_manual_selection_retryable(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        workspace = root / "workspace"
+        workspace.mkdir()
+        state = root / "state"
+        self.backend = Backend(workspace, state, {})
+        self.addCleanup(self.backend.close)
+        self.backend.db.execute("PRAGMA busy_timeout = 0")
+        original = self.backend.create()
+        queued = self.backend.create()
+        chosen = self.backend.create()
+        chat = self.show_view("chat", original)
+        self.backend.focus(queued)
+        other = sqlite3.connect(state / "history.sqlite3")
+        self.addCleanup(other.close)
+
+        with other:
+            other.execute("BEGIN IMMEDIATE")
+            self.assertFalse(chat._open_thread(chosen))
+            self.assertEqual(chat.conversation_id, original)
+            self.assertIn("database is locked", chat.flash.text())
+            self.assertEqual(self.backend.preference("focus"), queued + ":")
+
+        self.assertTrue(chat._open_thread(chosen))
+        chat.refresh()
+        self.assertEqual(chat.conversation_id, chosen)
+        self.assertEqual(self.backend.preference("focus"), "")
 
     def test_dashboard_link_resolves_missing_snapshot_row_and_reports_deleted_run(self):
         conversation_id = self.backend.create()

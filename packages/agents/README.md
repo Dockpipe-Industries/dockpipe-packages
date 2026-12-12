@@ -142,11 +142,11 @@ dispatch. A child cannot delegate again or inherit an approval. There are four
 concurrent slots and at most eight children per lead turn. Stop a worker, its
 running parent tree or all tasks in the conversation. **Summarize worker results**
 sends the reviewed reports to the lead only after checking that the preview is
-current. After an explicit summary failure, review the reports again before
-retrying. An unknown outcome blocks a retry. The summary inherits the lead
-turn's access mode. Very long objectives
-and reports are explicitly truncated in the review. A provider's own account, context files, model billing and policies
-still apply. Read-only capabilities differ between resolvers.
+current. After a confirmed cancellation or an explicit summary failure,
+review the reports again before retrying. An unknown outcome blocks a retry.
+The summary inherits the lead turn's access mode. The review marks truncated
+objectives and reports. Each provider's account, context files, model billing
+and policies still apply. Read-only capabilities differ between resolvers.
 
 The user's Dockpipe package scope for `dockpipe.agents` holds SQLite history,
 drafts, task objectives, tool messages, approvals and provider continuation
@@ -154,6 +154,11 @@ evidence. This is local, unencrypted data. Never paste credentials. Deleting a
 chat or cleaning up archived conversations removes its local history and thread
 references. It does not purge provider transcripts, separate audit records,
 backups or underlying storage pages. Uninstallation retains durable state.
+
+Archived chat cleanup uses the last saved update, including archiving, a
+rename, a draft change or a routing edit. Review the list before deleting.
+Older versions did not record every edit time, so check older chat titles
+carefully. A changed selection requires a new review.
 
 ## Provider contract
 

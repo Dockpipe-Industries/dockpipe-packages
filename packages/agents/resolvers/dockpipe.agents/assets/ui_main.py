@@ -300,8 +300,16 @@ class ConversationWindow(AgentsSurface):
         """Refresh local state before applying a chat selection or dashboard deep link."""
         modal_open = QApplication.activeModalWidget() is not None
         try:
+            if selected_chat is not None:
+                # Hold an older dashboard link until the manual selection succeeds.
+                focus = self.backend.take_focus(strict=True)
+                if focus:
+                    self._pending_focus = focus
             self._snapshot = self.backend.snapshot()
-            focus = "" if modal_open or selected_chat is not None else self.backend.take_focus()
+            if selected_chat is None and not modal_open:
+                focus = self.backend.take_focus()
+                if focus:
+                    self._pending_focus = focus
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return False
@@ -317,8 +325,6 @@ class ConversationWindow(AgentsSurface):
                 selected = True
                 self._pending_focus = None
         elif not modal_open:
-            if focus:
-                self._pending_focus = focus
             run_to_focus = self._select_pending_focus()
 
         if self.conversation_id not in self._conversations:

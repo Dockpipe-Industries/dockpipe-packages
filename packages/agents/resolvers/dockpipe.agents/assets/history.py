@@ -149,7 +149,8 @@ class History:
                 raise ValueError("The task is no longer in this conversation.")
             self.set_preference("focus", cid + ":" + run_id)
 
-    def take_focus(self):
+    def take_focus(self, *, strict=False):
+        """Consume a queued dashboard link, optionally surfacing storage contention."""
         try:
             with self.lock, self.db:
                 if not self.preference("focus"):
@@ -161,7 +162,8 @@ class History:
                 self.set_preference("focus", "")
                 return tuple(target.split(":", 1))
         except sqlite3.OperationalError as error:
-            if "locked" in str(error).lower() or "busy" in str(error).lower():
+            message = str(error).lower()
+            if not strict and ("locked" in message or "busy" in message):
                 return ""
             raise
 

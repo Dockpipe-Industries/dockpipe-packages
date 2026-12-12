@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -158,3 +159,46 @@ print("invalid provider output", flush=True)
             self.backend.summarize(self.cid, reviewed)
         self.assertEqual(len(self.backend.snapshot()["runs"]), count)
         self.assertFalse(self.backend.turns)
+
+    def test_confirmed_summary_cancellations_preserve_reports_with_fresh_review(self):
+        reviewed = self.prepare_report_batch()
+        path = self.root / "cancel_summary.py"
+        path.write_text('''import json
+import sys
+
+request = json.loads(sys.stdin.readline())
+print(json.dumps({"type": "thread", "thread": request["thread"]}), flush=True)
+print(json.dumps({"type": "delta", "text": "Summary cancellation fixture ready."}), flush=True)
+command = json.loads(sys.stdin.readline())
+status = "cancelled" if command["op"] == "cancel" else "failure"
+print(json.dumps({"type": "done", "status": status}), flush=True)
+''', encoding="utf-8")
+        self.providers["codex"] = Provider("codex", "Codex", ("model", "resume", "read_only"), path)
+        ready = threading.Event()
+        original_record = self.backend._record
+
+        def record(rid, event):
+            original_record(rid, event)
+            if event["type"] == "delta":
+                ready.set()
+
+        with patch.object(self.backend, "_record", side_effect=record):
+            for attempt in (1, 2):
+                ready.clear()
+                self.backend.summarize(self.cid, reviewed)
+                self.assertTrue(ready.wait(timeout=3), "summary did not launch")
+                run = self.backend.live(self.cid)[0]
+                self.backend.cancel(run["id"])
+                self.wait_settled()
+                saved = self.backend.run(run["id"])
+                self.assertEqual((saved["status"], saved["source"]), ("cancelled", "summary"))
+                self.assertTrue(self.backend.can_summarize(self.cid))
+                next_review = self.backend.preview_summary(self.cid)
+                self.assertIn(f"Previous cancelled summary attempts for these reports: {attempt}.", next_review)
+                self.assertNotIn(run["id"], next_review)
+                count = len(self.backend.snapshot()["runs"])
+                with self.assertRaisesRegex(ValueError, "Review them again"):
+                    self.backend.summarize(self.cid, reviewed)
+                self.assertEqual(len(self.backend.snapshot()["runs"]), count)
+                self.assertFalse(self.backend.turns)
+                reviewed = next_review
