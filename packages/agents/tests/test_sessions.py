@@ -1,6 +1,6 @@
 """Exercise the orchestration contract with independent subprocesses and durable history."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 import sqlite3
@@ -609,6 +609,71 @@ class ConversationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expired"):
             self.backend.decide(rid, "orphan", True)
         self.assertEqual(self.backend.run(rid)["status"], "approval")
+
+    @contextmanager
+    def reject_control_during_read(self, turn):
+        # Allow the initial history commit, then block only the correction.
+        with closing(sqlite3.connect(self.state / "history.sqlite3")) as reader:
+            def reject(command):
+                reader.execute("BEGIN")
+                reader.execute("SELECT id FROM runs").fetchall()
+                raise ValueError("Turn ended")
+
+            with patch.object(turn, "control", side_effect=reject) as dispatch:
+                yield
+                dispatch.assert_called_once()
+
+    def test_rejected_interactive_controls_recover_only_the_outcome(self):
+        self.backend.db.execute("PRAGMA busy_timeout=0")
+        for kind, action in (("approval", "decision"), ("question", "answer")):
+            with self.subTest(kind=kind):
+                with self.backend.db:
+                    rid, turn = self.backend._schedule(
+                        self.cid, self.providers["first"], "fixture", {"read_only": False}
+                    )
+                self.backend.turns[rid] = turn
+                self.backend._record(rid, {"type": kind, "id": "request", "text": "Proceed?", "options": []})
+                with self.reject_control_during_read(turn):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        if kind == "approval":
+                            self.backend.decide(rid, "request", False)
+                        else:
+                            self.backend.answer(rid, "request", text="private response")
+                self.assertTrue(turn.stopping)
+                self.backend._record(rid, {"type": "done", "status": "unknown"})
+                messages = [row["text"] for row in self.backend.messages(self.cid) if row["run"] == rid]
+                self.assertEqual(messages.count(f"Could not queue the {action}. Requested cancellation."), 1)
+                self.assertNotIn("private response", str(messages))
+                self.assertNotIn("No adapter receipt", str(messages))
+
+    def test_rejected_steer_survives_failed_commit_without_redispatch(self):
+        self.backend.db.execute("PRAGMA busy_timeout=0")
+        for another_steer in (False, True):
+            with self.subTest(another_steer=another_steer):
+                with self.backend.db:
+                    rid, turn = self.backend._schedule(
+                        self.cid, self.providers["first"], "fixture", {"read_only": True}
+                    )
+                self.backend.turns[rid] = turn
+                with self.reject_control_during_read(turn):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        self.backend.steer(rid, "Rejected instruction")
+
+                with patch.object(turn, "control") as dispatch:
+                    if another_steer:
+                        self.backend.steer(rid, "New instruction")
+                    self.backend._record(rid, {"type": "done", "status": "unknown"})
+                    if another_steer:
+                        dispatch.assert_called_once_with({"op": "steer", "text": "New instruction"})
+                    else:
+                        dispatch.assert_not_called()
+                messages = [row["text"] for row in self.backend.messages(self.cid) if row["run"] == rid]
+                correction = "Steering could not be queued."
+                self.assertEqual(messages.count(correction), 1)
+                self.assertGreater(messages.index(correction), messages.index("Rejected instruction"))
+                if another_steer:
+                    self.assertLess(messages.index(correction), messages.index("New instruction"))
+                self.assertNotIn(rid, self.backend._rejected_controls)
 
     def test_steering_is_not_sent_when_storage_rejects_history(self):
         self.backend.send(self.cid, "hold")

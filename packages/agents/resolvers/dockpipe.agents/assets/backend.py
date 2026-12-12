@@ -253,6 +253,7 @@ class Backend(History):
         self.storage_failure = ""
         self.seen_decisions = {}
         self.pending_receipts = {}
+        self._rejected_controls = {}
         self._draft_recovery = {}
         self._prelaunch_outcomes = {}
         self.questions = {}
@@ -513,28 +514,30 @@ class Backend(History):
                 self.db.commit()
                 self._draft_recovery.pop(cid, None)
 
-    def reset_unsupported_settings(self, cid, lead, reviewed):
+    def reset_unsupported_settings(self, cid, provider_id, reviewed, *, expected_lead=None):
         """Clear the reviewed unsupported options without changing the native thread or draft."""
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             chat = self.conversation(cid)
-            if chat["lead"] != lead:
+            if expected_lead is not None and chat["lead"] != expected_lead:
                 raise ValueError("The lead changed. Review its saved settings again.")
             if chat["archived"] or self.live(cid):
                 raise ValueError("Restore the chat or stop its current tasks before resetting settings.")
-            provider = self._provider(lead)
-            if lead == "codex" and self.db.execute(
+            provider = self._provider(provider_id)
+            if provider_id != chat["lead"] and (not chat["both"] or "read_only" not in provider.capabilities):
+                raise ValueError("This provider is no longer a destination for this chat.")
+            if provider_id == "codex" and self.db.execute(
                 "SELECT 1 FROM threads WHERE conversation=? AND provider='codex'", (cid,)
             ).fetchone():
                 raise ValueError("Start a new chat to change the bound Codex model or reasoning.")
             settings = {field: json.loads(chat[field]) for field in ("models", "reasoning")}
-            unsupported = unsupported_saved_settings(settings, lead, provider.capabilities)
+            unsupported = unsupported_saved_settings(settings, provider_id, provider.capabilities)
             if not unsupported or unsupported != reviewed:
                 raise ValueError("The saved settings or provider capabilities changed. Review the reset again.")
 
             updated = time.time()
             for field in unsupported:
-                del settings[field][lead]
+                del settings[field][provider_id]
                 self.db.execute(CONVERSATION_EDITS[field], (json.dumps(settings[field]), updated, cid))
 
     def terminal_output(self, cid, selected=None):
@@ -836,7 +839,12 @@ class Backend(History):
                 targets = self._targets(chat)
             except ValueError:
                 return []
-            return [provider.id for provider in targets if "read_only" in provider.capabilities]
+            settings = {field: json.loads(chat[field]) for field in ("models", "reasoning")}
+            return [
+                provider.id for provider in targets
+                if "read_only" in provider.capabilities
+                and not unsupported_saved_settings(settings, provider.id, provider.capabilities)
+            ]
 
     def _child_count(self, cid):
         parent = self._parent(self.conversation(cid))
@@ -1091,6 +1099,7 @@ class Backend(History):
                 self.questions.pop(rid, None)
                 self.seen_decisions.pop(rid, None)
                 self.pending_receipts.pop(rid, None)
+                self._rejected_controls.pop(rid, None)
                 self.proposals.pop(rid, None)
                 for cid, recovery in list(self._draft_recovery.items()):
                     if rid in recovery.run_ids:
@@ -1120,6 +1129,8 @@ class Backend(History):
                 turn = self.turns[rid]
                 if not turn.request["read_only"] and status != "unknown" and turn.writer_stopped:
                     self._release_writer(rid)
+                if rid in self._rejected_controls:
+                    self.append(rid, "system", self._rejected_controls[rid])
                 for request_id, receipt in self.pending_receipts.get(rid, {}).items():
                     self.append(rid, "system", receipt.description(request_id))
                 provider = self.providers[run["provider"]]
@@ -1146,6 +1157,7 @@ class Backend(History):
                 self.questions.pop(rid, None)
                 self.seen_decisions.pop(rid, None)
                 self.pending_receipts.pop(rid, None)
+                self._rejected_controls.pop(rid, None)
                 return
             if kind in ("approval", "question"):
                 if run["status"] == "cancelling":
@@ -1203,6 +1215,18 @@ class Backend(History):
                     UPDATE runs SET status='approval',approval_id=?,approval_text=? WHERE id=?
                 """, (event["id"], event["text"], rid))
 
+    def _save_control_rejection(self, run_id, message):
+        # Retain the outcome across a failed history transaction, never the
+        # command. Finalization or the next control can persist the correction.
+        self._rejected_controls[run_id] = message
+        self.append(run_id, "system", message)
+        self.db.commit()
+        del self._rejected_controls[run_id]
+
+    def _flush_control_rejection(self, run_id):
+        if run_id in self._rejected_controls:
+            self._save_control_rejection(run_id, self._rejected_controls[run_id])
+
     def answer(self, run_id, question_id, *, choice="", text=""):
         with self.lock, self.db:
             question = self.questions.get(run_id)
@@ -1224,6 +1248,7 @@ class Backend(History):
                     raise ValueError("Enter a nonblank answer.")
                 command["text"] = text
 
+            self._flush_control_rejection(run_id)
             # Persist consumption before dispatch. Only the transient command
             # carries the answer, never the transcript or dashboard.
             self.db.execute("UPDATE runs SET status='running' WHERE id=?", (run_id,))
@@ -1237,8 +1262,7 @@ class Backend(History):
             except ValueError as error:
                 del receipts[question_id]
                 turn.cancel()
-                self.append(run_id, "system", "Could not queue the answer. Requested cancellation.")
-                self.db.commit()
+                self._save_control_rejection(run_id, "Could not queue the answer. Requested cancellation.")
                 raise ValueError("Could not queue the answer. Requested cancellation.") from error
 
     def decide(self, run_id, approval_id, allow):
@@ -1251,6 +1275,7 @@ class Backend(History):
             proposal = self.proposals.get(run_id)
             if self.storage_failure or not self.owner or (not proposal and run_id not in self.turns):
                 raise ValueError("This decision has expired.")
+            self._flush_control_rejection(run_id)
             if proposal:
                 status = "success"
             else:
@@ -1275,8 +1300,7 @@ class Backend(History):
                 except ValueError as error:
                     self.pending_receipts[run_id].pop(approval_id)
                     self.turns[run_id].cancel()
-                    self.append(run_id, "system", "Could not queue the decision. Requested cancellation.")
-                    self.db.commit()
+                    self._save_control_rejection(run_id, "Could not queue the decision. Requested cancellation.")
                     raise ValueError("Could not queue the decision. Requested cancellation.") from error
             if proposal and allow:
                 try:
@@ -1297,14 +1321,14 @@ class Backend(History):
             turn = self.turns.get(run_id)
             if not turn or self.storage_failure:
                 raise ValueError("Cannot steer this run.")
+            self._flush_control_rejection(run_id)
             self.append(run_id, "user", text)
             self.append(run_id, "system", "Steering requested. Delivery unconfirmed.")
             self.db.commit()
             try:
                 turn.control({"op": "steer", "text": text})
             except ValueError:
-                self.append(run_id, "system", "Steering could not be queued.")
-                self.db.commit()
+                self._save_control_rejection(run_id, "Steering could not be queued.")
                 raise
 
     def cancel(self, run_id):

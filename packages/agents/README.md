@@ -133,6 +133,17 @@ before resending. Partial delivery never restores the message
 automatically. Only one writable turn can run per workspace.
 Switching lead preserves separate native threads.
 
+If a provider update removes support for a saved model or reasoning setting,
+use **Chat options → Reset unsupported settings**. Review the provider and
+values before confirming. You can keep sending to a healthy lead while a
+second provider needs attention. Bound Codex settings require a new chat.
+
+A steering request marked **Delivery unconfirmed** may have reached the
+provider. If the adapter queue rejected it, Agents records a correction.
+When history is busy, Agents keeps that correction in memory until the
+next control or the end of the turn. It never retries the instruction.
+Closing before the correction is saved can leave delivery unconfirmed.
+
 If you choose Stop while an adapter is starting, Agents records the request
 without waiting for the operating system to finish launching it. A process
 that arrives after cancellation is terminated before receiving your prompt.

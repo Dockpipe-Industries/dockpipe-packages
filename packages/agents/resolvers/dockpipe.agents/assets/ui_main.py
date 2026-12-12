@@ -459,10 +459,14 @@ class ConversationWindow(AgentsSurface):
             message = "The saved lead is unavailable. Choose a new lead to continue."
         elif provider.get("error"):
             message = f"{provider.get('name', provider['id'])} · {provider['error']}"
-        elif self._model_bound(conversation):
+        elif self._model_bound(conversation) and not self._unsupported_provider_settings(conversation, provider):
             message = self._bound_model_guidance(conversation)
-        elif self._unsupported_lead_settings(conversation, provider):
-            message = "The lead no longer supports some saved settings. Use Chat options → Reset unsupported settings."
+
+        if conversation and not conversation.get("archived"):
+            for destination in self._settings_destinations(conversation):
+                issue = self._provider_settings_issue(conversation, destination)
+                if issue:
+                    message = f"{message}\n{issue}" if message else issue
 
         notice = ""
         if self._snapshot.get("uncertain_writer"):
@@ -502,9 +506,9 @@ class ConversationWindow(AgentsSurface):
         self.model.setVisible(show_model)
         model_bound = self._model_bound(conversation)
         settings_editable = self._model_settings_editable(conversation)
-        can_reset = bool(self._unsupported_lead_settings(conversation, provider)) and not model_bound
+        can_reset = bool(self._reset_destinations(conversation))
         self.reset_unsupported.setVisible(can_reset)
-        self.reset_unsupported.setEnabled(can_reset and settings_editable)
+        self.reset_unsupported.setEnabled(can_reset and not live and not conversation.get("archived"))
         self.model.setEnabled(settings_editable)
         model_tooltip = self._model_settings_tooltip(conversation)
         self.model.setToolTip(model_tooltip)
@@ -530,10 +534,37 @@ class ConversationWindow(AgentsSurface):
         return conversation.get("lead") in conversation.get("bound_models", ())
 
     @staticmethod
-    def _unsupported_lead_settings(conversation, provider):
+    def _unsupported_provider_settings(conversation, provider):
         if not provider or provider.get("error"):
             return {}
-        return unsupported_saved_settings(conversation, conversation.get("lead"), provider.get("capabilities", ()))
+        return unsupported_saved_settings(conversation, provider["id"], provider.get("capabilities", ()))
+
+    def _settings_destinations(self, conversation):
+        return [
+            provider for provider in self._ready_providers()
+            if provider["id"] == conversation.get("lead")
+            or (conversation.get("both") and "read_only" in provider.get("capabilities", ()))
+        ]
+
+    def _reset_destinations(self, conversation):
+        return [
+            provider for provider in self._settings_destinations(conversation)
+            if provider["id"] not in conversation.get("bound_models", ())
+            and self._unsupported_provider_settings(conversation, provider)
+        ]
+
+    def _provider_settings_issue(self, conversation, provider):
+        unsupported = self._unsupported_provider_settings(conversation, provider)
+        if not unsupported:
+            return ""
+
+        labels = {"models": "model", "reasoning": "reasoning effort"}
+        fields = " and ".join(labels[field] for field in unsupported)
+        name = provider_name(self._providers, provider["id"])
+        guidance = "Use Chat options → Reset unsupported settings."
+        if provider["id"] in conversation.get("bound_models", ()):
+            guidance = "Start a new chat to change the bound settings."
+        return f"{name} no longer supports its saved {fields}. {guidance}"
 
     def _conversation_has_live_runs(self, conversation, snapshot=None):
         source = self._snapshot if snapshot is None else snapshot
@@ -742,7 +773,7 @@ class ConversationWindow(AgentsSurface):
         provider = self._providers.get(conversation.get("lead"), {})
         self.summarize.setEnabled(
             editable and not live and summary is not None and not summary_blocked
-            and not self._unsupported_lead_settings(conversation, provider)
+            and not self._unsupported_provider_settings(conversation, provider)
         )
         self.composer.setEnabled(editable)
         self.context.setEnabled(editable)
@@ -974,7 +1005,7 @@ class ConversationWindow(AgentsSurface):
             and bool(lead)
             and not lead.get("error")
             and not live
-            and not self._unsupported_lead_settings(conversation, lead)
+            and not self._unsupported_provider_settings(conversation, lead)
         )
         writes_paused = bool(self._snapshot.get("uncertain_writer") or self._snapshot.get("active_writer"))
         self.send.setEnabled(ready and not writes_paused)
@@ -992,10 +1023,10 @@ class ConversationWindow(AgentsSurface):
         self.send_image.setVisible(supports_image)
         self.send_image.setEnabled(can_send_image and supports_image)
         both = self._broadcast_providers()
-        self.broadcast.setEnabled(ready and bool(both))
-        self.broadcast.setToolTip(
-            "Review a message for both providers" if both else "Requires two ready providers with read-only support"
-        )
+        issues = self._broadcast_issues(both)
+        self.broadcast.setEnabled(ready and bool(both) and not issues)
+        help_text = "Review a message for both providers" if both else "Requires two ready providers with read-only support"
+        self.broadcast.setToolTip(issues or help_text)
 
     def _outbound(self):
         model = self.model.text().strip() if self.model.isVisible() else ""
@@ -1047,7 +1078,7 @@ class ConversationWindow(AgentsSurface):
             or not draft.strip()
             or not provider
             or provider.get("error")
-            or self._unsupported_lead_settings(conversation, provider)
+            or self._unsupported_provider_settings(conversation, provider)
             or "image" not in capabilities
             or (require_multiple and "images" not in capabilities)
             or (read_only and "read_only" not in capabilities)
@@ -1112,24 +1143,62 @@ class ConversationWindow(AgentsSurface):
         )
 
     def _broadcast_providers(self):
+        conversation = self._conversation()
         providers = self._ready_providers()
-        if len(providers) != 2 or any("read_only" not in item.get("capabilities", []) for item in providers):
+        if (
+            not conversation.get("both") or len(providers) != 2
+            or any("read_only" not in item.get("capabilities", ()) for item in providers)
+        ):
             return ()
-        return tuple((item["id"], provider_name(self._providers, item["id"])) for item in providers)
+        models = conversation.get("models", {})
+        reasoning = conversation.get("reasoning", {})
+        return tuple(
+            (item["id"], provider_name(self._providers, item["id"]),
+             models.get(item["id"], ""), reasoning.get(item["id"], ""))
+            for item in providers
+        )
+
+    def _broadcast_issues(self, targets):
+        conversation = self._conversation()
+        issues = [
+            self._provider_settings_issue(conversation, self._providers[identifier])
+            for identifier, *_ in targets
+        ]
+        return "\n".join(issue for issue in issues if issue)
 
     def _broadcast(self):
         if not self.broadcast.isEnabled():
             return
+        identity = self.conversation_id
+        if not self.refresh() or identity != self.conversation_id:
+            return
+        if not self.broadcast.isEnabled():
+            issue = self._broadcast_issues(self._broadcast_providers())
+            if issue:
+                self._show_error(issue)
+            return
+        if not self._save_model() or self._model_dirty:
+            return
 
-        outbound = self._outbound()
         targets = self._broadcast_providers()
-        providers = ", ".join(name for _, name in targets)
-        description = f"{providers} will each receive the text below in read-only mode. This starts two billable calls."
+        outbound = self._outbound()
+        options = "\n".join(
+            f"{name} · Model {model or 'provider default'} · Reasoning {reasoning or 'provider default'}"
+            for _, name, model, reasoning in targets
+        )
+        description = (
+            "These providers will each receive the text in read-only mode. This starts two billable calls."
+            f"\n\n{options}"
+        )
         if not confirm_text(self, "Send to both providers", description, outbound[2], "Send to both"):
             return
 
-        if outbound != self._outbound() or targets != self._broadcast_providers() or not self.broadcast.isEnabled():
-            self._show_error("The draft or provider selection changed. Review the message again.")
+        if not self.refresh():
+            return
+        current_targets = self._broadcast_providers()
+        if outbound != self._outbound() or targets != current_targets or not self.broadcast.isEnabled():
+            issue = self._broadcast_issues(current_targets)
+            self._show_error(issue or "The draft or provider selection changed. Review the message again.")
             return
 
         self._submit(outbound, True)
@@ -1252,14 +1321,21 @@ class ConversationWindow(AgentsSurface):
         conversation = self._conversation()
         identity = self.conversation_id
         lead = conversation.get("lead")
-        provider = self._providers.get(lead, {})
-        settings = self._unsupported_lead_settings(conversation, provider)
-        if not settings or not self._model_settings_editable(conversation):
+        destinations = self._reset_destinations(conversation)
+        if not destinations or conversation.get("archived") or self._conversation_has_live_runs(conversation):
+            return
+        provider_id = destinations[0]["id"]
+        if len(destinations) > 1:
+            provider_id = self._pick_provider("Reset settings for provider", destinations)
+        if not provider_id:
+            return
+        settings = self._unsupported_provider_settings(conversation, self._providers.get(provider_id, {}))
+        if not settings:
             return
 
         labels = {"models": "Model", "reasoning": "Reasoning effort"}
         options = "\n".join(f"{labels[field]} · {value}" for field, value in settings.items())
-        name = provider_name(self._providers, lead)
+        name = provider_name(self._providers, provider_id)
         if not self._confirm(
             "Reset unsupported settings",
             f"{name} no longer supports the saved options below. Reset them to the provider defaults?\n\n{options}",
@@ -1270,12 +1346,12 @@ class ConversationWindow(AgentsSurface):
             self._show_error("The selected chat changed. Review the reset again.")
             return
         try:
-            self.backend.reset_unsupported_settings(identity, lead, settings)
+            self.backend.reset_unsupported_settings(identity, provider_id, settings, expected_lead=lead)
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
 
-        if "models" in settings:
+        if provider_id == lead and "models" in settings:
             self._model_dirty = False
         self.flash.hide()
         self.refresh()
@@ -1488,8 +1564,14 @@ class ConversationWindow(AgentsSurface):
         if not accepted or not objective:
             return
 
+        if not self.refresh():
+            return
         if self.conversation_id != conversation_id:
             self._show_error("The active conversation changed. Review the worker request again.")
+            return
+        issue = self._provider_settings_issue(self._conversation(), self._providers.get(provider, {}))
+        if issue:
+            self._show_error(issue)
             return
         try:
             route = self.backend.worker_route(conversation_id, provider)
@@ -1508,8 +1590,14 @@ class ConversationWindow(AgentsSurface):
         if not confirm_text(self, "Review worker task", description, objective, "Start worker"):
             return
 
+        if not self.refresh():
+            return
         if self.conversation_id != conversation_id or self._model_dirty:
             self._show_error("The conversation settings changed. Review the worker request again.")
+            return
+        issue = self._provider_settings_issue(self._conversation(), self._providers.get(provider, {}))
+        if issue:
+            self._show_error(issue)
             return
 
         self._perform(self.backend.delegate, conversation_id, provider, objective, reviewed_route=route)
