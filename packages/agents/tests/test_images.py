@@ -54,6 +54,7 @@ class ImageSendTests(unittest.TestCase):
                 data_url = image_url(mime=mime)
                 self.backend.send(self.cid, "Describe the attachment", image=data_url)
                 self.assertEqual(self.requests[-1]["image"], data_url)
+                self.assertEqual(self.requests[-1]["prompt"], "Describe the attachment")
                 self.assertTrue(self.requests[-1]["terminal_output"])
                 stored = "\n".join(self.backend.db.iterdump())
                 self.assertNotIn(data_url, stored)

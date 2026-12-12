@@ -156,21 +156,40 @@ class Turn:
         self.reader = threading.Thread(target=self._pump, daemon=True)
         self.commands = queue.Queue(maxsize=16)
         self.commands.put(request)
+        self.writer_shutdown = threading.Event()
+        self.writer_wakeup = threading.Event()
+        self.writer_wakeup.set()
         self.writer = threading.Thread(target=self._write, daemon=True)
         self.start_gate = None
         self.worker = threading.Thread(target=self._run, daemon=True)
 
+    def _stop_writer(self):
+        """Wake an idle writer without needing space in the control queue."""
+        self.writer_shutdown.set()
+        self.writer_wakeup.set()
+
     def _write(self):
         try:
-            while True:
-                message = self.commands.get()
-                if message is None:
-                    return
-                payload = json.dumps(message, ensure_ascii=False).encode("utf-8")
-                self.process.stdin.write(payload + b"\n")
-                self.process.stdin.flush()
+            while not self.writer_shutdown.is_set():
+                self.writer_wakeup.wait()
+                self.writer_wakeup.clear()
+                while not self.writer_shutdown.is_set():
+                    try:
+                        message = self.commands.get_nowait()
+                    except queue.Empty:
+                        break
+                    # Completion abandons queued controls. A write already in
+                    # progress may settle, but must not start another command.
+                    if self.writer_shutdown.is_set():
+                        return
+                    payload = json.dumps(message, ensure_ascii=False).encode("utf-8")
+                    if self.writer_shutdown.is_set():
+                        return
+                    self.process.stdin.write(payload + b"\n")
+                    self.process.stdin.flush()
         except (OSError, ValueError):
-            self.kill()
+            if not self.writer_shutdown.is_set() and not self._exited():
+                self.kill()
         finally:
             try:
                 self.process.stdin.close()
@@ -183,6 +202,7 @@ class Turn:
                 raise ValueError("The turn is no longer accepting input.")
             try:
                 self.commands.put_nowait(message)
+                self.writer_wakeup.set()
             except queue.Full as error:
                 raise ValueError("Wait for the provider to process pending input.") from error
 
@@ -198,6 +218,7 @@ class Turn:
             if not self.completion_received and not self._exited():
                 try:
                     self.commands.put_nowait({"op": "cancel"})
+                    self.writer_wakeup.set()
                 except queue.Full:
                     force = True
 
@@ -345,6 +366,7 @@ class Turn:
             if event["type"] == "done":
                 with self.lock:
                     self.completion_received = True
+                    self._stop_writer()
                 return event
             self.callback(event)
         raise ValueError("Too many events.")
@@ -380,7 +402,6 @@ class Turn:
             self.reader.start()
             self.writer.start()
             result = self._read()
-            self.commands.put(None, timeout=1)
             if self._line(final=True):
                 raise ValueError("Unexpected data after completion.")
             code = self._finish_process()
@@ -393,6 +414,7 @@ class Turn:
                 self.launch_failed = True
                 terminal = {"type": "done", "status": "failure", "text": "Cannot start provider."}
         finally:
+            self._stop_writer()
             self.finished.set()
             if self.process is None:
                 self.writer_stopped = True
@@ -407,9 +429,5 @@ class Turn:
                 if self.reader.is_alive():
                     self.reader.join(timeout=1)
                 if self.writer.is_alive():
-                    try:
-                        self.commands.put_nowait(None)
-                    except queue.Full:
-                        pass
                     self.writer.join(timeout=1)
             self.callback(terminal)

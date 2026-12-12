@@ -2,6 +2,7 @@
 
 from concurrent.futures import Future
 from copy import deepcopy
+from dataclasses import dataclass
 import base64
 import binascii
 import json
@@ -25,6 +26,21 @@ MAX_IMAGE_REQUEST_BYTES = 1024 * 1024
 MAX_CHILDREN = 8
 # Includes JSON escaping of an 8 KiB objective and its envelope.
 MAX_PROPOSAL_BYTES = 64 * 1024
+
+
+@dataclass
+class PendingReceipt:
+    choice: str
+    observed: bool = False
+
+    def description(self, request_id):
+        if self.choice == "Answer":
+            if self.observed:
+                return "Adapter sent the answer."
+            return "No adapter receipt arrived for the answer."
+        if self.observed:
+            return f"Adapter sent {self.choice} for request {request_id}."
+        return f"No adapter receipt arrived for {self.choice} on request {request_id}."
 
 
 class WorkerStartError(ValueError):
@@ -272,6 +288,7 @@ class Backend(History):
             if self.live(cid):
                 raise ValueError("Stop all tasks before deleting the conversation.")
             self.db.execute("DELETE FROM conversations WHERE id=?", (cid,))
+            self.db.commit()
             self.clear_terminal_output(cid)
 
     def preview_retention(self, days):
@@ -291,6 +308,7 @@ class Backend(History):
             if preview != expected:
                 raise ValueError("The archive changed. Review the selection again.")
             self.db.executemany("DELETE FROM conversations WHERE id=?", [(row["id"],) for row in preview])
+            self.db.commit()
             self._terminal.discard({row["id"] for row in preview})
 
     def _targets(self, chat, require_both=False):
@@ -474,7 +492,7 @@ class Backend(History):
                 if provider.id == chat["lead"] and model:
                     chosen = model
                 request = self._request(chat, provider, prompt, chosen, read_only=broadcast or read_only)
-                if not request["read_only"] and not preserve_draft:
+                if image is None and not request["read_only"] and not preserve_draft:
                     workers = self.worker_options(cid)
                     if workers:
                         request["prompt"] += (
@@ -685,18 +703,29 @@ class Backend(History):
 
     def _event(self, rid, event):
         with self.lock, self.db:
-            run = self.run(rid)
             kind = event["type"]
+            if kind in ("decision_received", "answer_received"):
+                receipts = self.pending_receipts.get(rid, {})
+                request_id = event["id"]
+                receipt = receipts.get(request_id)
+                if not receipt or receipt.observed or (receipt.choice == "Answer") != (kind == "answer_received"):
+                    raise ValueError("Unexpected control receipt.")
+                # A failed history commit must not erase the fact that the
+                # adapter acknowledged delivery. Finalization can record it.
+                receipt.observed = True
+                self.append(rid, "system", receipt.description(request_id))
+                self.db.commit()
+                del receipts[request_id]
+                return
+
+            run = self.run(rid)
             if kind == "done":
                 status = event["status"]
                 turn = self.turns[rid]
                 if not turn.request["read_only"] and status != "unknown" and turn.writer_stopped:
                     self._release_writer(rid)
-                for request_id, choice in self.pending_receipts.get(rid, {}).items():
-                    if choice == "Answer":
-                        self.append(rid, "system", "No adapter receipt arrived for the answer.")
-                    else:
-                        self.append(rid, "system", f"No adapter receipt arrived for {choice} on request {request_id}.")
+                for request_id, receipt in self.pending_receipts.get(rid, {}).items():
+                    self.append(rid, "system", receipt.description(request_id))
                 provider = self.providers[run["provider"]]
                 if status == "success" and "resume" in provider.capabilities and not turn.received_thread:
                     status = "unknown"
@@ -750,16 +779,6 @@ class Backend(History):
                 self.db.execute("""
                     UPDATE runs SET input=?,output=?,cached_input=?,reasoning_output=? WHERE id=?
                 """, (event["input"], event["output"], event.get("cached_input"), event.get("reasoning_output"), rid))
-            elif kind in ("decision_received", "answer_received"):
-                receipts = self.pending_receipts.get(rid, {})
-                choice = receipts.get(event["id"])
-                if not choice or (choice == "Answer") != (kind == "answer_received"):
-                    raise ValueError("Unexpected control receipt.")
-                del receipts[event["id"]]
-                if kind == "answer_received":
-                    self.append(rid, "system", "Adapter sent the answer.")
-                else:
-                    self.append(rid, "system", f"Adapter sent {choice} for request {event['id']}.")
             elif kind in ("approval", "question"):
                 seen = self.seen_decisions.setdefault(rid, set())
                 if event["id"] in seen or run["status"] != "running":
@@ -774,7 +793,7 @@ class Backend(History):
                     return
                 if self.turns[rid].request["read_only"]:
                     self.turns[rid].control({"op": "decision", "id": event["id"], "allow": False})
-                    self.pending_receipts.setdefault(rid, {})[event["id"]] = "Deny"
+                    self.pending_receipts.setdefault(rid, {})[event["id"]] = PendingReceipt("Deny")
                     return
                 self.db.execute("""
                     UPDATE runs SET status='approval',approval_id=?,approval_text=? WHERE id=?
@@ -808,7 +827,7 @@ class Backend(History):
             self.db.commit()
             del self.questions[run_id]
             receipts = self.pending_receipts.setdefault(run_id, {})
-            receipts[question_id] = "Answer"
+            receipts[question_id] = PendingReceipt("Answer")
             try:
                 turn.control(command)
             except ValueError as error:
@@ -846,7 +865,7 @@ class Backend(History):
                 # delivery must never offer this decision a second time.
                 self.append(run_id, "system", f"{choice} selected for request {approval_id}. Delivery unconfirmed.")
                 self.db.commit()
-                self.pending_receipts.setdefault(run_id, {})[approval_id] = choice
+                self.pending_receipts.setdefault(run_id, {})[approval_id] = PendingReceipt(choice)
                 try:
                     self.turns[run_id].control({"op": "decision", "id": approval_id, "allow": allow})
                 except ValueError as error:

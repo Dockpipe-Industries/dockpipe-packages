@@ -152,6 +152,10 @@ to 160 seconds including adapter startup, 1 MiB and 1,000 rows.
 One process handles one turn. The first UTF-8 JSON line contains `v: 1`,
 `op: "start"`, `prompt`, `read_only` and the private `state_dir`. Optional
 fields are `model`, `reasoning` and the exact native `thread`. Keep stdin open.
+A resolver advertising `resume` must emit a `thread` event with the native
+thread ID before each successful `done`, including on resumed turns. The ID
+must match any supplied `thread`. Missing confirmation leaves the outcome
+unknown.
 Controls use `op` values `cancel`, `steer` with `text`, or `decision` with
 `id` and boolean `allow`. Events use `type` values `thread`, `delta`,
 `tool`, `usage`, `approval`, optional `decision_received` with the matching request
@@ -180,7 +184,8 @@ retain or repeat it in its own output.
 The `question` event carries `id`, `text` and up to 16 `options` with opaque
 IDs, labels and optional descriptions. The `answer` control includes the same
 request ID and either a `choice` ID or, for an empty list, nonblank `text`
-up to 4096 UTF-8 bytes. The `answer_received` receipt confirms dispatch.
+up to 4096 UTF-8 bytes. The `answer_received` receipt confirms dispatch and must include the
+same question `id` as the answer.
 An expired question cannot be answered or replayed.
 
 ## Verification

@@ -15,7 +15,7 @@ from unittest.mock import patch
 ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
 sys.path.insert(0, str(ASSETS))
 
-from backend import Backend, PartialStartError, validate_model
+from backend import Backend, PartialStartError, PendingReceipt, validate_model
 from providers import Provider, load_provider
 from turn import Turn, decode
 from windows import register, snapshot
@@ -536,6 +536,31 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(self.backend.run(run["id"])["status"], "approval")
         self.backend.decide(run["id"], "a", True)
         self.wait("success")
+
+    def test_receipt_commit_failure_retains_observation_for_terminal_record(self):
+        self.backend.db.execute("PRAGMA busy_timeout=0")
+        for choice, kind, expected in (
+            ("Allow", "decision_received", "Adapter sent Allow for request r1."),
+            ("Answer", "answer_received", "Adapter sent the answer."),
+        ):
+            with self.subTest(choice=choice):
+                with self.backend.db:
+                    rid, turn = self.backend._schedule(
+                        self.cid, self.providers["first"], "fixture", {"read_only": True}
+                    )
+                self.backend.turns[rid] = turn
+                self.backend.pending_receipts[rid] = {"r1": PendingReceipt(choice)}
+                with closing(sqlite3.connect(self.state / "history.sqlite3")) as reader:
+                    reader.execute("BEGIN")
+                    reader.execute("SELECT id FROM runs").fetchall()
+                    with self.assertRaisesRegex(ValueError, "Could not record"):
+                        self.backend._record(rid, {"type": kind, "id": "r1"})
+                    self.assertTrue(self.backend.pending_receipts[rid]["r1"].observed)
+                self.backend._record(rid, {"type": "done", "status": "unknown"})
+                messages = [row["text"] for row in self.backend.messages(self.cid) if row["run"] == rid]
+                self.assertIn(expected, messages)
+                self.assertNotIn("No adapter receipt", str(messages))
+                self.assertNotIn(rid, self.backend.pending_receipts)
 
     def test_terminal_closes_outstanding_receipts(self):
         self.backend.send(self.cid, "approve")

@@ -1,6 +1,8 @@
 """Check terminal wire limits, isolation and the read-only desktop surface."""
 
+from contextlib import closing
 import os
+import sqlite3
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -65,6 +67,26 @@ print(json.dumps({"type": "done", "status": "success"}))
         finally:
             observer.close()
         self.backend.delete(self.cid)
+        self.assertNotIn(rid, self.backend._terminal.runs)
+
+    def test_failed_delete_or_purge_retains_output_until_commit(self):
+        rid = self.send()
+        self.backend.edit(self.cid, archived=True)
+        with self.backend.db:
+            self.backend.db.execute("UPDATE conversations SET updated=0")
+        preview = self.backend.preview_retention(1)
+        self.assertEqual([item["id"] for item in preview], [self.cid])
+        self.backend.db.execute("PRAGMA busy_timeout=0")
+        with closing(sqlite3.connect(self.state / "history.sqlite3")) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT id FROM conversations").fetchall()
+            with self.assertRaises(sqlite3.OperationalError):
+                self.backend.delete(self.cid)
+            self.assertEqual(self.backend.terminal_output(self.cid)[1], rid)
+            with self.assertRaises(sqlite3.OperationalError):
+                self.backend.purge_archived(1, preview)
+            self.assertEqual(self.backend.terminal_output(self.cid)[1], rid)
+        self.backend.purge_archived(1, preview)
         self.assertNotIn(rid, self.backend._terminal.runs)
 
     def test_plain_text_and_limits(self):
