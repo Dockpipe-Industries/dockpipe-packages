@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -91,10 +92,35 @@ func TestInspectWorkspaceFilesCapsNativeRankedResults(t *testing.T) {
 	assertThreadInspectionProjection(t, messages[:64])
 }
 
+func unsupportedWorkspaceFileNames() []string {
+	names := []string{"direction\u202efile.md", "line\u2028break.md"}
+	if runtime.GOOS != "windows" {
+		names = append(names, "draft:note.md", "literal\\separator.md", "control\x01.md")
+	}
+	return names
+}
+
+func TestInspectWorkspaceFilesKeepsSiblingsWithUnsupportedLocalNames(t *testing.T) {
+	workspace, _ := fakeEnvironment(t)
+	writeWorkspaceFileFixture(t, workspace, "src/example-test.py")
+	writeWorkspaceFileFixture(t, workspace, "README.md")
+	for _, name := range unsupportedWorkspaceFileNames() {
+		writeWorkspaceFileFixture(t, workspace, name)
+	}
+	t.Setenv(fixtureInspectionMode, "workspace-files-unsupported")
+	request := inputMessage{Version: 1, Operation: "inspect", Section: "workspace_files", Search: contentSearchJSON(t, "example")}
+	messages := scriptedTurn(t, request, func(outputMessage) (*inputMessage, bool) { return nil, false })
+	checkEvents(t, messages, "success", "option", "option", "done")
+	if messages[0].ID != "file-1" || messages[0].Text != "src/example-test.py" ||
+		messages[1].ID != "file-2" || messages[1].Text != "README.md" {
+		t.Fatalf("unsupported local filenames affected the ranked results: %+v", messages[:2])
+	}
+}
+
 func TestInspectWorkspaceFilesRejectsForeignOrMalformedMetadata(t *testing.T) {
 	workspace, _ := fakeEnvironment(t)
 	writeWorkspaceFileFixture(t, workspace, "src/example-test.py")
-	for _, mode := range []string{"foreign-root", "outside-path", "absolute-path", "control-path", "unknown-type", "negative-score"} {
+	for _, mode := range []string{"foreign-root", "outside-path", "absolute-path", "malformed-name", "unsupported-traversal", "unknown-type", "negative-score"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv(fixtureInspectionMode, "workspace-files-"+mode)
 			request := inputMessage{Version: 1, Operation: "inspect", Section: "workspace_files", Search: contentSearchJSON(t, "example")}
@@ -209,8 +235,16 @@ func workspaceFileRows(workspace, mode string) []any {
 		first["path"] = filepath.Join("..", "outside-private.txt")
 	case "workspace-files-absolute-path":
 		first["path"] = filepath.Join(filepath.Dir(workspace), "outside-private.txt")
-	case "workspace-files-control-path":
+	case "workspace-files-malformed-name":
 		first["path"] = "src/bad\nname"
+	case "workspace-files-unsupported-traversal":
+		first = workspaceFileRow(workspace, "../outside:private.txt", "file", 80)
+	case "workspace-files-unsupported":
+		rows := []any{first}
+		for index, name := range unsupportedWorkspaceFileNames() {
+			rows = append(rows, workspaceFileRow(workspace, name, "file", 64-index))
+		}
+		return append(rows, workspaceFileRow(workspace, "README.md", "file", 50))
 	case "workspace-files-unknown-type":
 		first["match_type"] = "device"
 	case "workspace-files-negative-score":
