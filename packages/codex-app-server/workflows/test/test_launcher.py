@@ -18,6 +18,7 @@ class DescriptorTests(unittest.TestCase):
     def test_optional_inspection_capabilities_preserve_legacy_sections(self):
         descriptor = json.loads((ASSETS / "agents-provider.json").read_text(encoding="utf-8"))
         self.assertIn("archive_descendants", descriptor["capabilities"])
+        self.assertIn("review", descriptor["capabilities"])
         self.assertIn("thread_actions", descriptor["capabilities"])
         self.assertIn("thread_search", descriptor["capabilities"])
         self.assertIn("workspace_files", descriptor["capabilities"])

@@ -33,6 +33,7 @@ type setupResult struct {
 }
 
 type turnPrompt struct {
+	review *appserversupervisor.ReviewTarget
 	text   string
 	images appserversupervisor.InlineImages
 }
@@ -106,10 +107,17 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			return terminal("failure", "Codex requires valid inline PNG or JPEG images within the attachment limits.")
 		}
 		prompt = turnPrompt{text: request.Prompt, images: images}
+		if request.Review != nil {
+			target, err := decodeReview(line, request)
+			if err != nil {
+				return terminal("failure", "Invalid read-only Codex review request.")
+			}
+			prompt.review = &target
+		}
 		request.Image = nil
 		request.Images = nil
 	case "inspect":
-		if request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
+		if request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
 			request.Reasoning != "" || request.ReadOnly || request.ID != "" ||
 			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.Images != nil || request.TerminalOutput {
 			return terminal("failure", "Invalid Codex inspection request.")
@@ -129,6 +137,9 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	workspace, err = filepath.EvalSymlinks(workspace)
 	if err != nil {
 		return terminal("failure", "Could not resolve the current workspace.")
+	}
+	if !reviewWorkspaceAvailable(workspace, prompt.review) {
+		return terminal("failure", "Open a Git checkout to review a branch or commit.")
 	}
 	codex, err := codexExecutable()
 	if err != nil {
@@ -217,6 +228,7 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	}
 	deadlines := appserversupervisor.Deadlines{Startup: 15 * time.Second, Request: providerRequestDeadline, Liveness: 3 * time.Minute, Shutdown: 1500 * time.Millisecond, Kill: 2 * time.Second}
 	initialization := appserversupervisor.InitializationConfig{
+		Review:        request.Review != nil,
 		SchemaVersion: "v2", RequiredCapabilities: []string{"stableV2"}, ClientName: "dockpipe-agents", ClientVersion: "0.1.0",
 		Model: appserversupervisor.PinnedModel, ReasoningEffort: appserversupervisor.PinnedReasoningEffort, StableWire: true,
 	}
@@ -297,7 +309,7 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) setupResult {
 			return setupResult{turn: thread, err: err, claim: claim}
 		}
 	}
-	turn, err := a.supervisor.StartPromptImagesTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.images, func() error {
+	beforeWrite := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -310,7 +322,13 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) setupResult {
 			return err
 		}
 		return a.start.commit()
-	})
+	}
+	var turn appserversupervisor.LifecycleReference
+	if prompt.review != nil {
+		turn, err = a.supervisor.StartReviewWithClaim(ctx, thread, a.policy, *prompt.review, beforeWrite)
+	} else {
+		turn, err = a.supervisor.StartPromptImagesTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.images, beforeWrite)
+	}
 	commitStarted, _ := claim.seal()
 	if turn.Session.SessionID == "" {
 		turn.Session = thread.Session
@@ -431,7 +449,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			approval = event.Approval
 			approvalAnswered = false
 			details := a.supervisor.ApprovalPresentation(approval.Correlation)
-			if cancelRequested || details == "" || !slices.Contains(approval.AllowedDecisions, providersession.DecisionApprove) {
+			if prompt.review != nil || cancelRequested || details == "" || !slices.Contains(approval.AllowedDecisions, providersession.DecisionApprove) {
 				automaticDenial = approval
 				approval = nil
 			} else {
@@ -439,6 +457,10 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			}
 		case event.Kind == providersession.EventUserInputRequested:
 			if cancelRequested || completed.Type != "" {
+				return
+			}
+			if prompt.review != nil {
+				requestStop(false)
 				return
 			}
 			question, err := a.loadQuestion(childCtx, *event.UserInput)
@@ -558,6 +580,10 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			}
 			if !open || message.Operation == "cancel" {
 				requestStop(waitingForAnswerHandoff)
+				continue
+			}
+			if prompt.review != nil {
+				// A reviewed scope cannot be changed mid-turn.
 				continue
 			}
 			if message.Operation == "decision" {

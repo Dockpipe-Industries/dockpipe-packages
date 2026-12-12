@@ -250,9 +250,14 @@ func initializedStableLifecycle(t *testing.T) (*Supervisor, *fakeChild, *bufio.S
 
 func initializedStableLifecycleWithActivity(t *testing.T, sink func(TransientActivity)) (*Supervisor, *fakeChild, *bufio.Scanner) {
 	t.Helper()
-	child := newFakeChild()
 	initialization := testInitialization()
 	initialization.StableWire = true
+	return initializedLifecycleWithActivity(t, initialization, sink)
+}
+
+func initializedLifecycleWithActivity(t *testing.T, initialization InitializationConfig, sink func(TransientActivity)) (*Supervisor, *fakeChild, *bufio.Scanner) {
+	t.Helper()
+	child := newFakeChild()
 	launcher := fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}
 	s, err := New(providersession.SessionRef{Provider: "test", SessionID: "session"}, launcher, testDeadlines(), initialization)
 	if err != nil {

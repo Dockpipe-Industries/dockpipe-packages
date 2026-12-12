@@ -14,7 +14,7 @@ import (
 // CAS-06 accepts only the notification subset below. Provider frames remain
 // transient. Normalized events extract only opaque identifiers and allow-listed
 // status classes. The first-consumer seam may retain one bounded completed
-// agent message in memory; it never enters events, audit, or recovery state.
+// agent message or review in memory; it never enters events, audit, or recovery state.
 const (
 	maxSafeEventCounter       uint64 = 100_000_000
 	maxCompletedTurnTextBytes        = 256 * 1024
@@ -40,6 +40,7 @@ type eventParams struct {
 		Type             string            `json:"type"`
 		Status           string            `json:"status"`
 		Text             string            `json:"text"`
+		Review           string            `json:"review"`
 		Changes          []json.RawMessage `json:"changes"`
 		AggregatedOutput string            `json:"aggregatedOutput"`
 		ExitCode         *int              `json:"exitCode"`
@@ -229,13 +230,18 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			persistIdle = true
 		}
 	case "turn/started":
-		if !s.validTurnNotification(params) {
+		isReview := s.lifecycle.review != noReview
+		if !isReview && !s.validTurnNotification(params) {
 			return eventMismatch(params.ThreadID != s.lifecycle.threadID || params.Turn.ID != s.lifecycle.turnID)
 		}
 		if turnEventStatus(params.Turn.Status) != "inProgress" {
 			return DisconnectUnsupportedLifecycle
 		}
-		if s.lifecycle.turnNotified || s.lifecycle.itemID != "" {
+		if isReview {
+			if reason := s.assignReviewInterruptLocked(params); reason != "" {
+				return reason
+			}
+		} else if s.lifecycle.turnNotified || s.lifecycle.itemID != "" {
 			return DisconnectEventOrdering
 		}
 		s.lifecycle.turnNotified = true
@@ -253,10 +259,20 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		if !validItemStarted(params.Item.Type, params.Item.Status) {
 			return DisconnectUnsupportedLifecycle
 		}
-		if s.lifecycle.itemID != "" {
+		if params.Item.Type == reviewEnterItem && s.lifecycle.review != reviewPending ||
+			params.Item.Type == reviewExitItem && s.lifecycle.review != reviewEntered {
 			return DisconnectEventOrdering
 		}
-		s.lifecycle.turnNotified = true
+		// Codex can omit completion of its private review draft before the
+		// authoritative exit item. This exception cannot replace a tool item.
+		replacesReviewDraft := params.Item.Type == reviewExitItem && s.lifecycle.itemType == "agentMessage"
+		if s.lifecycle.itemID != "" && !replacesReviewDraft {
+			return DisconnectEventOrdering
+		}
+		// The native mode entry can precede turn/started for a review.
+		if params.Item.Type != reviewEnterItem {
+			s.lifecycle.turnNotified = true
+		}
 		s.lifecycle.itemID = params.Item.ID
 		s.lifecycle.itemType = params.Item.Type
 		s.lifecycle.itemChanges = nil
@@ -273,7 +289,7 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		if !s.validActiveItem(params) {
 			return eventMismatch(params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID || params.Item.ID != s.lifecycle.itemID)
 		}
-		if !validItemType(params.Item.Type) {
+		if !validItemType(params.Item.Type) || params.Item.Type == reviewEnterItem || params.Item.Type == reviewExitItem {
 			return DisconnectUnsupportedEvent
 		}
 		if !validItemStarted(params.Item.Type, params.Item.Status) {
@@ -293,13 +309,21 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		if s.terminalSink != nil && params.Item.Type == "commandExecution" {
 			terminalText = terminalCompletion(params, s.lifecycle.itemStreamed)
 		}
-		if params.Item.Type == "agentMessage" {
-			if len(params.Item.Text) > maxCompletedTurnTextBytes || !utf8.ValidString(params.Item.Text) || strings.ContainsRune(params.Item.Text, '\x00') {
+		switch params.Item.Type {
+		case reviewEnterItem:
+			s.lifecycle.review = reviewEntered
+		case reviewExitItem:
+			s.lifecycle.review = reviewExited
+			s.completedTurnText = params.Item.Review
+		case "agentMessage":
+			if !validAssistantText(params.Item.Text) {
 				return DisconnectUnsupportedEvent
 			}
-			s.completedTurnText = params.Item.Text
-			if !s.lifecycle.itemStreamed {
-				activity.Delta = params.Item.Text
+			if s.lifecycle.review == noReview {
+				s.completedTurnText = params.Item.Text
+				if !s.lifecycle.itemStreamed {
+					activity.Delta = params.Item.Text
+				}
 			}
 		}
 		itemID := s.lifecycle.itemID
@@ -319,11 +343,13 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			s.lifecycle.itemStreamed = s.lifecycle.itemStreamed || terminalText != ""
 		}
 		if method == "item/agentMessage/delta" {
-			if s.lifecycle.itemType != "agentMessage" || len(params.Delta) > maxCompletedTurnTextBytes || !utf8.ValidString(params.Delta) || strings.ContainsRune(params.Delta, '\x00') {
+			if s.lifecycle.itemType != "agentMessage" || !validAssistantText(params.Delta) {
 				return DisconnectUnsupportedEvent
 			}
-			activity.Delta = params.Delta
-			s.lifecycle.itemStreamed = s.lifecycle.itemStreamed || params.Delta != ""
+			if s.lifecycle.review == noReview {
+				activity.Delta = params.Delta
+				s.lifecycle.itemStreamed = s.lifecycle.itemStreamed || params.Delta != ""
+			}
 		}
 		summary, correlation = "item_progress", s.eventCorrelation(s.lifecycle.turnID, s.lifecycle.itemID)
 	case "item/fileChange/patchUpdated":
@@ -395,12 +421,23 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		s.lifecycle.errorCount++
 		summary, correlation = "error_"+classification, s.eventCorrelation(s.lifecycle.turnID, "")
 	case "turn/completed":
+		isReview := s.lifecycle.review != noReview
 		event, reason := s.terminalEventLocked(params)
 		if reason != "" {
 			return reason
 		}
+		var deliverReview func() DisconnectReason
+		if isReview && s.completedTurnTextReady && s.completedTurnText != "" && s.activitySink != nil {
+			// An interrupted review can emit a placeholder exit result before
+			// confirming interruption. Publish only after terminal success.
+			result := TransientActivity{Delta: s.completedTurnText}
+			deliverReview = func() DisconnectReason {
+				s.activitySink(result)
+				return ""
+			}
+		}
 		s.mu.Unlock()
-		if reason := s.publishOrderedContext(ctx, event, "event", "completed", auditLifecycle(s.State()), nil); reason != "" {
+		if reason := s.publishOrderedContext(ctx, event, "event", "completed", auditLifecycle(s.State()), deliverReview); reason != "" {
 			s.mu.Lock()
 			return reason
 		}
@@ -496,6 +533,8 @@ func itemClass(kind string) string {
 		return "file"
 	case "mcpToolCall":
 		return "mcp"
+	case reviewEnterItem, reviewExitItem:
+		return "review"
 	default:
 		return "other"
 	}
@@ -665,6 +704,10 @@ func validItemShape(raw json.RawMessage) bool {
 		return nestedObjectFields(raw, "id", "text", "type", "status")
 	case "contextCompaction":
 		return nestedObjectFields(raw, "id", "type")
+	case reviewEnterItem, reviewExitItem:
+		fields, ok := objectFields(raw, "id", "type", "review")
+		var text *string
+		return ok && json.Unmarshal(fields["review"], &text) == nil && text != nil && validAssistantText(*text)
 	default:
 		return false
 	}
@@ -922,23 +965,37 @@ func validItemStarted(kind, status string) bool {
 	if kind == "userMessage" && status == "completed" {
 		return true
 	}
-	return status == "" && (kind == "userMessage" || kind == "agentMessage" || kind == "reasoning" || kind == "plan" || kind == "contextCompaction")
+	return status == "" && itemAllowsNoStatus(kind)
 }
 
 func validItemCompleted(kind, status string) bool {
 	if status == "completed" || status == "failed" {
 		return true
 	}
-	return status == "" && (kind == "userMessage" || kind == "agentMessage" || kind == "reasoning" || kind == "plan" || kind == "contextCompaction")
+	return status == "" && itemAllowsNoStatus(kind)
 }
 
-func validItemType(kind string) bool {
+func itemAllowsNoStatus(kind string) bool {
 	switch kind {
-	case "userMessage", "agentMessage", "reasoning", "commandExecution", "fileChange", "mcpToolCall", "plan", "contextCompaction":
+	case "userMessage", "agentMessage", "reasoning", "plan", "contextCompaction", reviewEnterItem, reviewExitItem:
 		return true
 	default:
 		return false
 	}
+}
+
+func validItemType(kind string) bool {
+	switch kind {
+	case "userMessage", "agentMessage", "reasoning", "commandExecution", "fileChange", "mcpToolCall", "plan", "contextCompaction",
+		reviewEnterItem, reviewExitItem:
+		return true
+	default:
+		return false
+	}
+}
+
+func validAssistantText(text string) bool {
+	return len(text) <= maxCompletedTurnTextBytes && utf8.ValidString(text) && !strings.ContainsRune(text, '\x00')
 }
 
 func safeTokenSummary(total uint64) string {

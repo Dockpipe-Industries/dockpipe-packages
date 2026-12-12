@@ -25,6 +25,7 @@ const (
 var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
 type inputMessage struct {
+	Review         json.RawMessage `json:"review,omitempty"`
 	Version        int             `json:"v"`
 	Operation      string          `json:"op"`
 	Section        string          `json:"section"`
@@ -64,7 +65,7 @@ func decodeMessage(line []byte) (inputMessage, error) {
 }
 
 func (message inputMessage) invalidControlPayload() bool {
-	return message.Image != nil || message.Images != nil || message.TerminalOutput ||
+	return message.Review != nil || message.Image != nil || message.Images != nil || message.TerminalOutput ||
 		message.Search != nil || message.Cursor != nil || message.Thread != "" ||
 		message.QuestionForms || (message.Answers != nil && message.Operation != "answer")
 }

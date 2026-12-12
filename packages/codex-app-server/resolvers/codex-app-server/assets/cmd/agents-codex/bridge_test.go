@@ -791,6 +791,17 @@ func runFakeCodex() error {
 			if readOnly && (params.Sandbox != "read-only" || params.Approval != "never") {
 				return errors.New("incorrect read-only thread policy")
 			}
+			if os.Getenv("AGENTS_CODEX_FIXTURE_REVIEW") != "" {
+				var settings struct {
+					Config struct {
+						ReviewModel string `json:"review_model"`
+						Effort      string `json:"model_reasoning_effort"`
+					} `json:"config"`
+				}
+				if json.Unmarshal(request.Params, &settings) != nil || settings.Config.ReviewModel != params.Model || settings.Config.Effort != "low" {
+					return errors.New("review thread did not pin the selected model and effort")
+				}
+			}
 			workspace = params.Cwd
 			sandbox := map[string]any{"type": "readOnly", "networkAccess": false}
 			if !readOnly {
@@ -802,6 +813,14 @@ func runFakeCodex() error {
 			}
 			thread := map[string]any{"id": threadID, "cwd": params.Cwd, "status": status}
 			response(map[string]any{"thread": thread, "cwd": params.Cwd, "approvalPolicy": params.Approval, "approvalsReviewer": params.Reviewer, "sandbox": sandbox, "model": params.Model, "modelProvider": params.Provider})
+		case "review/start":
+			if !readOnly {
+				return errors.New("review needs read-only policy")
+			}
+			if err := fixtureReview(request, threadID, turnID, response, notice); err != nil {
+				return err
+			}
+			terminalNotice("completed")
 		case "turn/start":
 			if marker := os.Getenv(fixtureResumePromptMarker); resumed && marker != "" {
 				if err := os.WriteFile(marker, nil, 0o600); err != nil {

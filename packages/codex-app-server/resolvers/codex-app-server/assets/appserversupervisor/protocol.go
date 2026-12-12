@@ -42,11 +42,15 @@ type InitializationConfig struct {
 	Model                string
 	ReasoningEffort      string
 	StableWire           bool
+	Review               bool
 	inspectionOnly       bool
 	threadAction         *threadActionObservation
 }
 
 func (c InitializationConfig) validate() error {
+	if c.Review && (!c.StableWire || c.inspectionOnly) {
+		return errors.New("inline review requires a stable turn session")
+	}
 	if strings.TrimSpace(c.SchemaVersion) == "" || len(c.RequiredCapabilities) == 0 || strings.TrimSpace(c.ClientName) == "" || strings.TrimSpace(c.ClientVersion) == "" {
 		return errors.New("schema, required capabilities, and client identity are required")
 	}
@@ -125,7 +129,11 @@ func (c *protocolClient) respond(ctx context.Context, id uint64, result map[stri
 func (c *protocolClient) initialize(parent context.Context, deadline time.Duration, config InitializationConfig) (InitializationInfo, error) {
 	ctx, cancel := context.WithTimeout(parent, deadline)
 	defer cancel()
-	optOut := []string{remoteControlStatusNotification, threadStartedNotification, turnStartedNotification, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification, accountRateLimitsNotification}
+	optOut := []string{remoteControlStatusNotification, threadStartedNotification}
+	if !config.Review {
+		optOut = append(optOut, turnStartedNotification)
+	}
+	optOut = append(optOut, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification, accountRateLimitsNotification)
 	if config.inspectionOnly {
 		optOut = append(optOut, "account/updated", "skills/changed")
 	}

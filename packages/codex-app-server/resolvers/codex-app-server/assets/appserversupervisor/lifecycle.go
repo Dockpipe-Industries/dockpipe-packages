@@ -137,6 +137,9 @@ type lifecycleState struct {
 	cancellation           *pendingCancellation
 	requestCounter         uint64
 	startPending           bool
+	review                 reviewStage
+	reviewInterruptID      string
+	reviewInterruptReady   chan struct{}
 	readOnly               bool
 	readOnlyWorkspace      string
 }
@@ -534,7 +537,7 @@ func (s *Supervisor) threadOperation(ctx context.Context, method string, referen
 }
 
 // TurnStartPending reports whether the supervisor still awaits a validated
-// turn/start reply. Once the turn ID is installed, publication and audit may
+// turn start reply. Once the turn ID is installed, publication and audit may
 // still be in progress. Callers must await StartTurn before using the turn.
 func (s *Supervisor) TurnStartPending() bool {
 	s.mu.Lock()
@@ -548,7 +551,7 @@ func (s *Supervisor) StartTurn(ctx context.Context, reference LifecycleReference
 	if err := validateInputReference(input); err != nil {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
-	return s.startTurn(ctx, reference, policy, inputParam(input), false, nil)
+	return s.startTurn(ctx, reference, policy, turnStartInput{items: inputParam(input)}, nil)
 }
 
 // StartPromptTurn is the first-consumer input seam. It transmits one bounded
@@ -613,16 +616,21 @@ func (s *Supervisor) StartPromptImagesTurnWithClaim(ctx context.Context,
 	for _, dataURL := range images.dataURLs {
 		input = append(input, nativePromptInputItem{Type: "image", URL: dataURL})
 	}
-	return s.startTurn(ctx, reference, policy, input, len(images.dataURLs) != 0, beforeWrite)
+	return s.startTurn(ctx, reference, policy, turnStartInput{items: input, hasImage: len(images.dataURLs) != 0}, beforeWrite)
 }
 
-// startTurn keeps the private provider input inside the supervisor package.
-// The public lifecycle surface remains limited to opaque InputReference values.
+type turnStartInput struct {
+	items    []any
+	hasImage bool
+	review   *ReviewTarget
+}
+
+// startTurn shares the ordered transport, claim, and correlation boundaries
+// for ordinary prompts and native inline reviews.
 func (s *Supervisor) startTurn(ctx context.Context,
 	reference LifecycleReference,
 	policy LifecyclePolicy,
-	input []any,
-	hasImage bool,
+	input turnStartInput,
 	beforeWrite func() error,
 ) (LifecycleReference, error) {
 	started := time.Now()
@@ -637,7 +645,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
 	policy = resolved.policy
-	if len(input) == 0 {
+	if len(input.items) == 0 && input.review == nil {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
 	s.mu.Lock()
@@ -667,25 +675,36 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		s.mu.Unlock()
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
 	}
-	if hasImage && !s.supportsImageModelLocked(policy.Model) {
+	if input.review != nil && !s.lifecycle.readOnly {
+		s.mu.Unlock()
+		return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
+	}
+	if input.hasImage && !s.supportsImageModelLocked(policy.Model) {
 		s.mu.Unlock()
 		return LifecycleReference{}, ErrImageModelUnsupported
 	}
 	s.lifecycle.startPending = true
 	s.mu.Unlock()
-	params := policy.params()
-	if s.initialization.StableWire {
-		params = policy.stableTurnParams()
+	var params map[string]any
+	method, projectReply := "turn/start", projectTurn
+	if input.review != nil {
+		method, projectReply = "review/start", projectReviewStart
+		params = map[string]any{"threadId": threadID, "delivery": "inline", "target": input.review}
+	} else {
+		params = policy.params()
+		if s.initialization.StableWire {
+			params = policy.stableTurnParams()
+		}
+		params["threadId"] = threadID
+		params["input"] = input.items
 	}
-	params["threadId"] = threadID
-	params["input"] = input
 	applied := make(chan struct{})
 	defer close(applied)
 	var writeHooks []func() error
 	if beforeWrite != nil {
 		writeHooks = append(writeHooks, beforeWrite)
 	}
-	result, err := s.lifecycleRequestOrdered(ctx, client, "turn/start", params, applied, writeHooks...)
+	result, err := s.lifecycleRequestOrdered(ctx, client, method, params, applied, writeHooks...)
 	if err != nil {
 		claimRejected := errors.Is(err, ErrClaimRejected)
 		var idleEvent providersession.Event
@@ -709,7 +728,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		s.fail(client.failureReason())
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
-	returnedThread, turnID, steerable, reason := projectTurn(result)
+	returnedThread, turnID, steerable, reason := projectReply(result)
 	if reason != "" {
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
@@ -727,6 +746,10 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	s.completedTurnTextReady = false
 	s.lifecycle.turnID, s.lifecycle.itemID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.startPending = turnID, "", true, steerable, false
 	s.lifecycle.turnNotified, s.lifecycle.warningNotified, s.lifecycle.errorCount, s.lifecycle.tokenTotal = false, false, 0, 0
+	if input.review != nil {
+		s.lifecycle.review = reviewPending
+		s.lifecycle.reviewInterruptReady = make(chan struct{})
+	}
 	resultReference := s.lifecycleReferenceLocked(turnID)
 	s.sequence++
 	event := providersession.Event{

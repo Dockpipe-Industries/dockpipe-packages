@@ -1024,6 +1024,7 @@ func (s *Supervisor) clearPrivateStateLocked() {
 	if s.lifecycle.cancellation != nil && s.lifecycle.cancellation.timer != nil {
 		s.lifecycle.cancellation.timer.Stop()
 	}
+	s.lifecycle.clearReview()
 	s.lifecycle = lifecycleState{}
 	if !s.completedTurnTextReady {
 		s.completedTurnText = ""

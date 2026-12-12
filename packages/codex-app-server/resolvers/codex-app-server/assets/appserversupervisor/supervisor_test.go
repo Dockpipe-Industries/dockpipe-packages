@@ -8,6 +8,7 @@ import (
 	"io"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -115,7 +116,12 @@ func startInitialized(t *testing.T, s *Supervisor, child *fakeChild, result stri
 	if err := json.Unmarshal(scanner.Bytes(), &request); err != nil || request.ID == 0 || request.Method != "initialize" {
 		t.Fatalf("initialize request = %s, err=%v", scanner.Text(), err)
 	}
-	if len(request.Params.Capabilities.OptOutNotificationMethods) != 8 || request.Params.Capabilities.OptOutNotificationMethods[0] != remoteControlStatusNotification || request.Params.Capabilities.OptOutNotificationMethods[1] != threadStartedNotification || request.Params.Capabilities.OptOutNotificationMethods[2] != turnStartedNotification || request.Params.Capabilities.OptOutNotificationMethods[3] != threadSettingsNotification || request.Params.Capabilities.OptOutNotificationMethods[4] != mcpStartupNotification || request.Params.Capabilities.OptOutNotificationMethods[5] != mcpOAuthNotification || request.Params.Capabilities.OptOutNotificationMethods[6] != globalWarningNotification || request.Params.Capabilities.OptOutNotificationMethods[7] != accountRateLimitsNotification {
+	expected := []string{remoteControlStatusNotification, threadStartedNotification}
+	if !s.initialization.Review {
+		expected = append(expected, turnStartedNotification)
+	}
+	expected = append(expected, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification, accountRateLimitsNotification)
+	if !slices.Equal(request.Params.Capabilities.OptOutNotificationMethods, expected) {
 		t.Fatalf("initialize notification opt-out = %+v", request.Params.Capabilities.OptOutNotificationMethods)
 	}
 	if result == "" {
