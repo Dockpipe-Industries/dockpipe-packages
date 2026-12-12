@@ -489,9 +489,23 @@ func TestBridgeBackpressuresABurstUntilOutputCanDeliverTerminal(t *testing.T) {
 	}
 }
 
+const fixtureUnansweredStart = "hold turn start until EOF"
+const fixtureStartStopPrompt = "respond to turn start after Stop"
 const fixtureSteerStopPrompt = "respond to steer after Stop"
 
 func TestBridgeInterruptsAfterInFlightSteerReplies(t *testing.T) {
+	checkStopDuringDispatch(t, fixtureSteerStopPrompt, true)
+}
+
+func TestBridgeInterruptsAfterInFlightStartReplies(t *testing.T) {
+	checkStopDuringDispatch(t, fixtureStartStopPrompt, true)
+}
+
+func TestBridgeBoundsStopDuringUnansweredStart(t *testing.T) {
+	checkStopDuringDispatch(t, fixtureUnansweredStart, false)
+}
+
+func checkStopDuringDispatch(t *testing.T, prompt string, release bool) {
 	workspace, state := fakeEnvironment(t)
 	workspace, err := filepath.EvalSymlinks(workspace)
 	if err != nil {
@@ -515,27 +529,40 @@ func TestBridgeInterruptsAfterInFlightSteerReplies(t *testing.T) {
 	controls := make(chan inputMessage)
 	result := make(chan outputMessage, 1)
 	go func() {
-		result <- bridge.run(ctx, ctx, appserversupervisor.PromptInput{Text: fixtureSteerStopPrompt}, controls)
+		result <- bridge.run(ctx, ctx, appserversupervisor.PromptInput{Text: prompt}, controls)
 	}()
 	sendControl := func(control inputMessage) {
 		t.Helper()
 		select {
 		case controls <- control:
 		case message := <-result:
-			t.Fatalf("bridge finished before the native steer could reply: %+v", message)
+			t.Fatalf("bridge finished before the native operation could reply: %+v", message)
 		case <-ctx.Done():
 			t.Fatal("bridge did not receive the control")
 		}
 	}
-	text := "Clarify the pending step."
-	sendControl(inputMessage{Operation: "steer", Text: &text})
+	if prompt == fixtureSteerStopPrompt {
+		text := "Clarify the pending step."
+		sendControl(inputMessage{Operation: "steer", Text: &text})
+	}
 	if err := waitForFixtureMarker(marker); err != nil {
-		t.Fatal("fixture did not receive the steer")
+		t.Fatal("fixture did not receive the operation")
 	}
 	sendControl(inputMessage{Operation: "cancel"})
 	// The unbuffered duplicate Stop proves the loop has handled the first
-	// Stop while the fake Codex is still holding its steer response.
+	// Stop while the fake Codex is still holding its response.
 	sendControl(inputMessage{Operation: "cancel"})
+	if !release {
+		select {
+		case message := <-result:
+			if message.Status != "unknown" || message.Text != "The turn outcome could not be confirmed." {
+				t.Fatalf("expected unconfirmed start: %+v", message)
+			}
+		case <-time.After(2500 * time.Millisecond):
+			t.Fatal("Stop waited for an unanswered turn/start")
+		}
+		return
+	}
 	if err := os.WriteFile(marker+".release", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -745,6 +772,18 @@ func runFakeCodex() error {
 			if prompt == "resume with no deltas" && !resumed {
 				return errors.New("turn was not resumed")
 			}
+			if prompt == fixtureStartStopPrompt || prompt == fixtureUnansweredStart {
+				marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
+				if err := os.WriteFile(marker, nil, 0o600); err != nil {
+					return err
+				}
+				if prompt == fixtureUnansweredStart {
+					continue
+				}
+				if err := waitForFixtureMarker(marker + ".release"); err != nil {
+					return err
+				}
+			}
 			if prompt == "disconnect" {
 				return nil
 			}
@@ -880,7 +919,7 @@ func runFakeCodex() error {
 			noticeUsage(notice, threadID, turnID)
 			terminalNotice("completed")
 		case "turn/interrupt":
-			if prompt == fixtureSteerStopPrompt || prompt == fixtureResolveAnsweredQuestion {
+			if prompt == fixtureStartStopPrompt || prompt == fixtureSteerStopPrompt || prompt == fixtureResolveAnsweredQuestion {
 				var params struct {
 					ThreadID string `json:"threadId"`
 					TurnID   string `json:"turnId"`
@@ -928,6 +967,11 @@ func runFakeCodex() error {
 					questionReplyID++
 					if err := sendFakeQuestion(encoder, threadID, turnID, questionReplyID, false); err != nil {
 						return err
+					}
+					if prompt == fixtureAskNextQuestion {
+						if err := os.WriteFile(os.Getenv(fixtureQuestionMarker)+".next", nil, 0o600); err != nil {
+							return err
+						}
 					}
 				} else {
 					terminalNotice("completed")

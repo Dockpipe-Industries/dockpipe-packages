@@ -32,6 +32,7 @@ type setupResult struct {
 }
 
 type adapter struct {
+	start       promptDispatch
 	supervisor  *appserversupervisor.Supervisor
 	policy      appserversupervisor.LifecyclePolicy
 	output      *outputStream
@@ -270,7 +271,10 @@ func (a *adapter) setup(ctx context.Context, prompt appserversupervisor.PromptIn
 			return context.Canceled
 		}
 		defer complete()
-		return a.reservation.consume()
+		if err := a.reservation.consume(); err != nil {
+			return err
+		}
+		return a.start.commit()
 	})
 	commitStarted, _ := claim.seal()
 	if turn.Session.SessionID == "" {
@@ -283,6 +287,15 @@ func (a *adapter) setup(ctx context.Context, prompt appserversupervisor.PromptIn
 }
 
 func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.PromptInput, controls <-chan inputMessage) outputMessage {
+	return a.runTurn(ctx, childCtx, prompt, controls, a.supervisor.Events(), a.answer)
+}
+
+func (a *adapter) runTurn(ctx, childCtx context.Context,
+	prompt appserversupervisor.PromptInput,
+	controls <-chan inputMessage,
+	events <-chan providersession.Event,
+	answerQuestion func(context.Context, providersession.UserInputResponse) <-chan error,
+) outputMessage {
 	setupCtx, stopSetup := context.WithCancel(childCtx)
 	defer stopSetup()
 	setup := make(chan setupResult, 1)
@@ -363,6 +376,71 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 		}
 		pendingAnswerID = ""
 	}
+	handleEvent := func(event providersession.Event) {
+		switch {
+		case event.Kind == providersession.EventApprovalRequested:
+			awaitingCancelApproval = false
+			approval = event.Approval
+			approvalAnswered = false
+			details := a.supervisor.ApprovalPresentation(approval.Correlation)
+			if cancelRequested || details == "" || !slices.Contains(approval.AllowedDecisions, providersession.DecisionApprove) {
+				automaticDenial = approval
+				approval = nil
+			} else {
+				a.output.write(outputMessage{Type: "approval", ID: approval.Correlation.DecisionID, Text: details})
+			}
+		case event.Kind == providersession.EventUserInputRequested:
+			if cancelRequested || completed.Type != "" {
+				return
+			}
+			question, err := a.loadQuestion(childCtx, *event.UserInput)
+			if err != nil {
+				stopSetup()
+				completed = terminal("unknown", "The Codex question could not be verified.")
+				return
+			}
+			currentQuestion = question
+			if answer == nil {
+				currentQuestion.show(a.output)
+			}
+		case event.Summary == "user_input_resolved":
+			if currentQuestion != nil && currentQuestion.prompt.Correlation == event.Correlation {
+				currentQuestion = nil
+			}
+		case event.Summary == "approval_resolved":
+			awaitingCancelApproval = false
+			approval = nil
+			approvalAnswered = false
+			if approvalTimer != nil {
+				approvalTimer.Stop()
+				approvalTimer = nil
+				approvalExpiry = nil
+			}
+		case event.Summary == "thread_idle":
+			if completed.Type != "" {
+				knownIdle = true
+			}
+		case event.Summary == "turn_completed" || event.Summary == "turn_failed" || event.Summary == "turn_interrupted" || event.State == providersession.StateCancelled:
+			switch event.Summary {
+			case "turn_completed":
+				text, _ := a.supervisor.CompletedTurnText()
+				a.output.completeText(text)
+				completed = terminal("success", "")
+			case "turn_failed":
+				completed = terminal("failure", "Codex reported a failed turn.")
+			default:
+				completed = terminal("cancelled", "")
+			}
+			idleTimer = time.NewTimer(idleDeadline)
+			idleExpiry = idleTimer.C
+		case event.State == providersession.StateDisconnected:
+			idleExpiry = nil
+			disconnect = event.Summary
+			if completed.Type == "" && setup == nil {
+				completed = disconnectedTurn(disconnect, cancelRequested)
+			}
+		}
+	}
 
 	for completed.Type == "" || setup != nil || pendingDecision != "" || answer != nil || (!knownIdle && idleExpiry != nil) {
 		waitingForAnswerHandoff := answerHandoffPending()
@@ -413,9 +491,10 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 			signals = nil
 			cancelRequested = true
 			if setup != nil && !waitingForAnswerHandoff {
-				stopSetup()
+				a.start.requestStop(stopSetup)
 			}
 		case result := <-setup:
+			a.start.finish()
 			setup = nil
 			active = result
 			if result.err == nil && disconnect != "" && completed.Type == "" {
@@ -446,7 +525,7 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 			if !open || message.Operation == "cancel" {
 				cancelRequested = true
 				if setup != nil && !waitingForAnswerHandoff {
-					stopSetup()
+					a.start.requestStop(stopSetup)
 				}
 				continue
 			}
@@ -462,7 +541,7 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 					if valid {
 						currentQuestion.answered = true
 						pendingAnswerID = currentQuestion.id
-						answer = a.answer(childCtx, response)
+						answer = answerQuestion(childCtx, response)
 					}
 				}
 				continue
@@ -496,79 +575,13 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 			pendingDecision = ""
 		case err := <-answer:
 			finishAnswerDelivery(err)
-		case event := <-a.supervisor.Events():
-			switch {
-			case event.Kind == providersession.EventApprovalRequested:
-				awaitingCancelApproval = false
-				approval = event.Approval
-				approvalAnswered = false
-				details := a.supervisor.ApprovalPresentation(approval.Correlation)
-				if cancelRequested || details == "" || !slices.Contains(approval.AllowedDecisions, providersession.DecisionApprove) {
-					automaticDenial = approval
-					approval = nil
-				} else {
-					a.output.write(outputMessage{Type: "approval", ID: approval.Correlation.DecisionID, Text: details})
-				}
-			case event.Kind == providersession.EventUserInputRequested:
-				if cancelRequested || completed.Type != "" {
-					continue
-				}
-				question, err := a.loadQuestion(childCtx, *event.UserInput)
-				if err != nil {
-					stopSetup()
-					completed = terminal("unknown", "The Codex question could not be verified.")
-					continue
-				}
-				currentQuestion = question
-				if answer == nil {
-					currentQuestion.show(a.output)
-				}
-			case event.Summary == "user_input_resolved":
-				if currentQuestion != nil && currentQuestion.prompt.Correlation == event.Correlation {
-					currentQuestion = nil
-				}
-			case event.Summary == "approval_resolved":
-				awaitingCancelApproval = false
-				approval = nil
-				approvalAnswered = false
-				if approvalTimer != nil {
-					approvalTimer.Stop()
-					approvalTimer = nil
-					approvalExpiry = nil
-				}
-			case event.Summary == "thread_idle":
-				if completed.Type != "" {
-					knownIdle = true
-				}
-			case event.Summary == "turn_completed" || event.Summary == "turn_failed" || event.Summary == "turn_interrupted" || event.State == providersession.StateCancelled:
-				switch event.Summary {
-				case "turn_completed":
-					text, _ := a.supervisor.CompletedTurnText()
-					a.output.completeText(text)
-					completed = terminal("success", "")
-				case "turn_failed":
-					completed = terminal("failure", "Codex reported a failed turn.")
-				default:
-					completed = terminal("cancelled", "")
-				}
-				idleTimer = time.NewTimer(idleDeadline)
-				idleExpiry = idleTimer.C
-			case event.State == providersession.StateDisconnected:
-				idleExpiry = nil
-				disconnect = event.Summary
-				if completed.Type == "" && setup == nil {
-					completed = disconnectedTurn(disconnect, cancelRequested)
-				}
-			}
+		case event := <-events:
+			handleEvent(event)
 		case <-idleExpiry:
 			idleExpiry = nil
 		case <-questionExpiry:
 			questionExpiry = nil
-			select {
-			case err := <-answer:
-				finishAnswerDelivery(err)
-			default:
-			}
+			drainQuestionHandoff(events, handleEvent, answer, finishAnswerDelivery)
 			if answerHandoffPending() && completed.Type == "" {
 				stopSetup()
 				completed = terminal("unknown", "Codex did not resolve the submitted answer before cancellation.")
@@ -595,6 +608,23 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 	}
 
 	return a.finish(active, completed, knownIdle)
+}
+
+func drainQuestionHandoff(events <-chan providersession.Event,
+	handleEvent func(providersession.Event),
+	answer <-chan error,
+	finishAnswer func(error),
+) {
+	// The turn loop is the only event consumer. Take a finite snapshot so
+	// newly published events cannot extend the cancellation budget.
+	for queued := len(events); queued > 0; queued-- {
+		handleEvent(<-events)
+	}
+	select {
+	case err := <-answer:
+		finishAnswer(err)
+	default:
+	}
 }
 
 func disconnectedTurn(reason string, cancelRequested bool) outputMessage {
