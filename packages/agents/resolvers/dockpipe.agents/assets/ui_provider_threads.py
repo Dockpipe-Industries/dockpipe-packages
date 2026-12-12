@@ -221,8 +221,9 @@ class ProviderThreadsDialog(QDialog):
         ):
             return None
         expected = item.text()
-        title, _, updated = expected.partition("\n")
-        if not title or not updated.endswith("Z") or "\n" in updated:
+        try:
+            backend.validate_thread_expected(expected)
+        except ValueError:
             return None
         return ThreadActionTarget(
             item.data(Qt.ItemDataRole.UserRole), expected, self.archived.isChecked(),

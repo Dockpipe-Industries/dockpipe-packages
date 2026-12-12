@@ -116,12 +116,37 @@ class History:
                     # providers supplied these included token subsets.
                     self.db.execute(f"ALTER TABLE runs ADD COLUMN {field} INTEGER")
 
+            self._index_transcripts()
+
         if owner:
             with self.db:
                 self.db.execute("""
                     UPDATE runs SET status='unknown', approval_id='', approval_text=''
                     WHERE status IN ('running','approval','question','cancelling')
                 """)
+
+    def _index_transcripts(self):
+        """Index immutable run membership, including messages from older writers."""
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(messages)")}
+        if "transcript" not in columns:
+            self.db.execute("ALTER TABLE messages ADD COLUMN transcript TEXT")
+            self.db.execute("""
+                UPDATE messages SET transcript=(
+                    SELECT conversation FROM runs WHERE runs.id=messages.run
+                )
+            """)
+        self.db.execute("""
+            CREATE INDEX IF NOT EXISTS transcript_page ON messages(transcript, sequence)
+        """)
+        self.db.execute("""
+            CREATE TRIGGER IF NOT EXISTS index_message AFTER INSERT ON messages
+            WHEN NEW.transcript IS NULL
+            BEGIN
+                UPDATE messages
+                SET transcript=(SELECT conversation FROM runs WHERE id=NEW.run)
+                WHERE sequence=NEW.sequence;
+            END
+        """)
 
     def conversation(self, cid):
         row = self.db.execute("SELECT * FROM conversations WHERE id=?", (cid,)).fetchone()
@@ -228,8 +253,11 @@ class History:
 
     def append(self, rid, role, text):
         self.db.execute(
-            "INSERT INTO messages (run,role,text) VALUES (?,?,?)",
-            (rid, role, text),
+            """
+            INSERT INTO messages (run,role,text,transcript)
+            VALUES (?,?,?,(SELECT conversation FROM runs WHERE id=?))
+            """,
+            (rid, role, text, rid),
         )
 
     def search_messages(self, query, cancelled=None):
@@ -323,12 +351,18 @@ class History:
     def messages(self, cid, before=None):
         """Return one bounded chronological page, with a cursor for older text."""
         with self.lock:
-            rows = self.db.execute("""
+            # Seek directly to the exclusive cursor. A nullable OR predicate
+            # forces SQLite to scan newer pages before reaching this one.
+            query = """
                 SELECT sequence, role, provider, text, run, parent, source
-                FROM messages JOIN runs ON runs.id=messages.run
-                WHERE conversation=? AND (? IS NULL OR sequence < ?)
-                ORDER BY sequence DESC LIMIT 4001
-            """, (cid, before, before))
+                FROM messages INDEXED BY transcript_page CROSS JOIN runs ON runs.id=messages.run
+                WHERE transcript=? AND runs.conversation=messages.transcript
+            """
+            parameters = [cid]
+            if before is not None:
+                query += " AND sequence < ?"
+                parameters.append(before)
+            rows = self.db.execute(query + " ORDER BY sequence DESC LIMIT 4001", parameters)
             result = []
             size = 0
             for row in rows:

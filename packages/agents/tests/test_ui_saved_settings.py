@@ -217,7 +217,7 @@ class SavedSettingsTests(unittest.TestCase):
 
         with (
             patch.object(chat, "_pick_provider", return_value="peer"),
-            patch("ui_main.QInputDialog.getMultiLineText", return_value=("Worker objective", True)),
+            patch.object(chat, "_worker_objective", return_value="Worker objective"),
             patch("ui_main.confirm_text", side_effect=lose_support) as confirm,
             patch.object(self.backend, "delegate") as delegate,
         ):

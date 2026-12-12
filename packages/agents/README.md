@@ -78,6 +78,11 @@ literal and case-insensitive and happens before text is shortened for display.
 A failed lookup means the page could not be checked. It does not establish
 that there are no matches.
 
+**Context → Attach text file** reads a regular UTF-8 file of up to 32 KiB
+for review. Cancel the loading dialog to discard the result immediately.
+If a filesystem is slow, another attachment must wait until the previous
+read returns. Confirming the preview adds the text to the draft.
+
 With a compatible lead, open **Context → Find workspace file**. Enter part
 of a file name and choose **Search**. Codex ranks fuzzy matches from the
 current workspace. The list shows up to 64 relative paths. Search results
@@ -116,6 +121,10 @@ Use **Workspace settings → Search workspace messages** (Ctrl+Shift+H)
 to search local text in open and archived chats.
 It returns up to 50 matches, newest first, and stops after 40,000 fragments,
 16 million characters or two seconds. Search terms stay on this device.
+On first open, Agents indexes existing messages by conversation and sequence
+in a single transaction. Large histories can take longer to open during
+this upgrade. Older writers remain supported by an insert trigger.
+
 The live view shows up to 4,000 stored fragments or two million characters. Use
 **View earlier text** to page through older local messages. Reviewing a
 text attachment or a selected passage lets you put it into an unsent draft.
@@ -257,7 +266,8 @@ The chat host handles explicit preview and draft insertion separately.
 For `threads` and `archived_threads`, the optional single-line `search`
 string filters titles in the workspace and is limited to 256 UTF-8 bytes. Each lookup
 returns up to 32 options with the native thread ID, a one-line title and
-an update timestamp on the next line. Each native thread ID must match
+a UTC timestamp on the next line. Use exactly `YYYY-MM-DDTHH:MM:SSZ`,
+without fractional seconds or a numeric offset. Each native thread ID must match
 `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` in full. For `thread_messages`, supply the
 selected ID as `thread`. Providers must check the workspace and thread
 identity before returning any text. Return up to 64 recent user and
@@ -293,7 +303,7 @@ Providers with `thread_actions` advertise both `threads` and
 `archived_threads`. A dedicated process receives `v: 1` and
 `op: "thread_action"` with `action` (`rename`, `archive` or `restore`),
 the selected `thread` ID and `expected` (the displayed title or preview,
-one LF, then its UTC timestamp). The optional `search` and `cursor` refer
+one LF, then the same UTC timestamp in `YYYY-MM-DDTHH:MM:SSZ` format). The optional `search` and `cursor` refer
 to the original title-list page. A rename also requires `name`, a
 printable title of up to 256 UTF-8 bytes with normalized spacing.
 Archive additionally requires the `archive_descendants` capability and

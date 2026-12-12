@@ -7,6 +7,7 @@ from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QFileDialog,
     QHBoxLayout,
     QInputDialog,
@@ -34,7 +35,7 @@ from ui_common import (
     plain_label,
     provider_name,
 )
-from ui_composer import Composer, confirm_text, normalize_editor_text
+from ui_composer import Composer, _text_dialog, confirm_text, editor_text, normalize_editor_text
 from ui_file_search import WorkspaceFileSearchDialog
 from ui_find import TranscriptSearch
 from ui_image import ImageSendTarget, confirm_image, confirm_images, load_image, load_images
@@ -57,6 +58,7 @@ class ConversationWindow(AgentsSurface):
         self._providers = {}
         self._messages = []
         self._messages_conversation = None
+        self._flash_is_transcript = False
         self._activity_previews = []
         self._runs = []
         self._linked_run = None
@@ -295,6 +297,7 @@ class ConversationWindow(AgentsSurface):
             self._draft_pending = False
             self._model_dirty = False
 
+        self.composer.cancel_attachment()
         super().closeEvent(event)
 
     def hideEvent(self, event):
@@ -362,6 +365,7 @@ class ConversationWindow(AgentsSurface):
         update_transcript = self._messages_conversation != self.conversation_id or not conversation
         if update_transcript:
             self._messages = []
+            self._clear_transcript_error()
         self._last_prompt = ""
         can_delegate = False
         summary = None
@@ -370,9 +374,12 @@ class ConversationWindow(AgentsSurface):
         if conversation:
             try:
                 self._messages = self.backend.messages(self.conversation_id)
-                update_transcript = True
             except BACKEND_ERRORS as error:
-                self._show_error(str(error))
+                if self.flash.isHidden() or self._flash_is_transcript:
+                    self._show_error(str(error), transcript=True)
+            else:
+                update_transcript = True
+                self._clear_transcript_error()
 
             try:
                 self._last_prompt = self.backend.last_prompt(self.conversation_id)
@@ -834,6 +841,7 @@ class ConversationWindow(AgentsSurface):
 
         self._close_catalog()
         self._close_file_search()
+        self.composer.cancel_attachment()
         self.conversation_id = identity
         self._linked_run = None
         self._model_dirty = False
@@ -1265,9 +1273,15 @@ class ConversationWindow(AgentsSurface):
         self._draft_pending = False
         self._load_draft("")
 
-    def _show_error(self, message):
+    def _show_error(self, message, *, transcript=False):
+        self._flash_is_transcript = transcript
         self.flash.setText(message)
         self.flash.show()
+
+    def _clear_transcript_error(self):
+        if self._flash_is_transcript:
+            self.flash.hide()
+            self._flash_is_transcript = False
 
     def _edit_thread(self, **values):
         self._perform(self.backend.edit, self.conversation_id, **values)
@@ -1490,6 +1504,7 @@ class ConversationWindow(AgentsSurface):
         self._draft_pending = False
         self._model_dirty = False
         self._close_catalog()
+        self.composer.cancel_attachment()
         self.conversation_id = None
         self._linked_run = None
         if self._pending_focus is not None and self._pending_focus[0] == identity:
@@ -1532,10 +1547,21 @@ class ConversationWindow(AgentsSurface):
 
     def _stop_all(self):
         runs = [run for run in self._runs if self._can_cancel(run)]
+        if not runs:
+            return
         roots = {run["id"] for run in runs if not run.get("parent")}
+        errors = []
         for run in runs:
-            if run.get("parent") not in roots:
-                self._run_action("cancel", (run["id"],))
+            if run.get("parent") in roots:
+                continue
+            try:
+                self.backend.cancel(run["id"])
+            except BACKEND_ERRORS as error:
+                errors.append(f"Run {run['id']} · {error}")
+        self.flash.hide()
+        self.refresh()
+        if errors:
+            self._show_error("\n".join(errors))
 
     def _run_action(self, operation, args):
         actions = {
@@ -1591,13 +1617,8 @@ class ConversationWindow(AgentsSurface):
         if not provider:
             return
 
-        objective, accepted = QInputDialog.getMultiLineText(
-            self,
-            "Worker objective",
-            "Include only task instructions and context approved for this worker.",
-        )
-        objective = objective.strip()
-        if not accepted or not objective:
+        objective = self._worker_objective()
+        if not objective:
             return
 
         if not self.refresh():
@@ -1637,6 +1658,18 @@ class ConversationWindow(AgentsSurface):
             return
 
         self._perform(self.backend.delegate, conversation_id, provider, objective, reviewed_route=route)
+
+    def _worker_objective(self):
+        dialog, editor = _text_dialog(
+            self, "Worker objective", "Include only task instructions and context approved for this worker.",
+            "", "Review objective", read_only=False,
+        )
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                return editor_text(editor).strip()
+            return None
+        finally:
+            dialog.deleteLater()
 
     def _summarize(self):
         if not self._save_model() or self._model_dirty:

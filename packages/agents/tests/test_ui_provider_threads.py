@@ -370,6 +370,20 @@ class ProviderThreadsTests(unittest.TestCase):
         self.chat.refresh()
         return self.open_browser()
 
+    def test_invalid_timestamps_disable_changes_before_review(self):
+        browser = self.action_browser()
+        self.pending[-1].set_result([
+            {"id": "fraction", "text": "Title\n2026-01-01T12:00:00.000Z"},
+            {"id": "offset", "text": "Title\n2026-01-01T12:00:00+00:00"},
+            {"id": "date", "text": "Title\n2026-02-30T12:00:00Z"},
+        ])
+        browser.poll_result()
+        self.assertEqual(browser.threads.count(), 3)
+        for row in range(3):
+            browser.threads.setCurrentRow(row)
+            self.assertFalse(browser.rename_button.isEnabled())
+            self.assertFalse(browser.archive_button.isEnabled())
+
     def test_archive_confirms_exact_native_row_and_uses_current_page_cursor(self):
         before = self.backend.snapshot()["conversations"]
         browser = self.action_browser(paged=True)

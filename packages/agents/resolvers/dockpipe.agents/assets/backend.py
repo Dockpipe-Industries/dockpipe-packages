@@ -276,6 +276,7 @@ class Backend(History):
         super().__init__(self.state, owner)
         self.providers = providers
         self.turns = {}
+        self._reaping_turns = {}
         self.inspections = {}
         self._active_thread_action = None
         self._closing_worker = None
@@ -290,6 +291,19 @@ class Backend(History):
         self._prelaunch_outcomes = {}
         self.questions = {}
         self._terminal = TerminalOutput()
+
+    def _prune_reaping_turns(self):
+        """Drop finished cleanup owners while holding the backend lock."""
+        completed = [rid for rid, turn in self._reaping_turns.items() if not turn.worker.is_alive()]
+        for rid in completed:
+            del self._reaping_turns[rid]
+
+    def _retire_turn(self, rid):
+        """Remove active-run tracking while retaining any outstanding reaper."""
+        self._prune_reaping_turns()
+        turn = self.turns.pop(rid, None)
+        if turn is not None and turn.worker.is_alive():
+            self._reaping_turns[rid] = turn
 
     def _provider(self, name):
         provider = self.providers.get(name)
@@ -516,7 +530,8 @@ class Backend(History):
                 SELECT 1 FROM runs
                 WHERE status IN ('running','approval','question','cancelling') LIMIT 1
             """).fetchone()
-            if self.turns or busy or self._uncertain_writer() or self._active_thread_action is not None:
+            self._prune_reaping_turns()
+            if self.turns or self._reaping_turns or busy or self._uncertain_writer() or self._active_thread_action is not None:
                 raise ValueError("Wait for current work and native cleanup before changing a thread.")
             if len(self.inspections) >= 4:
                 raise ValueError("No free metadata operation slots.")
@@ -622,6 +637,7 @@ class Backend(History):
     def snapshot(self):
         with self.lock:
             self._retry_prelaunch_outcomes()
+            self._prune_reaping_turns()
             if self.storage_failure:
                 raise ValueError(self.storage_failure)
             conversations, runs = self.snapshot_rows()
@@ -773,11 +789,12 @@ class Backend(History):
         return targets
 
     def _reserve(self, count):
+        self._prune_reaping_turns()
         if self._active_thread_action is not None:
             raise ValueError("Wait for the native thread change and cleanup before starting a turn.")
         if self.storage_failure:
             raise ValueError(self.storage_failure)
-        if not self.owner or len(self.turns) + count > MAX_WORKERS:
+        if not self.owner or len(self.turns) + len(self._reaping_turns) + count > MAX_WORKERS:
             raise ValueError("The chat owner has no free worker slots.")
 
     def _request(self, chat, provider, prompt, model, child=False, read_only=False):
@@ -891,7 +908,7 @@ class Backend(History):
         finally:
             if not committed:
                 for rid in staged:
-                    self.turns.pop(rid, None)
+                    self._retire_turn(rid)
             ready.set()
 
         if failed:
@@ -1284,7 +1301,7 @@ class Backend(History):
                     # and the original draft guard until this transaction saves.
                     self._prelaunch_outcomes[rid] = dict(event)
                     return
-                self.turns.pop(rid, None)
+                self._retire_turn(rid)
                 self.questions.pop(rid, None)
                 self.seen_decisions.pop(rid, None)
                 self.pending_receipts.pop(rid, None)
@@ -1342,7 +1359,7 @@ class Backend(History):
                 self.db.commit()
                 if settled_draft is not None:
                     self._draft_recovery.pop(settled_draft, None)
-                self.turns.pop(rid, None)
+                self._retire_turn(rid)
                 self.questions.pop(rid, None)
                 self.seen_decisions.pop(rid, None)
                 self.pending_receipts.pop(rid, None)
@@ -1563,7 +1580,7 @@ class Backend(History):
             for rid in targets:
                 if rid in self.turns:
                     self.turns[rid].cancel()
-            with self.db:
+            with self.event_transaction(True):
                 for rid in targets:
                     if rid in self.proposals:
                         cancelled_proposals.append(rid)
@@ -1589,11 +1606,13 @@ class Backend(History):
             for future, turn in inspections:
                 future.cancel()
                 turn.cancel()
+            self._prune_reaping_turns()
+            reaping = list(self._reaping_turns.values())
             active = list(self.turns.items())
             for _, turn in active:
                 turn.cancel()
             try:
-                with self.db:
+                with self.event_transaction(True):
                     for rid in self.proposals:
                         self.db.execute("""
                             UPDATE runs SET status='cancelled',approval_id='',approval_text='' WHERE id=?
@@ -1609,10 +1628,11 @@ class Backend(History):
             # worker, which checks cancellation before sending the request.
             turn.worker.join(timeout=max(0, inspection_deadline - time.monotonic()))
         chat_deadline = started + CHAT_CLOSE_SECONDS
-        for _, turn in active:
+        owned_workers = [turn for _, turn in active]
+        owned_workers.extend(reaping)
+        for turn in owned_workers:
             turn.worker.join(timeout=max(0, chat_deadline - time.monotonic()))
         action_workers = [turn for _, turn in inspections if turn.request.get("op") == "thread_action"]
-        owned_workers = [turn for _, turn in active]
         owned_workers.extend(action_workers)
         pending = [turn for turn in owned_workers if turn.worker.is_alive()]
         if not pending:
@@ -1635,6 +1655,7 @@ class Backend(History):
         for turn in pending:
             turn.worker.join()
         with self.lock:
+            self._prune_reaping_turns()
             self._retry_prelaunch_outcomes()
             self.db.close()
 

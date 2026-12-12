@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 import unittest
 from concurrent.futures import Future
 from pathlib import Path
@@ -527,9 +527,26 @@ class AgentsSurfaceTests(unittest.TestCase):
 
         messages[-1]["text"] += " A later update."
         chat.refresh()
+        self.assertFalse(chat.flash.isVisible())
         self.assertIn("A later update.", chat.transcript.toPlainText())
         self.assertEqual(chat.transcript.textCursor().selectedText(), "this selection")
         self.assertEqual(chat.transcript.textCursor().selectionStart(), selection)
+
+    def test_transcript_recovery_does_not_hide_a_pending_draft_save_error(self):
+        identity = self.backend.create()
+        chat = self.show_view("chat", identity)
+        with patch.object(self.backend, "messages", side_effect=sqlite3.OperationalError("database is busy")):
+            chat.refresh()
+        self.assertIn("database is busy", chat.flash.text())
+
+        chat.composer.setPlainText("Keep this unsent draft")
+        with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("database is busy")):
+            self.assertFalse(chat._save_draft())
+        self.assertIn("Draft could not be saved", chat.flash.text())
+        chat.refresh()
+        self.assertTrue(chat.flash.isVisible())
+        self.assertIn("Draft could not be saved", chat.flash.text())
+        self.assertEqual(chat.composer.draft_text(), "Keep this unsent draft")
 
     def test_switch_clears_old_transcript_when_new_history_read_fails(self):
         original = self.backend.create()
@@ -1209,6 +1226,32 @@ class AgentsSurfaceTests(unittest.TestCase):
         QTest.mouseClick(chat.run_panel.stop, Qt.MouseButton.LeftButton)
         self.assertIn(("cancel", question["id"]), self.backend.calls)
 
+    def test_stop_all_attempts_each_root_and_retains_earlier_errors(self):
+        identity = self.backend.create()
+        first = self.backend.add_run(identity)
+        self.backend.add_run(identity, parent=first["id"])
+        second = self.backend.add_run(identity, provider="peer")
+        chat = self.show_view("chat", identity)
+
+        with (
+            patch.object(self.backend, "cancel", side_effect=[sqlite3.OperationalError("database is busy"), None]) as stop,
+            patch.object(chat, "refresh", wraps=chat.refresh) as refresh,
+        ):
+            chat.stop.click()
+        self.assertEqual(stop.call_args_list, [call(first["id"]), call(second["id"])])
+        refresh.assert_called_once_with()
+        self.assertTrue(chat.flash.isVisible())
+        self.assertIn(f"Run {first['id']} · database is busy", chat.flash.text())
+
+        with (
+            patch.object(self.backend, "cancel") as stop,
+            patch.object(chat, "refresh", wraps=chat.refresh) as refresh,
+        ):
+            chat.stop.click()
+        self.assertEqual(stop.call_args_list, [call(first["id"]), call(second["id"])])
+        refresh.assert_called_once_with()
+        self.assertFalse(chat.flash.isVisible())
+
     def test_failed_draft_save_blocks_switch_until_retry_succeeds(self):
         original = self.backend.create()
         other = self.backend.create()
@@ -1627,7 +1670,7 @@ class AgentsSurfaceTests(unittest.TestCase):
 
         with (
             patch.object(chat, "_pick_provider", return_value="fake"),
-            patch("ui_main.QInputDialog.getMultiLineText", return_value=("read files", True)),
+            patch.object(chat, "_worker_objective", return_value="read files"),
             patch.object(self.backend, "_start") as start,
         ):
             with patch("ui_main.confirm_text", side_effect=change_model):
@@ -1648,6 +1691,36 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.backend.add_run(conversation_id, status="failure")
         chat = self.show_view("chat", conversation_id)
         self.assertFalse(chat.run_panel.delegate_button.isEnabled())
+
+    def test_worker_objective_dialog_preserves_nonbreaking_space_in_review_and_dispatch(self):
+        identity = self.backend.create()
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        self.backend.add_run(identity, status="success")
+        chat = self.show_view("chat", identity)
+        objective = "Read notes\u00a0file.txt"
+        route = {"model": "", "reasoning": ""}
+
+        def enter_objective():
+            dialog = QApplication.activeModalWidget()
+            try:
+                editor = dialog.findChild(QPlainTextEdit)
+                editor.setPlainText(objective)
+                review = next(button for button in dialog.findChildren(QPushButton) if button.text() == "Review objective")
+                review.click()
+            finally:
+                if QApplication.activeModalWidget() is dialog:
+                    dialog.reject()
+
+        with (
+            patch.object(chat, "_pick_provider", return_value="fake"),
+            patch.object(self.backend, "worker_route", return_value=route, create=True),
+            patch.object(self.backend, "delegate", create=True) as delegate,
+            patch("ui_main.confirm_text", return_value=True) as confirm,
+        ):
+            QTimer.singleShot(0, enter_objective)
+            chat._delegate()
+        self.assertEqual(confirm.call_args.args[3], objective)
+        delegate.assert_called_once_with(identity, "fake", objective, reviewed_route=route)
 
     def test_delegate_uses_backend_options_and_explains_worker_budget(self):
         conversation_id = self.backend.create()
