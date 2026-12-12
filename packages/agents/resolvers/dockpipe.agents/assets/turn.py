@@ -180,6 +180,8 @@ class Turn:
         # Host-owned evidence; adapter events cannot assert non-dispatch.
         self.launch_failed = False
         self.cancelled_before_launch = False
+        self.dispatch_started = False
+        self.startup_failed_before_dispatch = False
         self.writer_stopped = False
         self.forced_kill = False
         self.lock = threading.Lock()
@@ -204,10 +206,24 @@ class Turn:
         # inspection owner alive through interpreter shutdown to reap it.
         self.worker = threading.Thread(target=self._run, daemon=not self.inspection)
 
-    def _stop_writer(self):
+    def _stop_writer_locked(self):
         """Wake an idle writer without needing space in the control queue."""
         self.writer_shutdown.set()
         self.writer_wakeup.set()
+
+    def _claim_write(self, message):
+        # The single writer and completion serialize admission here. A
+        # successful claim owns just this frame, even if done arrives while
+        # the pipe is blocked. No pipe operation may hold the state lock.
+        with self.lock:
+            if self.writer_shutdown.is_set() or self.completion_received:
+                return False
+            operation = message.get("op")
+            if operation == "inspect" and self._inspection_stopped_locked():
+                return False
+            if operation in ("start", "inspect"):
+                self.dispatch_started = True
+            return True
 
     def _write(self):
         try:
@@ -219,18 +235,10 @@ class Turn:
                         message = self.commands.get_nowait()
                     except queue.Empty:
                         break
-                    # Completion abandons queued controls. A write already in
-                    # progress may settle, but must not start another command.
-                    if self.writer_shutdown.is_set():
+                    payload = json.dumps(message, ensure_ascii=False).encode("utf-8") + b"\n"
+                    if not self._claim_write(message):
                         return
-                    payload = json.dumps(message, ensure_ascii=False).encode("utf-8")
-                    if self.writer_shutdown.is_set():
-                        return
-                    if message.get("op") == "inspect":
-                        with self.lock:
-                            if self._inspection_stopped_locked():
-                                return
-                    self.process.stdin.write(payload + b"\n")
+                    self.process.stdin.write(payload)
                     self.process.stdin.flush()
         except (OSError, ValueError):
             if not self.writer_shutdown.is_set() and not self._exited():
@@ -380,6 +388,14 @@ class Turn:
                 if not line:
                     return
 
+    def _pipe_timeout(self, maximum):
+        """Share the remaining Stop budget across EOF reads and both I/O joins."""
+        with self.lock:
+            if self.cancelled_at is None:
+                return maximum
+            remaining = self.cancelled_at + CANCEL_CONFIRM_SECONDS - time.monotonic()
+        return max(0, min(maximum, remaining))
+
     def _line(self, final=False):
         started = time.monotonic()
         exited_at = None
@@ -389,7 +405,7 @@ class Turn:
             if final and now - started >= 5:
                 raise ValueError("Timed out waiting for provider EOF.")
             try:
-                line = self.lines.get(timeout=0.2)
+                line = self.lines.get(timeout=self._pipe_timeout(0.2))
                 if line is None:
                     raise ValueError("Provider stream failed.")
                 return line
@@ -414,7 +430,7 @@ class Turn:
             if event["type"] == "done":
                 with self.lock:
                     self.completion_received = True
-                    self._stop_writer()
+                    self._stop_writer_locked()
                 return event
             self.callback(event)
         raise ValueError("Too many events.")
@@ -475,34 +491,66 @@ class Turn:
             return False
         return session_drained(self.process.pid)
 
+    def _startup_session_drained(self, deadline):
+        """Observe an undispatched child's exit before reaping its pinned group."""
+        if not self.owns_group or sys.platform != "linux":
+            return False
+        while True:
+            try:
+                observed = os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except OSError:
+                return False
+            if observed is not None:
+                return session_drained(self.process.pid)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.01, remaining))
+
     def _run(self):
         if self.start_gate is not None and not self.start_gate():
             return
         deadline = None
+        reap_pending = False
         terminal = {
             "type": "done",
             "status": "unknown",
             "text": "Lost provider confirmation. Check the native session before continuing.",
         }
         try:
-            if self.inspection:
-                if self.deadline_at is None:
-                    self.deadline_at = time.monotonic() + MAX_INSPECTION_SECONDS
-                    deadline = threading.Timer(MAX_INSPECTION_SECONDS, self.cancel)
+            try:
+                if self.inspection:
+                    if self.deadline_at is None:
+                        self.deadline_at = time.monotonic() + MAX_INSPECTION_SECONDS
+                        deadline = threading.Timer(MAX_INSPECTION_SECONDS, self.cancel)
+                        deadline.daemon = True
+                        deadline.start()
+                    if not self._launch_inspection():
+                        terminal = {"type": "done", "status": "cancelled"}
+                        return
+                else:
+                    deadline = threading.Timer(MAX_SECONDS, self.cancel)
                     deadline.daemon = True
+                    if not self._launch_chat():
+                        terminal = {"type": "done", "status": "cancelled"}
+                        return
                     deadline.start()
-                if not self._launch_inspection():
-                    terminal = {"type": "done", "status": "cancelled"}
-                    return
-            else:
-                deadline = threading.Timer(MAX_SECONDS, self.cancel)
-                deadline.daemon = True
-                if not self._launch_chat():
-                    terminal = {"type": "done", "status": "cancelled"}
-                    return
-                deadline.start()
-            self.reader.start()
-            self.writer.start()
+                self.reader.start()
+                self.writer.start()
+            except RuntimeError as error:
+                if isinstance(error, RecursionError):
+                    raise
+                with self.lock:
+                    # Close writer admission before checking whether its first
+                    # frame could have started, even if Thread.start raised late.
+                    self._stop_writer_locked()
+                    self.startup_failed_before_dispatch = not self.dispatch_started
+                if self.startup_failed_before_dispatch:
+                    terminal = {
+                        "type": "done", "status": "failure",
+                        "text": "Provider I/O could not start. Prompt was not sent.",
+                    }
+                return
             result = self._read()
             if self._line(final=True):
                 raise ValueError("Unexpected data after completion.")
@@ -521,7 +569,8 @@ class Turn:
                 else:
                     terminal = {"type": "done", "status": "failure", "text": "Cannot start provider."}
         finally:
-            self._stop_writer()
+            with self.lock:
+                self._stop_writer_locked()
             self.finished.set()
             if self.process is None:
                 self.writer_stopped = True
@@ -530,26 +579,51 @@ class Turn:
             self.kill()
             if self.process:
                 late_chat = not self.inspection and self.cancelled_before_launch
+                startup_unsent = not self.inspection and self.startup_failed_before_dispatch
                 drained = late_chat and self._late_session_drained()
+                startup_by = time.monotonic() + self._pipe_timeout(1)
+                if startup_unsent:
+                    drained = self._startup_session_drained(startup_by)
                 while True:
                     try:
                         with self.reap_lock:
-                            self.process.wait(timeout=1)
+                            timeout = 1 if self.inspection or late_chat else self._pipe_timeout(1)
+                            if startup_unsent:
+                                timeout = max(0, startup_by - time.monotonic())
+                            self.process.wait(timeout=timeout)
                     except subprocess.TimeoutExpired:
                         if not self.inspection and not late_chat:
+                            reap_pending = True
                             break
                         # Keep the inspection slot or undispatched chat
                         # reservation while the late child is still alive.
                     else:
-                        if late_chat:
+                        if late_chat or startup_unsent:
                             self.writer_stopped = drained
                         break
                 if self.reader.ident is None:
                     self.process.stdout.close()
                 elif self.reader.is_alive():
-                    self.reader.join(timeout=1)
+                    self.reader.join(timeout=self._pipe_timeout(1))
                 if self.writer.ident is None:
                     self.process.stdin.close()
                 elif self.writer.is_alive():
-                    self.writer.join(timeout=1)
-            self.callback(terminal)
+                    self.writer.join(timeout=self._pipe_timeout(1))
+            if self.startup_failed_before_dispatch and not self.writer_stopped:
+                terminal = {
+                    "type": "done", "status": "unknown",
+                    "text": "Prompt was not sent, but provider shutdown is unconfirmed. Check its processes before continuing.",
+                }
+            try:
+                self.callback(terminal)
+            finally:
+                if reap_pending:
+                    # Report within Stop's budget while the existing owner
+                    # keeps waiting for the child. The reservation stays held.
+                    while True:
+                        try:
+                            with self.reap_lock:
+                                self.process.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
+                            continue
+                        break

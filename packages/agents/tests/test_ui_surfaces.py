@@ -507,6 +507,50 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(scroll.value(), 15)
         self.assertTrue(chat.transcript.toPlainText().endswith("Streaming incremental reply"))
 
+    def test_transcript_read_failure_preserves_current_content_and_selection(self):
+        conversation_id = self.backend.create()
+        messages = [{"role": "assistant", "text": "Keep this selection."}]
+        self.backend.history[conversation_id] = messages
+        chat = self.show_view("chat", conversation_id)
+        chat.transcript.setTextCursor(chat.transcript.document().find("this selection"))
+        before = chat.transcript.toPlainText()
+        selection = chat.transcript.textCursor().selectionStart()
+        self.assertTrue(chat.fork.isEnabled())
+
+        with patch.object(self.backend, "messages", side_effect=sqlite3.OperationalError("database is busy")):
+            chat.refresh()
+            self.assertIn("database is busy", chat.flash.text())
+            self.assertEqual(chat.transcript.toPlainText(), before)
+            self.assertEqual(chat.transcript.textCursor().selectedText(), "this selection")
+            self.assertEqual(chat.transcript.textCursor().selectionStart(), selection)
+            self.assertTrue(chat.fork.isEnabled())
+
+        messages[-1]["text"] += " A later update."
+        chat.refresh()
+        self.assertIn("A later update.", chat.transcript.toPlainText())
+        self.assertEqual(chat.transcript.textCursor().selectedText(), "this selection")
+        self.assertEqual(chat.transcript.textCursor().selectionStart(), selection)
+
+    def test_switch_clears_old_transcript_when_new_history_read_fails(self):
+        original = self.backend.create()
+        target = self.backend.create()
+        self.backend.history[original] = [{"role": "assistant", "text": "Private first chat"}]
+        self.backend.history[target] = [{"role": "assistant", "text": "Second chat transcript"}]
+        chat = self.show_view("chat", original)
+        chat.transcript.setTextCursor(chat.transcript.document().find("Private first chat"))
+        self.assertTrue(chat.fork.isEnabled())
+
+        with patch.object(self.backend, "messages", side_effect=sqlite3.OperationalError("database is busy")):
+            self.assertTrue(chat._open_thread(target))
+            self.assertEqual(chat.conversation_id, target)
+            self.assertNotIn("Private first chat", chat.transcript.toPlainText())
+            self.assertFalse(chat.transcript.textCursor().hasSelection())
+            self.assertFalse(chat.fork.isEnabled())
+
+        chat.refresh()
+        self.assertIn("Second chat transcript", chat.transcript.toPlainText())
+        self.assertNotIn("Private first chat", chat.transcript.toPlainText())
+
     def test_transcript_keyboard_search_navigates_and_wraps(self):
         conversation_id = self.backend.create()
         self.backend.history[conversation_id] = [

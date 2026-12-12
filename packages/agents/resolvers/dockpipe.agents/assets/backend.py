@@ -1061,12 +1061,13 @@ class Backend(History):
         return cid
 
     @staticmethod
-    def _ended_before_launch(turn, status):
+    def _ended_before_dispatch(turn, status):
         return (
             turn is not None
             and (
                 status == "failure" and turn.launch_failed
                 or status == "cancelled" and turn.cancelled_before_launch
+                or turn.startup_failed_before_dispatch and status in ("failure", "cancelled", "unknown")
             )
         )
 
@@ -1095,8 +1096,8 @@ class Backend(History):
             if event["type"] != "done":
                 raise ValueError("Could not record the provider event.") from error
             with self.lock:
-                if self._ended_before_launch(self.turns.get(rid), event["status"]):
-                    # The adapter never started. Preserve the terminal facts
+                if self._ended_before_dispatch(self.turns.get(rid), event["status"]):
+                    # The prompt never dispatched. Preserve the terminal facts
                     # and the original draft guard until this transaction saves.
                     self._prelaunch_outcomes[rid] = dict(event)
                     return
@@ -1142,10 +1143,10 @@ class Backend(History):
                 if status == "success" and "resume" in provider.capabilities and not turn.received_thread:
                     status = "unknown"
                     self.append(rid, "system", "Provider did not confirm the native thread. Check before continuing.")
-                # Only the host can establish that no adapter process launched.
-                # Adapter failures and unknown outcomes may have consumed reports.
+                # Only the host can establish that the prompt never dispatched.
+                # Ordinary adapter failures and unknown outcomes may have consumed it.
                 source = run["source"]
-                if self._ended_before_launch(turn, status):
+                if self._ended_before_dispatch(turn, status):
                     source = UNSENT_SOURCES.get(source, source)
                 self.db.execute("""
                     UPDATE runs SET status=?,source=?,approval_id='',approval_text='' WHERE id=?

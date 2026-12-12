@@ -56,6 +56,7 @@ class ConversationWindow(AgentsSurface):
         self._conversations = {}
         self._providers = {}
         self._messages = []
+        self._messages_conversation = None
         self._activity_previews = []
         self._runs = []
         self._linked_run = None
@@ -358,7 +359,9 @@ class ConversationWindow(AgentsSurface):
         if not self._draft_pending:
             self._load_draft(conversation.get("draft") or "")
 
-        self._messages = []
+        update_transcript = self._messages_conversation != self.conversation_id or not conversation
+        if update_transcript:
+            self._messages = []
         self._last_prompt = ""
         can_delegate = False
         summary = None
@@ -367,6 +370,11 @@ class ConversationWindow(AgentsSurface):
         if conversation:
             try:
                 self._messages = self.backend.messages(self.conversation_id)
+                update_transcript = True
+            except BACKEND_ERRORS as error:
+                self._show_error(str(error))
+
+            try:
                 self._last_prompt = self.backend.last_prompt(self.conversation_id)
                 can_delegate = self.backend.can_delegate(self.conversation_id)
                 summary = self.backend.summary_availability(self.conversation_id)
@@ -379,9 +387,11 @@ class ConversationWindow(AgentsSurface):
                       if run["conversation"] == self.conversation_id]
         link_resolved = self._include_linked_run(run_to_focus)
         workers = {run["id"] for run in self._runs if run.get("parent")}
-        if self.transcript.update_messages(self.conversation_id, self._messages, self._providers, workers):
-            self._activity_previews = activity_previews(self._messages, self._providers)
-            self.transcript_search.refresh_matches()
+        if update_transcript:
+            self._messages_conversation = self.conversation_id
+            if self.transcript.update_messages(self.conversation_id, self._messages, self._providers, workers):
+                self._activity_previews = activity_previews(self._messages, self._providers)
+                self.transcript_search.refresh_matches()
 
         new_request = self.run_panel.update_runs(
             conversation, self._runs, self._providers, can_delegate, worker_options, budget_reached,

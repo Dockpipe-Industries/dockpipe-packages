@@ -124,8 +124,11 @@ dashboard lists by default. Close views before uninstalling.
 
 ## Routing and permissions
 
-A lead receives new prompts. If every selected adapter fails or stops before
-launch, Agents restores the unsent prompt text unless you edited the draft.
+A lead receives new prompts. Agents restores the unsent prompt text when
+all selected routes are known to have failed or stopped before dispatch,
+unless you edited the draft. This includes a local I/O thread failing to
+start before any write was claimed. A restored draft does not prove the
+adapter process exited. The workspace stays reserved if shutdown is uncertain.
 If history is busy, leave the chat open while Agents retries the save.
 Closing before the retry succeeds can leave the run marked unknown on
 reopen. The original prompt remains in the transcript. Reattach any images
@@ -286,7 +289,9 @@ A single terminal `done` must carry a `status` of
 `success`, `failure`, `cancelled` or `unknown`. The client limits output
 to 256 KiB per line, 8 MiB and 50,000 events per turn. Timeout is 30 minutes
 with five seconds for graceful cancellation and six seconds overall for
-confirmation. Providers may impose lower limits.
+confirmation. Waiting for the pipe reader and writer shares that same
+budget. Completion discards queued controls. A write already claimed can
+finish. Providers may impose lower limits.
 
 A provider advertising `image` accepts an optional `image` field on start
 with a canonical base64 PNG or JPEG data URL. A provider advertising both
