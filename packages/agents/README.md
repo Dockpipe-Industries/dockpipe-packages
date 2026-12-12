@@ -143,6 +143,9 @@ provider. If the adapter queue rejected it, Agents records a correction.
 When history is busy, Agents keeps that correction in memory until the
 next control or the end of the turn. It never retries the instruction.
 Closing before the correction is saved can leave delivery unconfirmed.
+If the final history save also fails, Agents displays a storage error and
+discards the pending correction even if the window stays open. The transcript
+can still show **Delivery unconfirmed** for that rejected instruction.
 
 If you choose Stop while an adapter is starting, Agents records the request
 without waiting for the operating system to finish launching it. A process
