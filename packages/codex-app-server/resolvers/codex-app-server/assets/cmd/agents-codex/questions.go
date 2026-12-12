@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"dockpipe.packages/codex-app-server/providersession"
 )
@@ -50,6 +53,7 @@ func (q *question) show(output *outputStream) {
 	for _, option := range q.prompt.Options {
 		options = append(options, questionOption{ID: option.OptionRef, Label: option.Label})
 	}
+	distinguishChoices(options)
 	output.write(outputMessage{Type: "question", ID: q.id, Text: q.prompt.Summary, Options: &options})
 }
 
@@ -78,4 +82,38 @@ func (a *adapter) answer(ctx context.Context, response providersession.UserInput
 		defer cancel()
 		return a.supervisor.RespondUserInput(ctx, response)
 	})
+}
+
+// Native answers use opaque option references. The UI additionally requires
+// distinct labels, even when the original choices differ only by case.
+func distinguishChoices(options []questionOption) {
+	for index := range options {
+		label := strings.TrimSpace(options[index].Label)
+		if !containsLabel(options[:index], label) {
+			continue
+		}
+		// Reserve all original names, including later choices. With at most
+		// sixteen options a free numbered prefix always exists.
+		for number := index + 1; ; number++ {
+			prefix := fmt.Sprintf("[%d] ", number)
+			for len(prefix)+len(label) > 128 {
+				_, size := utf8.DecodeLastRuneInString(label)
+				label = label[:len(label)-size]
+			}
+			candidate := prefix + strings.TrimSpace(label)
+			if !containsLabel(options, candidate) {
+				options[index].Label = candidate
+				break
+			}
+		}
+	}
+}
+
+func containsLabel(options []questionOption, label string) bool {
+	for _, option := range options {
+		if strings.EqualFold(strings.TrimSpace(option.Label), label) {
+			return true
+		}
+	}
+	return false
 }

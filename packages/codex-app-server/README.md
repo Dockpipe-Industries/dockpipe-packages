@@ -132,13 +132,19 @@ unversioned updates are displayed literally. The model catalog advertises
 ## Provider thread changes
 
 The `thread_actions` capability adds an explicit `thread_action` request
-for one provider metadata change. It starts a separate App Server with the
+for a reviewed provider operation. It starts a separate App Server with the
 inspection launch restrictions. It does not start a model turn, adopt a
 continuation, edit local chats or enable writes through `inspect`.
 
 Use the exact native `thread` ID and the complete displayed `expected` row
 returned by `threads` for `rename` or `archive`, or by `archived_threads`
 for `restore`. Repeat the page's title `search` and input `cursor` if used.
+Archive also requires the `archive_descendants` capability and explicit
+`"include_descendants": true` consent. Codex can archive eligible spawned
+descendants even outside the selected workspace. Only the parent is
+individually validated. Restoring it may leave descendants archived.
+The bridge rejects this field on any other operation.
+
 Only `rename` accepts a new `name`, up to 256 printable UTF-8 bytes, with
 single spaces between words and no leading or trailing spaces.
 
@@ -162,7 +168,9 @@ Success requires the native RPC reply and matching notification. The only
 output is a `done` event. On success its `id` is the action and `thread`
 matches the request. A lost acknowledgement, timeout or interruption can
 leave the change unconfirmed. Refresh the provider list before deciding
-what to do next. The bridge does not retry a change.
+what to do next. The bridge does not retry a change. A confirmed change
+retains its success receipt even if child shutdown is uncertain. The bridge
+then exits nonzero to signal the cleanup problem.
 
 ## Provider inspection
 

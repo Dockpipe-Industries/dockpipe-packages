@@ -174,6 +174,18 @@ func (c *protocolClient) requestOrdered(ctx context.Context, method string, para
 func (c *protocolClient) requestWithWriteReceipt(ctx context.Context, method string, params map[string]any,
 	applied <-chan struct{}, written func(), beforeWrite ...func() error,
 ) (json.RawMessage, error) {
+	return c.requestWithReplyPolicy(ctx, method, params, applied, written, false, beforeWrite...)
+}
+
+func (c *protocolClient) requestThreadAction(ctx context.Context, method string, params map[string]any,
+	beforeWrite func() error,
+) (json.RawMessage, error) {
+	return c.requestWithReplyPolicy(ctx, method, params, nil, nil, true, beforeWrite)
+}
+
+func (c *protocolClient) requestWithReplyPolicy(ctx context.Context, method string, params map[string]any,
+	applied <-chan struct{}, written func(), keepReply bool, beforeWrite ...func() error,
+) (json.RawMessage, error) {
 	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
@@ -186,6 +198,9 @@ func (c *protocolClient) requestWithWriteReceipt(ctx context.Context, method str
 		c.mu.Unlock()
 	}()
 	if err := c.write(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}, beforeWrite...); err != nil {
+		if keepReply && !errors.Is(err, ErrClaimRejected) {
+			return bufferedActionReply(response, err)
+		}
 		return nil, err
 	}
 	if written != nil {
@@ -193,15 +208,22 @@ func (c *protocolClient) requestWithWriteReceipt(ctx context.Context, method str
 	}
 	select {
 	case result := <-response:
-		if ctx.Err() == nil {
+		if keepReply || ctx.Err() == nil {
 			if result == nil {
 				return nil, errInterruptRejected
 			}
 			return result, nil
 		}
 	case <-c.done:
-		return nil, errors.New("transport failed")
+		err := errors.New("transport failed")
+		if keepReply {
+			return bufferedActionReply(response, err)
+		}
+		return nil, err
 	case <-ctx.Done():
+		if keepReply {
+			return bufferedActionReply(response, ctx.Err())
+		}
 	}
 	if method == "turn/interrupt" {
 		// The lifecycle owner checks for a matching terminal event before
@@ -224,6 +246,19 @@ func (c *protocolClient) requestWithWriteReceipt(ctx context.Context, method str
 		c.fail(DisconnectRequestDeadline)
 	}
 	return nil, ctx.Err()
+}
+
+// A thread action also requires a matching native notice. Preserve a reply
+// already correlated by the reader if shutdown races with the requester.
+func bufferedActionReply(response <-chan json.RawMessage, err error) (json.RawMessage, error) {
+	select {
+	case result := <-response:
+		if result != nil {
+			return result, nil
+		}
+	default:
+	}
+	return nil, err
 }
 
 func (c *protocolClient) notify(ctx context.Context, method string, params map[string]any) error {

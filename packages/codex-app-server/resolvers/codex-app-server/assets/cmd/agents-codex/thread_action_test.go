@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"dockpipe.packages/codex-app-server/appserversupervisor"
 )
 
 const (
@@ -17,19 +19,21 @@ const (
 )
 
 type actionFixture struct {
-	Version   int    `json:"v"`
-	Operation string `json:"op"`
-	Thread    string `json:"thread"`
-	Action    string `json:"action"`
-	Expected  string `json:"expected"`
-	Name      string `json:"name,omitempty"`
-	Search    string `json:"search,omitempty"`
-	Cursor    string `json:"cursor,omitempty"`
+	IncludeDescendants bool   `json:"include_descendants,omitempty"`
+	Version            int    `json:"v"`
+	Operation          string `json:"op"`
+	Thread             string `json:"thread"`
+	Action             string `json:"action"`
+	Expected           string `json:"expected"`
+	Name               string `json:"name,omitempty"`
+	Search             string `json:"search,omitempty"`
+	Cursor             string `json:"cursor,omitempty"`
 }
 
 func actionFrame(action string) actionFixture {
 	request := actionFixture{
-		Version: 1, Operation: "thread_action", Thread: fixtureThreadID,
+		IncludeDescendants: action == "archive",
+		Version:            1, Operation: "thread_action", Thread: fixtureThreadID,
 		Action: action, Expected: actionExpected, Search: "Orch", Cursor: fixtureNativeThreadCursor,
 	}
 	if action == "rename" {
@@ -57,6 +61,10 @@ func TestThreadActionRequiresExplicitClosedRequest(t *testing.T) {
 	frame := string(raw)
 	prefix := strings.TrimSuffix(frame, "}")
 	for _, invalid := range []string{
+		strings.Replace(frame, `"include_descendants":true,`, "", 1),
+		strings.Replace(frame, "true", "false", 1),
+		strings.Replace(frame, "true", `"true"`, 1),
+		strings.Replace(frame, "archive", "restore", 1),
 		prefix + `,"state_dir":"/unused"}`,
 		prefix + `,"section":"threads"}`,
 		prefix + `,"thread":"substitute"}`,
@@ -284,4 +292,24 @@ func recordThreadAction(action string) error {
 	defer marker.Close()
 	_, err = marker.WriteString(action)
 	return err
+}
+
+func TestThreadActionShutdownDoesNotChangeWriteOutcome(t *testing.T) {
+	request := appserversupervisor.ThreadActionRequest{
+		Action: "archive", Thread: fixtureThreadID, IncludeDescendants: true,
+	}
+	for status, cause := range map[string]error{
+		"success": appserversupervisor.ErrThreadActionConfirmed,
+		"unknown": appserversupervisor.ErrThreadActionUnconfirmed,
+		"failure": errors.New("preflight failed"),
+	} {
+		err := errors.Join(cause, appserversupervisor.ErrInspectionShutdownUnconfirmed)
+		result := threadActionResult(request, err, nil)
+		if !result.unconfirmedShutdown || result.Type != "done" || result.Status != status {
+			t.Fatalf("expected %s with unconfirmed shutdown, got %+v", status, result)
+		}
+		if status == "success" && (result.Thread != request.Thread || result.ID != request.Action) {
+			t.Fatal("confirmed change lost its identity")
+		}
+	}
 }

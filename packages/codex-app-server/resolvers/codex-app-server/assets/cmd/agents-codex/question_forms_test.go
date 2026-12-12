@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"dockpipe.packages/codex-app-server/providersession"
 )
@@ -168,5 +169,29 @@ func TestSingleQuestionWithCustomAnswerUsesForm(t *testing.T) {
 	q.prompt.MaxTextBytes = 0
 	if _, ok := q.response(message); ok {
 		t.Fatal("accepted a custom answer on a restricted choice")
+	}
+}
+
+func TestChoiceLabelsKeepTheirReferences(t *testing.T) {
+	long := strings.Repeat("界", 42) + "US"
+	prompt := providersession.UserInputPrompt{
+		Options: []providersession.UserInputOption{
+			{OptionRef: "one", Label: "us"},
+			{OptionRef: "two", Label: " US ", Description: "Country"},
+			{OptionRef: "three", Label: "[2] US"},
+			{OptionRef: "four", Label: long},
+			{OptionRef: "five", Label: strings.ToLower(long)},
+		},
+	}
+	options := projectField(prompt).Options
+	if options[0].Label != "us" || options[1].Label != "[3] US" || options[2].Label != "[2] US" {
+		t.Fatalf("unexpected display labels: %+v", options)
+	}
+	for index, option := range options {
+		native := prompt.Options[index]
+		if option.ID != native.OptionRef || option.Description != native.Description ||
+			!utf8.ValidString(option.Label) || len(option.Label) > 128 || containsLabel(options[:index], option.Label) {
+			t.Fatalf("invalid projection %+v for %+v", option, native)
+		}
 	}
 }
