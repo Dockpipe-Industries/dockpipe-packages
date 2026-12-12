@@ -19,11 +19,13 @@ import (
 )
 
 type idleClaim struct {
-	Evidence  string `json:"evidence"`
-	Directory string `json:"directory,omitempty"`
-	Model     string `json:"model"`
-	Reasoning string `json:"reasoning"`
-	ReadOnly  bool   `json:"read_only,omitempty"`
+	Evidence    string `json:"evidence"`
+	Directory   string `json:"directory,omitempty"`
+	Model       string `json:"model"`
+	Reasoning   string `json:"reasoning"`
+	ReadOnly    bool   `json:"read_only,omitempty"`
+	ThreadKey   string `json:"thread_key,omitempty"`
+	Predecessor string `json:"predecessor,omitempty"`
 }
 
 func sessionDirectory(requested, workspace string) (string, error) {
@@ -125,6 +127,7 @@ type idleClaimPhase uint8
 const (
 	claimPublished idleClaimPhase = iota
 	claimPrepared
+	claimStaged
 	claimConsumed
 )
 
@@ -201,32 +204,82 @@ func (claim *dispatchClaim) finish(ctx context.Context, cleanup func() error) (e
 	}
 }
 
-// reserveIdle accepts a published claim or a recoverable preparation under the
-// same process lock. Both still require native idle verification before use.
+// reserveIdle accepts one published, prepared, or verified successor claim.
+// Every reservation still requires downstream native idle verification.
 func reserveIdle(path, privateRef string, request inputMessage) (*idleReservation, error) {
 	lock, err := acquireClaimLock(path + ".lock")
 	if err != nil {
 		return nil, err
 	}
-	prepared := path + ".prepared"
-	phase := claimPublished
-	claim, err := readIdle(path)
-	if errors.Is(err, os.ErrNotExist) {
-		claim, err = readIdle(prepared)
-		phase = claimPrepared
-	} else if err == nil {
-		if _, preparedErr := os.Lstat(prepared); !errors.Is(preparedErr, os.ErrNotExist) {
-			err = errors.Join(errors.New("conflicting continuation preparation"), preparedErr)
-		}
-	}
-	if err != nil || !claim.matches(request) {
+	reservation, err := reserveLockedIdle(path, privateRef, request, lock)
+	if err != nil {
 		_ = lock.Close()
+	}
+	return reservation, err
+}
+
+func reserveLockedIdle(path, privateRef string, request inputMessage, lock *os.File) (*idleReservation, error) {
+	claim, phase, err := locateIdle(path)
+	if err != nil || !claim.matches(request) {
 		return nil, errors.Join(errors.New("idle claim policy does not match"), err)
 	}
+	if phase == claimStaged {
+		if _, err := readClaimPredecessor(path, claim); err != nil {
+			return nil, err
+		}
+		if err := promoteSuccessor(path, appserversupervisor.SyncDirectory); err != nil {
+			return nil, err
+		}
+		phase = claimPublished
+	} else if claim.Predecessor != "" {
+		// A previous owner's promotion may have stopped before syncing the
+		// published name. The predecessor must survive until that sync succeeds.
+		if err := appserversupervisor.SyncDirectory(filepath.Dir(path)); err != nil {
+			return nil, err
+		}
+	}
+	if err := retireClaimPredecessor(path, claim, appserversupervisor.SyncDirectory); err != nil {
+		return nil, err
+	}
 	return &idleReservation{
-		path: path, prepared: prepared, held: path + "." + privateRef, claim: claim, lock: lock,
+		path: path, prepared: path + ".prepared", held: path + "." + privateRef, claim: claim, lock: lock,
 		phase: phase, syncDirectory: appserversupervisor.SyncDirectory,
 	}, nil
+}
+
+// locateIdle never chooses between conflicting candidates or falls back from
+// a malformed candidate. A staged successor has its own workspace/thread key.
+func locateIdle(path string) (idleClaim, idleClaimPhase, error) {
+	candidates := []struct {
+		path  string
+		phase idleClaimPhase
+	}{
+		{path: path, phase: claimPublished},
+		{path: path + ".prepared", phase: claimPrepared},
+		{path: path + ".successor", phase: claimStaged},
+	}
+	var claim idleClaim
+	var phase idleClaimPhase
+	found := false
+	for _, candidate := range candidates {
+		current, err := readIdle(candidate.path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return idleClaim{}, 0, err
+		}
+		if found ||
+			(current.ThreadKey != "" && current.ThreadKey != filepath.Base(path)) ||
+			(candidate.phase == claimStaged && current.Predecessor == "") {
+			return idleClaim{}, 0, errors.New("ambiguous idle claim")
+		}
+		claim, phase, found = current, candidate.phase, true
+	}
+	if !found {
+		return idleClaim{}, 0, os.ErrNotExist
+	}
+	return claim, phase, nil
 }
 
 // prepare moves the claim into a recoverable namespace before turn/start is
@@ -297,7 +350,9 @@ func readIdle(path string) (idleClaim, error) {
 	decoder := json.NewDecoder(io.LimitReader(file, 1025))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&claim); err != nil || !identifier.MatchString(claim.Model) ||
-		!identifier.MatchString(claim.Reasoning) || !identifier.MatchString(claim.Evidence) || !validClaimDirectory(claim.Directory) {
+		!identifier.MatchString(claim.Reasoning) || !identifier.MatchString(claim.Evidence) || !validClaimDirectory(claim.Directory) ||
+		(claim.ThreadKey != "" && !identifier.MatchString(claim.ThreadKey)) ||
+		(claim.Predecessor != "" && (claim.ThreadKey == "" || claim.Directory == "" || !validClaimDigest(claim.Predecessor))) {
 		return idleClaim{}, errors.New("idle claim is invalid")
 	}
 	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
@@ -347,6 +402,150 @@ func (store stagedStore) Load(ctx context.Context, evidence string) ([]byte, err
 
 func (store stagedStore) Save(ctx context.Context, evidence string, data []byte) error {
 	return store.current.Save(ctx, evidence, data)
+}
+
+// publishSuccessor starts only after verified idle evidence and a confirmed
+// clean shutdown. It keeps the exact consumed claim until the verified stage
+// was durably promoted, so a later owner can finish an interrupted publication.
+func publishSuccessor(path string, claim idleClaim, reservation *idleReservation) (bool, error) {
+	syncDirectory := appserversupervisor.SyncDirectory
+	if reservation == nil {
+		lock, err := acquireClaimLock(path + ".lock")
+		if err != nil {
+			return false, err
+		}
+		defer lock.Close()
+	} else {
+		syncDirectory = reservation.syncDirectory
+	}
+	successor, staged, err := stageSuccessor(path, claim, reservation)
+	if err != nil {
+		return staged, err
+	}
+	if err := promoteSuccessor(path, syncDirectory); err != nil {
+		return true, err
+	}
+	return true, retireClaimPredecessor(path, successor, syncDirectory)
+}
+
+// stageSuccessor puts exact predecessor evidence beside the new claim. For a
+// fresh thread, the predecessor is an anchor for this attempt and owns no
+// snapshot. Both kinds of stage require that record until final publication.
+func stageSuccessor(path string, claim idleClaim, reservation *idleReservation) (idleClaim, bool, error) {
+	if claim.Directory == "" || !validClaimDirectory(claim.Directory) {
+		return idleClaim{}, false, errors.New("successor requires an attempt directory")
+	}
+	if _, _, err := locateIdle(path); !errors.Is(err, os.ErrNotExist) {
+		return idleClaim{}, false, errors.Join(errors.New("continuation already has a recoverable claim"), err)
+	}
+
+	claim.ThreadKey = filepath.Base(path)
+	held := path + "." + claim.Directory
+	var prior idleClaim
+	var removeAnchor bool
+	defer func() {
+		if removeAnchor {
+			_ = os.Remove(held)
+		}
+	}()
+	if reservation == nil {
+		if _, err := os.Lstat(held); !errors.Is(err, os.ErrNotExist) {
+			return idleClaim{}, false, errors.Join(errors.New("successor attempt already has an anchor"), err)
+		}
+		prior = idleClaim{
+			Evidence: claim.Evidence, Model: claim.Model, Reasoning: claim.Reasoning,
+			ReadOnly: claim.ReadOnly, ThreadKey: claim.ThreadKey,
+		}
+		installed, err := publishIdle(held, prior)
+		removeAnchor = installed
+		if err != nil {
+			return idleClaim{}, false, err
+		}
+	} else {
+		if reservation.path != path || reservation.phase != claimConsumed || reservation.held != held {
+			return idleClaim{}, false, errors.New("successor does not follow the consumed continuation")
+		}
+		prior = reservation.claim
+	}
+
+	digest, err := claimDigest(prior)
+	if err != nil {
+		return idleClaim{}, false, err
+	}
+	claim.Predecessor = digest
+	if _, err := readClaimPredecessor(path, claim); err != nil {
+		return idleClaim{}, false, err
+	}
+	staged, err := publishIdle(path+".successor", claim)
+	if staged {
+		removeAnchor = false
+	}
+	return claim, staged, err
+}
+
+func promoteSuccessor(path string, syncDirectory func(string) error) error {
+	if err := os.Rename(path+".successor", path); err != nil {
+		return err
+	}
+	return syncDirectory(filepath.Dir(path))
+}
+
+func claimDigest(claim idleClaim) (string, error) {
+	data, err := json.Marshal(claim)
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:]), nil
+}
+
+func validClaimDigest(value string) bool {
+	if len(value) != 2*sha256.Size {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+func readClaimPredecessor(path string, claim idleClaim) (idleClaim, error) {
+	if claim.Predecessor == "" {
+		return idleClaim{}, nil
+	}
+	prior, err := readIdle(path + "." + claim.Directory)
+	if err != nil {
+		return idleClaim{}, err
+	}
+	digest, err := claimDigest(prior)
+	if err != nil || digest != claim.Predecessor || prior.Directory == claim.Directory ||
+		prior.Evidence != claim.Evidence || prior.Model != claim.Model || prior.Reasoning != claim.Reasoning || prior.ReadOnly != claim.ReadOnly {
+		return idleClaim{}, errors.New("successor does not match the exact consumed claim")
+	}
+	return prior, nil
+}
+
+// A crash after promotion can leave the predecessor behind. Before another
+// dispatch can consume this successor, finish retiring the old generation so
+// an outdated stage cannot be accepted against that consumed claim again.
+func retireClaimPredecessor(path string, claim idleClaim, syncDirectory func(string) error) error {
+	if claim.Predecessor == "" {
+		return nil
+	}
+	directory := filepath.Dir(path)
+	prior, err := readClaimPredecessor(path, claim)
+	if errors.Is(err, os.ErrNotExist) {
+		return syncDirectory(directory)
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path + "." + claim.Directory); err != nil {
+		return err
+	}
+	if err := syncDirectory(directory); err != nil {
+		return err
+	}
+	discardAttempt(directory, prior.Directory)
+	return nil
 }
 
 // publishIdle reports whether the rename installed the claim even if the

@@ -16,9 +16,11 @@ usage, and exact one-time approval requests. Agents can steer an active turn or 
 cancellation. A cancellation is confirmed by the matching terminal event.
 After a committed start, Stop allows up to three seconds for the exact native
 turn ID and setup to finish within the host's five-second shutdown window.
-An interrupt can follow a written steer before its reply arrives. If the
-turn ID or interruption cannot be confirmed, the outcome remains unknown.
-An interrupted transport with an unconfirmed outcome reports `unknown`.
+An interrupt can follow a written steer before its reply arrives. All Stop
+paths share a four-second deadline for terminal confirmation, including
+time spent waiting for setup. The last second is reserved for shutdown.
+If the turn ID or interruption cannot be confirmed, the outcome remains
+unknown.
 
 An Agents start request can name a model advertised by Codex, or use the
 provider's advertised default. A request can select any reasoning effort
@@ -39,11 +41,17 @@ claim at the prompt write boundary. If the transport confirms that no write
 started, the bridge restores the prior claim after any pending commit finishes.
 If cleanup exceeds the shutdown deadline, it reports lost continuation.
 A timeout during the write leaves delivery uncertain and closes the session.
-After dispatch, a successor claim
-requires a terminal event, a correlated idle notification, and a durable clean
-child shutdown. A loss of continuation is reported alongside the confirmed
-turn outcome. Recovery requires an idle snapshot with a confirmed completion
-audit. Earlier development snapshots without this marker cannot resume.
+After dispatch, a successor claim requires a terminal event, a correlated idle
+notification, and a confirmed clean child shutdown. The bridge syncs a
+recoverable successor before retiring its consumed predecessor. If publication
+is interrupted after the successor is staged, the next invocation can complete
+it under the same lock and must still verify native idle state. An interruption
+before the verified successor is staged leaves a possibly dispatched claim
+unavailable. A loss of continuation is reported alongside the confirmed turn
+outcome. Recovery requires an idle snapshot with a confirmed completion audit.
+Earlier development snapshots without this marker cannot resume. The bridge
+can read existing claim records. Older bridge builds cannot read the extended
+claims created by recoverable publication.
 Agents supplies a private
 `state_dir` outside the workspace. Standalone use defaults to the user's
 Dockpipe configuration directory.
