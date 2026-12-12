@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
@@ -166,13 +166,12 @@ print(json.dumps({"type": "done", "status": "cancelled"}), flush=True)
             self.backend.db.execute("PRAGMA busy_timeout=1500")
             try:
                 with closing(sqlite3.connect(self.state / "history.sqlite3")) as locker:
-                    locker.execute("BEGIN IMMEDIATE")
+                    locker.execute("BEGIN EXCLUSIVE")
                     started = time.monotonic()
                     with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
                         self.backend.cancel(rid)
                     self.assertLess(time.monotonic() - started, 0.3, "Stop used the connection's busy wait")
                     self.assertTrue(turn.stopping)
-                    self.assertEqual(self.backend.run(rid)["status"], "running")
                     self.assertEqual(self.backend.db.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
             finally:
                 (self.root / "release-done").touch()
@@ -180,6 +179,36 @@ print(json.dumps({"type": "done", "status": "cancelled"}), flush=True)
             self.assertFalse(turn.worker.is_alive())
             self.assertTrue((self.root / "cancelled").exists())
             self.assertEqual(self.backend.run(rid)["status"], "cancelled")
+
+    def test_stop_finds_children_from_ownership_before_any_history_read(self):
+        with self.backend.lock, self.backend.db:
+            root_id, root = self.backend._schedule(
+                self.cid, self.provider, "parent", {"op": "start", "read_only": True}
+            )
+            child_id, child = self.backend._schedule(
+                self.cid, self.provider, "child", {"op": "start", "read_only": True}, parent=root_id
+            )
+            other_id, other = self.backend._schedule(
+                self.cid, self.provider, "other", {"op": "start", "read_only": True}
+            )
+            self.backend.turns.update({root_id: root, child_id: child, other_id: other})
+        for turn in (root, child, other):
+            turn.cancel = Mock()
+        self.backend.db.execute("PRAGMA busy_timeout=1500")
+        try:
+            with closing(sqlite3.connect(self.state / "history.sqlite3")) as locker:
+                locker.execute("BEGIN EXCLUSIVE")
+                with patch.object(self.backend, "run", side_effect=AssertionError("Stop read history")):
+                    started = time.monotonic()
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                        self.backend.cancel(root_id)
+                    self.assertLess(time.monotonic() - started, 0.3)
+                root.cancel.assert_called_once_with()
+                child.cancel.assert_called_once_with()
+                other.cancel.assert_not_called()
+        finally:
+            # These ownership fixtures deliberately never start their workers.
+            self.backend.turns.clear()
 
     def add_proposal(self):
         with self.backend.lock, self.backend.db:

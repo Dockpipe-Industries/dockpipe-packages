@@ -114,3 +114,30 @@ while True:
         timer.start.assert_called_once_with()
         self.assertTrue(timer.daemon)
         kill.assert_not_called()
+
+    def test_no_timer_for_unstarted_inspection_or_completed_worker(self):
+        for operation, completed in (("start", False), ("inspect", False), ("start", True)):
+            with self.subTest(operation=operation, completed=completed):
+                request = {**self.request, "op": operation}
+                turn = Turn(self.workspace, self.provider, request, lambda event: None)
+                if completed:
+                    turn.finished.set()
+                    turn.process = Mock(returncode=0)
+                with patch("turn.threading.Timer") as create_timer:
+                    turn.cancel()
+                create_timer.assert_not_called()
+                self.assertTrue(turn.stopping)
+
+    def test_failed_stalled_launch_timer_reports_one_unknown_completion(self):
+        events = []
+        turn = Turn(self.workspace, self.provider, self.request, events.append)
+        turn.launch_pending = True
+        with patch("turn.threading.Timer", return_value=self.failing_timer()):
+            turn.cancel()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["status"], "unknown")
+        self.assertTrue(turn.cancelled_before_launch)
+        self.assertTrue(turn.terminal_delivered.is_set())
+        self.assertTrue(turn.writer_shutdown.is_set())
+        turn._complete({"type": "done", "status": "cancelled"})
+        self.assertEqual(len(events), 1)

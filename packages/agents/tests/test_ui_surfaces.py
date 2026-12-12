@@ -1471,6 +1471,41 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("requested run was deleted", chat.flash.text())
         self.assertEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), parent["id"])
 
+    def test_retained_dashboard_run_clears_only_its_lookup_error_without_reopening_activity(self):
+        conversation_id = self.backend.create()
+        parent = self.backend.add_run(conversation_id)
+        older = self.backend.add_run(conversation_id, status="success", parent=parent["id"])
+        chat = self.show_view("chat", conversation_id)
+        self.backend.focus(conversation_id, older["id"])
+        chat.refresh()
+        self.assertTrue(chat.show_activity.isChecked())
+        self.assertEqual(chat._linked_run, older["id"])
+        self.assertIsNone(chat._pending_focus)
+        chat.show_activity.setChecked(False)
+
+        snapshot = self.backend.snapshot()
+        snapshot["runs"] = [parent.copy()]
+        with patch.object(self.backend, "snapshot", return_value=snapshot):
+            with patch.object(self.backend, "selected_run", side_effect=sqlite3.OperationalError("database is busy")):
+                chat.refresh()
+            self.assertIn("requested run could not be loaded", chat.flash.text())
+            self.assertTrue(chat.flash.isVisible())
+
+            chat.refresh()
+            self.assertFalse(chat.flash.isVisible())
+            self.assertFalse(chat.show_activity.isChecked())
+            self.assertTrue(chat.run_panel.select_run(older["id"]))
+
+            with patch.object(self.backend, "selected_run", side_effect=sqlite3.OperationalError("database is busy")):
+                chat.refresh()
+            chat.composer.setPlainText("Keep this unsent draft")
+            with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("database is busy")):
+                self.assertFalse(chat._save_draft())
+            chat.refresh()
+            self.assertTrue(chat.flash.isVisible())
+            self.assertIn("Draft could not be saved", chat.flash.text())
+            self.assertFalse(chat.show_activity.isChecked())
+
     def test_focus_retries_draft_save_then_direct_run_lookup(self):
         original = self.backend.create()
         target = self.backend.create()
@@ -1691,6 +1726,36 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.backend.add_run(conversation_id, status="failure")
         chat = self.show_view("chat", conversation_id)
         self.assertFalse(chat.run_panel.delegate_button.isEnabled())
+
+    def test_steering_dialog_preserves_nonbreaking_spaces_and_outer_whitespace(self):
+        identity = self.backend.create()
+        run = self.backend.add_run(identity)
+        chat = self.show_view("chat", identity)
+        chat.show_activity.setChecked(True)
+        self.assertTrue(chat.run_panel.select_run(run["id"]))
+        self.assertTrue(chat.run_panel.steer.isVisible())
+        instructions = "  Read notes\u00a0file.txt\n"
+
+        def enter_text(text):
+            def enter():
+                dialog = QApplication.activeModalWidget()
+                try:
+                    dialog.findChild(QPlainTextEdit).setPlainText(text)
+                    send = next(
+                        button for button in dialog.findChildren(QPushButton) if button.text() == "Send instructions"
+                    )
+                    send.click()
+                finally:
+                    if QApplication.activeModalWidget() is dialog:
+                        dialog.reject()
+
+            QTimer.singleShot(0, enter)
+            chat.run_panel.steer.click()
+
+        enter_text(" \u00a0\n")
+        self.assertEqual(self.backend.calls, [])
+        enter_text(instructions)
+        self.assertEqual(self.backend.calls, [("steer", run["id"], instructions)])
 
     def test_worker_objective_dialog_preserves_nonbreaking_space_in_review_and_dispatch(self):
         identity = self.backend.create()

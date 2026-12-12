@@ -169,3 +169,45 @@ class CodeReviewTests(unittest.TestCase):
         self.assertTrue(self.chat.start_review.isVisible())
         self.assertFalse(self.chat.start_review.isEnabled())
         self.backend.review.assert_not_called()
+
+    def test_command_output_opt_in_survives_review_until_an_accepted_send(self):
+        self.provider["capabilities"].append("terminal_output")
+        self.backend.edit(self.cid, draft="Prompt after review")
+        self.chat.refresh()
+        self.assertTrue(self.chat.capture_output.isVisible())
+        self.chat.capture_output.setChecked(True)
+        self.backend.review.side_effect = lambda cid, *_args, **_options: self.backend.add_run(cid, source="review")
+        self.choose_uncommitted_scope()
+        with patch("ui_main.confirm_text", return_value=True):
+            self.chat.start_review.trigger()
+        self.assertTrue(self.chat.capture_output.isHidden())
+        self.assertTrue(self.chat.capture_output.isChecked())
+        self.assertEqual(self.chat.composer.draft_text(), "Prompt after review")
+
+        self.backend.state["runs"][0]["status"] = "success"
+        self.chat.refresh()
+        self.assertTrue(self.chat.capture_output.isVisible())
+        self.assertTrue(self.chat.capture_output.isChecked())
+        with patch.object(self.backend, "send", side_effect=ValueError("The provider could not start.")) as send:
+            self.chat.send.click()
+        self.assertTrue(self.chat.capture_output.isChecked())
+        self.assertEqual(send.call_args.kwargs["capture_output_from"], "fake")
+
+        def send_prompt(cid, *_args, **_options):
+            self.backend.edit(cid, draft="")
+
+        with patch.object(self.backend, "send", side_effect=send_prompt) as send:
+            self.chat.send.click()
+        self.assertFalse(self.chat.capture_output.isChecked())
+        send.assert_called_once_with(
+            self.cid, "Prompt after review", model="", broadcast=False, read_only=False, capture_output_from="fake",
+        )
+
+    def test_command_output_opt_in_clears_when_chat_changes(self):
+        self.provider["capabilities"].append("terminal_output")
+        self.chat.refresh()
+        self.chat.capture_output.setChecked(True)
+        other = self.backend.create()
+        self.assertTrue(self.chat._open_thread(other))
+        self.assertTrue(self.chat.capture_output.isVisible())
+        self.assertFalse(self.chat.capture_output.isChecked())

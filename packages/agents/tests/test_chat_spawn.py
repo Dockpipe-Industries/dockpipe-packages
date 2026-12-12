@@ -241,3 +241,80 @@ class ChatSpawnTests(unittest.TestCase):
         self.assertEqual(self.backend.run(rid)["status"], "cancelled")
         self.assertEqual(self.backend.conversation(self.cid)["draft"], self.prompt)
         self.assertFalse(self.writer_reservation())
+
+    def test_stop_reports_unknown_before_popen_returns_and_completes_only_once(self):
+        recorded = threading.Event()
+        completions = []
+        original_record = self.backend._record
+
+        def record(rid, event):
+            original_record(rid, event)
+            if event["type"] == "done":
+                completions.append(dict(event))
+                recorded.set()
+
+        with patch.object(self.backend, "_record", side_effect=record), patch("turn.CANCEL_CONFIRM_SECONDS", 0.15):
+            with self.blocked_turn() as (rid, turn, pending):
+                started = time.monotonic()
+                self.backend.cancel(rid)
+                self.assertTrue(recorded.wait(timeout=1), "Stop waited for Popen before reporting uncertainty")
+                self.assertLess(time.monotonic() - started, 0.7)
+                self.assertFalse(pending.allow_spawn_return.is_set())
+                self.assertIsNone(turn.process)
+                self.assertEqual(self.backend.run(rid)["status"], "unknown")
+                self.assertEqual(self.backend.run(rid)["source"], "unsent_prompt")
+                self.assertEqual(self.backend.conversation(self.cid)["draft"], self.prompt)
+                self.assertEqual(self.writer_reservation(), rid)
+                self.assertNotIn(rid, self.backend.turns)
+                self.assertIs(self.backend._reaping_turns[rid], turn)
+                self.assertTrue(turn.worker.is_alive())
+                self.assertFalse(self.marker.exists())
+                self.assertIsNone(turn.writer.ident)
+            self.assertEqual(len(completions), 1)
+            self.assertEqual(self.backend.run(rid)["status"], "unknown")
+            self.assertEqual(self.writer_reservation(), rid)
+            self.assertFalse(self.marker.exists())
+            self.assertIsNotNone(turn.process.returncode)
+            self.backend.snapshot()
+            self.assertNotIn(rid, self.backend._reaping_turns)
+
+    def test_close_retains_history_until_stalled_launch_callback_returns(self):
+        callback_entered = threading.Event()
+        release_callback = threading.Event()
+        original_record = self.backend._record
+        completions = []
+
+        def record(rid, event):
+            if event["type"] == "done":
+                callback_entered.set()
+                if not release_callback.wait(timeout=4):
+                    raise AssertionError("fixture did not release terminal callback")
+                completions.append(dict(event))
+            original_record(rid, event)
+
+        with patch.object(self.backend, "_record", side_effect=record), patch("turn.CANCEL_CONFIRM_SECONDS", 0.1):
+            with self.blocked_turn() as (rid, turn, pending):
+                try:
+                    self.backend.cancel(rid)
+                    self.assertTrue(callback_entered.wait(timeout=1))
+                    pending.release()
+                    self.assertTrue(pending.reap_entered.wait(timeout=2))
+                    turn.worker.join(timeout=0.1)
+                    self.assertTrue(turn.worker.is_alive(), "worker exited while its terminal callback still owned history")
+                    self.assertFalse(turn.terminal_delivered.is_set())
+                    with patch("backend.CHAT_CLOSE_SECONDS", 0.02):
+                        self.close_backend()
+                    closed = run_in_thread(self.backend.wait_closed)
+                    with self.assertRaises(FutureTimeout):
+                        closed.result(timeout=0.05)
+                finally:
+                    release_callback.set()
+                closed.result(timeout=3)
+            self.assertEqual(len(completions), 1)
+            self.assertTrue(turn.terminal_delivered.is_set())
+        reopened = Backend(self.workspace, self.state, self.providers)
+        try:
+            self.assertEqual(reopened.run(rid)["status"], "unknown")
+            self.assertEqual(reopened.run(rid)["source"], "unsent_prompt")
+        finally:
+            reopened.close()

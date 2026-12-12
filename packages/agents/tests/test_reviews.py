@@ -83,12 +83,21 @@ if mode in ("approval", "question"):
     print(json.dumps(event), flush=True)
 else:
     print(json.dumps({"type": "delta", "text": "Review started."}), flush=True)
-if mode != "success":
+if mode in ("unknown", "failure"):
+    status = mode
+elif mode in ("missing", "mismatch"):
+    status = "success"
+elif mode != "success":
     control = json.loads(sys.stdin.readline())
     status = "cancelled" if control == {"op": "cancel"} else "failure"
 else:
     status = "success"
-print(json.dumps({"type": "done", "status": status}), flush=True)
+done = {"type": "done", "status": status}
+if mode == "success":
+    done["thread"] = request.get("thread", "readonly-native")
+elif mode == "mismatch":
+    done["thread"] = "unexpected"
+print(json.dumps(done), flush=True)
 ''', encoding="utf-8")
         self.mode = self.root / "mode"
         self.mode.write_text("success", encoding="utf-8")
@@ -193,6 +202,26 @@ print(json.dumps({"type": "done", "status": status}), flush=True)
         with self.assertRaises(ValueError):
             self.backend._parent(self.backend.conversation(self.cid))
 
+    def test_unconfirmed_review_never_binds_a_fresh_thread(self):
+        for mode in ("failure", "unknown", "missing", "mismatch"):
+            with self.subTest(mode=mode):
+                self.mode.write_text(mode, encoding="utf-8")
+                self.backend.review(self.cid, "fixture", {"type": "uncommittedChanges"})
+                run = self.wait_run(lambda run: run["status"] in ("failure", "unknown"))
+                self.assertEqual(run["status"], "failure" if mode == "failure" else "unknown")
+                self.assertIsNone(self.backend.db.execute("SELECT thread FROM threads").fetchone())
+        with patch.object(self.backend, "_start", side_effect=self.capture_dispatch):
+            self.backend.review(self.cid, "fixture", {"type": "uncommittedChanges"})
+        self.assertNotIn("thread", self.requests[-1])
+
+    def test_failed_review_preserves_an_established_binding(self):
+        with self.backend.db:
+            self.backend.db.execute("INSERT INTO threads VALUES (?,?,?,?)", (self.cid, "fixture", True, "existing"))
+        self.mode.write_text("unknown", encoding="utf-8")
+        self.backend.review(self.cid, "fixture", {"type": "uncommittedChanges"})
+        self.wait_run(lambda run: run["status"] == "unknown")
+        self.assertEqual(self.backend.db.execute("SELECT thread FROM threads").fetchone()[0], "existing")
+
     def test_review_can_run_beside_another_conversations_writer(self):
         self.mode.write_text("hold", encoding="utf-8")
         self.backend.send(self.cid, "Ordinary editing task")
@@ -224,8 +253,10 @@ print(json.dumps({"type": "done", "status": status}), flush=True)
         self.assertFalse(self.backend.can_delegate(self.cid))
         with self.assertRaises(ValueError):
             self.backend.delegate(self.cid, "other", "Worker task")
+        before = self.backend.messages(self.cid)
         with self.assertRaises(ValueError):
             self.backend.steer(rid, "Change the review")
+        self.assertEqual(self.backend.messages(self.cid), before)
         with self.assertRaises(ValueError):
             self.backend.review(self.cid, "fixture", {"type": "uncommittedChanges"})
         for control in ({"op": "steer", "text": "other"}, {"op": "decision", "id": "x", "allow": True}, {"op": "answer", "id": "x", "text": "answer"}):

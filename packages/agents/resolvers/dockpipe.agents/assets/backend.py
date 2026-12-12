@@ -901,6 +901,7 @@ class Backend(History):
     def _schedule(self, cid, provider, prompt, request, parent="", source="prompt"):
         rid = self.add_run(cid, provider.id, prompt, parent, source, request["read_only"])
         turn = Turn(self.workspace, provider, request, lambda event: self._record(rid, event))
+        turn.parent_run = parent
         if request.get("terminal_output"):
             turn.terminal_conversation = cid
         return rid, turn
@@ -1414,6 +1415,27 @@ class Backend(History):
                         self._draft_recovery.pop(cid, None)
                 self.storage_failure = "Unable to save the outcome. Reopen Agents to reconcile history."
 
+    def _bind_thread(self, run, turn, thread):
+        pair = (run["conversation"], run["provider"], turn.request["read_only"])
+        self.db.execute("INSERT OR IGNORE INTO threads VALUES (?,?,?,?)", (*pair, thread))
+        row = self.db.execute(
+            "SELECT thread FROM threads WHERE conversation=? AND provider=? AND read_only=?", pair
+        ).fetchone()
+        if not row or row[0] != thread:
+            raise ValueError("Unexpected provider thread.")
+
+    def _confirm_review_thread(self, run, turn, event):
+        """Only a clean terminal receipt may establish a new review binding."""
+        thread = turn.review_thread
+        if not thread or event.get("thread") != thread:
+            self.append(
+                run["id"], "system",
+                "Review continuation was not confirmed. No new thread was linked. Check the provider before continuing.",
+            )
+            return False
+        self._bind_thread(run, turn, thread)
+        return True
+
     def _event(self, rid, event):
         with self.lock, self.event_transaction(getattr(self.turns.get(rid), "stopping", False)):
             kind = event["type"]
@@ -1445,6 +1467,9 @@ class Backend(History):
                 if status == "success" and "resume" in provider.capabilities and not turn.received_thread:
                     status = "unknown"
                     self.append(rid, "system", "Provider did not confirm the native thread. Check before continuing.")
+                elif status == "success" and run["source"] == "review" and "resume" in provider.capabilities:
+                    if not self._confirm_review_thread(run, turn, event):
+                        status = "unknown"
                 # Only the host can establish that the prompt never dispatched.
                 # Ordinary adapter failures and unknown outcomes may have consumed it.
                 source = run["source"]
@@ -1481,15 +1506,14 @@ class Backend(History):
             if kind == "thread" and not run["parent"]:
                 if "resume" not in self.providers[run["provider"]].capabilities:
                     return
-                pair = (run["conversation"], run["provider"], self.turns[rid].request["read_only"])
-                self.db.execute(
-                    "INSERT OR IGNORE INTO threads VALUES (?,?,?,?)", (*pair, event["thread"])
-                )
-                row = self.db.execute(
-                    "SELECT thread FROM threads WHERE conversation=? AND provider=? AND read_only=?", pair
-                ).fetchone()
-                if not row or row[0] != event["thread"]:
-                    raise ValueError("Unexpected provider thread.")
+                turn = self.turns[rid]
+                if run["source"] == "review":
+                    expected = turn.request.get("thread") or turn.review_thread
+                    if expected is not None and event["thread"] != expected:
+                        raise ValueError("Unexpected review thread.")
+                    turn.review_thread = event["thread"]
+                else:
+                    self._bind_thread(run, turn, event["thread"])
             elif kind == "delta":
                 self.append(rid, "assistant", event["text"])
             elif kind == "terminal":
@@ -1675,15 +1699,22 @@ class Backend(History):
     def cancel(self, run_id):
         with self.lock:
             cancelled_proposals = []
-            run = self.run(run_id)
+            # Ownership is authoritative for live processes. Even the first
+            # history SELECT can block behind another connection's exclusive
+            # lock, so resolve and cancel the process tree without reading it.
             targets = [
-                task["id"] for task in self.live(run["conversation"])
-                if task["id"] == run_id or task["parent"] == run_id
+                rid for rid, turn in self.turns.items()
+                if rid == run_id or turn.parent_run == run_id
             ]
+            if run_id in self.proposals and run_id not in targets:
+                targets.append(run_id)
             # Stop real processes even if the subsequent history write fails.
             for rid in targets:
                 if rid in self.turns:
                     self.turns[rid].cancel()
+            for rid, turn in self._reaping_turns.items():
+                if rid == run_id or turn.parent_run == run_id:
+                    turn.cancel()
             with self.event_transaction(True):
                 for rid in targets:
                     if rid in self.proposals:

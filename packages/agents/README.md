@@ -343,7 +343,11 @@ with alphanumeric component starts and a conservative subset of Git
 syntax. Commit IDs are 40 or 64 lowercase hexadecimal characters.
 Instructions allow 8192 UTF-8 bytes of printable text, line feeds and tabs.
 Only cancellation is available during the review. Deliver the final
-review once as assistant text and use the normal thread and done events.
+review once as assistant text. When `resume` is available, send a provisional
+`thread` event and echo that exact ID on successful `done.thread` only after
+confirming that the thread can resume. If that receipt is missing or
+mismatched, Agents records an unknown outcome. Failed and cancelled reviews
+leave established bindings intact and never create a new binding.
 
 One process handles one turn. The first UTF-8 JSON line contains `v: 1`,
 `op: "start"`, `prompt`, `read_only` and the private `state_dir`. Optional

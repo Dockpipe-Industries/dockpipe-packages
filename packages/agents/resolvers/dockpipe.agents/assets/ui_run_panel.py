@@ -5,7 +5,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
-    QInputDialog,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -22,6 +21,7 @@ from ui_common import (
     usage_subset_label,
     usage_tooltip,
 )
+from ui_composer import _text_dialog, editor_text
 from ui_question import QuestionDialog
 
 
@@ -276,9 +276,19 @@ class RunPanel(QWidget):
 
     def _steer(self):
         run = self._selected_run()
-        text, accepted = QInputDialog.getMultiLineText(self, "Steer agent", "Send additional instructions")
-        if accepted and text.strip():
-            self.execute.emit("steer", (run["id"], text.strip()))
+        if not run:
+            return
+        dialog, editor = _text_dialog(
+            self, "Steer agent", "Send additional instructions to this run.", "", "Send instructions", read_only=False,
+        )
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            text = editor_text(editor)
+        finally:
+            dialog.deleteLater()
+        if text.strip():
+            self.execute.emit("steer", (run["id"], text))
 
     def _stop(self):
         run = self._selected_run()

@@ -60,7 +60,7 @@ class ConversationWindow(AgentsSurface):
         self._providers = {}
         self._messages = []
         self._messages_conversation = None
-        self._flash_is_transcript = False
+        self._flash_source = None
         self._activity_previews = []
         self._runs = []
         self._linked_run = None
@@ -373,7 +373,7 @@ class ConversationWindow(AgentsSurface):
         update_transcript = self._messages_conversation != self.conversation_id or not conversation
         if update_transcript:
             self._messages = []
-            self._clear_transcript_error()
+            self._clear_error("transcript")
         self._last_prompt = ""
         can_delegate = False
         summary = None
@@ -383,11 +383,10 @@ class ConversationWindow(AgentsSurface):
             try:
                 self._messages = self.backend.messages(self.conversation_id)
             except BACKEND_ERRORS as error:
-                if self.flash.isHidden() or self._flash_is_transcript:
-                    self._show_error(str(error), transcript=True)
+                self._show_lookup_error(str(error), source="transcript")
             else:
                 update_transcript = True
-                self._clear_transcript_error()
+                self._clear_error("transcript")
 
             try:
                 self._last_prompt = self.backend.last_prompt(self.conversation_id)
@@ -415,8 +414,6 @@ class ConversationWindow(AgentsSurface):
         if linked_run:
             self._linked_run = run_to_focus
             self._pending_focus = None
-            if self.flash.text().startswith("The requested run could not be loaded"):
-                self.flash.hide()
         if new_request or linked_run:
             self.show_activity.setChecked(True)
         self._refresh_actions(conversation, summary)
@@ -441,9 +438,11 @@ class ConversationWindow(AgentsSurface):
         run_id = requested_run or self._linked_run
         if run_id is None:
             return False
+        error_source = ("linked_run", run_id)
 
         index = next((index for index, run in enumerate(self._runs) if run["id"] == run_id), None)
         if index is not None and not requested_run:
+            self._clear_error(error_source)
             return True
 
         try:
@@ -458,13 +457,14 @@ class ConversationWindow(AgentsSurface):
             self._show_error("The requested run was deleted.")
             return False
         except BACKEND_ERRORS as error:
-            self._show_error(f"The requested run could not be loaded · {error}")
+            self._show_lookup_error(f"The requested run could not be loaded · {error}", source=error_source)
             return False
 
         if index is None:
             self._runs.append(run)
         else:
             self._runs[index] = run
+        self._clear_error(error_source)
         return True
 
     def _refresh_setup(self, conversation, provider):
@@ -824,12 +824,12 @@ class ConversationWindow(AgentsSurface):
             and not self._unsupported_provider_settings(conversation, provider)
         )
         capture_target = None
-        if editable and not live and "terminal_output" in provider.get("capabilities", ()):
+        if editable and not provider.get("error") and "terminal_output" in provider.get("capabilities", ()):
             capture_target = (self.conversation_id, conversation["lead"])
         if capture_target != self._capture_target:
             self.capture_output.setChecked(False)
             self._capture_target = capture_target
-        self.capture_output.setVisible(capture_target is not None)
+        self.capture_output.setVisible(capture_target is not None and not live)
         self.composer.setEnabled(editable)
         self.context.setEnabled(editable)
         file_target = self._workspace_file_target()
@@ -1331,8 +1331,8 @@ class ConversationWindow(AgentsSurface):
         try:
             send_options = {}
             if self.capture_output.isChecked():
-                self.capture_output.setChecked(False)
                 if self._capture_target != (conversation_id, lead):
+                    self.capture_output.setChecked(False)
                     raise ValueError("The lead changed. Review command output collection again.")
                 send_options["capture_output_from"] = lead
             if image is not None:
@@ -1342,6 +1342,8 @@ class ConversationWindow(AgentsSurface):
             self.backend.send(conversation_id, prompt, model=model, broadcast=broadcast, read_only=read_only,
                               **send_options)
         except PartialStartError as error:
+            if "capture_output_from" in send_options:
+                self.capture_output.setChecked(False)
             self._clear_dispatched_draft()
             self._show_error(str(error))
             self.show_activity.setChecked(True)
@@ -1351,6 +1353,8 @@ class ConversationWindow(AgentsSurface):
             self._show_error(str(error))
             return
 
+        if "capture_output_from" in send_options:
+            self.capture_output.setChecked(False)
         self._clear_dispatched_draft()
         self.flash.hide()
         self.refresh()
@@ -1360,15 +1364,19 @@ class ConversationWindow(AgentsSurface):
         self._draft_pending = False
         self._load_draft("")
 
-    def _show_error(self, message, *, transcript=False):
-        self._flash_is_transcript = transcript
+    def _show_error(self, message, *, source=None):
+        self._flash_source = source
         self.flash.setText(message)
         self.flash.show()
 
-    def _clear_transcript_error(self):
-        if self._flash_is_transcript:
+    def _show_lookup_error(self, message, *, source):
+        if self.flash.isHidden() or self._flash_source == source:
+            self._show_error(message, source=source)
+
+    def _clear_error(self, source):
+        if self._flash_source == source:
             self.flash.hide()
-            self._flash_is_transcript = False
+            self._flash_source = None
 
     def _edit_thread(self, **values):
         self._perform(self.backend.edit, self.conversation_id, **values)

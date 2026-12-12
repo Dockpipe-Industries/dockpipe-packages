@@ -175,9 +175,14 @@ class Turn:
         self.request = request
         self.terminal_conversation = None
         self.received_thread = False
+        self.review_thread = None
         self.inspection = request.get("op") in ("inspect", "thread_action")
         self.callback = callback
         self.process = None
+        self.parent_run = ""
+        self.launch_pending = False
+        self.terminal_reported = False
+        self.terminal_delivered = threading.Event()
         # Host-owned evidence; adapter events cannot assert non-dispatch.
         self.launch_failed = False
         self.cancelled_before_launch = False
@@ -273,9 +278,17 @@ class Turn:
                 return
             self.stopping = True
             self.cancelled_at = time.monotonic()
-            if not self.process:
+            if self.finished.is_set():
                 return
-            if not self.completion_received and not self._exited():
+            if not self.process:
+                if self.inspection or not self.launch_pending:
+                    return
+                target = self._report_stalled_launch
+                delay = CANCEL_CONFIRM_SECONDS
+            else:
+                target = self.kill
+                delay = 5
+            if self.process and not self.completion_received and not self._exited():
                 try:
                     self.commands.put_nowait({"op": "cancel"})
                     self.writer_wakeup.set()
@@ -285,12 +298,42 @@ class Turn:
         if force:
             self.kill()
             return
-        timer = threading.Timer(5, self.kill)
+        timer = threading.Timer(delay, target)
         timer.daemon = True
         try:
             timer.start()
         except RuntimeError:
-            self.kill()
+            target()
+
+    def _report_stalled_launch(self):
+        """Bound Stop feedback while the original worker still owns Popen."""
+        with self.lock:
+            if not self.launch_pending or self.process is not None or self.terminal_reported:
+                return
+            self.cancelled_before_launch = True
+            self._stop_writer_locked()
+            self.terminal_reported = True
+        try:
+            self.callback({
+                "type": "done", "status": "unknown",
+                "text": "Prompt was not sent, but adapter launch and shutdown are unconfirmed. Check its processes before continuing.",
+            })
+        finally:
+            self.terminal_delivered.set()
+
+    def _complete(self, terminal):
+        with self.lock:
+            already_reported = self.terminal_reported
+            self.terminal_reported = True
+        if already_reported:
+            # The stalled-launch timer may own the callback. Keep this worker
+            # alive until it returns so Close cannot release its history DB.
+            self.terminal_delivered.wait()
+            return
+        try:
+            self.callback(terminal)
+        finally:
+            self.terminal_delivered.set()
 
     def _check_timeouts(self):
         """Keep the overall deadline and cancellation grace active through teardown."""
@@ -473,12 +516,19 @@ class Turn:
             if self.stopping:
                 self.cancelled_before_launch = True
                 return False
+            self.launch_pending = True
 
         # The OS may block in process creation. Stop must be able to record
         # cancellation even before there is a process handle to signal.
-        process = self._spawn()
+        try:
+            process = self._spawn()
+        except BaseException:
+            with self.lock:
+                self.launch_pending = False
+            raise
         with self.lock:
             self.process = process
+            self.launch_pending = False
             if self.stopping:
                 # The initial writer has never run. Finalization owns the late
                 # process and must reap it before reporting the unsent prompt.
@@ -626,7 +676,7 @@ class Turn:
             elif self.cancelled_before_launch and not self.dispatch_started and self.writer_stopped:
                 terminal = {"type": "done", "status": "cancelled"}
             try:
-                self.callback(terminal)
+                self._complete(terminal)
             finally:
                 if reap_pending:
                     # Report within Stop's budget while the existing owner
