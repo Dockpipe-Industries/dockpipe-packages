@@ -1,0 +1,1096 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"dockpipe.packages/codex-app-server/appserversupervisor"
+)
+
+func TestMain(m *testing.M) {
+	if len(os.Args) == 5 && os.Args[1] == "hold-claim-fixture" {
+		if err := holdClaimFixture(os.Args[2], os.Args[3], os.Args[4]); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "app-server" {
+		fakeServer := runFakeCodex
+		if os.Getenv(fixtureInspectionMode) != "" {
+			fakeServer = runFakeInspection
+		}
+		if err := fakeServer(); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// Each fixture uses the actual child-process and JSONL paths. The inherited
+// test binary's App Server branch is deterministic and has no provider access.
+func fakeEnvironment(t *testing.T) (string, string) {
+	t.Helper()
+	bin := t.TempDir()
+	workspace := t.TempDir()
+	state := filepath.Join(t.TempDir(), "provider-state")
+	fixture := "codex"
+	if runtime.GOOS == "windows" {
+		fixture += ".exe"
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, fixture), data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workspace); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(original); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Setenv("PATH", bin)
+	t.Setenv("DOCKPIPE_AGENTS_CODEX_BIN", "")
+	return workspace, state
+}
+
+func scriptedTurn(t *testing.T, start inputMessage, controls func(outputMessage) (*inputMessage, bool)) []outputMessage {
+	t.Helper()
+	return scriptedTurnWithControls(t, start, func(message outputMessage) ([]inputMessage, bool) {
+		control, closeInput := controls(message)
+		if control != nil {
+			return []inputMessage{*control}, closeInput
+		}
+		return nil, closeInput
+	})
+}
+
+func scriptedTurnWithControls(t *testing.T, start inputMessage, controls func(outputMessage) ([]inputMessage, bool)) []outputMessage {
+	t.Helper()
+	return scriptedTurnWithInput(t, func(writer io.Writer) error {
+		return json.NewEncoder(writer).Encode(start)
+	}, controls)
+}
+
+func scriptedTurnWithInput(t *testing.T, writeStart func(io.Writer) error, controls func(outputMessage) ([]inputMessage, bool)) []outputMessage {
+	t.Helper()
+	input, inputWriter := io.Pipe()
+	result, outputWriter := io.Pipe()
+	done := make(chan struct{})
+	ctx, stop := context.WithTimeout(context.Background(), 8*time.Second)
+	defer stop()
+	defer input.Close()
+	defer inputWriter.Close()
+	defer result.Close()
+	defer outputWriter.Close()
+	go func() {
+		defer close(done)
+		defer outputWriter.Close()
+		stream := newOutputStream(outputWriter, stop)
+		stream.write(run(ctx, input, stream))
+		stream.close()
+	}()
+	if err := writeStart(inputWriter); err != nil {
+		t.Fatal(err)
+	}
+
+	encoder := json.NewEncoder(inputWriter)
+	var messages []outputMessage
+	decoder := json.NewDecoder(result)
+	for {
+		var message outputMessage
+		if err := decoder.Decode(&message); err != nil {
+			if !errors.Is(err, io.EOF) {
+				t.Fatal(err)
+			}
+			break
+		}
+		messages = append(messages, message)
+		next, closeInput := controls(message)
+		for _, control := range next {
+			if err := encoder.Encode(control); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if closeInput {
+			_ = inputWriter.Close()
+		}
+	}
+	<-done
+	return messages
+}
+
+func checkEvents(t *testing.T, messages []outputMessage, status string, types ...string) {
+	t.Helper()
+	var seen []string
+	for _, message := range messages {
+		seen = append(seen, message.Type)
+	}
+	if !slices.Equal(seen, types) || messages[len(messages)-1].Status != status {
+		t.Fatalf("got %+v, want %v ending in %s", messages, types, status)
+	}
+}
+
+func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
+	workspace, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "stream and steer", StateDir: state, ReadOnly: true, Reasoning: "low"}
+	steerOnDelta := func(message outputMessage) (*inputMessage, bool) {
+		if message.Type == "delta" {
+			text := "Please inspect the interface."
+			return &inputMessage{Operation: "steer", Text: &text}, false
+		}
+		return nil, false
+	}
+	first := scriptedTurn(t, start, steerOnDelta)
+	checkEvents(t, first, "success", "thread", "tool", "tool", "delta", "usage", "done")
+	wantPlan := "Plan update v1\n- [pending] Inspect workspace\nExplanation\nEarlier work:\n- [completed] Build"
+	if first[4].CachedInput == nil || *first[4].CachedInput != 0 || first[4].ReasoningOutput == nil || *first[4].ReasoningOutput != 1 {
+		t.Fatal("last model call usage details missing")
+	}
+	if first[0].Thread != "thread-fixture" || first[1].Text != wantPlan || first[2].Text != "Diff update\n+example" || first[3].Text != "draft" || *first[4].Input != 11 || *first[4].Output != 2 {
+		t.Fatalf("unexpected streamed events: %+v", first)
+	}
+
+	canonicalWorkspace, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := claimPath(state, canonicalWorkspace, first[0].Thread)
+	if err := os.Rename(path, path+".prepared"); err != nil {
+		t.Fatal(err)
+	}
+	start.Thread = first[0].Thread
+	start.Prompt = "resume with no deltas"
+	start.Reasoning = "high"
+	mismatch := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
+	checkEvents(t, mismatch, "failure", "done")
+	start.Reasoning = "low"
+	t.Setenv("AGENTS_CODEX_FIXTURE_FAIL_RESUME", "on")
+	failed := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
+	checkEvents(t, failed, "failure", "done")
+	t.Setenv("AGENTS_CODEX_FIXTURE_FAIL_RESUME", "")
+	second := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
+	checkEvents(t, second, "success", "thread", "delta", "usage", "done")
+	if second[1].Text != "final answer" {
+		t.Fatalf("completed text was not projected: %+v", second)
+	}
+
+	start.Prompt = "disconnect after ack"
+	unknown := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
+	checkEvents(t, unknown, "unknown", "thread", "done")
+	entries, err := os.ReadDir(filepath.Join(state, "attempts"))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("unreachable predecessor or disconnected attempt was retained: %v, %v", entries, err)
+	}
+}
+
+func TestBridgeRestoresClaimAfterCancelledCommitWithNoWrite(t *testing.T) {
+	workspace, state := fakeEnvironment(t)
+	request := inputMessage{Version: 1, Operation: "start", Prompt: "request approval", StateDir: state}
+	first := scriptedTurn(t, request, func(message outputMessage) (*inputMessage, bool) {
+		if message.Type == "approval" {
+			allow := true
+			return &inputMessage{Operation: "decision", ID: message.ID, Allow: &allow}, false
+		}
+		return nil, false
+	})
+	checkEvents(t, first, "success", "thread", "tool", "approval", "decision_received", "done")
+
+	workspace, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Thread = first[0].Thread
+	codex, err := codexExecutable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := newOutputStream(io.Discard, nil)
+	defer output.close()
+	bridge, err := newAdapter(request, workspace, codex, output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior := bridge.reservation.claim
+	syncStarted := make(chan struct{})
+	releaseSync := make(chan struct{})
+	var unblock sync.Once
+	defer unblock.Do(func() { close(releaseSync) })
+	syncCount := 0
+	bridge.reservation.syncDirectory = func(path string) error {
+		syncCount++
+		if syncCount == 2 {
+			close(syncStarted)
+			<-releaseSync
+		}
+		return appserversupervisor.SyncDirectory(path)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	setup := make(chan setupResult, 1)
+	go func() { setup <- bridge.setup(ctx, turnPrompt{text: request.Prompt}) }()
+	select {
+	case <-syncStarted:
+		cancel()
+	case <-ctx.Done():
+		t.Fatal("resume did not reach the blocked pre-write commit")
+	}
+	var active setupResult
+	select {
+	case active = <-setup:
+		if !errors.Is(active.err, appserversupervisor.ErrClaimRejected) || active.attempted {
+			t.Fatalf("transport did not report a confirmed no-write: %+v", active)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("setup waited for an uncancellable filesystem sync")
+	}
+	unblock.Do(func() { close(releaseSync) })
+	if completed := bridge.finish(active, terminal("cancelled", ""), false); completed.Text != "" {
+		t.Fatalf("successful no-write rollback was not confirmed: %+v", completed)
+	}
+
+	restored, err := reserveIdle(claimPath(state, workspace, request.Thread), "next", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.finish(true)
+	if restored.claim != prior {
+		t.Fatalf("restored claim does not match the previous idle evidence: %+v", restored.claim)
+	}
+}
+
+func TestBridgeForwardsApprovalAndCancelsOnEOF(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "request approval", StateDir: state}
+	approval := scriptedTurn(t, start, func(message outputMessage) (*inputMessage, bool) {
+		if message.Type == "approval" {
+			allow := true
+			return &inputMessage{Operation: "decision", ID: message.ID, Allow: &allow}, false
+		}
+		return nil, false
+	})
+	checkEvents(t, approval, "success", "thread", "tool", "approval", "decision_received", "done")
+	if approval[3].ID != approval[2].ID || approval[4].Text != "" {
+		t.Fatalf("approval receipt or idle continuation was lost: %+v", approval)
+	}
+	if !strings.HasSuffix(approval[2].Text, "\n\npwd") {
+		t.Fatalf("approval did not include the exact command: %+v", approval[2])
+	}
+
+	start.Prompt = "wait for cancel"
+	cancelled := scriptedTurn(t, start, func(message outputMessage) (*inputMessage, bool) {
+		return nil, message.Type == "delta"
+	})
+	checkEvents(t, cancelled, "cancelled", "thread", "delta", "done")
+}
+
+func TestBridgeAnswersApprovalBeforeSteerReply(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "approval before steer reply", StateDir: state}
+	messages := scriptedTurn(t, start, func(message outputMessage) (*inputMessage, bool) {
+		switch message.Type {
+		case "delta":
+			text := "Review the command first."
+			return &inputMessage{Operation: "steer", Text: &text}, false
+		case "approval":
+			allow := true
+			return &inputMessage{Operation: "decision", ID: message.ID, Allow: &allow}, false
+		default:
+			return nil, false
+		}
+	})
+	checkEvents(t, messages, "success", "thread", "delta", "tool", "approval", "decision_received", "done")
+	if messages[4].ID != messages[3].ID {
+		t.Fatalf("decision receipt addressed the wrong request: %+v", messages[4])
+	}
+}
+
+func TestBridgeCancelsAnIncompleteInitialFrame(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	output := newOutputStream(io.Discard, nil)
+	defer output.close()
+	result := make(chan outputMessage, 1)
+	go func() { result <- run(ctx, reader, output) }()
+	// A structurally incomplete frame keeps the reader blocked while stdin
+	// stays open, just as it can during termination of the standalone CLI.
+	if _, err := io.WriteString(writer, `{"op":`); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case terminal := <-result:
+		if terminal.Type != "done" || terminal.Status != "cancelled" {
+			t.Fatalf("incomplete frame cancellation = %+v", terminal)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancellation could not stop an incomplete frame")
+	}
+}
+
+func TestBridgeDoesNotResumeAnUnknownTurn(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "disconnect", StateDir: state}
+	noControl := func(outputMessage) (*inputMessage, bool) { return nil, false }
+	unknown := scriptedTurn(t, start, noControl)
+	checkEvents(t, unknown, "unknown", "thread", "done")
+	start.Thread = unknown[0].Thread
+	start.Prompt = "resume with no deltas"
+	checkEvents(t, scriptedTurn(t, start, noControl), "failure", "done")
+}
+
+func TestBridgeInterruptsAfterApprovalResolution(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "request approval then interrupt", StateDir: state}
+	messages := scriptedTurn(t, start, func(message outputMessage) (*inputMessage, bool) {
+		if message.Type == "approval" {
+			allow := true
+			return &inputMessage{Operation: "decision", ID: message.ID, Allow: &allow}, false
+		}
+		if message.Type == "decision_received" {
+			return &inputMessage{Operation: "cancel"}, false
+		}
+		return nil, false
+	})
+	checkEvents(t, messages, "cancelled", "thread", "tool", "approval", "decision_received", "done")
+}
+
+func TestBridgeDeclinesRestrictedCommandWithoutPromptingForApproval(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "restricted approval", StateDir: state}
+	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
+	checkEvents(t, messages, "failure", "thread", "tool", "done")
+}
+
+func TestBridgeOutputStallCancelsTheOwner(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := newOutputStream(writer, cancel)
+	stream.write(outputMessage{Type: "approval", ID: "decision", Text: "blocked pipe"})
+	select {
+	case <-ctx.Done():
+	case <-time.After(outputWriteDeadline + time.Second):
+		t.Fatal("blocked stdout did not cancel the owner")
+	}
+	_ = reader.Close()
+	if stream.close() {
+		t.Fatal("a stdout stall was reported as a completed drain")
+	}
+}
+
+func TestBridgeFlushesTerminalFrameWhileReaderMakesProgress(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	stream := newOutputStream(writer, nil)
+	stream.write(outputMessage{Type: "delta", Text: "answer"})
+	stream.write(terminal("success", ""))
+	flushed := make(chan bool, 1)
+	go func() { flushed <- stream.close() }()
+
+	scanner := bufio.NewScanner(reader)
+	for _, want := range []string{"delta", "done"} {
+		// Each individual frame completes within its write deadline, but
+		// the combined drain takes longer than a single deadline.
+		time.Sleep(outputWriteDeadline * 3 / 5)
+		select {
+		case <-flushed:
+			t.Fatal("flush exited before a progressing reader reached the terminal frame")
+		default:
+		}
+		if !scanner.Scan() {
+			t.Fatal("expected output frame")
+		}
+		var message outputMessage
+		if err := json.Unmarshal(scanner.Bytes(), &message); err != nil || message.Type != want {
+			t.Fatalf("frame = %+v, err = %v", message, err)
+		}
+	}
+	select {
+	case ok := <-flushed:
+		if !ok {
+			t.Fatal("a progressing reader was reported as stalled")
+		}
+	case <-time.After(outputWriteDeadline):
+		t.Fatal("flush did not finish after the terminal frame")
+	}
+}
+
+type observedWriter struct {
+	io.Writer
+	start chan struct{}
+}
+
+func (writer observedWriter) Write(data []byte) (int, error) {
+	select {
+	case writer.start <- struct{}{}:
+	default:
+	}
+	return writer.Writer.Write(data)
+}
+
+func TestBridgeBackpressuresABurstUntilOutputCanDeliverTerminal(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	started := make(chan struct{}, 1)
+	stream := newOutputStream(observedWriter{Writer: writer, start: started}, nil)
+	stream.write(outputMessage{Type: "delta", Text: "first"})
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("writer did not begin")
+	}
+	for i := 0; i < maxOutputQueue; i++ {
+		stream.write(outputMessage{Type: "delta", Text: "queued"})
+	}
+	flushed := make(chan struct{})
+	go func() {
+		defer close(flushed)
+		stream.write(terminal("success", ""))
+		stream.close()
+		_ = writer.Close()
+	}()
+	scanner := bufio.NewScanner(reader)
+	var messages []outputMessage
+	for scanner.Scan() {
+		var message outputMessage
+		if err := json.Unmarshal(scanner.Bytes(), &message); err != nil {
+			t.Fatal(err)
+		}
+		messages = append(messages, message)
+	}
+	<-flushed
+	if len(messages) != maxOutputQueue+2 || messages[len(messages)-1].Type != "done" {
+		t.Fatalf("queue burst lost output: received %d messages", len(messages))
+	}
+}
+
+const fixtureUnansweredStart = "hold turn start until EOF"
+const fixtureLateInterrupt = "acknowledge interrupt then delay terminal confirmation"
+const fixtureUnansweredInterrupt = "return delayed start then ignore interrupt"
+const fixtureStartStopPrompt = "respond to turn start after Stop"
+const fixtureSteerStopPrompt = "respond to steer after Stop"
+
+func TestBridgeInterruptsAfterInFlightSteerReplies(t *testing.T) {
+	checkStopDuringDispatch(t, fixtureSteerStopPrompt, true)
+}
+
+func TestBridgeInterruptsAfterInFlightStartReplies(t *testing.T) {
+	checkStopDuringDispatch(t, fixtureStartStopPrompt, true)
+}
+
+func TestBridgeBoundsStopAcrossDelayedStartAndUnansweredInterrupt(t *testing.T) {
+	checkStopDuringDispatch(t, fixtureUnansweredInterrupt, true)
+}
+
+func TestBridgeBoundsStopDuringUnansweredStart(t *testing.T) {
+	checkStopDuringDispatch(t, fixtureUnansweredStart, false)
+}
+
+func checkStopDuringDispatch(t *testing.T, prompt string, release bool) {
+	workspace, state := fakeEnvironment(t)
+	workspace, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "steer-started")
+	t.Setenv("AGENTS_CODEX_FIXTURE_STEER_MARKER", marker)
+	codex, err := codexExecutable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := newOutputStream(io.Discard, nil)
+	defer output.close()
+	bridge, err := newAdapter(inputMessage{StateDir: state}, workspace, codex, output)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, stop := context.WithTimeout(context.Background(), 8*time.Second)
+	defer stop()
+	controls := make(chan inputMessage)
+	result := make(chan outputMessage, 1)
+	go func() {
+		result <- bridge.run(ctx, ctx, turnPrompt{text: prompt}, controls)
+	}()
+	sendControl := func(control inputMessage) {
+		t.Helper()
+		select {
+		case controls <- control:
+		case message := <-result:
+			t.Fatalf("bridge finished before the native operation could reply: %+v", message)
+		case <-ctx.Done():
+			t.Fatal("bridge did not receive the control")
+		}
+	}
+	if prompt == fixtureSteerStopPrompt {
+		text := "Clarify the pending step."
+		sendControl(inputMessage{Operation: "steer", Text: &text})
+	}
+	if err := waitForFixtureMarker(marker); err != nil {
+		t.Fatal("fixture did not receive the operation")
+	}
+	stoppedAt := time.Now()
+	sendControl(inputMessage{Operation: "cancel"})
+	// The unbuffered duplicate Stop proves the loop has handled the first
+	// Stop while the fake Codex is still holding its response.
+	sendControl(inputMessage{Operation: "cancel"})
+	if !release {
+		select {
+		case message := <-result:
+			if message.Status != "unknown" || message.Text != "The turn outcome could not be confirmed." {
+				t.Fatalf("expected unconfirmed start: %+v", message)
+			}
+		case <-ctx.Done():
+			t.Fatal("Stop exceeded the startup and shutdown budgets")
+		}
+		return
+	}
+	// Hold the native response beyond both former short grace periods.
+	// An exact interruption must still follow the committed operation.
+	time.Sleep(1250 * time.Millisecond)
+	if err := os.WriteFile(marker+".release", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case message := <-result:
+		if prompt == fixtureUnansweredInterrupt {
+			if message.Status != "unknown" || !strings.Contains(message.Text, "Stop deadline") {
+				t.Fatalf("unanswered interrupt had an unexpected result: %+v", message)
+			}
+			if time.Since(stoppedAt) > hostStopDeadline+250*time.Millisecond {
+				t.Fatal("interrupt received a fresh timeout after setup")
+			}
+		} else if message.Status != "cancelled" {
+			t.Fatalf("the native interruption was not confirmed: %+v", message)
+		}
+	case <-ctx.Done():
+		t.Fatal("bridge did not complete the cancellation")
+	}
+	if _, err := os.Stat(marker + ".interrupt"); err != nil {
+		t.Fatalf("native Codex did not receive the exact interrupt: %v", err)
+	}
+}
+
+func TestBridgeCancelsWithoutWaitingForSteerReply(t *testing.T) {
+	checkUnansweredSteer(t, "hold steer", "cancelled")
+}
+
+func TestBridgeWaitsForTerminalAfterInterruptReceipt(t *testing.T) {
+	checkUnansweredSteer(t, fixtureLateInterrupt, "cancelled")
+}
+
+func TestBridgeDoesNotInferCancellationWithoutInterruptConfirmation(t *testing.T) {
+	checkUnansweredSteer(t, "hold steer and interrupt", "unknown")
+}
+
+func checkUnansweredSteer(t *testing.T, prompt, expectedStatus string) {
+	t.Helper()
+	_, state := fakeEnvironment(t)
+	marker := filepath.Join(t.TempDir(), "steer-started")
+	t.Setenv("AGENTS_CODEX_FIXTURE_STEER_MARKER", marker)
+	input, writer := io.Pipe()
+	defer input.Close()
+	defer writer.Close()
+	result := make(chan outputMessage, 1)
+	go func() {
+		output := newOutputStream(io.Discard, nil)
+		defer output.close()
+		result <- run(context.Background(), input, output)
+	}()
+	encoder := json.NewEncoder(writer)
+	if err := encoder.Encode(inputMessage{Version: 1, Operation: "start", Prompt: prompt, StateDir: state}); err != nil {
+		t.Fatal(err)
+	}
+	text := "Wait for confirmation."
+	if err := encoder.Encode(inputMessage{Operation: "steer", Text: &text}); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitForFixtureMarker(marker); err != nil {
+		t.Fatal("fixture did not reach the steering request")
+	}
+	if err := encoder.Encode(inputMessage{Operation: "cancel"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case message := <-result:
+		if message.Status != expectedStatus {
+			t.Fatalf("expected %s while steer was pending: %+v", expectedStatus, message)
+		}
+		if prompt == "hold steer and interrupt" {
+			if _, err := os.Stat(marker + ".eof"); err != nil {
+				t.Fatalf("fixture did not receive stdin EOF: %v", err)
+			}
+			if message.unconfirmedShutdown {
+				t.Fatal("child ignoring EOF was not reaped before Stop returned")
+			}
+		}
+		if _, err := os.Stat(marker + ".interrupt"); err != nil {
+			t.Fatalf("missing exact interrupt before steer reply: %v", err)
+		}
+	case <-time.After(hostStopDeadline + 250*time.Millisecond):
+		t.Fatal("cancellation exceeded the host Stop deadline")
+	}
+}
+
+func waitForFixtureMarker(path string) error {
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			return errors.New("fixture marker was not created")
+		}
+	}
+}
+
+func TestReadOnlyBridgeRejectsInheritedMCP(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	t.Setenv("AGENTS_CODEX_FIXTURE_MCP", "enabled")
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "inspect files", StateDir: state, ReadOnly: true}
+	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
+	checkEvents(t, messages, "failure", "done")
+}
+
+type fakeRequest struct {
+	ID     uint64          `json:"id"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+	Result json.RawMessage `json:"result"`
+}
+
+type fakeEnvelope struct {
+	ID     *uint64 `json:"id,omitempty"`
+	Method string  `json:"method,omitempty"`
+	Params any     `json:"params,omitempty"`
+	Result any     `json:"result,omitempty"`
+}
+
+func runFakeCodex() error {
+	var request fakeRequest
+	decoder := json.NewDecoder(os.Stdin)
+	encoder := json.NewEncoder(os.Stdout)
+	response := func(result any) { _ = encoder.Encode(fakeEnvelope{ID: &request.ID, Result: result}) }
+	notice := func(method string, params any) { _ = encoder.Encode(fakeEnvelope{Method: method, Params: params}) }
+	const threadID, turnID, itemID = "thread-fixture", "turn-fixture", "item-fixture"
+	terminalNotice := func(status string) {
+		notice("turn/completed", map[string]any{"threadId": threadID, "turn": map[string]string{"id": turnID, "status": status}})
+		notice("thread/status/changed", map[string]any{"threadId": threadID, "status": map[string]string{"type": "idle"}})
+	}
+	itemNotice := func(method, itemType, status, text string) {
+		notice(method, map[string]any{"threadId": threadID, "turnId": turnID, "item": map[string]string{"id": itemID, "type": itemType, "status": status, "text": text}})
+	}
+	readOnly := slices.Contains(os.Args, `sandbox_mode="read-only"`)
+	if readOnly {
+		for _, override := range []string{`approval_policy="never"`, `mcp_servers={}`, `plugins={}`, `features.apps=false`, `features.hooks=false`, `features.multi_agent=false`, `features.goals=false`, `web_search="disabled"`} {
+			if !slices.Contains(os.Args, override) {
+				return errors.New("read-only startup override was missing")
+			}
+		}
+	}
+	prompt := ""
+	var questionReplyID uint64
+	var waitingSteerReply *uint64
+	workspace := ""
+	resumed := false
+	for {
+		request = fakeRequest{}
+		if err := decoder.Decode(&request); err != nil {
+			if errors.Is(err, io.EOF) {
+				if prompt == "hold steer and interrupt" {
+					marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
+					if err := os.WriteFile(marker+".eof", nil, 0o600); err != nil {
+						return err
+					}
+					time.Sleep(12 * time.Second)
+				}
+				return nil
+			}
+			return err
+		}
+		switch request.Method {
+		case "initialize":
+			response(map[string]string{"userAgent": "codex/0.144.1", "codexHome": "/fixture", "platformFamily": "unix", "platformOs": "linux"})
+		case "initialized":
+		case "config/read":
+			features := make(map[string]bool)
+			for _, name := range []string{"apps", "goals", "hooks", "in_app_browser", "memories", "multi_agent", "multi_agent_v2", "plugins", "remote_plugin", "skill_env_var_dependency_prompt", "skill_mcp_dependency_install"} {
+				features[name] = false
+			}
+			config := map[string]any{"approval_policy": "never", "sandbox_mode": "read-only", "web_search": "disabled", "features": features}
+			if os.Getenv("AGENTS_CODEX_FIXTURE_MCP") != "" {
+				config["mcp_servers"] = map[string]any{"enabled-fixture": map[string]bool{"enabled": true}}
+			}
+			response(map[string]any{"config": config})
+		case "model/list":
+			model := map[string]any{"id": appserversupervisor.PinnedModel, "supportedReasoningEfforts": []map[string]string{{"reasoningEffort": appserversupervisor.PinnedReasoningEffort}, {"reasoningEffort": "low"}}}
+			if modalities := os.Getenv(fixtureImageModalities); modalities != "" {
+				model["inputModalities"] = strings.Split(modalities, ",")
+			}
+			response(map[string]any{"data": []any{model}})
+		case "thread/start", "thread/resume":
+			resumed = request.Method == "thread/resume"
+			if marker := os.Getenv(fixtureImageThreadMarker); !resumed && marker != "" {
+				if err := os.WriteFile(marker, nil, 0o600); err != nil {
+					return err
+				}
+			}
+			if resumed && os.Getenv("AGENTS_CODEX_FIXTURE_FAIL_RESUME") != "" {
+				return errors.New("simulated pre-dispatch resume failure")
+			}
+			var params struct {
+				ThreadID string `json:"threadId"`
+				Cwd      string `json:"cwd"`
+				Sandbox  string `json:"sandbox"`
+				Approval string `json:"approvalPolicy"`
+				Reviewer string `json:"approvalsReviewer"`
+				Model    string `json:"model"`
+				Provider string `json:"modelProvider"`
+			}
+			if json.Unmarshal(request.Params, &params) != nil || (resumed && params.ThreadID != threadID) {
+				return errors.New("incorrect thread correlation")
+			}
+			if readOnly && (params.Sandbox != "read-only" || params.Approval != "never") {
+				return errors.New("incorrect read-only thread policy")
+			}
+			workspace = params.Cwd
+			sandbox := map[string]any{"type": "readOnly", "networkAccess": false}
+			if !readOnly {
+				sandbox = map[string]any{"type": "workspaceWrite", "writableRoots": []string{params.Cwd}, "networkAccess": false, "excludeSlashTmp": true, "excludeTmpdirEnvVar": true}
+			}
+			status := map[string]any{"type": "idle"}
+			if resumed && os.Getenv(fixtureResumeActive) != "" {
+				status = map[string]any{"type": "active", "activeFlags": []string{}}
+			}
+			thread := map[string]any{"id": threadID, "cwd": params.Cwd, "status": status}
+			response(map[string]any{"thread": thread, "cwd": params.Cwd, "approvalPolicy": params.Approval, "approvalsReviewer": params.Reviewer, "sandbox": sandbox, "model": params.Model, "modelProvider": params.Provider})
+		case "turn/start":
+			if marker := os.Getenv(fixtureResumePromptMarker); resumed && marker != "" {
+				if err := os.WriteFile(marker, nil, 0o600); err != nil {
+					return err
+				}
+			}
+			var params struct {
+				Input   []fixtureTurnInput `json:"input"`
+				Sandbox struct {
+					Type    string `json:"type"`
+					Network bool   `json:"networkAccess"`
+				} `json:"sandboxPolicy"`
+				Approval string `json:"approvalPolicy"`
+				Effort   string `json:"effort"`
+			}
+			if json.Unmarshal(request.Params, &params) != nil || len(params.Input) == 0 || params.Sandbox.Network {
+				return errors.New("invalid turn policy")
+			}
+			if readOnly && (params.Sandbox.Type != "readOnly" || params.Approval != "never") {
+				return errors.New("incorrect read-only turn policy")
+			}
+			prompt = params.Input[0].Text
+			if prompt == fixtureImagePrompt {
+				if err := verifyFixtureImageInput(params.Input); err != nil {
+					return err
+				}
+				item := map[string]any{"type": "userMessage", "id": "image-user-fixture", "content": params.Input}
+				fields := map[string]any{"threadId": threadID, "turnId": turnID, "item": item}
+				notice("item/started", fields)
+				notice("item/completed", fields)
+			} else if len(params.Input) != 1 || params.Input[0].Type != "text" || params.Input[0].URL != "" {
+				return errors.New("unexpected image input")
+			}
+			if (prompt == "stream and steer" || prompt == "resume with no deltas") && params.Effort != "low" {
+				return errors.New("unsupported or unretained reasoning selection")
+			}
+			if prompt == "resume with no deltas" && !resumed {
+				return errors.New("turn was not resumed")
+			}
+			if prompt == fixtureStartStopPrompt || prompt == fixtureUnansweredStart || prompt == fixtureUnansweredInterrupt {
+				marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
+				if err := os.WriteFile(marker, nil, 0o600); err != nil {
+					return err
+				}
+				if prompt == fixtureUnansweredStart {
+					continue
+				}
+				if err := waitForFixtureMarker(marker + ".release"); err != nil {
+					return err
+				}
+			}
+			if prompt == "disconnect" {
+				return nil
+			}
+			if prompt == "stream and steer" {
+				itemNotice("item/started", "agentMessage", "", "")
+			}
+			response(map[string]any{"turn": map[string]string{"id": turnID, "status": "inProgress"}})
+			if prompt == "disconnect after ack" {
+				return nil
+			}
+			notice("thread/status/changed", map[string]any{"threadId": threadID, "status": map[string]string{"type": "active"}})
+			switch prompt {
+			case fixtureImagePrompt:
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", "image received")
+				terminalNotice("completed")
+				continue
+			case "terminal preview":
+				itemNotice("item/started", "commandExecution", "inProgress", "")
+				notice("item/commandExecution/outputDelta", map[string]string{
+					"threadId": threadID, "turnId": turnID, "itemId": itemID, "delta": "private-stream\x1b[31m",
+				})
+				for _, output := range []string{"private-stream", "private-final"} {
+					if output == "private-final" {
+						itemNotice("item/started", "commandExecution", "inProgress", "")
+					}
+					notice("item/completed", map[string]any{
+						"threadId": threadID, "turnId": turnID,
+						"item": map[string]any{
+							"id": itemID, "type": "commandExecution", "status": "completed",
+							"aggregatedOutput": output, "exitCode": 0,
+						},
+					})
+				}
+				terminalNotice("completed")
+				continue
+			case "request user input", "request user input then stop", "request secret input", "drop answer transport", "unrelated question",
+				fixtureResolveAnsweredQuestion, fixtureHoldAnsweredQuestion, fixtureAskNextQuestion:
+				if prompt == "unrelated question" {
+					itemNotice("item/started", "agentMessage", "", "")
+				}
+				questionReplyID = 80
+				if err := sendFakeQuestion(encoder, threadID, turnID, questionReplyID, prompt == "request secret input"); err != nil {
+					return err
+				}
+				if prompt == "drop answer transport" {
+					if err := os.Stdin.Close(); err != nil {
+						return err
+					}
+					// Stay alive so the bridge must handle the failed write,
+					// independently of an App Server exit.
+					time.Sleep(5 * time.Second)
+					return nil
+				}
+				continue
+			}
+			if prompt == "request approval" || prompt == "request approval then interrupt" || prompt == "restricted approval" {
+				itemNotice("item/started", "commandExecution", "inProgress", "")
+				id := uint64(0)
+				params := map[string]any{
+					"threadId": threadID, "turnId": turnID, "itemId": itemID, "command": "pwd", "cwd": workspace,
+					"environmentId": "local", "startedAtMs": 10, "commandActions": []map[string]string{{"type": "unknown", "command": "pwd"}},
+				}
+				if prompt == "request approval" {
+					// Native 0.144.1 offers a persistent alternative alongside
+					// the one-time choice. Only the latter may reach the wire.
+					proposal := []string{"pwd"}
+					params["proposedExecpolicyAmendment"] = proposal
+					params["availableDecisions"] = []any{
+						"accept",
+						map[string]any{"acceptWithExecpolicyAmendment": map[string]any{"execpolicy_amendment": proposal}},
+						"cancel",
+					}
+				}
+				if prompt == "restricted approval" {
+					params["availableDecisions"] = []string{"decline", "cancel"}
+				}
+				_ = encoder.Encode(fakeEnvelope{ID: &id, Method: "item/commandExecution/requestApproval", Params: params})
+				continue
+			}
+			if prompt == "stream and steer" {
+				notice("turn/plan/updated", map[string]any{
+					"threadId": threadID, "turnId": turnID, "explanation": "Earlier work:\n- [completed] Build",
+					"plan": []map[string]string{{"step": "Inspect workspace", "status": "pending"}},
+				})
+				notice("turn/diff/updated", map[string]string{"threadId": threadID, "turnId": turnID, "diff": "+example"})
+			}
+			if prompt != "stream and steer" {
+				itemNotice("item/started", "agentMessage", "", "")
+			}
+			if prompt == "resume with no deltas" {
+				itemNotice("item/completed", "agentMessage", "", "final answer")
+				noticeUsage(notice, threadID, turnID)
+				terminalNotice("completed")
+			} else {
+				notice("item/agentMessage/delta", map[string]string{"threadId": threadID, "turnId": turnID, "itemId": itemID, "delta": "draft"})
+			}
+		case "turn/steer":
+			var params struct {
+				ExpectedTurnID string `json:"expectedTurnId"`
+			}
+			if json.Unmarshal(request.Params, &params) != nil || params.ExpectedTurnID != turnID {
+				return errors.New("incorrect steering correlation")
+			}
+			if prompt == "approval before steer reply" {
+				id := request.ID
+				waitingSteerReply = &id
+				itemNotice("item/completed", "agentMessage", "", "draft")
+				itemNotice("item/started", "commandExecution", "inProgress", "")
+				approvalID := uint64(0)
+				params := map[string]any{
+					"threadId": threadID, "turnId": turnID, "itemId": itemID,
+					"command": "pwd", "cwd": workspace, "startedAtMs": 10,
+				}
+				_ = encoder.Encode(fakeEnvelope{ID: &approvalID, Method: "item/commandExecution/requestApproval", Params: params})
+				continue
+			}
+			if prompt == "hold steer" || prompt == "hold steer and interrupt" || prompt == fixtureSteerStopPrompt || prompt == fixtureLateInterrupt {
+				marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
+				if err := os.WriteFile(marker, nil, 0o600); err != nil {
+					return err
+				}
+				if prompt == fixtureSteerStopPrompt {
+					if err := waitForFixtureMarker(marker + ".release"); err != nil {
+						return err
+					}
+					response(map[string]string{"turnId": turnID})
+				}
+				continue
+			}
+			response(map[string]string{"turnId": turnID})
+			itemNotice("item/completed", "agentMessage", "", "draft")
+			noticeUsage(notice, threadID, turnID)
+			terminalNotice("completed")
+		case "turn/interrupt":
+			switch prompt {
+			case fixtureStartStopPrompt, fixtureSteerStopPrompt, fixtureResolveAnsweredQuestion, fixtureUnansweredInterrupt, fixtureLateInterrupt, "hold steer", "hold steer and interrupt":
+				var params struct {
+					ThreadID string `json:"threadId"`
+					TurnID   string `json:"turnId"`
+				}
+				if json.Unmarshal(request.Params, &params) != nil || params.ThreadID != threadID || params.TurnID != turnID {
+					return errors.New("incorrect interrupt correlation")
+				}
+				marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
+				if prompt == fixtureResolveAnsweredQuestion {
+					marker = os.Getenv(fixtureQuestionMarker)
+				}
+				if err := os.WriteFile(marker+".interrupt", nil, 0o600); err != nil {
+					return err
+				}
+			}
+			if prompt == "hold steer and interrupt" || prompt == fixtureUnansweredInterrupt {
+				continue
+			}
+			response(struct{}{})
+			if prompt == fixtureLateInterrupt {
+				time.Sleep(3200 * time.Millisecond)
+			}
+			terminalNotice("interrupted")
+		case "":
+			if questionReplyID != 0 {
+				if prompt != "request user input" && questionReplyID == 81 {
+					return errors.New("received an unwanted answer")
+				}
+				switch prompt {
+				case "request user input", fixtureResolveAnsweredQuestion, fixtureHoldAnsweredQuestion, fixtureAskNextQuestion:
+				default:
+					return errors.New("received an unwanted answer")
+				}
+				if err := verifyFakeAnswer(request.ID, request.Result, questionReplyID); err != nil {
+					return err
+				}
+				if prompt == fixtureHoldAnsweredQuestion {
+					continue
+				}
+				if prompt == fixtureResolveAnsweredQuestion || prompt == fixtureAskNextQuestion {
+					if err := waitForFixtureMarker(os.Getenv(fixtureQuestionMarker) + ".release"); err != nil {
+						return err
+					}
+				}
+				notice("serverRequest/resolved", map[string]any{"threadId": threadID, "requestId": questionReplyID})
+				if prompt == fixtureResolveAnsweredQuestion {
+					questionReplyID = 0
+					continue
+				}
+				if questionReplyID == 80 {
+					questionReplyID++
+					if err := sendFakeQuestion(encoder, threadID, turnID, questionReplyID, false); err != nil {
+						return err
+					}
+					if prompt == fixtureAskNextQuestion {
+						if err := os.WriteFile(os.Getenv(fixtureQuestionMarker)+".next", nil, 0o600); err != nil {
+							return err
+						}
+					}
+				} else {
+					terminalNotice("completed")
+				}
+				continue
+			}
+			var result struct {
+				Decision string `json:"decision"`
+			}
+			if request.ID != 0 || json.Unmarshal(request.Result, &result) != nil {
+				return errors.New("uncorrelated approval decision")
+			}
+			if prompt == "restricted approval" && result.Decision == "decline" {
+				continue
+			}
+			if prompt == "approval before steer reply" && waitingSteerReply != nil && result.Decision == "accept" {
+				_ = encoder.Encode(fakeEnvelope{ID: waitingSteerReply, Result: map[string]string{"turnId": turnID}})
+				notice("serverRequest/resolved", map[string]any{"threadId": threadID, "requestId": request.ID})
+				itemNotice("item/completed", "commandExecution", "completed", "")
+				terminalNotice("completed")
+				continue
+			}
+			if (prompt != "request approval" && prompt != "request approval then interrupt") || result.Decision != "accept" {
+				return errors.New("uncorrelated approval decision")
+			}
+			if prompt == "request approval then interrupt" {
+				time.Sleep(100 * time.Millisecond)
+				notice("serverRequest/resolved", map[string]any{"threadId": threadID, "requestId": request.ID})
+				continue
+			}
+			notice("thread/status/changed", map[string]any{"threadId": threadID, "status": map[string]string{"type": "idle"}})
+			notice("serverRequest/resolved", map[string]any{"threadId": threadID, "requestId": request.ID})
+			itemNotice("item/completed", "commandExecution", "completed", "")
+			terminalNotice("completed")
+		default:
+			return errors.New("unexpected request method")
+		}
+	}
+}
+
+func noticeUsage(notice func(string, any), threadID, turnID string) {
+	usage := map[string]int{"inputTokens": 11, "outputTokens": 2, "cachedInputTokens": 0, "reasoningOutputTokens": 1, "totalTokens": 13}
+	notice("thread/tokenUsage/updated", map[string]any{
+		"threadId": threadID, "turnId": turnID, "tokenUsage": map[string]any{"last": usage, "total": usage, "modelContextWindow": 128000},
+	})
+}

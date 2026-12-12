@@ -1,0 +1,14 @@
+schema: 1
+kind: package
+name: codex-app-server
+version: 0.1.0
+title: Codex App Server adapter
+platforms: [deb, macos, windows]
+license: Apache-2.0
+description: Source package for supervised Codex App Server turns in Dockpipe Agents.
+includes_resolvers:
+  - codex-app-server
+script_contract:
+  inject: [package_root, script_dir, assets_dir]
+test:
+  script: workflows/test/run.sh

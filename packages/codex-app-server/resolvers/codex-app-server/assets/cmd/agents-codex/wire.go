@@ -1,0 +1,328 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"dockpipe.packages/codex-app-server/appserversupervisor"
+)
+
+const (
+	maxInputBytes             = 256 * 1024
+	maxFrameBytes             = 2 * 1024 * 1024
+	maxMultiImageRequestBytes = 1024 * 1024
+)
+
+var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+
+type inputMessage struct {
+	Version        int             `json:"v"`
+	Operation      string          `json:"op"`
+	Section        string          `json:"section"`
+	Prompt         string          `json:"prompt"`
+	Image          json.RawMessage `json:"image,omitempty"`
+	Images         json.RawMessage `json:"images,omitempty"`
+	Model          string          `json:"model"`
+	Reasoning      string          `json:"reasoning"`
+	Thread         string          `json:"thread"`
+	Search         json.RawMessage `json:"search,omitempty"`
+	Cursor         json.RawMessage `json:"cursor,omitempty"`
+	ReadOnly       bool            `json:"read_only"`
+	TerminalOutput bool            `json:"terminal_output,omitempty"`
+	StateDir       string          `json:"state_dir"`
+	ID             string          `json:"id"`
+	Text           *string         `json:"text,omitempty"`
+	Choice         *string         `json:"choice,omitempty"`
+	Allow          *bool           `json:"allow"`
+}
+
+func decodeMessage(line []byte) (inputMessage, error) {
+	var message inputMessage
+	if len(line) == 0 || !utf8.Valid(line) {
+		return message, errors.New("invalid input frame")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(line))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&message); err != nil {
+		return message, errors.New("invalid input frame")
+	}
+	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
+		return message, errors.New("invalid input frame")
+	}
+	return message, nil
+}
+
+func (message inputMessage) inlineImages() (appserversupervisor.InlineImages, error) {
+	if message.Images != nil {
+		var dataURLs []string
+		if message.Image != nil || json.Unmarshal(message.Images, &dataURLs) != nil || len(dataURLs) < 2 {
+			return appserversupervisor.InlineImages{}, appserversupervisor.ErrInvalidInlineImage
+		}
+		return appserversupervisor.ParseInlineImages(dataURLs)
+	}
+	if message.Image == nil {
+		return appserversupervisor.InlineImages{}, nil
+	}
+	var dataURL string
+	if err := json.Unmarshal(message.Image, &dataURL); err != nil {
+		return appserversupervisor.InlineImages{}, appserversupervisor.ErrInvalidInlineImage
+	}
+	return appserversupervisor.ParseInlineImages([]string{dataURL})
+}
+
+func (message inputMessage) inspectionRequest() (appserversupervisor.InspectionRequest, string, error) {
+	request := appserversupervisor.InspectionRequest{
+		Section: appserversupervisor.InspectionSection(message.Section),
+		Thread:  message.Thread,
+	}
+	if message.Search != nil {
+		if request.Section != appserversupervisor.InspectThreads && request.Section != appserversupervisor.InspectArchivedThreads {
+			return request, "", errors.New("search requires a thread list section")
+		}
+		var search *string
+		if json.Unmarshal(message.Search, &search) != nil || search == nil {
+			return request, "", errors.New("search must be a string")
+		}
+		request.Search = *search
+	}
+	var cursor string
+	if message.Cursor != nil && (json.Unmarshal(message.Cursor, &cursor) != nil || cursor == "") {
+		return request, "", appserversupervisor.ErrInspectionCursor
+	}
+	return request, cursor, request.Validate()
+}
+
+func validText(value string) bool {
+	return strings.TrimSpace(value) != "" && len(value) <= maxInputBytes && !strings.ContainsRune(value, '\x00')
+}
+
+func newScanner(reader io.Reader) *bufio.Scanner {
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 4096), maxFrameBytes)
+	scanner.Split(scanInputLine)
+	return scanner
+}
+
+// scanInputLine retains the line ending for the encoded request byte budget.
+func scanInputLine(data []byte, atEOF bool) (int, []byte, error) {
+	if newline := bytes.IndexByte(data, '\n'); newline >= 0 {
+		end := newline + 1
+		return end, data[:end], nil
+	}
+	if atEOF && len(data) != 0 {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
+}
+
+type outputMessage struct {
+	Type                string            `json:"type"`
+	Thread              string            `json:"thread,omitempty"`
+	Text                string            `json:"text,omitempty"`
+	ID                  string            `json:"id,omitempty"`
+	Input               *uint64           `json:"input,omitempty"`
+	Output              *uint64           `json:"output,omitempty"`
+	CachedInput         *uint64           `json:"cached_input,omitempty"`
+	ReasoningOutput     *uint64           `json:"reasoning_output,omitempty"`
+	Status              string            `json:"status,omitempty"`
+	Efforts             []string          `json:"efforts,omitempty"`
+	NextCursor          string            `json:"next_cursor,omitempty"`
+	Options             *[]questionOption `json:"options,omitempty"`
+	unconfirmedShutdown bool
+}
+
+const (
+	maxOutputQueue       = 64
+	maxOutputLineBytes   = 256 * 1024
+	maxDeltaContentBytes = maxOutputLineBytes - len(`{"type":"delta","text":""}`) - 1
+	maxJSONEscapeBytes   = 6
+	outputWriteDeadline  = 2 * time.Second
+)
+
+type outputStream struct {
+	mutex         sync.Mutex
+	queue         chan outputMessage
+	drained       chan struct{}
+	stalled       chan struct{}
+	stop          func()
+	streamed      bool
+	terminalBytes int
+	closed        bool
+	failed        atomic.Bool
+}
+
+func newOutputStream(writer io.Writer, stop func()) *outputStream {
+	stream := &outputStream{
+		queue: make(chan outputMessage, maxOutputQueue), drained: make(chan struct{}),
+		stalled: make(chan struct{}), stop: stop,
+	}
+	go stream.encode(writer)
+	return stream
+}
+
+func (s *outputStream) encode(writer io.Writer) {
+	defer close(s.drained)
+	for message := range s.queue {
+		if !s.writeMessage(writer, message) {
+			s.fail()
+			return
+		}
+	}
+}
+
+func (s *outputStream) writeMessage(writer io.Writer, message outputMessage) bool {
+	if message.Type != "delta" || len(message.Text) <= maxDeltaContentBytes/maxJSONEscapeBytes {
+		return s.writeFrame(writer, message)
+	}
+
+	remaining := message.Text
+	for remaining != "" {
+		length := deltaPrefixLength(remaining)
+		message.Text = remaining[:length]
+		remaining = remaining[length:]
+		if !s.writeFrame(writer, message) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *outputStream) writeFrame(writer io.Writer, message outputMessage) bool {
+	var encoded bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
+	// Inspection options are plain JSONL. HTML escaping can expand a
+	// 64-message source preview past the host's aggregate 1 MiB limit.
+	encoder.SetEscapeHTML(message.Type != "option")
+	if err := encoder.Encode(message); err != nil || encoded.Len() > maxOutputLineBytes {
+		return false
+	}
+	frame := encoded.Bytes()
+	timer := time.AfterFunc(outputWriteDeadline, s.fail)
+	written, err := writer.Write(frame)
+	return timer.Stop() && err == nil && written == len(frame)
+}
+
+// deltaPrefixLength counts the default encoding/json escapes and stops at a
+// UTF-8 boundary before the content would exceed the Agents JSONL budget.
+func deltaPrefixLength(text string) int {
+	var encodedBytes int
+	for offset := 0; offset < len(text); {
+		character, width := utf8.DecodeRuneInString(text[offset:])
+		switch {
+		case character == '"' || character == '\\' || strings.ContainsRune("\b\f\n\r\t", character):
+			encodedBytes += 2
+		case character < 0x20 || character == '&' || character == '<' || character == '>' ||
+			character == '\u2028' || character == '\u2029' || (character == utf8.RuneError && width == 1):
+			encodedBytes += maxJSONEscapeBytes
+		default:
+			encodedBytes += width
+		}
+		if encodedBytes > maxDeltaContentBytes {
+			return offset
+		}
+		offset += width
+	}
+	return len(text)
+}
+
+func (s *outputStream) fail() {
+	if s.failed.CompareAndSwap(false, true) {
+		close(s.stalled)
+		if s.stop != nil {
+			s.stop()
+		}
+	}
+}
+
+// close flushes the bounded queue while each write meets its deadline. The
+// encoder signals a stall independently so a blocked writer cannot hold exit.
+func (s *outputStream) close() bool {
+	s.mutex.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.queue)
+	}
+	s.mutex.Unlock()
+	select {
+	case <-s.drained:
+		return !s.failed.Load()
+	case <-s.stalled:
+		return false
+	}
+}
+
+func (s *outputStream) write(message outputMessage) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.enqueueLocked(message)
+}
+
+func (s *outputStream) enqueueLocked(message outputMessage) {
+	if s.closed || s.failed.Load() {
+		return
+	}
+	select {
+	case s.queue <- message:
+		if message.Type == "delta" {
+			s.streamed = true
+		}
+	case <-s.stalled:
+	}
+}
+
+// The bridge owns one turn. Keep a separate terminal budget so noisy
+// commands cannot consume the entire response budget.
+func (s *outputStream) terminal(text string) {
+	const budget = 64 * 1024
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	remaining := budget - s.terminalBytes
+	if remaining < 0 || text == "" {
+		return
+	}
+	if len(text) > remaining {
+		for remaining > 0 && !utf8.RuneStart(text[remaining]) {
+			remaining--
+		}
+		text = text[:remaining] + "\n[Output truncated]\n"
+		s.terminalBytes = budget + 1
+	} else {
+		s.terminalBytes += len(text)
+	}
+	s.enqueueLocked(outputMessage{Type: "terminal", Text: text})
+}
+
+func (s *outputStream) activity(activity appserversupervisor.TransientActivity) {
+	switch {
+	case activity.Delta != "":
+		s.write(outputMessage{Type: "delta", Text: activity.Delta})
+	case activity.Tool != "":
+		s.write(outputMessage{Type: "tool", Text: activity.Tool})
+	case activity.InputTokens != nil && activity.OutputTokens != nil:
+		s.write(outputMessage{
+			Type: "usage", Input: activity.InputTokens, Output: activity.OutputTokens,
+			CachedInput: activity.CachedInputTokens, ReasoningOutput: activity.ReasoningOutputTokens,
+		})
+	}
+}
+
+func (s *outputStream) completeText(text string) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if !s.streamed && text != "" {
+		s.enqueueLocked(outputMessage{Type: "delta", Text: text})
+	}
+}
+
+func terminal(status, text string) outputMessage {
+	return outputMessage{Type: "done", Status: status, Text: text}
+}

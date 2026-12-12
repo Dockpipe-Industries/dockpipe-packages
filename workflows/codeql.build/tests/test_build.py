@@ -42,7 +42,7 @@ class CodeQLBuildTests(unittest.TestCase):
                     BUILD.main()
                 run.assert_not_called()
 
-    def test_verified_sdk_builds_catalog_and_nested_vm_module(self):
+    def test_verified_sdk_builds_catalog_vm_and_codex(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             lock = self.prepare_repository(root)
@@ -63,7 +63,7 @@ class CodeQLBuildTests(unittest.TestCase):
                 BUILD.main()
             validate.assert_called_once_with(root, manifest, lock['manifest_sha256'])
             calls = run.call_args_list
-            self.assertEqual(len(calls), 6)
+            self.assertEqual(len(calls), 7)
             self.assertEqual(calls[1].args[0][:3], ['go', 'mod', 'download'])
             self.assertEqual(calls[2].args[0][:3], ['go', 'list', '-mod=mod'])
             self.assertEqual(calls[2].args[0][3], calls[1].args[0][3])
@@ -74,6 +74,9 @@ class CodeQLBuildTests(unittest.TestCase):
             self.assertIn(str(root / 'tooling/catalog_go.py'), calls[3].args[0])
             self.assertEqual(calls[4].kwargs['cwd'], root / 'packages/vm/tools')
             self.assertEqual(calls[5].args[0], ['go', 'build', './...'])
+            self.assertEqual(calls[6].args[0], ['go', 'build', './...'])
+            self.assertEqual(calls[6].kwargs['cwd'], root / 'packages/codex-app-server/resolvers/codex-app-server/assets')
+            self.assertTrue(calls[6].kwargs['check'])
             self.assertTrue(all(call.kwargs['env']['GOWORK'] == 'off' for call in calls))
 
 
