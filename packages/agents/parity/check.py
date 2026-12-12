@@ -8,7 +8,12 @@ import json
 from pathlib import Path
 import sys
 
-RESPONSE_FILES = ("v2/ModelListResponse.json", "v2/ThreadStartResponse.json")
+RESPONSE_FILES = (
+    "v2/ModelListResponse.json",
+    "v2/ThreadStartResponse.json",
+    "v2/ThreadListResponse.json",
+    "v2/ThreadReadResponse.json",
+)
 SCHEMA_FILES = RESPONSE_FILES + (
     "ClientRequest.json",
     "ServerRequest.json",

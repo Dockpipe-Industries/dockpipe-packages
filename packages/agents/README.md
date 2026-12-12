@@ -37,6 +37,15 @@ a new conversation to change its model or effort. Account, rate limit, skill and
 configured plugin and MCP views are read-only. Each lookup launches the selected
 provider on request and can contact its service. Results are transient.
 
+With a compatible lead, choose **Chat options → Provider catalog → Provider
+threads** to browse its indexed conversations in the current workspace.
+Search by title or switch to archived threads. Codex lists up to 32 recent
+matches and may use a prompt excerpt for an untitled thread. Open a result
+to preview up to 64 recent user and assistant messages. Text can be
+truncated, and oversized histories may be unavailable. These read-only views
+can contain sensitive text. Agents keeps them out of local history and
+doesn't send them to a model or attach them to your current chat.
+
 For a lead that supports images, enter a prompt and choose **Context → Send image**.
 Select one still PNG or JPEG up to 512 KiB and 4096 × 4096 pixels. Agents
 re-encodes the pixels, then previews the actual attachment and destination
@@ -144,10 +153,21 @@ receives no explicit choice. For a model that excludes this effort, select an
 advertised setting before applying it.
 
 An optional `inspect` list advertises one or more of `models`, `account`, `usage`,
-`skills`, `mcp` and `plugins`. A separate process receives a single
+`skills`, `mcp`, `plugins`, `threads`, `archived_threads` and `thread_messages`.
+A separate process receives a single
 `{"v":1,"op":"inspect","section":"models"}` request and emits `option` records
 with `id`, `text` and optional `efforts`, followed by `done`. Lookups are limited
 to 160 seconds including adapter startup, 1 MiB and 1,000 rows.
+
+For `threads` and `archived_threads`, the optional single-line `search`
+string filters titles in the workspace and is limited to 256 UTF-8 bytes. Each lookup
+returns up to 32 options with the native thread ID, a one-line title and
+an update timestamp on the next line. For `thread_messages`, supply the
+selected ID as `thread`. Providers must check the workspace and thread
+identity before returning any text. Return up to 64 recent user and
+assistant text messages in chronological order with unique IDs such as
+`user-1` and `assistant-2`. Each option allows at most 4096 UTF-8 bytes of
+text. Neither inspection creates a continuation claim.
 
 One process handles one turn. The first UTF-8 JSON line contains `v: 1`,
 `op: "start"`, `prompt`, `read_only` and the private `state_dir`. Optional

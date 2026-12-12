@@ -84,10 +84,15 @@ class ParityTests(unittest.TestCase):
             directory = Path(temporary)
             self.make_schema(directory)
             baseline = self.baseline(parity.SchemaSnapshot.read(directory))
-            filename = parity.RESPONSE_FILES[0]
-            (directory / filename).write_text('{"type":"integer"}')
-            changes = parity.compare_schema(parity.SchemaSnapshot.read(directory), baseline, "fixture-1")
-            self.assertEqual(changes, [f"{filename}: schema structure changed"])
+            for filename in parity.RESPONSE_FILES:
+                with self.subTest(filename=filename):
+                    path = directory / filename
+                    original = path.read_bytes()
+                    path.write_text('{"type":"integer"}', encoding="utf-8")
+                    snapshot = parity.SchemaSnapshot.read(directory)
+                    changes = parity.compare_schema(snapshot, baseline, "fixture-1")
+                    self.assertEqual(changes, [f"{filename}: schema structure changed"])
+                    path.write_bytes(original)
 
     def test_duplicate_and_malformed_methods_are_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:

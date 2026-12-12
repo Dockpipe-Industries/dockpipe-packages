@@ -20,6 +20,7 @@ from ui_common import BACKEND_ERRORS, plain_label
 CATALOG_SECTIONS = {
     "models": "Models and reasoning",
     "account": "Account",
+    "threads": "Provider threads…",
     "usage": "Usage",
     "skills": "Skills",
     "plugins": "Plugins",

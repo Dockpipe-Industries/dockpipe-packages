@@ -11,6 +11,7 @@ import sqlite3
 from pathlib import Path
 import threading
 import time
+import unicodedata
 import uuid
 
 from history import History, LIVE
@@ -54,6 +55,49 @@ class PartialStartError(ValueError):
 def validate_text(value, limit=MAX_PROMPT):
     if not isinstance(value, str) or "\0" in value or len(value.encode("utf-8")) > limit:
         raise ValueError(f"Expected text up to {limit} UTF-8 bytes.")
+
+
+THREAD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+MESSAGE_ID = re.compile(r"(?:user|assistant)-[1-9][0-9]*")
+
+
+def inspection_request(section, search, thread):
+    """Keep provider identifiers and search terms confined to their own operations."""
+    request = {"v": 1, "op": "inspect", "section": section}
+    if section in ("threads", "archived_threads"):
+        if thread is not None:
+            raise ValueError("Thread lists do not accept a thread identity.")
+        if search is not None:
+            validate_text(search, 256)
+            if any(unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in search):
+                raise ValueError("Enter a single-line title search.")
+            if search:
+                request["search"] = search
+    elif section == "thread_messages":
+        if search is not None:
+            raise ValueError("Thread messages do not accept a search query.")
+        if not isinstance(thread, str) or not THREAD_ID.fullmatch(thread):
+            raise ValueError("Select a valid native thread identity.")
+        request["thread"] = thread
+    elif search is not None or thread is not None:
+        raise ValueError("This inspection section does not accept thread browsing inputs.")
+    return request
+
+
+def thread_option(section, event, identifiers):
+    """Validate one row before it can reach a provider thread preview."""
+    identifier = event.get("id")
+    text = event.get("text")
+    messages = section == "thread_messages"
+    pattern = MESSAGE_ID if messages else THREAD_ID
+    limit = 64 if messages else 32
+    if not isinstance(identifier, str) or len(identifier) > 128 or not pattern.fullmatch(identifier):
+        raise ValueError("Invalid native inspection row identity.")
+    validate_text(text, 4096)
+    if not text.strip() or identifier in identifiers or len(identifiers) >= limit:
+        raise ValueError("Invalid or excessive native inspection rows.")
+    identifiers.add(identifier)
+    return {"id": identifier, "text": text}
 
 
 def validate_image(image):
@@ -124,13 +168,22 @@ class Backend(History):
             raise ValueError(f"Provider {name} is unavailable. Check its installation.")
         return provider
 
-    def inspect(self, provider_id, section):
-        """Read a single explicitly selected catalog without saving account data."""
+    def inspect(self, provider_id, section, *, search=None, thread=None):
+        """Read provider information transiently, without adopting a native thread.
+
+        Thread lists accept an optional 256-byte UTF-8 search. Message inspection
+        requires a bounded native thread ID. These inputs are rejected for other
+        sections and never enter conversation history or routing state.
+        """
+        browsing = section in ("threads", "archived_threads", "thread_messages")
         future = Future()
         options = []
+        identifiers = set()
 
         def receive(event):
             if event["type"] == "option":
+                if browsing:
+                    event = thread_option(section, event, identifiers)
                 options.append(event)
                 return
             with self.lock:
@@ -148,7 +201,7 @@ class Backend(History):
                 raise ValueError("Unsupported provider information.")
             if not self.owner or len(self.inspections) >= 4:
                 raise ValueError("No free inspection slots.")
-            request = {"v": 1, "op": "inspect", "section": section}
+            request = inspection_request(section, search, thread)
             turn = Turn(self.workspace, provider, request, receive)
             self.inspections[future] = turn
             future.add_done_callback(lambda result: turn.cancel() if result.cancelled() else None)

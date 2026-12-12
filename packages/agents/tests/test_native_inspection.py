@@ -1,0 +1,161 @@
+"""Browse native provider threads without adopting or persisting their content."""
+
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+
+ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
+sys.path.insert(0, str(ASSETS))
+
+from backend import Backend
+from providers import Provider, load_provider
+
+
+SECTIONS = ("models", "account", "threads", "archived_threads", "thread_messages")
+
+
+class NativeInspectionTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        self.state = self.root / "history"
+        self.adapter = self.root / "adapter.py"
+        self.fixture = self.root / "fixture.json"
+        self.adapter.write_text('''import json
+from pathlib import Path
+import sys
+
+fixture = json.loads(Path(__file__).with_name("fixture.json").read_text(encoding="utf-8"))
+request = json.loads(sys.stdin.readline())
+if request != fixture["request"]:
+    print(json.dumps({"type": "done", "status": "failure"}), flush=True)
+else:
+    for event in fixture["events"]:
+        print(json.dumps(event), flush=True)
+    print(json.dumps({"type": "done", "status": "success"}), flush=True)
+''', encoding="utf-8")
+        self.provider = Provider("fixture", "Fixture", (), self.adapter, inspection=SECTIONS)
+        self.backend = Backend(self.workspace, self.state, {"fixture": self.provider})
+        self.addCleanup(self.backend.close)
+        self.cid = self.backend.create()
+
+    def prepare(self, section, events, **arguments):
+        request = {"v": 1, "op": "inspect", "section": section, **arguments}
+        self.fixture.write_text(json.dumps({"request": request, "events": events}), encoding="utf-8")
+
+    def test_browsing_queries_are_transient_and_results_have_only_id_and_text(self):
+        before = "\n".join(self.backend.db.iterdump())
+        rows = [{"type": "option", "id": "native:thread-1", "text": "Private native title", "efforts": ["high"]}]
+        for section in ("threads", "archived_threads"):
+            with self.subTest(section=section):
+                self.prepare(section, rows, search="é" * 128)
+                result = self.backend.inspect("fixture", section, search="é" * 128).result(timeout=4)
+                self.assertEqual(result, [{"id": "native:thread-1", "text": "Private native title"}])
+        self.prepare("thread_messages", [{"type": "option", "id": "user-1", "text": "Private native message"}], thread="native:thread-1")
+        self.assertEqual(
+            self.backend.inspect("fixture", "thread_messages", thread="native:thread-1").result(timeout=4),
+            [{"id": "user-1", "text": "Private native message"}],
+        )
+        self.assertEqual("\n".join(self.backend.db.iterdump()), before)
+        self.assertFalse(self.backend.inspections)
+        self.assertFalse(self.backend.turns)
+        self.assertFalse((self.state / "provider-fixture").exists())
+
+    def test_empty_search_is_omitted_and_legacy_option_shape_is_unchanged(self):
+        self.prepare("threads", [])
+        self.assertEqual(self.backend.inspect("fixture", "threads", search="").result(timeout=4), [])
+        self.prepare("models", [{"type": "option", "id": "model", "text": "Model", "efforts": ["high"]}])
+        self.assertEqual(
+            self.backend.inspect("fixture", "models").result(timeout=4),
+            [{"type": "option", "id": "model", "text": "Model", "efforts": ["high"]}],
+        )
+
+    def test_invalid_inputs_fail_before_launch(self):
+        cases = [
+            ("threads", {"search": "é" * 129}),
+            ("threads", {"search": "bad\0query"}),
+            ("threads", {"search": 12}),
+            ("threads", {"search": "multiple\nlines"}),
+            ("threads", {"search": "multiple\u2028lines"}),
+            ("threads", {"search": "\ud800"}),
+            ("threads", {"thread": "thread-1"}),
+            ("archived_threads", {"thread": ""}),
+            ("thread_messages", {}),
+            ("thread_messages", {"thread": ""}),
+            ("thread_messages", {"thread": "../private"}),
+            ("thread_messages", {"thread": "-option"}),
+            ("thread_messages", {"thread": "é"}),
+            ("thread_messages", {"thread": "x" * 129}),
+            ("thread_messages", {"thread": "thread", "search": ""}),
+            ("models", {"search": ""}),
+            ("account", {"thread": ""}),
+        ]
+        with patch("backend.Turn") as launch:
+            for section, arguments in cases:
+                with self.subTest(section=section, arguments=arguments), self.assertRaises(ValueError):
+                    self.backend.inspect("fixture", section, **arguments)
+            launch.assert_not_called()
+        self.assertFalse(self.backend.inspections)
+
+    def test_rows_and_utf8_bytes_have_exact_limits(self):
+        for section, count in (("threads", 32), ("archived_threads", 32), ("thread_messages", 64)):
+            arguments = {"thread": "native"} if section == "thread_messages" else {}
+            prefix = "assistant-" if section == "thread_messages" else "native-"
+            events = [{"type": "option", "id": prefix + str(index + 1), "text": "é" * 2048} for index in range(count)]
+            with self.subTest(section=section):
+                self.prepare(section, events, **arguments)
+                self.assertEqual(len(self.backend.inspect("fixture", section, **arguments).result(timeout=4)), count)
+                self.prepare(section, events + [{"type": "option", "id": prefix + str(count + 1), "text": "extra"}], **arguments)
+                with self.assertRaises(ValueError):
+                    self.backend.inspect("fixture", section, **arguments).result(timeout=4)
+
+    def test_malformed_duplicate_and_oversized_rows_fail_closed(self):
+        rows = [
+            [{"type": "option", "id": "native", "text": "é" * 2049}],
+            [{"type": "option", "id": "native", "text": "bad\0text"}],
+            [{"type": "option", "id": "native", "text": "   "}],
+            [{"type": "option", "id": "native", "text": "first"}, {"type": "option", "id": "native", "text": "duplicate"}],
+            [{"type": "option", "id": "../path", "text": "unsafe ID"}],
+            [{"type": "option", "id": "x" * 129, "text": "oversized ID"}],
+            [{"type": "option", "id": "native", "text": 123}],
+        ]
+        for events in rows:
+            with self.subTest(events=events):
+                self.prepare("threads", events)
+                with self.assertRaises(ValueError):
+                    self.backend.inspect("fixture", "threads").result(timeout=4)
+        for identifier in ("system-1", "tool-1", "user-0", "assistant-01", "user-" + "1" * 128):
+            with self.subTest(identifier=identifier):
+                self.prepare("thread_messages", [{"type": "option", "id": identifier, "text": "message"}], thread="native")
+                with self.assertRaises(ValueError):
+                    self.backend.inspect("fixture", "thread_messages", thread="native").result(timeout=4)
+        self.assertFalse(self.backend.inspections)
+        self.assertFalse(self.backend.snapshot()["runs"])
+
+    def test_provider_descriptor_accepts_only_declared_new_sections(self):
+        assets = self.root / "assets"
+        assets.mkdir()
+        (assets / "adapter.py").write_text("# offline fixture\n", encoding="utf-8")
+        descriptor = {
+            "v": 1,
+            "id": "fixture",
+            "name": "Fixture",
+            "requires": ["python3"],
+            "command": ["python3", "adapter.py"],
+            "capabilities": [],
+            "inspect": list(SECTIONS),
+        }
+        path = assets / "agents-provider.json"
+        path.write_text(json.dumps(descriptor), encoding="utf-8")
+        self.assertEqual(load_provider(assets).inspection, SECTIONS)
+        descriptor["inspect"] = ["thread_write"]
+        path.write_text(json.dumps(descriptor), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            load_provider(assets)

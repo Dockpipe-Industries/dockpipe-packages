@@ -38,9 +38,11 @@ and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
-- Navigation, archive, rename, message search and retention cleanup operate
-  on local conversations. A selection can become a draft after review.
-  Provider-native fork, thread listing, archive and global search remain open.
+- Provider threads supports read-only browsing of indexed active and archived
+  threads for the current workspace, title search and bounded text previews.
+  Local conversations support rename, archive, message search and retention
+  cleanup. A selection can become a draft after review. Provider-native fork,
+  archive changes, pagination and global message search remain open.
 - Model text input and capability-gated reasoning choices are validated by the
   adapter against the provider catalog. The picker lists models and their effort options on demand.
 - Context supports reviewed UTF-8 text and one PNG or JPEG for a capable
@@ -80,7 +82,8 @@ python3 -B packages/agents/parity/check.py \
 Both schema arguments are required together. The checker never starts a model,
 reads authentication, modifies configuration or updates pins. It fails on version
 changes, added/removed methods and any canonical schema structure change, including
-method definitions and separately pinned model-list and thread-start responses. JSON object key/whitespace changes alone do not
+method definitions and separately pinned responses for model listing and
+thread startup, listing and reading. JSON object key/whitespace changes alone do not
 change the digest. Synthetic tests exercise additions, removals, parameter drift,
 version changes, malformed unions and missing source anchors.
 
@@ -129,3 +132,30 @@ and desktop versions, negotiated capabilities, package/archive digests, exact
 workflow, result and open gaps. Offscreen Qt tests can establish control wiring
 and keyboard behavior; they cannot qualify native rendering, window integration,
 installation, authentication or real-provider execution.
+
+### Provider thread browser acceptance
+
+Use two disposable workspaces A and B under one isolated provider profile.
+Use only synthetic data and an authorized endpoint. Keep both workspaces
+separate from the package sources. Install Agents and Codex App Server from
+the compiled archives.
+
+1. Create a native conversation in A with a distinctive first line. Save
+   the expected user and assistant text in the test evidence. Start a fresh
+   Agents conversation with Codex as its lead.
+2. Open **Chat options → Provider catalog → Provider threads**. Search for
+   part of the title and then for a term known to be absent. Check that the
+   two queries produce the expected match and empty result.
+3. Explicitly open the matching thread. Compare the preview with the
+   expected text and message order. Close it. The local chat, draft, model,
+   activity list and native continuation must remain unchanged.
+4. From B, verify the same title is absent. A direct inspection using the
+   thread ID from A must fail without returning any messages.
+5. Archive only the synthetic conversation using the provider in A.
+   Confirm the result moves to the archived view and remains readable.
+6. Switch to a provider without the thread browsing capability. Confirm
+   the browser action disappears and no lookup starts on its own.
+
+The current browser reads the provider index. It does not scan the filesystem
+to repair missing records or resume a thread. A history response of 1 MiB or
+more fails the normal frame limit. Use the provider to inspect such threads.

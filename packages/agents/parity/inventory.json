@@ -203,6 +203,14 @@
     "v2/ThreadStartResponse.json": {
       "sha256": "185c3a50c61ae83bc8ac9556e06c2bb759be5a7182017e1121d5992d7c2d2eca",
       "methods": []
+    },
+    "v2/ThreadListResponse.json": {
+      "sha256": "f1023c4753f7c8471dd8ac0d75f5867ef6e64294d4119e50c6c0b2793abca4b5",
+      "methods": []
+    },
+    "v2/ThreadReadResponse.json": {
+      "sha256": "72eda7e776a6a30f52bc161cd25703e1fd4fb60ed92969b9ddb3978bbae4ae21",
+      "methods": []
     }
   },
   "protocol": [
@@ -1404,7 +1412,7 @@
     {
       "id": "desktop:threads",
       "operation": "thread/list + thread/read + thread/fork",
-      "ui": "Chats lists local references",
+      "ui": "Chats and Chat options > Provider catalog > Provider threads",
       "test": "README.md native matrix: threads",
       "anchors": [
         {
@@ -1412,13 +1420,13 @@
           "symbol": "set_threads"
         }
       ],
-      "supported_route": "Local conversations and selection-to-draft fork",
-      "limitation": "Local transcript-selection fork creates a reviewed unsent draft, not a provider-native thread/fork. No upstream thread browser, rollback or provider history import."
+      "supported_route": "Workspace thread list, archived list, title search and read-only transcript preview. Local conversations support a selection-to-draft fork.",
+      "limitation": "The browser is limited to recent indexed threads and text previews. Native fork, rollback and history import are unavailable."
     },
     {
       "id": "desktop:search",
       "operation": "thread/list + fuzzyFileSearch",
-      "ui": "Search chats, Find in transcript and Search workspace messages",
+      "ui": "Search chats, Find in transcript, Search workspace messages and Provider threads",
       "test": "README.md native matrix: search",
       "anchors": [
         {
@@ -1430,8 +1438,8 @@
           "symbol": "search_messages"
         }
       ],
-      "supported_route": "Local titles, current transcript page and workspace message search",
-      "limitation": "Workspace search scans bounded local history. Provider-wide history and fuzzy-file search remain missing."
+      "supported_route": "Local titles, current transcript page, workspace message search and provider title search for this workspace",
+      "limitation": "No provider-wide message search, cross-workspace search or fuzzy-file search."
     },
     {
       "id": "desktop:archive",
@@ -1444,8 +1452,8 @@
           "symbol": "_toggle_archive"
         }
       ],
-      "supported_route": "Local archive and retention",
-      "limitation": "Archive and reviewed retention cleanup affect local metadata/history only; no provider archive/unarchive invocation."
+      "supported_route": "Local archive and retention, plus read-only browsing of archived provider threads",
+      "limitation": "Archive and cleanup actions affect local conversations only. Provider archive and unarchive actions are unavailable."
     },
     {
       "id": "desktop:multimodal",

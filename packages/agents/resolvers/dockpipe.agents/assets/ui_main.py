@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from backend import PartialStartError
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
 from ui_activity_preview import ActivityPreviewDialog, activity_previews
+from ui_provider_threads import ProviderThreadsDialog
 from ui_catalog import CATALOG_EFFORT_LABELS, CATALOG_SECTIONS, EFFORT_LABELS, ProviderCatalogDialog
 from ui_common import (
     BACKEND_ERRORS,
@@ -536,6 +537,7 @@ class ConversationWindow(AgentsSurface):
             if (
                 identity != conversation.get("id") or lead != conversation.get("lead")
                 or section not in advertised or (section == "models" and not settings_editable)
+                or (section == "threads" and self._catalog.sections != frozenset(provider.get("inspect", ())))
             ):
                 self._close_catalog()
 
@@ -559,6 +561,10 @@ class ConversationWindow(AgentsSurface):
             return
 
         self._close_catalog()
+        if section == "threads":
+            dialog = ProviderThreadsDialog(provider, self.backend.inspect, self)
+            self._show_catalog(dialog, conversation["id"], lead, section)
+            return
         try:
             future = self.backend.inspect(lead, section)
         except BACKEND_ERRORS:
@@ -575,10 +581,13 @@ class ConversationWindow(AgentsSurface):
             provider.get("default_effort") or "",
             self,
         )
-        self._catalog = dialog
-        self._catalog_target = (conversation["id"], lead, section)
-        dialog.finished.connect(lambda _: self._catalog_finished(dialog))
         dialog.apply_model.connect(lambda model, effort: self._apply_catalog_model(dialog, model, effort))
+        self._show_catalog(dialog, conversation["id"], lead, section)
+
+    def _show_catalog(self, dialog, identity, lead, section):
+        self._catalog = dialog
+        self._catalog_target = (identity, lead, section)
+        dialog.finished.connect(lambda _: self._catalog_finished(dialog))
         dialog.show()
 
     def _apply_catalog_model(self, dialog, model, effort):

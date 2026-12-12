@@ -100,7 +100,10 @@ def load_provider(assets):
             raise ValueError("Invalid provider requirements.")
 
     sections = document.get("inspect", [])
-    allowed = ("models", "account", "usage", "skills", "mcp", "plugins")
+    allowed = (
+        "models", "account", "usage", "skills", "mcp", "plugins",
+        "threads", "archived_threads", "thread_messages",
+    )
     if not isinstance(sections, list) or any(section not in allowed for section in sections):
         raise ValueError("Invalid inspection capabilities.")
 
