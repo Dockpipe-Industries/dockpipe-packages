@@ -138,6 +138,7 @@ untouched.
 | `search_threads` | Up to eight current thread candidates searched for matching user or assistant text |
 | `search_archived_threads` | The same bounded content search over archived thread candidates |
 | `search_messages` | Up to 64 matching user and assistant messages in one verified native thread |
+| `workspace_files` | Up to 64 ranked file paths in the exact workspace |
 
 Inspection initializes a dedicated App Server and sends only the reads needed
 for the selected section. The bridge bounds response size, row count, and
@@ -191,6 +192,15 @@ chronological order, with up to 64 per page. Its history cursor binds the exact
 query bytes as well as the thread, workspace, and returned history. Changing
 the query or history requires a new first page. Search results can contain
 private prompt or response text. They remain transient in the inspection client.
+
+The optional `workspace_files` capability enables file-path lookup with
+`section` set to `workspace_files`. Supply a nonblank, single-line `search`
+of up to 256 UTF-8 bytes. Native fuzzy matching ranks filenames and paths.
+The request supplies the exact workspace as its only search root. Results
+contain IDs such as `file-1` and slash-separated paths relative to that root.
+Directory matches are skipped. This section accepts neither `thread` nor
+`cursor`. Only file metadata is queried. File contents and continuation
+claims remain unchanged. Results remain transient in the inspection client.
 
 ## Validation
 
