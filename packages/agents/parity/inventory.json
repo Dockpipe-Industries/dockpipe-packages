@@ -664,9 +664,13 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
           "symbol": "thread_action"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/thread_action.go",
+          "literal": "\"thread/archive\""
         }
       ],
-      "limitation": "Requires confirmation of an indexed inactive thread in this workspace. No automatic retry after uncertain delivery."
+      "limitation": "Requires confirmation of an indexed inactive thread in this workspace. No automatic retry after uncertain delivery. Threads bound to local conversations cannot be archived."
     },
     {
       "id": "ClientRequest:thread/compact/start",
@@ -746,6 +750,10 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
           "symbol": "thread_action"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/thread_action.go",
+          "literal": "\"thread/name/set\""
         }
       ],
       "limitation": "Requires confirmation of an indexed inactive thread in this workspace. No automatic retry after uncertain delivery."
@@ -825,6 +833,10 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
           "symbol": "thread_action"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/thread_action.go",
+          "literal": "\"thread/unarchive\""
         }
       ],
       "limitation": "Requires confirmation of an indexed inactive thread in this workspace. No automatic retry after uncertain delivery."
@@ -1264,6 +1276,10 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
           "symbol": "thread_action"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/thread_action.go",
+          "literal": "\"thread/archived\""
         }
       ],
       "limitation": "Consumed only for the reviewed change alongside its reply. No background synchronization."
@@ -1308,6 +1324,10 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
           "symbol": "thread_action"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/thread_action.go",
+          "literal": "\"thread/name/updated\""
         }
       ],
       "limitation": "Consumed only for the reviewed change alongside its reply. No background synchronization."
@@ -1414,6 +1434,10 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
           "symbol": "thread_action"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/thread_action.go",
+          "literal": "\"thread/unarchived\""
         }
       ],
       "limitation": "Consumed only for the reviewed change alongside its reply. No background synchronization."
