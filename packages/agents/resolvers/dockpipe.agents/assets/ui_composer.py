@@ -14,8 +14,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from backend import validate_text
 from ui_common import plain_label
 from workspace_files import MAX_FILE_BYTES as MAX_ATTACHMENT_BYTES
+
+
+def editor_text(editor):
+    """Preserve nonbreaking spaces and normalize Qt paragraph breaks."""
+    return editor.document().toRawText().replace("\u2029", "\n").replace("\u2028", "\n")
 
 
 class Composer(QPlainTextEdit):
@@ -58,12 +64,23 @@ class Composer(QPlainTextEdit):
         if accepted and contents.strip():
             self._insert_context("Context", contents)
 
-    def _insert_context(self, source, contents):
+    def draft_text(self):
+        return editor_text(self)
+
+    def append_context(self, source, contents):
+        draft = self.draft_text()
+        context = source if contents is None else f"{source}\n{contents}"
+        addition = f"\n\n{context}" if draft else context
+        validate_text(draft + addition)
         self.moveCursor(QTextCursor.MoveOperation.End)
-        if self.toPlainText().strip():
-            self.insertPlainText("\n\n")
-        self.insertPlainText(f"{source}\n{contents}")
+        self.insertPlainText(addition)
         self.setFocus()
+
+    def _insert_context(self, source, contents):
+        try:
+            self.append_context(source, contents)
+        except ValueError as error:
+            QMessageBox.warning(self, "Could not add context", str(error))
 
 
 def confirm_text(parent, title, description, content, action):

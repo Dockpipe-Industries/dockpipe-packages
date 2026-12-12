@@ -216,7 +216,7 @@ def confirm_images(parent, attachments, target, provider):
         model_label.setWordWrap(True)
         layout.addWidget(model_label)
         layout.addWidget(plain_label("Message"))
-        prompt = QPlainTextEdit(target.draft.strip())
+        prompt = QPlainTextEdit(target.draft)
         prompt.setAccessibleName("Message to send")
         prompt.setReadOnly(True)
         prompt.setMaximumHeight(110)

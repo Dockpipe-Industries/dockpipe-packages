@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 from backend import validate_text, validate_title_search
 from ui_common import BACKEND_ERRORS, plain_label
-from ui_composer import MAX_ATTACHMENT_BYTES
+from ui_composer import MAX_ATTACHMENT_BYTES, editor_text
 
 
 class WorkspaceFileSearchDialog(QDialog):
@@ -191,7 +191,7 @@ class WorkspaceFileSearchDialog(QDialog):
     def attach_text(self):
         path = self._selected_path()
         if path is not None and path == self._reviewed_path:
-            self._insert(path, self.preview.toPlainText())
+            self._insert(path, editor_text(self.preview))
 
     def _insert(self, path, text):
         if self._closed:

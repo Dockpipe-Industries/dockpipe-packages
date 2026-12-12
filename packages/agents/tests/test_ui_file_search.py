@@ -1,8 +1,10 @@
 """Exercise explicit provider file search and draft-safe context insertion."""
 
 from concurrent.futures import Future
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_ui_surfaces import QApplication, FakeBackend, QTest, Qt, create_window
 
@@ -151,3 +153,48 @@ class WorkspaceFileSearchTests(unittest.TestCase):
         self.assertIn("Could not search", dialog.status.text())
         self.assertNotIn("private provider diagnostics", dialog.status.text())
         self.backend.workspace_file_text.assert_not_called()
+
+    def test_path_whitespace_survives_review_and_send(self):
+        self.provider["capabilities"].append("read_only")
+        self.chat.refresh()
+        path = " notes\u00a0file.txt "
+        for button in (self.chat.send, self.chat.send_read_only):
+            if button is self.chat.send_read_only:
+                self.backend.state["active_writer"] = "other"
+                self.chat.refresh()
+            dialog = self.open_dialog()
+            self.load_paths(dialog, [path])
+            dialog.path_button.click()
+            with patch("ui_main.confirm_text", return_value=True) as review:
+                button.click()
+            if button is self.chat.send_read_only:
+                self.assertEqual(review.call_args.args[3], path)
+            self.assertEqual(self.backend.calls[-1][1], path)
+        self.assertEqual(len(self.backend.calls), 2)
+
+    def test_context_insertion_validates_entire_draft_before_editing(self):
+
+        composer = self.chat.composer
+        original = "é" * ((MAX_PROMPT - 10) // 2)
+        composer.setPlainText(original)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "notes.txt"
+            path.write_bytes(b"a" * 32)
+            with (
+                patch("ui_composer.QFileDialog.getOpenFileName", return_value=(str(path), "")),
+                patch("ui_composer.confirm_text", return_value=True),
+                patch("ui_composer.QMessageBox.warning") as warning,
+            ):
+                composer.attach_file()
+                warning.assert_called_once()
+                self.assertEqual(composer.draft_text(), original)
+        with (
+            patch("ui_composer.QInputDialog.getMultiLineText", return_value=("é", True)),
+            patch("ui_composer.QMessageBox.warning") as warning,
+        ):
+            composer.add_context()
+            warning.assert_called_once()
+            self.assertEqual(composer.draft_text(), original)
+        composer.setPlainText(original[:-1])
+        composer.append_context("Context", "é")
+        self.assertEqual(len(composer.draft_text().encode("utf-8")), MAX_PROMPT)

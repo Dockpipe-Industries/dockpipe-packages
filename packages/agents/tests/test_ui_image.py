@@ -93,7 +93,7 @@ class ImageInputTests(unittest.TestCase):
         self.assertFalse(confirm_image(None, attachment, target, "Fake provider"))
         self.assertEqual(seen, [(
             "Fake provider will receive this image and message in read-only mode. This starts a provider call.",
-            "Describe this image", False, True,
+            "  Describe this image  ", False, True,
         )])
 
     def test_rejects_selected_symlink_and_file_substitution(self):
@@ -144,7 +144,7 @@ class ImageInputTests(unittest.TestCase):
 
     def test_confirmation_sends_the_reviewed_bytes_even_if_path_changes(self):
         chat, backend, cid = self.make_chat()
-        chat.composer.setPlainText("Describe this image")
+        chat.composer.setPlainText("  Describe this image  ")
         observed = []
 
         def review(parent, attachment, target, provider):
@@ -166,7 +166,7 @@ class ImageInputTests(unittest.TestCase):
             chat.send_image.trigger()
 
         send.assert_called_once_with(
-            cid, "Describe this image", model="review-model", broadcast=False, read_only=False,
+            cid, "  Describe this image  ", model="review-model", broadcast=False, read_only=False,
             image=observed[0], expected_image_route=("fake", "review-model", "medium"),
         )
         payload = base64.b64decode(observed[0].split(",", 1)[1], validate=True)

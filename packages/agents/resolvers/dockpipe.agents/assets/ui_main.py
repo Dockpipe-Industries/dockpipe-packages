@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
-from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut, QTextCursor
+from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from backend import PartialStartError, validate_text
+from backend import PartialStartError
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
 from ui_activity_preview import ActivityPreviewDialog, activity_previews
 from ui_provider_threads import ProviderThreadsDialog
@@ -831,7 +831,7 @@ class ConversationWindow(AgentsSurface):
             self._file_search.raise_()
             self._file_search.activateWindow()
             return
-        draft = self.composer.toPlainText()
+        draft = self.composer.draft_text()
 
         def check_target():
             if not self.refresh() or self._file_search is not dialog or self._workspace_file_target() != target:
@@ -847,14 +847,9 @@ class ConversationWindow(AgentsSurface):
 
         def add_context(path, text):
             check_target()
-            if self.composer.toPlainText() != draft:
+            if self.composer.draft_text() != draft:
                 raise ValueError("The draft changed while file search was open. Reopen file search to add context.")
-            context = path if text is None else f"{path}\n{text}"
-            addition = f"\n\n{context}" if draft else context
-            validate_text(draft + addition)
-            self.composer.moveCursor(QTextCursor.MoveOperation.End)
-            self.composer.insertPlainText(addition)
-            self.composer.setFocus()
+            self.composer.append_context(path, text)
 
         dialog = WorkspaceFileSearchDialog(self, lookup, read_text, add_context)
         self._file_search = dialog
@@ -890,7 +885,7 @@ class ConversationWindow(AgentsSurface):
         return ""
 
     def _load_draft(self, draft):
-        if draft == self.composer.toPlainText():
+        if draft == self.composer.draft_text():
             return
 
         with QSignalBlocker(self.composer):
@@ -907,7 +902,7 @@ class ConversationWindow(AgentsSurface):
             return True
 
         self._draft_timer.stop()
-        draft = self.composer.toPlainText()
+        draft = self.composer.draft_text()
         try:
             self.backend.edit(self.conversation_id, draft=draft)
         except BACKEND_ERRORS as error:
@@ -959,7 +954,7 @@ class ConversationWindow(AgentsSurface):
         live = any(run["status"] in LIVE_STATUSES for run in self._runs)
         ready = (
             self.composer.isEnabled()
-            and bool(self.composer.toPlainText().strip())
+            and bool(self.composer.draft_text().strip())
             and bool(lead)
             and not lead.get("error")
             and not live
@@ -987,7 +982,7 @@ class ConversationWindow(AgentsSurface):
 
     def _outbound(self):
         model = self.model.text().strip() if self.model.isVisible() else ""
-        prompt = self.composer.toPlainText().strip()
+        prompt = self.composer.draft_text()
         return self.conversation_id, self._conversation().get("lead"), prompt, model
 
     def _send(self):
@@ -1025,7 +1020,7 @@ class ConversationWindow(AgentsSurface):
         lead_id = conversation.get("lead")
         provider = next((item for item in snapshot.get("providers", ()) if item["id"] == lead_id), {})
         capabilities = provider.get("capabilities", ())
-        draft = self.composer.toPlainText()
+        draft = self.composer.draft_text()
         writes_paused = bool(snapshot.get("active_writer") or snapshot.get("uncertain_writer"))
         if read_only is None:
             read_only = writes_paused
@@ -1089,7 +1084,7 @@ class ConversationWindow(AgentsSurface):
             self._show_error(str(error))
             return
 
-        outbound = target.conversation, target.lead, target.draft.strip(), target.model
+        outbound = target.conversation, target.lead, target.draft, target.model
         if len(attachments) == 1:
             media = {"image": attachments[0].data_url}
         else:
@@ -1364,7 +1359,7 @@ class ConversationWindow(AgentsSurface):
         if not last_prompt:
             return
 
-        if self.composer.toPlainText().strip() and not self._confirm(
+        if self.composer.draft_text().strip() and not self._confirm(
             "Replace draft",
             "Replace the current draft with the last sent message?",
             "Replace draft",
