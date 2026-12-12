@@ -21,6 +21,7 @@ const (
 	providerRequestDeadline = 90 * time.Second
 	idleDeadline            = 4 * time.Second
 	approvalCancelDeadline  = 4 * time.Second
+	steerCancelGrace        = 500 * time.Millisecond
 )
 
 type setupResult struct {
@@ -310,12 +311,17 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 	var idleExpiry <-chan time.Time
 	var approvalTimer *time.Timer
 	var approvalExpiry <-chan time.Time
+	var steerTimer *time.Timer
+	var steerExpiry <-chan time.Time
 	defer func() {
 		if approvalTimer != nil {
 			approvalTimer.Stop()
 		}
 		if idleTimer != nil {
 			idleTimer.Stop()
+		}
+		if steerTimer != nil {
+			steerTimer.Stop()
 		}
 	}()
 	signals := ctx.Done()
@@ -356,14 +362,11 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 			queuedDecision = nil
 			submitDecision(message)
 		}
-		if cancelRequested && completed.Type == "" && pendingOperation == "steer" && pending != nil {
-			if !consumeCompletedSteer(pending) {
-				// An unanswered steer can still hold the lifecycle lock.
-				completed = terminal("unknown", "Cancellation closed the Codex session while a steering request was pending.")
-				break
-			}
-			pending = nil
-			pendingOperation = ""
+		if cancelRequested && completed.Type == "" && pendingOperation == "steer" && pending != nil && steerTimer == nil {
+			// The steer can still own the lifecycle lane. Keep receiving
+			// events and controls while it has time to release the lane.
+			steerTimer = time.NewTimer(steerCancelGrace)
+			steerExpiry = steerTimer.C
 		}
 		if cancelRequested && (awaitingCancelApproval || (approvalAnswered && approval != nil)) && approvalTimer == nil {
 			approvalTimer = time.NewTimer(approvalCancelDeadline)
@@ -445,6 +448,11 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 				}
 			}
 		case err := <-pending:
+			if pendingOperation == "steer" && steerTimer != nil {
+				steerTimer.Stop()
+				steerTimer = nil
+				steerExpiry = nil
+			}
 			if pendingOperation == "cancel" && errors.Is(err, appserversupervisor.ErrCancellationApprovalPending) {
 				cancelling = false
 				awaitingCancelApproval = approval == nil && automaticDenial == nil
@@ -535,6 +543,16 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 			}
 		case <-idleExpiry:
 			idleExpiry = nil
+		case <-steerExpiry:
+			steerExpiry = nil
+			if completed.Type == "" {
+				if !consumeCompletedSteer(pending) {
+					completed = terminal("unknown", "Cancellation closed the Codex session while a steering request was pending.")
+					return a.finish(active, completed, knownIdle)
+				}
+				pending = nil
+				pendingOperation = ""
+			}
 		case <-approvalExpiry:
 			approvalExpiry = nil
 			pendingDecision = ""

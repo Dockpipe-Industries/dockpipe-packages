@@ -489,6 +489,70 @@ func TestBridgeBackpressuresABurstUntilOutputCanDeliverTerminal(t *testing.T) {
 	}
 }
 
+const fixtureSteerStopPrompt = "respond to steer after Stop"
+
+func TestBridgeInterruptsAfterInFlightSteerReplies(t *testing.T) {
+	workspace, state := fakeEnvironment(t)
+	workspace, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "steer-started")
+	t.Setenv("AGENTS_CODEX_FIXTURE_STEER_MARKER", marker)
+	codex, err := codexExecutable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := newOutputStream(io.Discard, nil)
+	defer output.close()
+	bridge, err := newAdapter(inputMessage{StateDir: state}, workspace, codex, output)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, stop := context.WithTimeout(context.Background(), 8*time.Second)
+	defer stop()
+	controls := make(chan inputMessage)
+	result := make(chan outputMessage, 1)
+	go func() {
+		result <- bridge.run(ctx, ctx, appserversupervisor.PromptInput{Text: fixtureSteerStopPrompt}, controls)
+	}()
+	sendControl := func(control inputMessage) {
+		t.Helper()
+		select {
+		case controls <- control:
+		case message := <-result:
+			t.Fatalf("bridge finished before the native steer could reply: %+v", message)
+		case <-ctx.Done():
+			t.Fatal("bridge did not receive the control")
+		}
+	}
+	text := "Clarify the pending step."
+	sendControl(inputMessage{Operation: "steer", Text: &text})
+	if err := waitForSteerFixture(marker); err != nil {
+		t.Fatal("fixture did not receive the steer")
+	}
+	sendControl(inputMessage{Operation: "cancel"})
+	// The unbuffered duplicate Stop proves the loop has handled the first
+	// Stop while the fake Codex is still holding its steer response.
+	sendControl(inputMessage{Operation: "cancel"})
+	if err := os.WriteFile(marker+".release", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case message := <-result:
+		if message.Status != "cancelled" {
+			t.Fatalf("the native interruption was not confirmed: %+v", message)
+		}
+	case <-ctx.Done():
+		t.Fatal("bridge did not complete the cancellation")
+	}
+	if _, err := os.Stat(marker + ".interrupt"); err != nil {
+		t.Fatalf("native Codex did not receive the exact interrupt: %v", err)
+	}
+}
+
 func TestBridgeCancelsWithoutWaitingForSteerReply(t *testing.T) {
 	_, state := fakeEnvironment(t)
 	marker := filepath.Join(t.TempDir(), "steer-started")
@@ -510,18 +574,8 @@ func TestBridgeCancelsWithoutWaitingForSteerReply(t *testing.T) {
 	if err := encoder.Encode(inputMessage{Operation: "steer", Text: &text}); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.After(3 * time.Second)
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if _, err := os.Stat(marker); err == nil {
-			break
-		}
-		select {
-		case <-ticker.C:
-		case <-deadline:
-			t.Fatal("fixture did not reach the steering request")
-		}
+	if err := waitForSteerFixture(marker); err != nil {
+		t.Fatal("fixture did not reach the steering request")
 	}
 	if err := encoder.Encode(inputMessage{Operation: "cancel"}); err != nil {
 		t.Fatal(err)
@@ -533,6 +587,23 @@ func TestBridgeCancelsWithoutWaitingForSteerReply(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("cancellation waited for the unanswered steering request")
+	}
+}
+
+func waitForSteerFixture(path string) error {
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			return errors.New("fixture steer marker was not created")
+		}
 	}
 }
 
@@ -790,9 +861,16 @@ func runFakeCodex() error {
 				_ = encoder.Encode(fakeEnvelope{ID: &approvalID, Method: "item/commandExecution/requestApproval", Params: params})
 				continue
 			}
-			if prompt == "hold steer" {
-				if err := os.WriteFile(os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER"), nil, 0o600); err != nil {
+			if prompt == "hold steer" || prompt == fixtureSteerStopPrompt {
+				marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
+				if err := os.WriteFile(marker, nil, 0o600); err != nil {
 					return err
+				}
+				if prompt == fixtureSteerStopPrompt {
+					if err := waitForSteerFixture(marker + ".release"); err != nil {
+						return err
+					}
+					response(map[string]string{"turnId": turnID})
 				}
 				continue
 			}
@@ -801,6 +879,19 @@ func runFakeCodex() error {
 			noticeUsage(notice, threadID, turnID)
 			terminalNotice("completed")
 		case "turn/interrupt":
+			if prompt == fixtureSteerStopPrompt {
+				var params struct {
+					ThreadID string `json:"threadId"`
+					TurnID   string `json:"turnId"`
+				}
+				if json.Unmarshal(request.Params, &params) != nil || params.ThreadID != threadID || params.TurnID != turnID {
+					return errors.New("incorrect interrupt correlation")
+				}
+				marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
+				if err := os.WriteFile(marker+".interrupt", nil, 0o600); err != nil {
+					return err
+				}
+			}
 			response(struct{}{})
 			terminalNotice("interrupted")
 		case "":

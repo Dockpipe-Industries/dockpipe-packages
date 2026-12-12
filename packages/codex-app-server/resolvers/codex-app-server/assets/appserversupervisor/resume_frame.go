@@ -11,8 +11,8 @@ const (
 	maxWireFrameBytes = 16 << 20
 )
 
-// Stable thread/resume includes the saved turns. Only a reply to that
-// outstanding request can exceed the ordinary metadata limit. Discard the
+// Stable thread/resume includes the saved turns. Only a reply to the
+// outstanding request can use the additional history budget. Discard the
 // history before policy checks and never replay it into conversation events.
 func (c *protocolClient) projectHistory(frame []byte) ([]byte, bool) {
 	var envelope struct {
@@ -81,6 +81,9 @@ func (c *protocolClient) frameSplitter() bufio.SplitFunc {
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		if checked <= c.echoLimit {
+			return 0, nil, nil
+		}
 		for _, request := range c.pending {
 			if c.stableWire && request.method == "thread/resume" {
 				return 0, nil, nil
