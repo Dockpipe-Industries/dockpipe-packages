@@ -256,6 +256,8 @@ class Turn:
 
     def control(self, message):
         with self.lock:
+            if "review" in self.request and (not isinstance(message, dict) or message.get("op") != "cancel"):
+                raise ValueError("Native reviews accept cancellation only.")
             if self.stopping or self.completion_received or not self.process or self._exited():
                 raise ValueError("The turn is no longer accepting input.")
             try:

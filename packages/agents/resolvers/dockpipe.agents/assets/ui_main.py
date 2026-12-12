@@ -40,6 +40,7 @@ from ui_composer import Composer, _text_dialog, confirm_text, editor_text, norma
 from ui_file_search import WorkspaceFileSearchDialog
 from ui_find import TranscriptSearch
 from ui_image import ImageSendTarget, confirm_image, confirm_images, load_image, load_images
+from ui_review import CodeReviewDialog, review_scope_text
 from ui_run_panel import RunPanel
 from ui_search import WorkspaceSearch
 from ui_threads import ThreadSidebar
@@ -154,6 +155,7 @@ class ConversationWindow(AgentsSurface):
         self.fork = menu.addAction("Fork selected text into new draft…", self._fork_selection)
         self.view_terminal = menu.addAction("Command output…", self._open_terminal)
         self.review_updates = menu.addAction("Review plans and diffs…", self._open_activity_previews)
+        self.start_review = menu.addAction("Start code review…", self._start_code_review)
         menu.addSeparator()
         self.rename = menu.addAction("Rename…", self._rename_thread)
         self.archive = menu.addAction("Archive", self._toggle_archive)
@@ -814,6 +816,9 @@ class ConversationWindow(AgentsSurface):
         )
         self.summarize.setToolTip(summary_blocked)
         provider = self._providers.get(conversation.get("lead"), {})
+        supports_review = self._provider_supports_review(provider)
+        self.start_review.setVisible(supports_review)
+        self.start_review.setEnabled(self._code_review_context() is not None)
         self.summarize.setEnabled(
             editable and not live and summary is not None and not summary_blocked
             and not self._unsupported_provider_settings(conversation, provider)
@@ -890,6 +895,70 @@ class ConversationWindow(AgentsSurface):
     def _open_activity_previews(self):
         if self._activity_previews:
             ActivityPreviewDialog(self._activity_previews, self).exec()
+
+    def _provider_supports_review(self, provider):
+        return (
+            not provider.get("error") and {"review", "read_only"}.issubset(provider.get("capabilities", ()))
+            and callable(getattr(self.backend, "review", None))
+        )
+
+    def _code_review_context(self):
+        conversation = self._conversation()
+        lead = conversation.get("lead")
+        provider = self._providers.get(lead, {})
+        workspace = self._snapshot.get("workspace", "")
+        if (
+            not workspace or not conversation or conversation.get("archived") or self._conversation_has_live_runs(conversation)
+            or not self._provider_supports_review(provider) or self._unsupported_provider_settings(conversation, provider)
+        ):
+            return None
+        model = conversation.get("models", {}).get(lead, "")
+        reasoning = conversation.get("reasoning", {}).get(lead, "")
+        return self.conversation_id, lead, workspace, model, reasoning
+
+    def _check_review_context(self, context):
+        if not self.refresh():
+            return False
+        if context != self._code_review_context() or self._model_dirty:
+            self._show_error("The chat or lead settings changed. Choose the code review scope again.")
+            return False
+        return True
+
+    def _start_code_review(self):
+        context = self._code_review_context()
+        if context is None or not self.refresh() or context != self._code_review_context():
+            return
+        if not self._save_model() or self._model_dirty:
+            return
+        context = self._code_review_context()
+        if context is None:
+            return
+        dialog = CodeReviewDialog(self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted or dialog.target is None:
+                return
+            target = dialog.target
+        finally:
+            dialog.deleteLater()
+
+        if not self._check_review_context(context):
+            return
+        conversation, lead, workspace, model, reasoning = context
+        name = provider_name(self._providers, lead)
+        scope = (
+            f"Workspace · {workspace}\n"
+            f"Model · {model or 'Provider default'}\n"
+            f"Reasoning · {reasoning or 'Provider default'}\n\n"
+            f"{review_scope_text(target)}"
+        )
+        description = (
+            f"{name} will use its saved settings to review this scope in read-only mode. "
+            "This starts a billable provider call."
+        )
+        if not confirm_text(self, "Confirm code review", description, scope, "Start read-only review"):
+            return
+        if self._check_review_context(context):
+            self._perform(self.backend.review, conversation, lead, target, expected_settings=(model, reasoning))
 
     def _focus_transcript_search(self):
         if self.conversation_id:

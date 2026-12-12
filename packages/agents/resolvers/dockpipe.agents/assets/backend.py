@@ -248,6 +248,60 @@ def validate_thread_expected(expected):
         raise ValueError("Refresh the native thread list before changing a thread.") from None
 
 
+def validate_review_target(target):
+    """Return a detached exact native review target after bounded validation."""
+    if not isinstance(target, dict):
+        raise ValueError("Select a native review scope.")
+    kind = target.get("type")
+    shapes = {
+        "uncommittedChanges": {"type"},
+        "baseBranch": {"type", "branch"},
+        "commit": {"type", "sha"},
+        "custom": {"type", "instructions"},
+    }
+    if not isinstance(kind, str) or kind not in shapes or set(target) != shapes[kind]:
+        raise ValueError("Select one exact native review scope.")
+    result = {"type": kind}
+    if kind == "baseBranch":
+        branch = target["branch"]
+        if (
+            not isinstance(branch, str)
+            or not 1 <= len(branch) <= 128
+            or not branch.isascii()
+            or branch == "HEAD"
+            or ".." in branch
+        ):
+            raise ValueError("Enter a conservative Git branch name up to 128 ASCII characters.")
+        for component in branch.split("/"):
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", component) or component.endswith((".lock", ".")):
+                raise ValueError("Enter a conservative Git branch name up to 128 ASCII characters.")
+        result["branch"] = branch
+    elif kind == "commit":
+        sha = target["sha"]
+        if not isinstance(sha, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha):
+            raise ValueError("Enter a full 40- or 64-character lowercase hexadecimal commit ID.")
+        result["sha"] = sha
+    elif kind == "custom":
+        instructions = target["instructions"]
+        validate_text(instructions, 8192)
+        if not instructions.strip() or any(not char.isprintable() and char not in "\n\t" for char in instructions):
+            raise ValueError("Enter nonblank printable review instructions using only line feeds and tabs as controls.")
+        result["instructions"] = instructions
+    return result
+
+
+def review_description(target):
+    """Describe the native scope in local history without changing its payload."""
+    kind = target["type"]
+    if kind == "uncommittedChanges":
+        return "Review uncommitted changes."
+    if kind == "baseBranch":
+        return f"Review changes against base branch {target['branch']}."
+    if kind == "commit":
+        return f"Review commit {target['sha']}."
+    return "Review with custom instructions:\n" + target["instructions"]
+
+
 def validate_model(provider_id, model):
     validate_text(model, 256)
     if provider_id == "codex" and model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", model):
@@ -1035,10 +1089,43 @@ class Backend(History):
             clear_draft_for = None if preserve_draft else cid
             self._start(scheduled, clear_draft_for=clear_draft_for, model_update=model_update)
 
+    def review(self, cid, expected_lead, target, *, expected_settings=None):
+        """Start one read-only native review using the lead's saved settings.
+
+        The human-readable prompt is history metadata. The provider consumes
+        the separate review target. Drafts and ordinary prompt recovery stay
+        independent, and review output cannot request delegated work.
+        """
+        target = validate_review_target(target)
+        description = review_description(target)
+        with self.lock, self.db:
+            chat = self.conversation(cid)
+            if chat["lead"] != expected_lead:
+                raise ValueError("The review lead changed. Review the scope again.")
+            if self.live(cid):
+                raise ValueError("Wait for this conversation's current work before starting a review.")
+            provider = self._provider(chat["lead"])
+            if not {"review", "read_only"}.issubset(provider.capabilities):
+                raise ValueError("This lead cannot perform a native read-only review.")
+            model = json.loads(chat["models"]).get(provider.id, "")
+            reasoning = json.loads(chat["reasoning"]).get(provider.id, "")
+            if expected_settings is not None and expected_settings != (model, reasoning):
+                raise ValueError("The review settings changed. Review the scope again.")
+            self._reserve(1)
+            request = self._request(chat, provider, description, model, read_only=True)
+            request["review"] = target
+            self._start([self._schedule(cid, provider, description, request, source="review")])
+
+    def _live_review(self, cid):
+        return self.db.execute("""
+            SELECT 1 FROM runs WHERE conversation=? AND source='review'
+            AND status IN ('running','approval','question','cancelling') LIMIT 1
+        """, (cid,)).fetchone() is not None
+
     def _parent(self, chat):
         row = self.db.execute("""
             SELECT * FROM runs WHERE conversation=? AND provider=? AND parent=''
-            AND source NOT IN ('unsent_prompt', 'unsent_summary')
+            AND source NOT IN ('unsent_prompt', 'unsent_summary', 'review')
             AND NOT (source='summary' AND status IN ('failure','cancelled'))
             ORDER BY rowid DESC LIMIT 1
         """, (chat["id"], chat["lead"])).fetchone()
@@ -1102,6 +1189,8 @@ class Backend(History):
 
     def can_delegate(self, cid):
         with self.lock:
+            if self._live_review(cid):
+                return False
             try:
                 return self._child_count(cid) < MAX_CHILDREN and bool(self.worker_options(cid))
             except ValueError:
@@ -1123,6 +1212,8 @@ class Backend(History):
 
     def delegate(self, cid, provider, objective, *, reviewed_route=None):
         with self.lock, self.db:
+            if self._live_review(cid):
+                raise ValueError("Native reviews cannot delegate worker tasks.")
             chat = self.conversation(cid)
             route = self._worker_route(chat, provider)
             if reviewed_route is not None and reviewed_route != route:
@@ -1385,6 +1476,8 @@ class Backend(History):
                     # database status update failed. Continue recording output.
                     if turn.stopping:
                         return
+            if run["source"] == "review" and kind in ("approval", "question"):
+                raise ValueError("Native reviews do not accept interactive requests.")
             if kind == "thread" and not run["parent"]:
                 if "resume" not in self.providers[run["provider"]].capabilities:
                     return
@@ -1564,7 +1657,7 @@ class Backend(History):
         validate_text(text, 4096)
         with self.lock, self.db:
             run = self.run(run_id)
-            if run["status"] != "running" or "steer" not in self._provider(run["provider"]).capabilities:
+            if run["source"] == "review" or run["status"] != "running" or "steer" not in self._provider(run["provider"]).capabilities:
                 raise ValueError("Cannot steer this run.")
             turn = self.turns.get(run_id)
             if not turn or self.storage_failure:

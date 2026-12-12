@@ -161,7 +161,7 @@ class Transcript(QTextBrowser):
 
     @staticmethod
     def _same_message(first, second):
-        fields = ("role", "provider", "run", "parent", "first_sequence", "has_earlier")
+        fields = ("role", "provider", "run", "parent", "source", "first_sequence", "has_earlier")
         return all(first.get(field) == second.get(field) for field in fields)
 
     def _sender(self, message, providers):
@@ -169,6 +169,9 @@ class Transcript(QTextBrowser):
         provider_id = message.get("provider")
         name = provider_name(providers, provider_id)
         is_worker = bool(message.get("parent")) or message.get("run") in self._workers
+        if message.get("source") == "review" and role in ("user", "assistant"):
+            sender = "You" if role == "user" else name
+            return f"{sender} · Read-only review"
         if role == "user":
             if is_worker:
                 return f"Worker objective · {name}"

@@ -610,7 +610,21 @@
     {
       "id": "ClientRequest:review/start",
       "schema_file": "ClientRequest.json",
-      "operation": "review/start"
+      "operation": "review/start",
+      "status": "implemented",
+      "ui": "Chat options > Start code review",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_start_code_review"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
+          "symbol": "review"
+        }
+      ],
+      "test": "tests/test_ui_review.py test_uncommitted_review_confirms_scope_without_changing_draft",
+      "limitation": "Read-only inline review on the lead thread. No detached review, steering or interactive input."
     },
     {
       "id": "ClientRequest:skills/config/write",
@@ -1669,9 +1683,20 @@
     {
       "id": "desktop:review",
       "operation": "review/start",
-      "ui": "No review action",
+      "ui": "Chat options > Start code review",
       "test": "README.md native matrix: review",
-      "limitation": "Need review scope selection, result display and native verification."
+      "limitation": "Read-only inline review on the lead thread. No detached review, steering or interactive input.",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_start_code_review"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
+          "symbol": "review"
+        }
+      ],
+      "supported_route": "Review the working tree, a branch comparison, one commit or custom instructions and show the result in chat."
     },
     {
       "id": "desktop:tools-terminal",
@@ -1821,9 +1846,20 @@
       "id": "cli:exec-review",
       "surface": "cli",
       "operation": "codex exec + codex review",
-      "ui": "Chat text transport only",
+      "ui": "Chat options > Start code review",
       "test": "README.md native matrix: exec-review",
-      "limitation": "No CLI command facade or review workflow; preserve structured operation boundaries."
+      "limitation": "No standalone CLI facade for codex exec or codex review.",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_start_code_review"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
+          "symbol": "review"
+        }
+      ],
+      "supported_route": "The App Server performs inline reviews from chat."
     },
     {
       "id": "cli:auth-doctor",

@@ -117,6 +117,18 @@ provider stream.
 The viewer sends no commands. A provider can independently include command
 results in its transcript or assistant messages.
 
+Choose **Chat options → Start code review** with a compatible lead in an
+idle chat. Select uncommitted changes (including untracked files), a base
+branch, a full commit ID or custom instructions. Check the workspace,
+provider, model, reasoning effort and target before confirming a billable
+read-only call. Branch and commit targets require a Git checkout. Codex resolves the ref at execution time.
+Use a commit ID when the revision must stay fixed.
+
+The result appears in chat under **Read-only review**. A review uses
+the lead's read-only thread, including its existing provider context.
+It leaves your draft in place. **Stop all** can interrupt the review.
+Reviews do not start workers, accept steering or use command previews.
+
 **Chat options → Review plans and diffs** opens the plan steps and patch
 previews already received from Codex. The viewer is read-only. A preview may
 be truncated and does not establish which changes reached disk.
@@ -321,6 +333,17 @@ provider might have changed the thread without confirming the result.
 An exact success receipt followed by EOF and a nonzero exit means the
 change was confirmed but provider shutdown is uncertain. Check for a
 remaining process before continuing.
+
+Providers advertising both `review` and `read_only` can accept a native
+review on a read-only start frame. The `prompt` is the local history label.
+Use the separate `review` object as the sole target. Its `type` is
+`uncommittedChanges` alone, `baseBranch` with `branch`, `commit` with `sha`,
+or `custom` with `instructions`. Branch names use at most 128 ASCII bytes
+with alphanumeric component starts and a conservative subset of Git
+syntax. Commit IDs are 40 or 64 lowercase hexadecimal characters.
+Instructions allow 8192 UTF-8 bytes of printable text, line feeds and tabs.
+Only cancellation is available during the review. Deliver the final
+review once as assistant text and use the normal thread and done events.
 
 One process handles one turn. The first UTF-8 JSON line contains `v: 1`,
 `op: "start"`, `prompt`, `read_only` and the private `state_dir`. Optional

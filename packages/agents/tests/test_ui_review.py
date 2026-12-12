@@ -1,0 +1,171 @@
+"""Exercise read-only native review scope, confirmation, and transcript display."""
+
+import unittest
+from unittest.mock import Mock, patch
+
+from test_ui_surfaces import QApplication, FakeBackend, QTimer, create_window
+
+from PySide6.QtWidgets import QDialog
+
+from ui_composer import editor_text
+from ui_review import CodeReviewDialog
+
+
+class CodeReviewTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.backend = FakeBackend()
+        self.provider = self.backend.state["providers"][0]
+        self.provider["capabilities"].extend(("review", "read_only"))
+        self.backend.review = Mock()
+        self.cid = self.backend.create()
+        self.chat = create_window(self.backend, "chat", self.cid)
+        self.chat.show()
+        self.addCleanup(self.chat.close)
+
+    def test_dialog_produces_all_four_exact_target_shapes(self):
+        targets = [
+            {"type": "uncommittedChanges"},
+            {"type": "baseBranch", "branch": "main"},
+            {"type": "commit", "sha": "a" * 40},
+            {"type": "custom", "instructions": "Review piñata.py\n\tFocus on correctness."},
+        ]
+        for target in targets:
+            with self.subTest(target=target):
+                dialog = CodeReviewDialog(self.chat)
+                self.addCleanup(dialog.deleteLater)
+                self.assertFalse(dialog.review_button.isEnabled())
+                dialog.scope.setCurrentIndex(dialog.scope.findData(target["type"]))
+                if "branch" in target:
+                    dialog.detail.setText(target["branch"])
+                if "sha" in target:
+                    dialog.detail.setText(target["sha"])
+                if "instructions" in target:
+                    dialog.instructions.setPlainText(target["instructions"])
+                dialog.review_button.click()
+                self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+                self.assertEqual(dialog.target, target)
+        self.backend.review.assert_not_called()
+
+    def test_invalid_nonbreaking_space_stays_literal_in_custom_editor(self):
+        dialog = CodeReviewDialog(self.chat)
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        dialog.scope.setCurrentIndex(dialog.scope.findData("custom"))
+        instructions = "Read notes\u00a0file.txt"
+        dialog.instructions.setPlainText(instructions)
+        dialog.review_button.click()
+        self.assertIsNone(dialog.target)
+        self.assertTrue(dialog.isVisible())
+        self.assertIn("printable review instructions", dialog.status.text())
+        self.assertEqual(editor_text(dialog.instructions), instructions)
+        self.backend.review.assert_not_called()
+
+    def test_invalid_commit_keeps_scope_editor_open(self):
+        dialog = CodeReviewDialog(self.chat)
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        dialog.scope.setCurrentIndex(dialog.scope.findData("commit"))
+        dialog.detail.setText("short")
+        dialog.review_button.click()
+        self.assertIsNone(dialog.target)
+        self.assertTrue(dialog.isVisible())
+        self.assertTrue(dialog.status.text())
+        self.backend.review.assert_not_called()
+
+    def choose_uncommitted_scope(self):
+        def choose_scope():
+            dialog = QApplication.activeModalWidget()
+            try:
+                dialog.scope.setCurrentIndex(dialog.scope.findData("uncommittedChanges"))
+                dialog.review_button.click()
+            finally:
+                if QApplication.activeModalWidget() is dialog:
+                    dialog.reject()
+
+        QTimer.singleShot(0, choose_scope)
+
+    def test_uncommitted_review_confirms_scope_without_changing_draft(self):
+        self.backend.edit(self.cid, draft="Keep saved draft")
+        self.chat.refresh()
+        self.chat.composer.setPlainText("Keep pending draft")
+
+        def mark_review(cid, lead, target, *, expected_settings):
+            run = self.backend.add_run(cid, source="review")
+            self.backend.history[cid] = [
+                {"role": "user", "source": "review", "provider": lead, "run": run["id"], "text": "Requested review."},
+                {"role": "assistant", "source": "review", "provider": lead, "run": run["id"], "text": "Review findings."},
+            ]
+
+        self.backend.review.side_effect = mark_review
+        self.choose_uncommitted_scope()
+        with patch("ui_main.confirm_text", return_value=True) as confirm:
+            self.chat.start_review.trigger()
+        self.backend.review.assert_called_once_with(
+            self.cid, "fake", {"type": "uncommittedChanges"}, expected_settings=("", "")
+        )
+        self.assertIn("Model · Provider default", confirm.call_args.args[3])
+        self.assertIn("Fake provider", confirm.call_args.args[2])
+        self.assertIn("read-only mode", confirm.call_args.args[2])
+        self.assertIn("billable", confirm.call_args.args[2])
+        self.assertIn("/workspaces/sample", confirm.call_args.args[3])
+        self.assertIn("untracked files", confirm.call_args.args[3])
+        self.assertEqual(confirm.call_args.args[4], "Start read-only review")
+        self.assertEqual(self.chat.composer.draft_text(), "Keep pending draft")
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Keep saved draft")
+        self.assertIn("Fake provider · Read-only review", self.chat.transcript.toPlainText())
+        self.assertIn("Review findings.", self.chat.transcript.toPlainText())
+        self.chat.show_activity.setChecked(True)
+        panel = self.chat.run_panel
+        self.assertTrue(panel.select_run(self.backend.state["runs"][0]["id"]))
+        self.assertIn("Read-only review", panel.runs.currentItem().text(0))
+        self.assertFalse(panel.steer.isVisible())
+
+    def test_review_does_not_run_after_model_change_during_confirmation(self):
+        self.provider["capabilities"].append("model")
+        self.backend.edit(self.cid, models={"fake": "original"})
+        self.chat.refresh()
+
+        def change_model(*args):
+            self.assertIn("Model · original", args[3])
+            self.backend.edit(self.cid, models={"fake": "changed"})
+            return True
+
+        self.choose_uncommitted_scope()
+        with patch("ui_main.confirm_text", side_effect=change_model):
+            self.chat.start_review.trigger()
+        self.backend.review.assert_not_called()
+        self.assertIn("settings changed", self.chat.flash.text())
+
+    def test_cancel_and_dashboard_switch_before_dispatch_are_nonmutating(self):
+        self.choose_uncommitted_scope()
+        with patch("ui_main.confirm_text", return_value=False):
+            self.chat.start_review.trigger()
+        self.backend.review.assert_not_called()
+
+        other = self.backend.create()
+
+        def focus_another_chat(*_):
+            self.backend.focus(other)
+            return True
+
+        self.choose_uncommitted_scope()
+        with patch("ui_main.confirm_text", side_effect=focus_another_chat):
+            self.chat.start_review.trigger()
+        self.assertEqual(self.chat.conversation_id, other)
+        self.backend.review.assert_not_called()
+
+    def test_review_requires_both_capabilities_and_an_idle_chat(self):
+        self.assertTrue(self.chat.start_review.isEnabled())
+        self.provider["capabilities"].remove("read_only")
+        self.chat.refresh()
+        self.assertFalse(self.chat.start_review.isVisible())
+        self.provider["capabilities"].append("read_only")
+        self.backend.add_run(self.cid)
+        self.chat.refresh()
+        self.assertTrue(self.chat.start_review.isVisible())
+        self.assertFalse(self.chat.start_review.isEnabled())
+        self.backend.review.assert_not_called()

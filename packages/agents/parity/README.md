@@ -33,7 +33,7 @@ The supervisor negotiates initialize/initialized and validates provider-backed
 model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
-resume, cancel, model, reasoning, read_only, steer, approval, question, question_forms, image,
+resume, cancel, model, reasoning, read_only, review, steer, approval, question, question_forms, image,
 images, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
@@ -49,7 +49,10 @@ The largest current differences are:
 - Context supports reviewed UTF-8 text and up to four PNG or JPEG images for
   a capable lead. Audio and image steering remain open.
 - Command output is opt-in for one lead send, read-only and transient. Interactive terminal, diff and
-  plan actions and review flows remain open. Reported token details include
+  plan actions remain open.
+- Native inline reviews offer working tree, base branch, commit and
+  custom targets on the lead's read-only thread. Detached delivery and
+  the CLI command facade remain open. Reported token details include
   cached input and reasoning output when available. Cost reporting is absent.
   Rate limits are available for supported accounts.
 - Approval decisions have a source route, but complete action/scope rendering,
@@ -205,3 +208,18 @@ Repeat and accept. Compare the prepared image bytes and order with the four
 image inputs received by the test endpoint. Confirm that no local file path
 or data URL entered Agents history. Repeat with a single image on an older
 provider and check that only the singular wire field is used.
+
+### Native inline review verification
+
+1. Select a review-capable lead, save a draft and open **Start code review**.
+   Check each of the four scope forms. Cancel the confirmation and verify
+   there is no run or model call. Confirming the working tree must mention
+   untracked files. Changing chats or settings invalidates the selection.
+2. With an isolated test profile, set a different default review model.
+   Check that the confirmed model and effort reach the fixture. Verify
+   the review appears once, without the provider's intermediate JSON or
+   duplicate rollout. Verify the original draft is unchanged.
+3. Confirm a second review with custom instructions. Verify exact read-only
+   thread continuity. Stop during a blocked response and require an
+   acknowledged interrupt and matching interrupted terminal event.
+4. Confirm a lead lacking either capability has no native review action.
