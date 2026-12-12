@@ -8,6 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"))
@@ -42,13 +43,72 @@ print(json.dumps({"type": "done", "status": "success"}))
         self.cid = self.backend.create()
 
     def send(self):
-        self.backend.send(self.cid, "run fixture", read_only=True)
+        self.backend.send(self.cid, "run fixture", read_only=True, capture_output_from="fixture")
         deadline = time.monotonic() + 5
         while self.backend.live(self.cid) and time.monotonic() < deadline:
             time.sleep(0.01)
         run = self.backend.snapshot()["runs"][0]
         self.assertEqual(run["status"], "success")
         return run["id"]
+
+    def test_only_reviewed_lead_gets_output_on_broadcast(self):
+        adapter = self.workspace.parent / "provider.py"
+        self.providers["other"] = Provider("other", "Other", ("read_only", "terminal_output"), adapter)
+        self.backend.edit(self.cid, both=True)
+        with self.assertRaisesRegex(ValueError, "current lead"):
+            self.backend.send(self.cid, "stale", capture_output_from="other")
+        with patch.object(self.backend, "_start") as start:
+            self.backend.send(self.cid, "compare", broadcast=True, capture_output_from="fixture")
+            scheduled = start.call_args.args[0]
+            self.assertEqual(len(scheduled), 2)
+            self.assertTrue(scheduled[0][1].request["terminal_output"])
+            self.assertNotIn("terminal_output", scheduled[1][1].request)
+        child = self.backend._request(
+            self.backend.conversation(self.cid), self.providers["fixture"], "worker", "", child=True, read_only=True
+        )
+        self.assertNotIn("terminal_output", child)
+
+    def test_clear_discards_later_output_for_an_active_turn(self):
+        with self.backend.lock, self.backend.db:
+            request = {"read_only": True, "terminal_output": True}
+            rid, turn = self.backend._schedule(self.cid, self.providers["fixture"], "prompt", request)
+            self.backend.turns[rid] = turn
+            try:
+                self.backend._event(rid, {"type": "terminal", "text": "first"})
+                self.assertEqual(self.backend.terminal_output(self.cid)[2], "first")
+                self.backend.clear_terminal_output(self.cid)
+                self.backend._event(rid, {"type": "terminal", "text": "late"})
+                self.assertEqual(self.backend.terminal_output(self.cid), ([], None, ""))
+            finally:
+                self.backend.turns.pop(rid)
+
+    def test_chat_requires_a_new_choice_for_each_send(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ModuleNotFoundError:
+            self.skipTest("PySide6 unavailable")
+        from ui_main import create_window
+
+        app = QApplication.instance() or QApplication([])
+        chat = create_window(self.backend, "chat", self.cid)
+        try:
+            chat.show()
+            app.processEvents()
+            self.assertTrue(chat.capture_output.isVisible())
+            self.assertFalse(chat.capture_output.isChecked())
+            with patch.object(self.backend, "send") as send:
+                for capture in (False, True, False):
+                    chat.composer.setPlainText("prompt")
+                    if capture:
+                        chat.capture_output.click()
+                    chat.send.click()
+                    self.assertEqual(send.call_args.kwargs.get("capture_output_from"), "fixture" if capture else None)
+                    self.assertFalse(chat.capture_output.isChecked())
+                self.assertEqual(send.call_count, 3)
+        finally:
+            chat.close()
+            chat.deleteLater()
+            app.processEvents()
 
     def test_private_output_is_scoped_to_one_chat_and_never_saved(self):
         rid = self.send()

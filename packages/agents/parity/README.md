@@ -48,7 +48,7 @@ The largest current differences are:
   adapter against the provider catalog. The picker lists models and their effort options on demand.
 - Context supports reviewed UTF-8 text and up to four PNG or JPEG images for
   a capable lead. Audio and image steering remain open.
-- Command output is read-only and transient. Interactive terminal, diff and
+- Command output is opt-in for one lead send, read-only and transient. Interactive terminal, diff and
   plan actions and review flows remain open. Reported token details include
   cached input and reasoning output when available. Cost reporting is absent.
   Rate limits are available for supported accounts.

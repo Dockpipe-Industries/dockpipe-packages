@@ -6,6 +6,7 @@ from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -230,6 +231,11 @@ class ConversationWindow(AgentsSurface):
         self.composer = Composer()
         self.composer.textChanged.connect(self._draft_changed)
         layout.addWidget(self.composer)
+
+        self.capture_output = QCheckBox("Collect the lead’s command output for this send (may contain sensitive text)")
+        self.capture_output.setToolTip("Preview in Chat options → Command output. Kept in memory until cleared or evicted.")
+        self._capture_target = None
+        layout.addWidget(self.capture_output)
 
         composer_toolbar = QHBoxLayout()
         self.context = QPushButton("Context")
@@ -812,6 +818,13 @@ class ConversationWindow(AgentsSurface):
             editable and not live and summary is not None and not summary_blocked
             and not self._unsupported_provider_settings(conversation, provider)
         )
+        capture_target = None
+        if editable and not live and "terminal_output" in provider.get("capabilities", ()):
+            capture_target = (self.conversation_id, conversation["lead"])
+        if capture_target != self._capture_target:
+            self.capture_output.setChecked(False)
+            self._capture_target = capture_target
+        self.capture_output.setVisible(capture_target is not None)
         self.composer.setEnabled(editable)
         self.context.setEnabled(editable)
         file_target = self._workspace_file_target()
@@ -1242,18 +1255,23 @@ class ConversationWindow(AgentsSurface):
         self._submit(outbound, True)
 
     def _submit(self, outbound, broadcast, read_only=False, *, image=None, images=None, expected_image_route=None):
-        conversation_id, _, prompt, model = outbound
+        conversation_id, lead, prompt, model = outbound
         if not self._save_model():
             return
 
         try:
-            image_options = {}
+            send_options = {}
+            if self.capture_output.isChecked():
+                self.capture_output.setChecked(False)
+                if self._capture_target != (conversation_id, lead):
+                    raise ValueError("The lead changed. Review command output collection again.")
+                send_options["capture_output_from"] = lead
             if image is not None:
-                image_options.update(image=image, expected_image_route=expected_image_route)
+                send_options.update(image=image, expected_image_route=expected_image_route)
             if images is not None:
-                image_options.update(images=images, expected_image_route=expected_image_route)
+                send_options.update(images=images, expected_image_route=expected_image_route)
             self.backend.send(conversation_id, prompt, model=model, broadcast=broadcast, read_only=read_only,
-                              **image_options)
+                              **send_options)
         except PartialStartError as error:
             self._clear_dispatched_draft()
             self._show_error(str(error))

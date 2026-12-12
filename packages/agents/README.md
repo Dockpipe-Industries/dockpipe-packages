@@ -103,11 +103,17 @@ the lead receives the attachments. Local history retains the text prompt and
 an attachment notice. Restoring the prompt restores text alone. The provider
 may retain the images as part of its native thread.
 
-**Chat options → Command output** shows read-only output by run for providers
-that offer it. Output can include sensitive information. Agents holds previews
+Command output collection is off by default. For a capable lead, select
+**Collect the lead’s command output for this send** below the draft. This
+applies to one submission, including only the lead when sending to both.
+Workers and automatic follow-ups do not inherit it. Output can include
+sensitive information. Open **Chat options → Command output** to view it
+by run. Agents holds previews
 in memory for up to 16 recently active runs across chats, with at most 64 KiB
 of text per run plus a truncation notice. Clear the current chat's output in
-the viewer or exit Agents to clear all previews. Later output can still appear.
+the viewer or exit Agents to clear all previews. Clearing also discards
+later preview events from those runs. It cannot stop an already requested
+provider stream.
 The viewer sends no commands. A provider can independently include command
 results in its transcript or assistant messages.
 
@@ -344,7 +350,8 @@ with a canonical base64 PNG or JPEG data URL. A provider advertising both
 `image` and `images` also accepts an ordered `images` array of two to four
 such URLs in place of `image`. Never send both fields. The complete request
 including attachments must fit in 1 MiB. Agents requests `terminal_output: true` on
-start only from providers advertising `terminal_output`. Only those runs
+start only for an explicitly selected send to a lead advertising
+`terminal_output`. Only those runs
 can emit `terminal` events with a nonempty `text` field. A `usage` event requires
 integer token counts `input` and `output` and may
 include `cached_input` and `reasoning_output` as additional details of the

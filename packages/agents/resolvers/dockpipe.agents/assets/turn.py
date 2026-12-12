@@ -173,6 +173,7 @@ class Turn:
         self.command = provider.command()
         self.owns_group = os.name == "posix" and hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
         self.request = request
+        self.terminal_conversation = None
         self.received_thread = False
         self.inspection = request.get("op") in ("inspect", "thread_action")
         self.callback = callback

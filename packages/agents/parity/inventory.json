@@ -1119,7 +1119,7 @@
       "schema_file": "ServerNotification.json",
       "operation": "item/commandExecution/outputDelta",
       "status": "implemented",
-      "ui": "Chat options > Command output",
+      "ui": "Collect the lead’s command output for this send > Chat options > Command output",
       "anchors": [
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
@@ -1676,7 +1676,7 @@
     {
       "id": "desktop:tools-terminal",
       "operation": "item/commandExecution/outputDelta + command/exec",
-      "ui": "Chat options > Command output",
+      "ui": "Collect the lead’s command output for this send > Chat options > Command output",
       "test": "README.md native matrix: tools-terminal",
       "anchors": [
         {

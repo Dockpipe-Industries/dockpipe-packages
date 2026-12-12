@@ -26,7 +26,7 @@ class TerminalDialog(QDialog):
         self.output.setUndoRedoEnabled(False)
         self.output.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self.output.setAccessibleName("Command output")
-        self.output.setPlaceholderText("No command output available for this conversation.")
+        self.output.setPlaceholderText("To collect a preview, select command output below the draft before sending.")
         layout.addWidget(self.output)
         controls = QHBoxLayout()
         self.clear_output = QPushButton("Clear this chat’s output")
@@ -48,7 +48,11 @@ class TerminalDialog(QDialog):
         self.timer.start(400)
 
     def _clear(self):
-        self.backend.clear_terminal_output(self.cid)
+        try:
+            self.backend.clear_terminal_output(self.cid)
+        except BACKEND_ERRORS:
+            self.reject()
+            return
         self.refresh()
 
     def refresh(self):

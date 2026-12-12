@@ -749,6 +749,9 @@ class Backend(History):
 
     def clear_terminal_output(self, cid):
         with self.lock:
+            for turn in self.turns.values():
+                if turn.terminal_conversation == cid:
+                    turn.terminal_conversation = None
             self._terminal.discard({cid})
 
     def delete(self, cid):
@@ -818,8 +821,6 @@ class Backend(History):
             "read_only": read_only,
             "state_dir": str(directory),
         }
-        if "terminal_output" in provider.capabilities:
-            request["terminal_output"] = True
         if not read_only and {"question", "question_forms"}.issubset(provider.capabilities):
             request["question_forms"] = True
         if model:
@@ -846,6 +847,8 @@ class Backend(History):
     def _schedule(self, cid, provider, prompt, request, parent="", source="prompt"):
         rid = self.add_run(cid, provider.id, prompt, parent, source, request["read_only"])
         turn = Turn(self.workspace, provider, request, lambda event: self._record(rid, event))
+        if request.get("terminal_output"):
+            turn.terminal_conversation = cid
         return rid, turn
 
     def _reserve_writer(self, rid):
@@ -926,7 +929,8 @@ class Backend(History):
         read_only=False,
         image=None,
         expected_image_route=None,
-        images=None):
+        images=None,
+        capture_output_from=None):
         """Dispatch text with one image or a copied list of two to four images.
 
         Images are never written to history or restored with a prompt. An optional
@@ -962,6 +966,11 @@ class Backend(History):
             if self.live(cid):
                 raise ValueError("A turn is already active. Steer it or wait for completion.")
             targets = self._targets(chat, require_both=broadcast)
+            if capture_output_from is not None and (
+                preserve_draft or capture_output_from != chat["lead"]
+                or "terminal_output" not in targets[0].capabilities
+            ):
+                raise ValueError("Review command output collection for the current lead before sending.")
             if broadcast and len(targets) != 2:
                 raise ValueError("Enable both providers before sending to both.")
             if not broadcast:
@@ -989,6 +998,8 @@ class Backend(History):
                 if provider.id == chat["lead"] and model:
                     chosen = model
                 request = self._request(chat, provider, prompt, chosen, read_only=broadcast or read_only)
+                if provider.id == capture_output_from:
+                    request["terminal_output"] = True
                 if not has_images and not request["read_only"] and not preserve_draft:
                     workers = self.worker_options(cid)
                     if workers:
@@ -1391,7 +1402,7 @@ class Backend(History):
             elif kind == "terminal":
                 if not self.turns[rid].request.get("terminal_output"):
                     raise ValueError("Unexpected terminal output.")
-                if self.owner:
+                if self.owner and self.turns[rid].terminal_conversation == run["conversation"]:
                     self._terminal.append(run, event["text"])
             elif kind == "tool":
                 self.append(rid, "tool", event["text"])
