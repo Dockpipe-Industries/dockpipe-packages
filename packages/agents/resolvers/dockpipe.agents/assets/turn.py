@@ -74,6 +74,7 @@ class Turn:
         self.callback = callback
         self.process = None
         self.lock = threading.Lock()
+        self.reap_lock = threading.Lock()
         self.stopping = False
         self.cancelled_at = None
         self.finished = threading.Event()
@@ -103,7 +104,7 @@ class Turn:
 
     def control(self, message):
         with self.lock:
-            if self.stopping or not self.process or self.process.poll() is not None:
+            if self.stopping or not self.process or self._exited():
                 raise ValueError("The turn is no longer accepting input.")
             try:
                 self.commands.put_nowait(message)
@@ -116,7 +117,7 @@ class Turn:
                 return
             self.stopping = True
             self.cancelled_at = time.monotonic()
-            if not self.process or self.process.poll() is not None:
+            if not self.process or self._exited():
                 return
             try:
                 self.commands.put_nowait({"op": "cancel"})
@@ -128,17 +129,34 @@ class Turn:
         timer.daemon = True
         timer.start()
 
-    def kill(self):
+    def _exited(self):
         process = self.process
-        if process is None or process.poll() is not None:
-            return
+        if os.name != "posix":
+            return process.poll() is not None
+        if process.returncode is not None:
+            return True
+        if not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
+            return False
         try:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
-                process.kill()
-        except ProcessLookupError:
-            pass
+            flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+            return os.waitid(os.P_PID, process.pid, flags) is not None
+        except ChildProcessError:
+            return True
+
+    def kill(self):
+        # Keep the POSIX group leader unreaped until EOF or forced teardown.
+        # Never signal a reused group ID from a delayed cancellation timer.
+        with self.reap_lock:
+            process = self.process
+            if process is None or process.returncode is not None:
+                return
+            try:
+                if os.name == "posix":
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+            except ProcessLookupError:
+                pass
 
     def _pump(self):
         # A descendant may keep stdout open even after the adapter exits.
@@ -157,7 +175,8 @@ class Turn:
                 if not line:
                     return
 
-    def _line(self):
+    def _line(self, final=False):
+        started = time.monotonic()
         exited_at = None
         while True:
             try:
@@ -167,7 +186,9 @@ class Turn:
                 return line
             except queue.Empty:
                 now = time.monotonic()
-                if self.process.poll() is not None:
+                if final and now - started >= 5:
+                    raise ValueError("Timed out waiting for provider EOF.")
+                if self._exited():
                     exited_at = exited_at or now
                     if now - exited_at >= 1:
                         raise ValueError("Provider stream did not close.")
@@ -218,8 +239,11 @@ class Turn:
             with self.lock:
                 self.stopping = True
             self.commands.put(None, timeout=1)
-            code = self.process.wait(timeout=5)
-            if not self._line() and (code == 0 or result["status"] != "success"):
+            if self._line(final=True):
+                raise ValueError("Unexpected data after completion.")
+            with self.reap_lock:
+                code = self.process.wait(timeout=5)
+            if code == 0 or result["status"] != "success":
                 terminal = result
         except (ValueError, OSError, subprocess.SubprocessError, RecursionError, queue.Full):
             if self.process is None:
@@ -230,9 +254,12 @@ class Turn:
             self.kill()
             if self.process:
                 try:
-                    self.process.wait(timeout=1)
+                    with self.reap_lock:
+                        self.process.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     pass
+                if self.reader.is_alive():
+                    self.reader.join(timeout=1)
                 if self.writer.is_alive():
                     try:
                         self.commands.put_nowait(None)

@@ -110,7 +110,11 @@ class Backend(History):
             if self.storage_failure:
                 raise ValueError(self.storage_failure)
             conversations, runs = self.snapshot_rows()
+            pinned = {row[0] for row in self.db.execute(
+                "SELECT DISTINCT conversation FROM threads WHERE provider='codex'"
+            )}
             for conversation in conversations:
+                conversation["bound_models"] = ["codex"] if conversation["id"] in pinned else []
                 conversation["models"] = json.loads(conversation["models"])
                 conversation["reasoning"] = json.loads(conversation["reasoning"])
             return {
@@ -132,11 +136,11 @@ class Backend(History):
 
     def edit(self, cid, **changes):
         with self.lock, self.db:
-            self.conversation(cid)
+            chat = self.conversation(cid)
             allowed = {"title", "lead", "draft", "archived", "both", "models", "reasoning"}
             if changes.keys() - allowed:
                 raise ValueError("Unsupported conversation setting.")
-            if changes.keys() & {"lead", "both", "archived"} and self.live(cid):
+            if changes.keys() & {"lead", "both", "archived", "models", "reasoning"} and self.live(cid):
                 raise ValueError("Stop the current tasks before changing routing or archiving.")
 
             for field, value in changes.items():
@@ -146,6 +150,11 @@ class Backend(History):
                 elif field in ("models", "reasoning"):
                     if not isinstance(value, dict) or len(value) > 32:
                         raise ValueError("Invalid model selection.")
+                    previous = json.loads(chat[field])
+                    if previous.get("codex", "") != value.get("codex", "") and self.db.execute(
+                        "SELECT 1 FROM threads WHERE conversation=? AND provider='codex'", (cid,)
+                    ).fetchone():
+                        raise ValueError("Start a new chat to change the bound Codex model or reasoning.")
                     for provider, model in value.items():
                         validate_text(provider, 64)
                         if field == "models":
@@ -236,6 +245,8 @@ class Backend(History):
                 (chat["id"], provider.id, read_only),
             ).fetchone()
             if thread:
+                if provider.id == "codex" and model != json.loads(chat["models"]).get(provider.id, ""):
+                    raise ValueError("Start a new chat to select a different Codex model.")
                 if "resume" not in provider.capabilities:
                     raise ValueError("Provider cannot resume this session.")
                 request["thread"] = thread[0]
@@ -278,6 +289,10 @@ class Backend(History):
             self._reserve(len(targets))
 
             models = json.loads(chat["models"])
+            if model and chat["lead"] == "codex" and model != models.get("codex", ""):
+                models["codex"] = model
+                self.edit(cid, models=models)
+                chat = self.conversation(cid)
             scheduled = []
             for provider in targets:
                 chosen = models.get(provider.id, "")
@@ -443,7 +458,7 @@ class Backend(History):
                 self.seen_decisions.pop(rid, None)
                 self.pending_receipts.pop(rid, None)
                 return
-            if run["status"] == "cancelling":
+            if run["status"] == "cancelling" and kind != "thread":
                 return
             if kind == "thread" and not run["parent"]:
                 pair = (run["conversation"], run["provider"], self.turns[rid].request["read_only"])

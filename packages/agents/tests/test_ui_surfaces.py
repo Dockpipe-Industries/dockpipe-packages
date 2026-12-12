@@ -391,6 +391,55 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIsNone(chat._catalog)
         self.assertEqual(self.backend.state["conversations"][0]["models"], {})
 
+    def test_bound_codex_thread_locks_model_choices_and_explains_new_chat(self):
+        self.backend.state["providers"].append({
+            "id": "codex",
+            "name": "Codex",
+            "capabilities": ["model", "reasoning"],
+            "inspect": ["models", "account"],
+        })
+        self.backend.state["default_lead"] = "codex"
+        conversation_id = self.backend.create()
+        self.backend.edit(conversation_id, bound_models=["codex"], models={"codex": "pinned-model"})
+        chat = self.show_view("chat", conversation_id)
+
+        self.assertEqual(chat.model.text(), "pinned-model")
+        self.assertFalse(chat.model.isEnabled())
+        self.assertFalse(chat.browse_models.isEnabled())
+        self.assertFalse(chat.reasoning_menu.menuAction().isEnabled())
+        self.assertFalse(chat.catalog_actions["models"].isEnabled())
+        self.assertTrue(chat.catalog_actions["account"].isEnabled())
+        self.assertIn("Start a new chat", chat.setup.text())
+        chat._open_catalog("models")
+        self.assertEqual(self.backend.inspections, [])
+
+        chat._create_thread()
+        self.assertNotEqual(chat.conversation_id, conversation_id)
+        self.assertTrue(chat.model.isEnabled())
+        self.assertTrue(chat.browse_models.isEnabled())
+        self.assertTrue(chat.reasoning_menu.menuAction().isEnabled())
+
+    def test_catalog_rejects_model_apply_when_codex_thread_binds_during_load(self):
+        self.backend.state["providers"].append({
+            "id": "codex",
+            "name": "Codex",
+            "capabilities": ["model", "reasoning"],
+            "inspect": ["models"],
+        })
+        conversation_id = self.backend.create()
+        self.backend.edit(conversation_id, lead="codex")
+        chat = self.show_view("chat", conversation_id)
+        chat.catalog_actions["models"].trigger()
+        self.backend.inspections[-1][2].set_result([{"id": "next-model", "text": "A new model"}])
+        catalog = chat._catalog
+        catalog.poll_result()
+        catalog.entries.setCurrentRow(1)
+
+        self.backend.edit(conversation_id, bound_models=["codex"])
+        QTest.mouseClick(catalog.apply, Qt.MouseButton.LeftButton)
+        self.assertIsNone(chat._catalog)
+        self.assertEqual(self.backend.state["conversations"][0]["models"], {})
+
     def test_catalog_read_only_and_errors_do_not_print_raw_diagnostics(self):
         conversation_id = self.backend.create()
         self.backend.state["providers"][0]["inspect"] = ["account", "usage"]
@@ -485,6 +534,53 @@ class AgentsSurfaceTests(unittest.TestCase):
             chat.refresh()
         self.assertIn("requested run was deleted", chat.flash.text())
         self.assertEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), parent["id"])
+
+    def test_focus_retries_draft_save_then_direct_run_lookup(self):
+        original = self.backend.create()
+        target = self.backend.create()
+        parent = self.backend.add_run(target)
+        worker = self.backend.add_run(target, status="success", parent=parent["id"])
+        chat = self.show_view("chat", original)
+        chat.composer.setPlainText("Unsaved draft")
+        self.backend.focus(target, worker["id"])
+
+        with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("database is busy")):
+            chat.refresh()
+            self.assertEqual(chat.conversation_id, original)
+            self.assertEqual(chat.composer.toPlainText(), "Unsaved draft")
+            self.assertIsNone(self.backend.focused)
+
+        with patch.object(self.backend, "selected_run",
+                          side_effect=sqlite3.OperationalError("database is busy")):
+            chat.refresh()
+            self.assertEqual(chat.conversation_id, target)
+            self.assertIn("requested run could not be loaded", chat.flash.text())
+            self.assertNotEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), worker["id"])
+
+        chat.refresh()
+        self.assertEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), worker["id"])
+        self.assertTrue(chat.show_activity.isChecked())
+        self.assertFalse(chat.flash.isVisible())
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Unsaved draft")
+
+    def test_newer_focus_replaces_unresolved_link(self):
+        original = self.backend.create()
+        earlier = self.backend.create()
+        latest = self.backend.create()
+        chat = self.show_view("chat", original)
+        chat.composer.setPlainText("Draft")
+        self.backend.focus(earlier)
+
+        with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("database is busy")):
+            chat.refresh()
+            self.assertEqual(chat.conversation_id, original)
+
+        self.backend.focus(latest)
+        chat.refresh()
+        self.assertEqual(chat.conversation_id, latest)
+        self.assertIsNone(chat._pending_focus)
+        chat.refresh()
+        self.assertEqual(chat.conversation_id, latest)
 
     def test_transcript_stream_updates_search_and_keeps_current_match(self):
         conversation_id = self.backend.create()

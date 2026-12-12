@@ -42,6 +42,7 @@ class ConversationWindow(AgentsSurface):
         self._messages = []
         self._runs = []
         self._linked_run = None
+        self._pending_focus = None
         self._last_prompt = ""
         self._draft_pending = False
         self._model_dirty = False
@@ -184,7 +185,6 @@ class ConversationWindow(AgentsSurface):
         self.model.setAccessibleName("Lead model")
         self.model.setPlaceholderText("Provider default model")
         self.model.setClearButtonEnabled(True)
-        self.model.setToolTip("Each provider keeps its own model choice for this conversation.")
         self.model.textEdited.connect(self._mark_model_dirty)
         self.model.editingFinished.connect(self._save_model)
         routing.addWidget(self.model, 1)
@@ -248,23 +248,19 @@ class ConversationWindow(AgentsSurface):
 
     def refresh(self):
         """Refresh local state and apply an authorized dashboard deep link."""
+        modal_open = QApplication.activeModalWidget() is not None
         try:
             self._snapshot = self.backend.snapshot()
-            focus = "" if QApplication.activeModalWidget() else self.backend.take_focus()
+            focus = "" if modal_open else self.backend.take_focus()
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
 
         self._conversations = {item["id"]: item for item in self._snapshot.get("conversations", [])}
         self._providers = {item["id"]: item for item in self._snapshot.get("providers", [])}
-        run_to_focus = ""
         if focus:
-            requested, run_id = focus
-            if requested not in self._conversations:
-                self._show_error("The requested conversation was deleted.")
-            elif self._select(requested) and run_id:
-                run_to_focus = run_id
-                self._linked_run = run_id
+            self._pending_focus = focus
+        run_to_focus = "" if modal_open else self._select_pending_focus()
 
         if self.conversation_id not in self._conversations:
             self._select(self._latest_thread())
@@ -298,29 +294,54 @@ class ConversationWindow(AgentsSurface):
 
         self._runs = [run for run in self._snapshot.get("runs", [])
                       if run["conversation"] == self.conversation_id]
-        link_resolved = self._include_linked_run(verify=bool(run_to_focus))
+        link_resolved = self._include_linked_run(run_to_focus)
         workers = {run["id"] for run in self._runs if run.get("parent")}
         if self.transcript.update_messages(self.conversation_id, self._messages, self._providers, workers):
             self.transcript_search.refresh_matches()
 
         new_approval = self.run_panel.update_runs(conversation, self._runs, self._providers, can_delegate)
         linked_run = bool(run_to_focus) and link_resolved and self.run_panel.select_run(run_to_focus)
+        if linked_run:
+            self._linked_run = run_to_focus
+            self._pending_focus = None
+            if self.flash.text().startswith("The requested run could not be loaded"):
+                self.flash.hide()
         if new_approval or linked_run:
             self.show_activity.setChecked(True)
         self._refresh_actions(conversation)
 
-    def _include_linked_run(self, verify):
-        if self._linked_run is None:
+    def _select_pending_focus(self):
+        if self._pending_focus is None:
+            return ""
+
+        requested, run_id = self._pending_focus
+        if requested not in self._conversations:
+            self._pending_focus = None
+            self._show_error("The requested conversation was deleted.")
+            return ""
+        if not self._select(requested):
+            return ""
+
+        if not run_id:
+            self._pending_focus = None
+        return run_id
+
+    def _include_linked_run(self, requested_run):
+        run_id = requested_run or self._linked_run
+        if run_id is None:
             return False
 
-        index = next((index for index, run in enumerate(self._runs) if run["id"] == self._linked_run), None)
-        if index is not None and not verify:
+        index = next((index for index, run in enumerate(self._runs) if run["id"] == run_id), None)
+        if index is not None and not requested_run:
             return True
 
         try:
-            run = self.backend.selected_run(self.conversation_id, self._linked_run)
+            run = self.backend.selected_run(self.conversation_id, run_id)
         except ValueError:
-            self._linked_run = None
+            if requested_run:
+                self._pending_focus = None
+            if self._linked_run == run_id:
+                self._linked_run = None
             if index is not None:
                 del self._runs[index]
             self._show_error("The requested run was deleted.")
@@ -353,6 +374,8 @@ class ConversationWindow(AgentsSurface):
             message = "The saved lead is unavailable. Choose a new lead to continue."
         elif provider.get("error"):
             message = f"{provider.get('name', provider['id'])} · {provider['error']}"
+        elif self._model_bound(conversation):
+            message = self._bound_model_guidance(conversation)
 
         self.setup.setText(message)
         self.setup.setVisible(bool(message))
@@ -384,23 +407,38 @@ class ConversationWindow(AgentsSurface):
         )
         show_model = bool(provider and "model" in provider.get("capabilities", []))
         self.model.setVisible(show_model)
-        self.model.setEnabled(not conversation.get("archived"))
+        model_bound = self._model_bound(conversation)
+        settings_editable = not conversation.get("archived") and not model_bound
+        self.model.setEnabled(settings_editable)
+        model_tooltip = (
+            self._bound_model_guidance(conversation) if model_bound
+            else "Each provider keeps its own model choice for this conversation."
+        )
+        self.model.setToolTip(model_tooltip)
         reasoning_available = bool(
             provider and not provider.get("error") and "reasoning" in provider.get("capabilities", [])
         )
         self.reasoning_menu.menuAction().setVisible(reasoning_available)
-        self.reasoning_menu.setEnabled(not conversation.get("archived"))
+        self.reasoning_menu.setEnabled(settings_editable)
         selected_effort = conversation.get("reasoning", {}).get(lead, "")
         for value, action in self.reasoning_actions.items():
             action.setChecked(value == selected_effort)
         effort_label = CATALOG_EFFORT_LABELS.get(selected_effort, EFFORT_LABELS[""])
         self.reasoning_menu.setTitle(f"Reasoning effort · {effort_label}")
-        if lead != self._lead_shown or not self._model_dirty:
+        if lead != self._lead_shown or not self._model_dirty or model_bound:
             model = conversation.get("models", {}).get(lead) or ""
             if self.model.text() != model:
                 self.model.setText(model)
             self._model_dirty = False
         self._lead_shown = lead
+
+    @staticmethod
+    def _model_bound(conversation):
+        return conversation.get("lead") in conversation.get("bound_models", ())
+
+    def _bound_model_guidance(self, conversation):
+        lead = provider_name(self._providers, conversation.get("lead"))
+        return f"This {lead} thread keeps its model and reasoning effort. Start a new chat to change them."
 
     def _refresh_catalog(self, conversation, provider):
         advertised = self._catalog_sections(conversation, provider)
@@ -408,9 +446,16 @@ class ConversationWindow(AgentsSurface):
         for section, action in self.catalog_actions.items():
             action.setVisible(section in advertised)
         self.browse_models.setVisible("models" in advertised)
+        model_bound = self._model_bound(conversation)
+        self.browse_models.setEnabled(not model_bound)
+        self.catalog_actions["models"].setEnabled(not model_bound)
+        self.browse_models.setToolTip(self._bound_model_guidance(conversation) if model_bound else "")
         if self._catalog_target is not None:
             identity, lead, section = self._catalog_target
-            if identity != conversation.get("id") or lead != conversation.get("lead") or section not in advertised:
+            if (
+                identity != conversation.get("id") or lead != conversation.get("lead")
+                or section not in advertised or (section == "models" and model_bound)
+            ):
                 self._close_catalog()
 
     @staticmethod
@@ -428,6 +473,8 @@ class ConversationWindow(AgentsSurface):
         lead = conversation.get("lead")
         provider = self._providers.get(lead, {})
         if section not in self._catalog_sections(conversation, provider):
+            return
+        if section == "models" and self._model_bound(conversation):
             return
 
         self._close_catalog()
@@ -471,6 +518,7 @@ class ConversationWindow(AgentsSurface):
         if (
             self._catalog_target != (self.conversation_id, lead, "models")
             or "models" not in self._catalog_sections(conversation, provider)
+            or self._model_bound(conversation)
             or (effort and "reasoning" not in provider.get("capabilities", []))
         ):
             self._close_catalog()
@@ -634,6 +682,8 @@ class ConversationWindow(AgentsSurface):
         provider = self._providers.get(lead, {})
         if not self._model_dirty or "model" not in provider.get("capabilities", []):
             return
+        if self._model_bound(conversation):
+            return
 
         choices = conversation.get("models", {}).copy()
         choices[lead] = self.model.text().strip()
@@ -792,6 +842,9 @@ class ConversationWindow(AgentsSurface):
 
     def _select_reasoning(self, action):
         conversation = self._conversation()
+        if self._model_bound(conversation):
+            return
+
         lead = conversation.get("lead")
         values = conversation.get("reasoning", {}).copy()
         effort = action.data()

@@ -25,6 +25,12 @@ thread = request.get("thread", uuid.uuid4().hex)
 root = Path(request["state_dir"])
 (root / (uuid.uuid4().hex + ".json")).write_text(json.dumps(request))
 prompt = request["prompt"].splitlines()[0]
+if prompt == "thread after cancel":
+    assert json.loads(sys.stdin.readline())["op"] == "cancel"
+    emit("thread", thread=thread)
+    emit("done", status="cancelled")
+    sys.exit()
+
 if prompt == "leak":
     import subprocess
     subprocess.Popen(

@@ -58,6 +58,37 @@ class ConversationTests(unittest.TestCase):
         self.assertFalse(self.backend.snapshot()["runs"])
         self.assertFalse(self.requests("first"))
 
+    def test_correlated_thread_survives_cancellation(self):
+        self.backend.send(self.cid, "thread after cancel")
+        run = self.wait("running")[0]
+        deadline = time.monotonic() + 5
+        while not self.requests_ready() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(self.requests_ready())
+        self.backend.cancel(run["id"])
+        self.wait("cancelled")
+        thread = self.backend.db.execute("SELECT thread FROM threads").fetchone()[0]
+        self.backend.send(self.cid, "continue")
+        self.wait("success")
+        self.assertTrue(any(request.get("thread") == thread for request in self.requests("first")))
+
+    def requests_ready(self):
+        return any((self.state / "provider-first").glob("*.json"))
+
+    def test_pinned_provider_model_requires_new_conversation(self):
+        fixture = self.providers["first"]
+        self.providers["codex"] = Provider("codex", "Codex", fixture.capabilities, fixture.adapter)
+        self.backend.edit(self.cid, lead="codex")
+        self.backend.send(self.cid, "start", model="selected")
+        self.wait("success")
+        self.assertEqual(self.backend.snapshot()["conversations"][0]["bound_models"], ["codex"])
+        with self.assertRaises(ValueError):
+            self.backend.edit(self.cid, reasoning={"codex": "low"})
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "conflicting", model="other")
+        self.backend.send(self.cid, "same", model="selected")
+        self.wait("success", 2)
+
     def test_missing_thread_evidence_cannot_confirm_success(self):
         self.backend.send(self.cid, "unlinked")
         self.wait("unknown")

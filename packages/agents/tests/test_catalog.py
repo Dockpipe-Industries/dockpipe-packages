@@ -96,7 +96,9 @@ class CatalogTests(unittest.TestCase):
                     self.assertIn(Path(member.name).suffix, {"", ".py", ".go", ".mod", ".json", ".yml", ".sh", ".md"})
                     source = content.extractfile(member).read()
                     self.assertNotIn(b"\0", source, member.name)
-                    source.decode("utf-8")
+                    text = source.decode("utf-8")
+                    if member.name.endswith("/dockpipe.agents/package.yml"):
+                        self.assertIn("namespace: dockpipeproject", text)
 
         page = next((self.store / "resolvers").glob("*-dockpipe.agents-*.tar.gz"))
         page.rename(self.store.parent / page.name)
