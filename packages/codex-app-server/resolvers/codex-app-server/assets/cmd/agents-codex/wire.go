@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"dockpipe.packages/codex-app-server/appserversupervisor"
@@ -24,6 +26,7 @@ var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 type inputMessage struct {
 	Version   int    `json:"v"`
 	Operation string `json:"op"`
+	Section   string `json:"section"`
 	Prompt    string `json:"prompt"`
 	Model     string `json:"model"`
 	Reasoning string `json:"reasoning"`
@@ -62,30 +65,91 @@ func newScanner(reader io.Reader) *bufio.Scanner {
 }
 
 type outputMessage struct {
-	Type   string  `json:"type"`
-	Thread string  `json:"thread,omitempty"`
-	Text   string  `json:"text,omitempty"`
-	ID     string  `json:"id,omitempty"`
-	Input  *uint64 `json:"input,omitempty"`
-	Output *uint64 `json:"output,omitempty"`
-	Status string  `json:"status,omitempty"`
+	Type    string   `json:"type"`
+	Thread  string   `json:"thread,omitempty"`
+	Text    string   `json:"text,omitempty"`
+	ID      string   `json:"id,omitempty"`
+	Input   *uint64  `json:"input,omitempty"`
+	Output  *uint64  `json:"output,omitempty"`
+	Status  string   `json:"status,omitempty"`
+	Efforts []string `json:"efforts,omitempty"`
 }
+
+const (
+	maxOutputQueue      = 64
+	outputWriteDeadline = 2 * time.Second
+)
 
 type outputStream struct {
 	mutex    sync.Mutex
-	encoder  *json.Encoder
+	queue    chan outputMessage
+	drained  chan struct{}
+	stop     func()
 	streamed bool
-	failed   bool
+	closed   bool
+	failed   atomic.Bool
+}
+
+func newOutputStream(writer io.Writer, stop func()) *outputStream {
+	stream := &outputStream{queue: make(chan outputMessage, maxOutputQueue), drained: make(chan struct{}), stop: stop}
+	go stream.encode(writer)
+	return stream
+}
+
+func (s *outputStream) encode(writer io.Writer) {
+	defer close(s.drained)
+	encoder := json.NewEncoder(writer)
+	for message := range s.queue {
+		timer := time.AfterFunc(outputWriteDeadline, s.fail)
+		err := encoder.Encode(message)
+		if !timer.Stop() || err != nil {
+			s.fail()
+			return
+		}
+	}
+}
+
+func (s *outputStream) fail() {
+	if s.failed.CompareAndSwap(false, true) && s.stop != nil {
+		s.stop()
+	}
+}
+
+// close waits briefly for the encoder to flush. A blocked stdout never delays
+// child cleanup, and the CLI can exit even if the inherited writer is stuck.
+func (s *outputStream) close() {
+	s.mutex.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.queue)
+	}
+	s.mutex.Unlock()
+	timer := time.NewTimer(outputWriteDeadline)
+	defer timer.Stop()
+	select {
+	case <-s.drained:
+	case <-timer.C:
+		s.fail()
+	}
 }
 
 func (s *outputStream) write(message outputMessage) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	if !s.failed {
-		s.failed = s.encoder.Encode(message) != nil
+	s.enqueueLocked(message)
+}
+
+func (s *outputStream) enqueueLocked(message outputMessage) {
+	if s.closed || s.failed.Load() {
+		return
 	}
-	if message.Type == "delta" {
-		s.streamed = true
+	select {
+	case s.queue <- message:
+		if message.Type == "delta" {
+			s.streamed = true
+		}
+	default:
+		s.fail()
 	}
 }
 
@@ -103,8 +167,8 @@ func (s *outputStream) activity(activity appserversupervisor.TransientActivity) 
 func (s *outputStream) completeText(text string) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	if !s.streamed && !s.failed && text != "" {
-		s.failed = s.encoder.Encode(outputMessage{Type: "delta", Text: text}) != nil
+	if !s.streamed && text != "" {
+		s.enqueueLocked(outputMessage{Type: "delta", Text: text})
 	}
 }
 

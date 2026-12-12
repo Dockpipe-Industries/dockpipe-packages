@@ -21,6 +21,7 @@ var (
 type pendingCancellation struct {
 	intent                providersession.CancellationIntent
 	interruptAcknowledged bool
+	expired               bool
 	timer                 *time.Timer
 }
 
@@ -54,7 +55,12 @@ func (s *Supervisor) Cancel(parent context.Context, intent providersession.Cance
 	}
 
 	applied := make(chan struct{})
-	defer close(applied)
+	released := false
+	defer func() {
+		if !released {
+			close(applied)
+		}
+	}()
 	result, err := s.lifecycleRequestOrdered(parent, client, "turn/interrupt", map[string]any{"threadId": intent.Session.SessionID, "turnId": intent.Correlation.InteractionID}, applied)
 	if err != nil {
 		s.fail(client.failureReason())
@@ -75,8 +81,6 @@ func (s *Supervisor) Cancel(parent context.Context, intent providersession.Cance
 		s.mu.Unlock()
 		return s.rejectCancellation(DisconnectEventOrdering)
 	}
-	pending.interruptAcknowledged = true
-	pending.timer = time.AfterFunc(s.deadlines.Request, func() { s.expireCancellation(intent.Correlation) })
 	if risk {
 		s.sequence++
 		event := providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.sequence, OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventProgress, Correlation: intent.Correlation, Summary: "background_process_risk_possible"}
@@ -86,9 +90,18 @@ func (s *Supervisor) Cancel(parent context.Context, intent providersession.Cance
 	if riskEvent != nil && !s.publish(*riskEvent, "cancellation", "delivered", "running") {
 		return ErrCancellationUnavailable
 	}
-	if !s.auditOperation("cancellation", "delivered", "running", "interrupt_delivered", intent.Correlation, started) {
+	if !s.auditOperationContext(parent, "cancellation", "delivered", "running", "interrupt_delivered", intent.Correlation, started) {
 		return ErrCancellationUnavailable
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state == providersession.StateDisconnected || s.lifecycle.cancellation != pending || !s.lifecycle.active {
+		return ErrCancellationUnavailable
+	}
+	pending.interruptAcknowledged = true
+	pending.timer = time.AfterFunc(s.deadlines.Request, func() { s.expireCancellation(intent.Correlation) })
+	close(applied)
+	released = true
 	return nil
 }
 
@@ -100,10 +113,11 @@ func (s *Supervisor) rejectCancellation(reason DisconnectReason) error {
 func (s *Supervisor) expireCancellation(correlation providersession.Correlation) {
 	s.mu.Lock()
 	pending := s.lifecycle.cancellation
-	if s.state == providersession.StateDisconnected || pending == nil || pending.intent.Correlation != correlation || !pending.interruptAcknowledged {
+	if s.state == providersession.StateDisconnected || pending == nil || pending.intent.Correlation != correlation || !pending.interruptAcknowledged || pending.expired {
 		s.mu.Unlock()
 		return
 	}
+	pending.expired = true
 	s.mu.Unlock()
 	s.fail(DisconnectRequestDeadline)
 }
@@ -192,6 +206,9 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 	}
 	s.lastNotification = "turn_" + status + "_" + terminalClass
 	if pending := s.lifecycle.cancellation; pending != nil {
+		if pending.expired {
+			return providersession.Event{}, DisconnectRequestDeadline
+		}
 		if !pending.interruptAcknowledged {
 			return providersession.Event{}, DisconnectEventOrdering
 		}

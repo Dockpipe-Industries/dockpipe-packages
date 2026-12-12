@@ -1,0 +1,73 @@
+package appserversupervisor
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestStableNotificationFieldsRetainOnlySafeMetadata(t *testing.T) {
+	for _, fixture := range []struct {
+		method string
+		extra  map[string]any
+	}{
+		{method: "item/reasoning/textDelta", extra: map[string]any{"delta": "private", "contentIndex": 0}},
+		{method: "item/reasoning/summaryTextDelta", extra: map[string]any{"delta": "private", "summaryIndex": 0}},
+		{method: "item/mcpToolCall/progress", extra: map[string]any{"message": "private"}},
+	} {
+		fields := map[string]any{"threadId": "thread-1", "turnId": "turn-1", "itemId": "item-1"}
+		for name, value := range fixture.extra {
+			fields[name] = value
+		}
+		raw, err := json.Marshal(fields)
+		if err != nil || !notificationShapeAllowed(fixture.method, raw) {
+			t.Fatalf("native %s fields were rejected", fixture.method)
+		}
+	}
+}
+
+func TestStableUsageAcceptsNullableContextWindowButRejectsNullCounters(t *testing.T) {
+	usage := map[string]any{"cachedInputTokens": 0, "inputTokens": 3, "outputTokens": 2, "reasoningOutputTokens": 1, "totalTokens": 5}
+	fields := map[string]any{"last": usage, "total": usage, "modelContextWindow": nil}
+	valid, err := json.Marshal(fields)
+	if err != nil || !validTokenUsageShape(valid) {
+		t.Fatal("nullable context window was rejected")
+	}
+	usage["inputTokens"] = nil
+	invalid, err := json.Marshal(fields)
+	if err != nil || validTokenUsageShape(invalid) {
+		t.Fatal("null input token counter was accepted")
+	}
+}
+
+func TestRerouteMetadataIgnoresFreeFormText(t *testing.T) {
+	content := map[string]any{"text": "grep for model_rerouted", "arguments": map[string]bool{"modelRerouted": true}}
+	raw, err := json.Marshal(content)
+	if err != nil || containsModelReroute(raw) {
+		t.Fatal("free-form content was mistaken for model metadata")
+	}
+	content["modelRerouted"] = true
+	raw, err = json.Marshal(content)
+	if err != nil || !containsModelReroute(raw) {
+		t.Fatal("explicit model reroute metadata was missed")
+	}
+}
+
+func TestNativeFileChangePresentationRequiresBoundedWorkspaceChanges(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	change := providerFileChange{Path: filepath.Join(root, "notes.txt"), Diff: "+new notes"}
+	change.Kind.Type = "add"
+	roots := map[string]bool{root: true}
+	text := presentFileChanges([]providerFileChange{change}, roots)
+	if !strings.Contains(text, change.Path) || !strings.Contains(text, change.Diff) {
+		t.Fatalf("file review omitted a required detail: %q", text)
+	}
+	change.Path = filepath.Join(root, "..", "outside.txt")
+	if text := presentFileChanges([]providerFileChange{change}, roots); text != "" {
+		t.Fatalf("out-of-workspace file was offered for approval: %q", text)
+	}
+}

@@ -10,3 +10,4 @@ fi
 
 cd "$package_root/resolvers/codex-app-server/assets"
 env GOWORK=off GOTOOLCHAIN=local "$GO_BIN" test ./...
+python3 -IB "$package_root/workflows/test/test_launcher.py"

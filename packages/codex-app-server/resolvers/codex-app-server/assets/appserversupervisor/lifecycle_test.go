@@ -170,6 +170,198 @@ func startThreadForTest(t *testing.T, s *Supervisor, child *fakeChild, scanner *
 	return result.ref
 }
 
+func startDriftFixtureTurn(t *testing.T, s *Supervisor, child *fakeChild, scanner *bufio.Scanner, thread LifecycleReference, policy LifecyclePolicy) LifecycleReference {
+	t.Helper()
+	done := make(chan LifecycleReference, 1)
+	failures := make(chan error, 1)
+	go func() {
+		turn, err := s.StartTurn(context.Background(), thread, policy, "turn-input-1")
+		done <- turn
+		failures <- err
+	}()
+	request := lifecycleRequest(t, scanner, "turn/start", 3)
+	assertSelectedPolicy(t, request, policy)
+	_, _ = child.stdoutW.Write([]byte(response(3, `{"turn":{"id":"turn-1","status":"inProgress"}}`)))
+	if err := <-failures; err != nil {
+		t.Fatal(err)
+	}
+	return <-done
+}
+
+func initializedStableLifecycle(t *testing.T) (*Supervisor, *fakeChild, *bufio.Scanner) {
+	t.Helper()
+	child := newFakeChild()
+	initialization := testInitialization()
+	initialization.StableWire = true
+	launcher := fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}
+	s, err := New(providersession.SessionRef{Provider: "test", SessionID: "session"}, launcher, testDeadlines(), initialization)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := startInitialized(t, s, child, ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	return s, child, bufio.NewScanner(child.stdinR)
+}
+
+func stableThreadReply(t *testing.T, policy LifecyclePolicy, model string) string {
+	t.Helper()
+	sandbox := map[string]any{
+		"type": providerSandboxTypeWorkspaceWrite, "networkAccess": false, "writableRoots": policy.WritableRoots,
+		"excludeSlashTmp": true, "excludeTmpdirEnvVar": true,
+	}
+	raw, err := json.Marshal(map[string]any{
+		"thread": map[string]any{"id": "thread-1", "cwd": policy.Workspace},
+		"cwd":    policy.Workspace, "model": model, "modelProvider": policy.ModelProvider,
+		"approvalPolicy": policy.ApprovalPolicy, "approvalsReviewer": policy.Reviewer, "sandbox": sandbox,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func startStableFixtureThread(t *testing.T, s *Supervisor, child *fakeChild, scanner *bufio.Scanner, policy LifecyclePolicy) LifecycleReference {
+	t.Helper()
+	started := make(chan LifecycleReference, 1)
+	failures := make(chan error, 1)
+	go func() {
+		thread, err := s.StartThread(context.Background(), policy)
+		started <- thread
+		failures <- err
+	}()
+	_ = lifecycleRequest(t, scanner, "thread/start", 2)
+	_, _ = child.stdoutW.Write([]byte(response(2, stableThreadReply(t, policy, policy.Model))))
+	if err := <-failures; err != nil {
+		t.Fatal(err)
+	}
+	return <-started
+}
+
+func TestStableResumeUsesVerifiedPolicyAndReadUsesMetadataOnly(t *testing.T) {
+	s, child, scanner := initializedStableLifecycle(t)
+	policy := selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})
+	thread := startStableFixtureThread(t, s, child, scanner, policy)
+	failures := make(chan error, 1)
+
+	go func() {
+		_, err := s.ReadThread(context.Background(), thread, policy)
+		failures <- err
+	}()
+	read := requestParams(t, lifecycleRequest(t, scanner, "thread/read", 3))
+	if len(read) != 2 || read["threadId"] != thread.Session.SessionID || read["includeTurns"] != false {
+		t.Fatalf("metadata read params = %#v", read)
+	}
+	_, _ = child.stdoutW.Write([]byte(response(3, `{"thread":{"id":"thread-1"}}`)))
+	if err := <-failures; err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		_, err := s.ResumeThread(context.Background(), thread, policy)
+		failures <- err
+	}()
+	resume := requestParams(t, lifecycleRequest(t, scanner, "thread/resume", 4))
+	if resume["threadId"] != thread.Session.SessionID || resume["model"] != policy.Model ||
+		resume["sandbox"] != policy.Sandbox || resume["cwd"] != policy.Workspace {
+		t.Fatalf("resume params = %#v", resume)
+	}
+	if _, exists := resume["includeTurns"]; exists {
+		t.Fatalf("resume sent read-only metadata option: %#v", resume)
+	}
+	_, _ = child.stdoutW.Write([]byte(response(4, stableThreadReply(t, policy, "other-model"))))
+	if err := <-failures; !errors.Is(err, ErrLifecycleRejected) {
+		t.Fatalf("resume error = %v", err)
+	}
+	requireDisconnected(t, s, DisconnectPolicyMismatch)
+}
+
+func TestStableSteerRejectsRerouteWithMatchingTurnID(t *testing.T) {
+	s, child, scanner := initializedStableLifecycle(t)
+	policy := selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})
+	thread := startStableFixtureThread(t, s, child, scanner, policy)
+	turnResult := make(chan LifecycleReference, 1)
+	failures := make(chan error, 1)
+	go func() {
+		turn, err := s.StartTurn(context.Background(), thread, policy, "turn-input-1")
+		turnResult <- turn
+		failures <- err
+	}()
+	_ = lifecycleRequest(t, scanner, "turn/start", 3)
+	_, _ = child.stdoutW.Write([]byte(response(3, `{"turn":{"id":"turn-1","status":"inProgress"}}`)))
+	if err := <-failures; err != nil {
+		t.Fatal(err)
+	}
+	turn := <-turnResult
+
+	go func() { failures <- s.SteerTurn(context.Background(), turn, policy, "turn-input-2") }()
+	steer := requestParams(t, lifecycleRequest(t, scanner, "turn/steer", 4))
+	if steer["expectedTurnId"] != turn.Correlation.InteractionID {
+		t.Fatalf("steer params = %#v", steer)
+	}
+	_, _ = child.stdoutW.Write([]byte(response(4, `{"turnId":"turn-1","modelRerouted":true}`)))
+	if err := <-failures; !errors.Is(err, ErrLifecycleRejected) {
+		t.Fatalf("steer error = %v", err)
+	}
+	if event := nextEvent(t, s); event.State != providersession.StateReady {
+		t.Fatal(event)
+	}
+	if event := nextEvent(t, s); event.State != providersession.StateRunning {
+		t.Fatal(event)
+	}
+	if event := nextEvent(t, s); event.State != providersession.StateDisconnected || event.Summary != string(DisconnectModelRerouted) {
+		t.Fatalf("reroute event = %+v", event)
+	}
+}
+
+func TestStartThreadCannotCommitReplyAfterLosingConnection(t *testing.T) {
+	s, child, scanner, policy := initializedSelectedLifecycle(t)
+	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
+	done := make(chan LifecycleReference, 1)
+	failures := make(chan error, 1)
+	go func() {
+		thread, err := s.StartThread(context.Background(), policy)
+		done <- thread
+		failures <- err
+	}()
+	_ = lifecycleRequest(t, scanner, "thread/start", 2)
+	s.mu.Lock()
+	s.client = nil
+	s.mu.Unlock()
+	_, _ = child.stdoutW.Write([]byte(response(2, `{"thread":{"id":"late-thread"}}`)))
+	if err := <-failures; !errors.Is(err, ErrLifecycleUnavailable) {
+		t.Fatalf("late thread error = %v", err)
+	}
+	if thread := <-done; thread != (LifecycleReference{}) {
+		t.Fatalf("late thread reference = %+v", thread)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.lifecycle.threadID != "" || s.session.SessionID != "session" {
+		t.Fatalf("late reply committed thread %q, session %+v", s.lifecycle.threadID, s.session)
+	}
+}
+
+func TestStartTurnRejectsMismatchedThreadReply(t *testing.T) {
+	s, child, scanner, policy := initializedSelectedLifecycle(t)
+	thread := startThreadForTest(t, s, child, scanner, policy)
+	done := make(chan error, 1)
+	go func() {
+		turn, err := s.StartTurn(context.Background(), thread, policy, "turn-input-1")
+		if turn != (LifecycleReference{}) {
+			err = errors.New("mismatched reply returned a turn reference")
+		}
+		done <- err
+	}()
+	_ = lifecycleRequest(t, scanner, "turn/start", 3)
+	_, _ = child.stdoutW.Write([]byte(response(3, `{"thread":{"id":"other-thread"},"turn":{"id":"turn-1","status":"inProgress"}}`)))
+	if err := <-done; !errors.Is(err, ErrLifecycleRejected) {
+		t.Fatalf("turn start error = %v", err)
+	}
+	requireDisconnected(t, s, DisconnectCorrelationMismatch)
+}
+
 func TestLifecycleInitializedThreadReadResumeTurnAndSteer(t *testing.T) {
 	s, child, scanner, policy := initializedSelectedLifecycle(t)
 	thread := startThreadForTest(t, s, child, scanner, policy)
@@ -667,6 +859,15 @@ func TestCAS14LifecycleOperationsRejectCallerPolicyDriftBeforeRequest(t *testing
 		t.Run(name, func(t *testing.T) {
 			s, child, scanner, policy := initializedSelectedLifecycle(t)
 			thread := startThreadForTest(t, s, child, scanner, policy)
+			if event := nextEvent(t, s); event.State != providersession.StateReady {
+				t.Fatal(event)
+			}
+			if name == "steer_turn" {
+				thread = startDriftFixtureTurn(t, s, child, scanner, thread, policy)
+				if event := nextEvent(t, s); event.State != providersession.StateRunning {
+					t.Fatal(event)
+				}
+			}
 			client := s.client
 			before := protocolRequestID(client)
 			drifted := policy
@@ -676,9 +877,6 @@ func TestCAS14LifecycleOperationsRejectCallerPolicyDriftBeforeRequest(t *testing
 			}
 			if after := protocolRequestID(client); after != before {
 				t.Fatalf("drifted lifecycle request was sent: request id %d -> %d", before, after)
-			}
-			if event := nextEvent(t, s); event.State != providersession.StateReady {
-				t.Fatal(event)
 			}
 			if event := nextEvent(t, s); event.State != providersession.StateDisconnected || event.Summary != string(DisconnectPolicyMismatch) {
 				t.Fatalf("caller policy drift event = %+v", event)
@@ -784,6 +982,15 @@ func TestCAS14NativeAutoReviewThreadRejectsEveryPolicyDriftBeforeRequest(t *test
 			t.Run(operationName+"/"+driftName, func(t *testing.T) {
 				s, child, scanner, policy := initializedAutoReviewLifecycle(t)
 				thread := startThreadForTest(t, s, child, scanner, policy)
+				if event := nextEvent(t, s); event.State != providersession.StateReady {
+					t.Fatal(event)
+				}
+				if operationName == "steer_turn" {
+					thread = startDriftFixtureTurn(t, s, child, scanner, thread, policy)
+					if event := nextEvent(t, s); event.State != providersession.StateRunning {
+						t.Fatal(event)
+					}
+				}
 				client := s.client
 				before := protocolRequestID(client)
 				if drift.mutateStored != nil {
@@ -799,9 +1006,6 @@ func TestCAS14NativeAutoReviewThreadRejectsEveryPolicyDriftBeforeRequest(t *test
 				}
 				if after := protocolRequestID(client); after != before {
 					t.Fatalf("drifted lifecycle request was sent: request id %d -> %d", before, after)
-				}
-				if event := nextEvent(t, s); event.State != providersession.StateReady {
-					t.Fatal(event)
 				}
 				if event := nextEvent(t, s); event.State != providersession.StateDisconnected {
 					t.Fatalf("policy drift event = %+v", event)

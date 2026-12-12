@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -67,10 +66,26 @@ def bridge_binary(source, go, environment):
     return binary
 
 
+def installed_tool(name):
+    """Skip relative search paths and executables supplied by the workspace."""
+    workspace = Path.cwd().resolve()
+    filename = name + ".exe" if os.name == "nt" else name
+    for entry in os.get_exec_path():
+        directory = Path(entry)
+        if not directory.is_absolute():
+            continue
+        candidate = directory / filename
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        if directory.resolve().is_relative_to(workspace) or candidate.resolve().is_relative_to(workspace):
+            continue
+        return str(candidate)
+    raise ValueError(f"No installed {name} executable found outside the workspace.")
+
+
 def main():
-    go = shutil.which("go")
-    if not go:
-        raise ValueError("Go 1.22 or newer was not found on PATH")
+    go = installed_tool("go")
+    codex = installed_tool("codex")
     environment = os.environ.copy()
     for key in ("GOARCH", "GOOS", "GOFLAGS", "GOTOOLDIR"):
         environment.pop(key, None)
@@ -78,6 +93,7 @@ def main():
         GOENV="off", GOWORK="off", GOTOOLCHAIN="local", GO111MODULE="on", CGO_ENABLED="0"
     )
     binary = bridge_binary(Path(__file__).resolve().parent, os.path.abspath(go), environment)
+    os.environ["DOCKPIPE_AGENTS_CODEX_BIN"] = codex
     os.execv(binary, [str(binary)])
 
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -106,10 +107,11 @@ type Launcher interface {
 // It deliberately does not invoke a shell and discards stderr rather than
 // retaining provider output.
 type HostLauncher struct {
-	Executable string
-	Args       []string
-	ReadOnly   bool
-	StableWire bool
+	Executable     string
+	Args           []string
+	ReadOnly       bool
+	StableWire     bool
+	inspectionOnly bool
 }
 
 func (l HostLauncher) validateLaunch() error {
@@ -137,8 +139,11 @@ func (l HostLauncher) Start(ctx context.Context) (Child, error) {
 	if l.StableWire {
 		args = append(args, "--strict-config", "-c", `sandbox_workspace_write.exclude_slash_tmp=true`, "-c", `sandbox_workspace_write.exclude_tmpdir_env_var=true`)
 	}
-	if l.ReadOnly {
+	if l.ReadOnly || l.inspectionOnly {
 		args = append(args, readOnlyLaunchOptions...)
+		if l.ReadOnly && !l.inspectionOnly {
+			args = append(args, "-c", `mcp_servers={}`, "-c", `plugins={}`)
+		}
 		for _, feature := range readOnlyDisabledFeatures {
 			args = append(args, "-c", "features."+feature+"=false")
 		}
@@ -151,11 +156,14 @@ func (l HostLauncher) Start(ctx context.Context) (Child, error) {
 	if err != nil {
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	// Own the read end independently so cmd.Wait cannot discard a final frame.
+	stdout, writer, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
 		return nil, err
 	}
+	defer writer.Close()
+	cmd.Stdout = writer
 	cmd.Stderr = io.Discard
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
@@ -240,6 +248,9 @@ type Supervisor struct {
 	waitDone               chan struct{}
 	record                 ShutdownRecord
 
+	published      atomic.Uint64
+	publication    *sync.Cond
+	auditFailed    bool
 	disconnectOnce sync.Once
 	shutdownOnce   sync.Once
 	shutdownDone   chan struct{}
@@ -263,7 +274,8 @@ func New(session providersession.SessionRef, launcher Launcher, deadlines Deadli
 	return NewWithStores(session, launcher, deadlines, initialization, nil, nil)
 }
 
-// NewWithSnapshotStore keeps CAS-09 recovery state owned by this package. The
+// NewWithSnapshotStore keeps CAS-09 recovery state owned by this package.
+// For recovery across supervisors, use NewWithStores with a shared AuditStore. The
 // supplied store receives only bounded snapshot bytes produced below; it never
 // receives protocol frames or provider payloads.
 func NewWithSnapshotStore(session providersession.SessionRef, launcher Launcher, deadlines Deadlines, initialization InitializationConfig, store SnapshotStore) (*Supervisor, error) {
@@ -319,10 +331,17 @@ func newWithStoresAndIdentity(session providersession.SessionRef, launcher Launc
 		connectionRef:    identity.ConnectionID,
 		recoveryEvidence: identity.RecoveryEvidence,
 		shutdownDone:     make(chan struct{}),
+		publication:      sync.NewCond(&sync.Mutex{}),
 	}, nil
 }
 
 func (s *Supervisor) auditOperation(operation, outcome, lifecycle, summary string, correlation providersession.Correlation, started time.Time) bool {
+	return s.auditOperationContext(context.Background(), operation, outcome, lifecycle, summary, correlation, started)
+}
+
+func (s *Supervisor) auditOperationContext(parent context.Context, operation, outcome, lifecycle, summary string, correlation providersession.Correlation, started time.Time) bool {
+	ctx, cancel := context.WithTimeout(parent, s.deadlines.Request)
+	defer cancel()
 	if s.audit == nil {
 		s.auditFailure()
 		return false
@@ -330,44 +349,91 @@ func (s *Supervisor) auditOperation(operation, outcome, lifecycle, summary strin
 	s.mu.RLock()
 	record := AuditRecord{Version: auditSchemaVersion, Operation: operation, Outcome: outcome, Lifecycle: lifecycle, Summary: summary, Session: s.session, Correlation: correlation, Progress: auditProgress(s.sequence), Latency: auditLatency(started)}
 	s.mu.RUnlock()
-	if err := s.audit.append(context.Background(), record); err != nil {
+	if err := s.audit.append(ctx, record); err != nil || ctx.Err() != nil {
 		s.auditFailure()
 		return false
 	}
 	return true
+}
+
+// Sequencing is reserved while holding mu. Wait for earlier reservations
+// without holding the state lock during persistence or delivery.
+func (s *Supervisor) publishOrdered(event providersession.Event, operation, outcome, lifecycle string, beforeDelivery func() DisconnectReason) DisconnectReason {
+	s.publication.L.Lock()
+	defer s.publication.L.Unlock()
+	for event.Sequence > s.published.Load()+1 {
+		s.publication.Wait()
+	}
+	if event.Sequence <= s.published.Load() {
+		return DisconnectAuditFailure
+	}
+	defer func() {
+		s.published.Store(event.Sequence)
+		s.publication.Broadcast()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), s.deadlines.Request)
+	defer cancel()
+	record := AuditRecord{Version: auditSchemaVersion, EventSequence: event.Sequence, Operation: operation, Outcome: outcome, Lifecycle: lifecycle, Summary: event.Summary, Session: event.Session, Correlation: event.Correlation, Progress: auditProgress(event.Sequence), Latency: "none"}
+	if s.audit == nil || s.audit.append(ctx, record) != nil {
+		if event.Kind == providersession.EventRecoveryRequired {
+			s.deliverTerminal(event)
+		} else {
+			s.auditFailure()
+		}
+		return DisconnectAuditFailure
+	}
+	if beforeDelivery != nil {
+		if reason := beforeDelivery(); reason != "" {
+			return reason
+		}
+	}
+	if event.State == providersession.StateDisconnected || event.Kind == providersession.EventRecoveryRequired {
+		s.deliverTerminal(event)
+		return ""
+	}
+	select {
+	case s.events <- event:
+		return ""
+	case <-ctx.Done():
+		s.auditFailure()
+		return DisconnectAuditFailure
+	}
+}
+
+// A stalled consumer must never prevent cleanup. Retain terminal evidence
+// in preference to the oldest queued progress report on overflow.
+func (s *Supervisor) deliverTerminal(event providersession.Event) {
+	select {
+	case s.events <- event:
+	default:
+		select {
+		case <-s.events:
+		default:
+		}
+		select {
+		case s.events <- event:
+		default:
+		}
+	}
 }
 
 func (s *Supervisor) publish(event providersession.Event, operation, outcome, lifecycle string) bool {
-	if !s.auditEvent(event, operation, outcome, lifecycle) {
-		return false
-	}
-	s.events <- event
-	return true
-}
-
-func (s *Supervisor) auditEvent(event providersession.Event, operation, outcome, lifecycle string) bool {
-	if s.audit == nil {
-		s.auditFailure()
-		return false
-	}
-	if err := s.audit.append(context.Background(), AuditRecord{Version: auditSchemaVersion, EventSequence: event.Sequence, Operation: operation, Outcome: outcome, Lifecycle: lifecycle, Summary: event.Summary, Session: event.Session, Correlation: event.Correlation, Progress: auditProgress(event.Sequence), Latency: "none"}); err != nil {
-		s.auditFailure()
-		return false
-	}
-	return true
+	return s.publishOrdered(event, operation, outcome, lifecycle, nil) == ""
 }
 
 func (s *Supervisor) auditFailure() {
 	s.mu.Lock()
-	if s.state == providersession.StateDisconnected {
+	if s.auditFailed {
 		s.mu.Unlock()
 		return
 	}
-	s.state, s.sequence = providersession.StateDisconnected, s.sequence+1
-	event := providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.sequence, OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventStateChanged, State: providersession.StateDisconnected, Summary: string(DisconnectAuditFailure)}
+	s.auditFailed = true
+	s.state = providersession.StateDisconnected
+	s.clearPrivateStateLocked()
+	event := providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.published.Load() + 1, OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventStateChanged, State: providersession.StateDisconnected, Summary: string(DisconnectAuditFailure)}
 	s.mu.Unlock()
-	s.events <- event
 	s.startShutdown()
+	s.deliverTerminal(event)
 }
 
 // Events contains state projections only. It carries no raw child data.
@@ -396,14 +462,17 @@ func (s *Supervisor) Initialization() InitializationInfo {
 // CompletedTurnText returns the bounded final agent message only after an
 // exactly correlated completed terminal event. The text is transient: it is
 // never projected through provider-neutral events, audit, or recovery state,
-// and disconnect/shutdown clears it.
+// and the first successful read consumes it, even after child exit.
 func (s *Supervisor) CompletedTurnText() (string, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if !s.completedTurnTextReady || s.lifecycle.active || s.state == providersession.StateDisconnected {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.completedTurnTextReady || s.lifecycle.active {
 		return "", false
 	}
-	return s.completedTurnText, true
+	text := s.completedTurnText
+	s.completedTurnText = ""
+	s.completedTurnTextReady = false
+	return text, true
 }
 
 // RecoveryEvidence is an opaque reference only. It is usable after a safe
@@ -451,20 +520,30 @@ func (s *Supervisor) start(ctx context.Context, emitReady bool) error {
 			if stdin != nil {
 				_ = stdin.Close()
 			}
-			_ = result.child.Kill()
+			go reapChild(result.child)
 			s.disconnect(DisconnectStartupFailure)
 			return errors.New("start app server child: private stdio is required")
 		}
 		s.mu.Lock()
+		if s.state == providersession.StateDisconnected || startupCtx.Err() != nil {
+			s.mu.Unlock()
+			go reapChild(result.child)
+			s.disconnect(DisconnectStartupDeadline)
+			return ErrStartupDeadline
+		}
 		s.child, s.stdin, s.stdout = result.child, stdin, stdout
 		s.waitDone = make(chan struct{})
 		waitDone := s.waitDone
-		s.mu.Unlock()
-		client := newProtocolClientWithHandlers(stdin, stdout, s.deadlines.Liveness, s.fail, s.handleNotification, s.handleServerRequest)
-		s.mu.Lock()
+		notificationHandler := s.handleNotification
+		requestHandler := s.handleServerRequest
+		if s.initialization.inspectionOnly {
+			notificationHandler = inspectionNotifications()
+			requestHandler = nil
+		}
+		client := newProtocolClientWithHandlers(stdin, stdout, s.deadlines.Liveness, s.fail, notificationHandler, requestHandler, s.initialization.StableWire)
 		s.client = client
 		s.mu.Unlock()
-		go s.waitForChild(result.child, waitDone)
+		go s.waitForChild(result.child, waitDone, client.readDone)
 		info, err := client.initialize(ctx, s.deadlines.Request, s.initialization)
 		if err != nil {
 			s.fail(client.failureReason())
@@ -496,14 +575,21 @@ func reapLateLaunch(launched <-chan launchResult) {
 	if result.child == nil {
 		return
 	}
-	if stdin := result.child.Stdin(); stdin != nil {
-		_ = stdin.Close()
-	}
-	_ = result.child.Kill()
-	_ = result.child.Wait()
+	reapChild(result.child)
 }
 
-func (s *Supervisor) waitForChild(child Child, waitDone chan struct{}) {
+func reapChild(child Child) {
+	if stdout := child.Stdout(); stdout != nil {
+		_ = stdout.Close()
+	}
+	if stdin := child.Stdin(); stdin != nil {
+		_ = stdin.Close()
+	}
+	_ = child.Kill()
+	_ = child.Wait()
+}
+
+func (s *Supervisor) waitForChild(child Child, waitDone chan struct{}, readDone <-chan struct{}) {
 	_ = child.Wait()
 	s.mu.Lock()
 	if s.record.ExitedAt.IsZero() {
@@ -511,6 +597,12 @@ func (s *Supervisor) waitForChild(child Child, waitDone chan struct{}) {
 	}
 	s.mu.Unlock()
 	close(waitDone)
+	if _, native := child.(commandChild); native {
+		select {
+		case <-readDone:
+		case <-time.After(hostPipeWaitDelay):
+		}
+	}
 	s.fail(DisconnectChildExit)
 }
 
@@ -549,8 +641,17 @@ func (s *Supervisor) Shutdown(ctx context.Context) error {
 	if !started {
 		return ErrNotStarted
 	}
-	s.disconnect(DisconnectShutdown)
-	s.startShutdown()
+	projected := make(chan struct{})
+	go func() {
+		s.disconnect(DisconnectShutdown)
+		s.startShutdown()
+		close(projected)
+	}()
+	select {
+	case <-projected:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	select {
 	case <-s.shutdownDone:
 		s.mu.RLock()
@@ -578,6 +679,7 @@ func (s *Supervisor) disconnect(reason DisconnectReason) {
 		if stdout != nil {
 			_ = stdout.Close()
 		}
+		s.startShutdown()
 		s.publish(event, "disconnect", "failed", "disconnected")
 	})
 }
@@ -590,8 +692,9 @@ func (s *Supervisor) clearPrivateStateLocked() {
 		s.lifecycle.cancellation.timer.Stop()
 	}
 	s.lifecycle = lifecycleState{}
-	s.completedTurnText = ""
-	s.completedTurnTextReady = false
+	if !s.completedTurnTextReady {
+		s.completedTurnText = ""
+	}
 }
 
 func (s *Supervisor) emit(state providersession.State, summary, operation, outcome string) bool {
@@ -610,16 +713,16 @@ func (s *Supervisor) emit(state providersession.State, summary, operation, outco
 // emitProgress projects a bounded, provider-neutral event. Its correlation is
 // composed only from supervisor-owned process/connection references and the
 // opaque lifecycle identifiers already held privately by the supervisor.
-func (s *Supervisor) emitProgress(summary string, correlation providersession.Correlation) {
+func (s *Supervisor) emitProgress(summary string, correlation providersession.Correlation) bool {
 	s.mu.Lock()
 	if s.state == providersession.StateDisconnected {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	s.sequence++
 	event := providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.sequence, OccurredAt: time.Now().UTC(), Session: s.session, Kind: providersession.EventProgress, Correlation: correlation, Summary: summary}
 	s.mu.Unlock()
-	s.publish(event, "event", "completed", auditLifecycle(s.State()))
+	return s.publish(event, "event", "completed", auditLifecycle(s.State()))
 }
 
 func auditLifecycle(state providersession.State) string {

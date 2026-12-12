@@ -18,8 +18,6 @@ const (
 var readOnlyLaunchOptions = []string{
 	"-c", `sandbox_mode="read-only"`,
 	"-c", `approval_policy="never"`,
-	"-c", `mcp_servers={}`,
-	"-c", `plugins={}`,
 	"-c", `web_search="disabled"`,
 }
 
@@ -45,7 +43,7 @@ func (s *Supervisor) verifyReadOnlyConfig(ctx context.Context, workspace string)
 			Approval string                     `json:"approval_policy"`
 			Sandbox  string                     `json:"sandbox_mode"`
 			Search   string                     `json:"web_search"`
-			Features map[string]bool            `json:"features"`
+			Features map[string]*bool           `json:"features"`
 			MCP      map[string]json.RawMessage `json:"mcp_servers"`
 		} `json:"config"`
 	}
@@ -54,7 +52,7 @@ func (s *Supervisor) verifyReadOnlyConfig(ctx context.Context, workspace string)
 		return errors.New("Codex did not confirm the required read-only configuration")
 	}
 	for _, feature := range readOnlyDisabledFeatures {
-		if enabled, found := response.Config.Features[feature]; !found || enabled {
+		if enabled, found := response.Config.Features[feature]; !found || enabled == nil || *enabled {
 			return errors.New("Codex did not confirm that external features are disabled")
 		}
 	}

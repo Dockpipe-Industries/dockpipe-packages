@@ -51,7 +51,7 @@ func TestCAS11RejectsExtendedProtocolShapesWithoutPrivateRetention(t *testing.T)
 		child := newFakeChild()
 		s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, testDeadlines())
 		done, id := beginInitialize(t, s, child)
-		_, _ = child.stdoutW.Write([]byte(response(id, `{"protocolVersion":"v2","serverInfo":{"name":"codex","version":"0.144.1"},"capabilities":{"stableV2":true},"unexpected":"private"}`)))
+		_, _ = child.stdoutW.Write([]byte(response(id, `{"userAgent":"codex/0.144.1","codexHome":"C:/codex","platformFamily":"windows","platformOs":"windows","unexpected":"private"}`)))
 		if err := <-done; err == nil {
 			t.Fatal("extended initialization result was accepted")
 		}

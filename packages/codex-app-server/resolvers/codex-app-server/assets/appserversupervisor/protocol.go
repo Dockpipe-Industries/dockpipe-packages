@@ -41,6 +41,7 @@ type InitializationConfig struct {
 	Model                string
 	ReasoningEffort      string
 	StableWire           bool
+	inspectionOnly       bool
 }
 
 func (c InitializationConfig) validate() error {
@@ -52,6 +53,11 @@ func (c InitializationConfig) validate() error {
 	}
 	if len(c.RequiredCapabilities) > maxRequiredCapabilities || len(c.SchemaVersion) > maxInitializationValues || len(c.ClientName) > maxInitializationValues || len(c.ClientVersion) > maxInitializationValues || strings.TrimSpace(c.SchemaVersion) != c.SchemaVersion || strings.TrimSpace(c.ClientName) != c.ClientName || strings.TrimSpace(c.ClientVersion) != c.ClientVersion || !safeCapability(c.SchemaVersion) || !validID(c.ClientName) || !safeVersion(c.ClientVersion) {
 		return errors.New("initialization values must be bounded safe identifiers")
+	}
+	// Stable v2 is the only profile established by the initialization
+	// projection. It does not negotiate arbitrary optional capabilities.
+	if c.SchemaVersion != "v2" || len(c.RequiredCapabilities) != 1 || c.RequiredCapabilities[0] != "stableV2" {
+		return errors.New("only the stable v2 initialization profile is supported")
 	}
 	seen := map[string]bool{}
 	for _, capability := range c.RequiredCapabilities {
@@ -75,9 +81,11 @@ type InitializationInfo struct {
 }
 
 type protocolClient struct {
-	stdin    io.WriteCloser
-	failFunc func(DisconnectReason)
-	liveness time.Duration
+	stdin      io.WriteCloser
+	failFunc   func(DisconnectReason)
+	liveness   time.Duration
+	stableWire bool
+	readDone   chan struct{}
 
 	mu            sync.Mutex
 	nextID        uint64
@@ -96,11 +104,11 @@ func newProtocolClient(stdin io.WriteCloser, stdout io.ReadCloser, liveness time
 }
 
 func newProtocolClientWithNotifications(stdin io.WriteCloser, stdout io.ReadCloser, liveness time.Duration, failFunc func(DisconnectReason), notify func(string, json.RawMessage) DisconnectReason) *protocolClient {
-	return newProtocolClientWithHandlers(stdin, stdout, liveness, failFunc, notify, nil)
+	return newProtocolClientWithHandlers(stdin, stdout, liveness, failFunc, notify, nil, false)
 }
 
-func newProtocolClientWithHandlers(stdin io.WriteCloser, stdout io.ReadCloser, liveness time.Duration, failFunc func(DisconnectReason), notify func(string, json.RawMessage) DisconnectReason, requestNotify func(uint64, string, json.RawMessage) DisconnectReason) *protocolClient {
-	c := &protocolClient{stdin: stdin, failFunc: failFunc, liveness: liveness, pending: map[uint64]pendingRPC{}, done: make(chan struct{}), activity: make(chan struct{}, 1), eventNotify: notify, requestNotify: requestNotify}
+func newProtocolClientWithHandlers(stdin io.WriteCloser, stdout io.ReadCloser, liveness time.Duration, failFunc func(DisconnectReason), notify func(string, json.RawMessage) DisconnectReason, requestNotify func(uint64, string, json.RawMessage) DisconnectReason, stableWire bool) *protocolClient {
+	c := &protocolClient{stableWire: stableWire, readDone: make(chan struct{}), stdin: stdin, failFunc: failFunc, liveness: liveness, pending: map[uint64]pendingRPC{}, done: make(chan struct{}), activity: make(chan struct{}, 1), eventNotify: notify, requestNotify: requestNotify}
 	go c.read(stdout)
 	go c.watchLiveness()
 	return c
@@ -113,10 +121,14 @@ func (c *protocolClient) respond(ctx context.Context, id uint64, result map[stri
 func (c *protocolClient) initialize(parent context.Context, deadline time.Duration, config InitializationConfig) (InitializationInfo, error) {
 	ctx, cancel := context.WithTimeout(parent, deadline)
 	defer cancel()
+	optOut := []string{remoteControlStatusNotification, threadStartedNotification, turnStartedNotification, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification, accountRateLimitsNotification}
+	if config.inspectionOnly {
+		optOut = append(optOut, "account/updated", "skills/changed")
+	}
 	result, err := c.request(ctx, "initialize", map[string]any{
 		"clientInfo": map[string]any{"name": config.ClientName, "version": config.ClientVersion},
 		"capabilities": map[string]any{
-			"optOutNotificationMethods": []string{remoteControlStatusNotification, threadStartedNotification, turnStartedNotification, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification, accountRateLimitsNotification},
+			"optOutNotificationMethods": optOut,
 		},
 	})
 	if err != nil {
@@ -184,6 +196,15 @@ func (c *protocolClient) write(ctx context.Context, value map[string]any) error 
 	go func() {
 		c.writeMu.Lock()
 		defer c.writeMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			result <- err
+			return
+		}
+		select {
+		case <-c.done:
+			return
+		default:
+		}
 		_, err := c.stdin.Write(append(data, '\n'))
 		result <- err
 	}()
@@ -202,6 +223,7 @@ func (c *protocolClient) write(ctx context.Context, value map[string]any) error 
 }
 
 func (c *protocolClient) read(stdout io.ReadCloser) {
+	defer close(c.readDone)
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	for scanner.Scan() {
@@ -222,7 +244,7 @@ func (c *protocolClient) read(stdout io.ReadCloser) {
 }
 
 type rpcEnvelope struct {
-	JSONRPC string           `json:"jsonrpc"`
+	JSONRPC json.RawMessage  `json:"jsonrpc"`
 	ID      *json.RawMessage `json:"id"`
 	Method  *string          `json:"method"`
 	Params  json.RawMessage  `json:"params"`
@@ -232,10 +254,15 @@ type rpcEnvelope struct {
 
 func (c *protocolClient) handle(frame []byte) bool {
 	var envelope rpcEnvelope
-	// The selected Codex v2 stdio server omits the redundant JSON-RPC version
-	// member on result envelopes. Accept only that omission or the exact 2.0
-	// value; any declared alternate version remains malformed.
-	if json.Unmarshal(frame, &envelope) != nil || (envelope.JSONRPC != "" && envelope.JSONRPC != "2.0") {
+	// Native Codex stdio also omits the version on requests and
+	// notifications. Keep that compatibility limited to the stable wire.
+	if json.Unmarshal(frame, &envelope) != nil {
+		c.fail(DisconnectMalformedEnvelope)
+		return false
+	}
+	omitted := len(envelope.JSONRPC) == 0
+	result := envelope.ID != nil && envelope.Method == nil && len(envelope.Result) != 0
+	if (omitted && !result && !c.stableWire) || (!omitted && string(envelope.JSONRPC) != `"2.0"`) {
 		c.fail(DisconnectMalformedEnvelope)
 		return false
 	}
@@ -277,6 +304,7 @@ func (c *protocolClient) handle(frame []byte) bool {
 		}
 		c.mu.Lock()
 		response, found := c.pending[id]
+		delete(c.pending, id)
 		c.mu.Unlock()
 		if !found {
 			c.fail(DisconnectCorrelationMismatch)
@@ -296,7 +324,7 @@ func (c *protocolClient) handle(frame []byte) bool {
 		c.fail(DisconnectMalformedEnvelope)
 		return false
 	}
-	if strings.Contains(strings.ToLower(*envelope.Method), "model/rerout") || containsModelReroute(envelope.Params) {
+	if *envelope.Method == "model/rerouted" || containsModelReroute(envelope.Params) {
 		c.fail(DisconnectModelRerouted)
 		return false
 	}

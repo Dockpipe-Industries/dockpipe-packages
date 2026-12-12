@@ -138,13 +138,17 @@ func (s *Supervisor) Catalog(ctx context.Context) (providersession.ModelReasonin
 	defer s.lifecycleMu.Unlock()
 
 	s.mu.RLock()
+	client := s.client
+	if !s.ownsLifecycleClientLocked(client) {
+		s.mu.RUnlock()
+		return providersession.ModelReasoningCatalog{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
+	}
 	if s.modelCatalog != nil {
 		catalog := cloneModelReasoningCatalog(*s.modelCatalog)
 		s.mu.RUnlock()
 		return catalog, nil
 	}
-	client := s.client
-	ready := s.started && s.initialized && s.state == providersession.StateReady && client != nil && s.lifecycle.threadID == "" && !s.lifecycle.startPending
+	ready := s.state == providersession.StateReady && s.lifecycle.threadID == "" && !s.lifecycle.startPending
 	s.mu.RUnlock()
 	if !ready {
 		return providersession.ModelReasoningCatalog{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
@@ -161,7 +165,7 @@ func (s *Supervisor) Catalog(ctx context.Context) (providersession.ModelReasonin
 	}
 
 	s.mu.Lock()
-	if s.state == providersession.StateDisconnected || s.lifecycle.threadID != "" || s.lifecycle.startPending {
+	if !s.ownsLifecycleClientLocked(client) || s.lifecycle.threadID != "" || s.lifecycle.startPending {
 		s.mu.Unlock()
 		return providersession.ModelReasoningCatalog{}, s.rejectModelPolicy(DisconnectLifecycleRejected)
 	}
@@ -446,12 +450,40 @@ func (s *Supervisor) SelectBaselinePolicy(ctx context.Context, model, reasoning 
 func (s *Supervisor) SelectAgentPolicy(ctx context.Context, policy LifecyclePolicy) (providersession.EffectivePolicySnapshot, error) {
 	readOnly := policy.Sandbox == providerSandboxReadOnly
 	if readOnly {
-		if err := s.verifyReadOnlyConfig(ctx, policy.Workspace); err != nil {
-			s.fail(DisconnectUnsafeConfiguration)
+		if err := s.bindReadOnlyWorkspace(ctx, policy); err != nil {
 			return providersession.EffectivePolicySnapshot{}, err
 		}
 	}
 	return s.selectAgentPolicy(ctx, policy.Model, policy.ReasoningEffort, readOnly)
+}
+
+// bindReadOnlyWorkspace ties configuration readback to the path used by this
+// connection. A later lifecycle request must supply that exact workspace.
+func (s *Supervisor) bindReadOnlyWorkspace(ctx context.Context, policy LifecyclePolicy) error {
+	if err := policy.validate(); err != nil {
+		return s.rejectModelPolicy(DisconnectPolicyMismatch)
+	}
+	client, ready := s.lifecycleReady()
+	if !ready {
+		return s.rejectModelPolicy(DisconnectLifecycleRejected)
+	}
+	if err := s.verifyReadOnlyConfig(ctx, policy.Workspace); err != nil {
+		s.fail(DisconnectUnsafeConfiguration)
+		return err
+	}
+
+	s.mu.Lock()
+	if !s.ownsLifecycleClientLocked(client) {
+		s.mu.Unlock()
+		return ErrModelPolicyUnavailable
+	}
+	if workspace := s.lifecycle.readOnlyWorkspace; workspace != "" && workspace != policy.Workspace {
+		s.mu.Unlock()
+		return s.rejectModelPolicy(DisconnectPolicyMismatch)
+	}
+	s.lifecycle.readOnlyWorkspace = policy.Workspace
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *Supervisor) selectAgentPolicy(ctx context.Context, model, reasoning string, readOnly bool) (providersession.EffectivePolicySnapshot, error) {

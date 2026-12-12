@@ -2,6 +2,7 @@ package appserversupervisor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -236,6 +237,61 @@ func TestCAS14SelectionPinsOneExactCombination(t *testing.T) {
 	_ = nextEvent(t, s)
 	if event := nextEvent(t, s); event.State != providersession.StateDisconnected || event.Summary != string(DisconnectPolicyMismatch) {
 		t.Fatalf("selection drift = %+v", event)
+	}
+}
+
+func TestReadOnlySelectionRejectsDispatchInAnotherWorkspace(t *testing.T) {
+	s, child, scanner := initializedStableLifecycle(t)
+	policy, err := AgentLifecyclePolicy(t.TempDir(), PinnedModel, PinnedReasoningEffort, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := make(chan error, 1)
+	go func() {
+		_, err := s.SelectAgentPolicy(context.Background(), policy)
+		selected <- err
+	}()
+	config := requestParams(t, lifecycleRequest(t, scanner, "config/read", 2))
+	if config["cwd"] != policy.Workspace {
+		t.Fatalf("configuration verified in %#v", config)
+	}
+	features := make(map[string]bool)
+	for _, feature := range readOnlyDisabledFeatures {
+		features[feature] = false
+	}
+	result, err := json.Marshal(map[string]any{"config": map[string]any{
+		"approval_policy": "never", "sandbox_mode": "read-only", "web_search": "disabled", "features": features,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = child.stdoutW.Write([]byte(response(2, string(result))))
+	_ = lifecycleRequest(t, scanner, "model/list", 3)
+	_, _ = child.stdoutW.Write([]byte(response(3, modelCatalogFixture)))
+	if err := <-selected; err != nil {
+		t.Fatal(err)
+	}
+
+	client := s.client
+	before := protocolRequestID(client)
+	policy.Workspace = t.TempDir()
+	if _, err := s.StartThread(context.Background(), policy); !errors.Is(err, ErrLifecycleRejected) {
+		t.Fatalf("workspace substitution error = %v", err)
+	}
+	if after := protocolRequestID(client); after != before {
+		t.Fatalf("workspace substitution was dispatched: %d -> %d", before, after)
+	}
+	requireDisconnected(t, s, DisconnectPolicyMismatch)
+}
+
+func TestCatalogRejectsCachedModelsAfterDisconnect(t *testing.T) {
+	s, _ := discoverModelCatalog(t, modelCatalogFixture)
+	if err := s.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := s.Catalog(context.Background())
+	if !errors.Is(err, ErrModelPolicyRejected) || len(catalog.Options) != 0 {
+		t.Fatalf("disconnected catalog = %+v, %v", catalog, err)
 	}
 }
 

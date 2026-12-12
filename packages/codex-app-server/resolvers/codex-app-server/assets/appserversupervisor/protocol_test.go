@@ -221,7 +221,13 @@ func TestPipeonIntegrationContainsNoProtocolLeak(t *testing.T) {
 	if !filepath.IsAbs(pipeonRoot) {
 		t.Fatal("DORKPIPE_TEST_PIPEON_SOURCE must be absolute")
 	}
-	editorRoot := filepath.Join("..", "..", "..", "..", "tooling", "vscode-extensions", "pipeon")
+	editorRoot := os.Getenv("DORKPIPE_TEST_PIPEON_EDITOR_SOURCE")
+	if editorRoot == "" {
+		t.Skip("cross-repository lane requires DORKPIPE_TEST_PIPEON_EDITOR_SOURCE")
+	}
+	if !filepath.IsAbs(editorRoot) {
+		t.Fatal("DORKPIPE_TEST_PIPEON_EDITOR_SOURCE must be absolute")
+	}
 	adapterPath := filepath.Clean(filepath.Join(editorRoot, "src", "extension.ts"))
 	paths := []string{}
 	for _, root := range []string{pipeonRoot, editorRoot} {
@@ -275,6 +281,26 @@ func TestProtocolClientOffersNoRetryResumeReplayOrFallback(t *testing.T) {
 	for _, forbidden := range []string{"retry", "resume", "replay", "fallback"} {
 		if strings.Contains(lower, forbidden) {
 			t.Fatalf("forbidden recovery operation %q found in protocol client", forbidden)
+		}
+	}
+}
+
+func TestInitializationRejectsUnnegotiatedProfiles(t *testing.T) {
+	config := testInitialization()
+	config.RequiredCapabilities = []string{"unsupported"}
+	if config.validate() == nil {
+		t.Fatal("accepted unknown capability")
+	}
+}
+
+func TestRejectInvalidDeclaredJSONRPCVersion(t *testing.T) {
+	for _, version := range []string{"null", `""`, `"1.0"`} {
+		child := newFakeChild()
+		s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, testDeadlines())
+		done, _ := beginInitialize(t, s, child)
+		_, _ = child.stdoutW.Write([]byte(`{"id":1,"jsonrpc":` + version + `,"result":{}}` + "\n"))
+		if <-done == nil || nextEvent(t, s).Summary != string(DisconnectMalformedEnvelope) {
+			t.Fatalf("version %s was not rejected at the envelope", version)
 		}
 	}
 }

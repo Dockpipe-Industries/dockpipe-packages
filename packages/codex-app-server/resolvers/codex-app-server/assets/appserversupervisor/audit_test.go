@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -128,5 +131,91 @@ func TestAuditAcceptsBoundedCurrentErrorProjection(t *testing.T) {
 	record := AuditRecord{Version: auditSchemaVersion, EventSequence: 1, Operation: "event", Outcome: "completed", Lifecycle: "running", Summary: "error_other", Session: session, Correlation: providersession.Correlation{ProcessIncarnationID: "process-1", ConnectionID: "connection-1", SessionID: session.SessionID, InteractionID: "turn-1"}, Progress: "low", Latency: "none"}
 	if err := newAuditJournal(session, "audit-safe", &memoryAuditStore{}).append(context.Background(), record); err != nil {
 		t.Fatalf("bounded current error projection was rejected: %v", err)
+	}
+}
+
+func TestDefaultAuditStoresAreSupervisorLocal(t *testing.T) {
+	session := providersession.SessionRef{Provider: "test", SessionID: "session"}
+	first := newAuditJournal(session, "same-evidence", nil)
+	second := newAuditJournal(session, "same-evidence", nil)
+	if first.store == second.store {
+		t.Fatal("default audit store is shared")
+	}
+	if err := first.append(context.Background(), auditTestRecord(session, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.store.Load(context.Background(), "same-evidence"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("another supervisor retained default evidence: %v", err)
+	}
+}
+
+func TestAuditSaveFailurePreservesDocumentAndAllowsExactRetry(t *testing.T) {
+	session := providersession.SessionRef{Provider: "test", SessionID: "session"}
+	store := &failingAuditStore{}
+	journal := newAuditJournal(session, "retry-evidence", store)
+	for sequence := uint64(1); sequence <= maxAuditRecords; sequence++ {
+		if err := journal.append(context.Background(), auditTestRecord(session, sequence)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, _ := json.Marshal(journal.document)
+	store.err = errors.New("injected save failure")
+	if err := journal.append(context.Background(), auditTestRecord(session, maxAuditRecords+1)); err == nil {
+		t.Fatal("rejected save returned success")
+	}
+	after, _ := json.Marshal(journal.document)
+	if string(before) != string(after) {
+		t.Fatal("failed save changed retained slices or cursor")
+	}
+	store.err = nil
+	if err := journal.append(context.Background(), auditTestRecord(session, maxAuditRecords+2)); err == nil {
+		t.Fatal("later event skipped the rejected record")
+	}
+	if err := journal.append(context.Background(), auditTestRecord(session, maxAuditRecords+1)); err != nil {
+		t.Fatalf("same event could not be retried: %v", err)
+	}
+}
+
+func TestRejectedRecoveryJournalDoesNotAdoptEvidenceOrCursor(t *testing.T) {
+	session := providersession.SessionRef{Provider: "test", SessionID: "thread-1"}
+	for _, afterShutdown := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shutdown-%t", afterShutdown), func(t *testing.T) {
+			store := saveAuditCursor(t, "old-evidence", session, 7)
+			journal := newAuditJournal(session, "fresh-evidence", store)
+			incarnation := providersession.Correlation{ProcessIncarnationID: "wrong-process", ConnectionID: "connection-old"}
+			var err error
+			if afterShutdown {
+				_, err = journal.recoverCursorAfterIdleShutdown(context.Background(), "old-evidence", session, 7, incarnation)
+			} else {
+				err = journal.recoverCursor(context.Background(), "old-evidence", session, 7, incarnation)
+			}
+			if err == nil {
+				t.Fatal("mismatched incarnation was accepted")
+			}
+			if journal.evidence != "fresh-evidence" || journal.document.Version != 0 {
+				t.Fatal("rejected evidence was adopted")
+			}
+			if err := journal.append(context.Background(), auditTestRecord(session, 1)); err != nil {
+				t.Fatalf("fresh journal was poisoned: %v", err)
+			}
+		})
+	}
+}
+
+func TestFileAuditStoreCreatesNestedDurableRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "one", "two")
+	session := providersession.SessionRef{Provider: "test", SessionID: "session"}
+	store := FileAuditStore{Root: root}
+	journal := newAuditJournal(session, "nested-evidence", store)
+	if err := journal.append(context.Background(), auditTestRecord(session, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Load(context.Background(), "nested-evidence"); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := SyncDirectory(filepath.Join(root, "absent")); err == nil {
+			t.Fatal("directory sync failure was hidden")
+		}
 	}
 }

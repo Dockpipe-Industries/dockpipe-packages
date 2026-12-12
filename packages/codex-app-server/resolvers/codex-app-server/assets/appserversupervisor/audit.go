@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -107,7 +108,7 @@ func (f FileAuditStore) Save(ctx context.Context, evidence string, data []byte) 
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := makeStoreDirectory(filepath.Dir(path)); err != nil {
 		return err
 	}
 	temporary := path + fmt.Sprintf(".tmp-%d", auditTemporaryFiles.Add(1))
@@ -129,7 +130,7 @@ func (f FileAuditStore) Save(ctx context.Context, evidence string, data []byte) 
 		_ = os.Remove(temporary)
 		return err
 	}
-	return nil
+	return SyncDirectory(filepath.Dir(path))
 }
 
 func (f FileAuditStore) path(evidence string) (string, error) {
@@ -144,8 +145,6 @@ type memoryAuditStore struct {
 	mu   sync.Mutex
 	data map[string][]byte
 }
-
-var defaultAuditStore = &memoryAuditStore{}
 
 func (m *memoryAuditStore) Load(_ context.Context, evidence string) ([]byte, error) {
 	m.mu.Lock()
@@ -177,9 +176,18 @@ type auditJournal struct {
 
 func newAuditJournal(session providersession.SessionRef, evidence string, store AuditStore) *auditJournal {
 	if store == nil {
-		store = defaultAuditStore
+		store = &memoryAuditStore{}
 	}
 	return &auditJournal{store: store, evidence: evidence, session: session}
+}
+
+// cloneAuditDocument prevents a rejected save from changing retained journal state.
+func cloneAuditDocument(document auditDocument) auditDocument {
+	document.Segments = slices.Clone(document.Segments)
+	for index := range document.Segments {
+		document.Segments[index].Records = slices.Clone(document.Segments[index].Records)
+	}
+	return document
 }
 
 func (j *auditJournal) append(ctx context.Context, record AuditRecord) error {
@@ -194,48 +202,53 @@ func (j *auditJournal) append(ctx context.Context, record AuditRecord) error {
 	if record.Session != j.session {
 		return errors.New("audit record session is not current")
 	}
+	updated := cloneAuditDocument(j.document)
 	record.Sequence = j.lastSequenceLocked() + 1
 	if record.EventSequence != 0 {
-		if record.EventSequence != j.document.LastEvent+1 {
+		if record.EventSequence != updated.LastEvent+1 {
 			return errors.New("audit event evidence is not contiguous")
 		}
-		j.document.LastEvent = record.EventSequence
+		updated.LastEvent = record.EventSequence
 	}
 	data, err := json.Marshal(record)
 	if err != nil || len(data) == 0 || len(data) > maxAuditRecordBytes {
 		return errors.New("audit record is unsafe")
 	}
-	if len(j.document.Segments) == 0 || len(j.document.Segments[len(j.document.Segments)-1].Records) == maxAuditRecords {
-		j.document.Segments = append(j.document.Segments, auditSegment{FirstSequence: record.Sequence})
-		if len(j.document.Segments) > maxAuditSegments {
-			j.document.retireFirstSegment()
+	if len(updated.Segments) == 0 || len(updated.Segments[len(updated.Segments)-1].Records) == maxAuditRecords {
+		updated.Segments = append(updated.Segments, auditSegment{FirstSequence: record.Sequence})
+		if len(updated.Segments) > maxAuditSegments {
+			updated.retireFirstSegment()
 		}
 	}
-	segment := &j.document.Segments[len(j.document.Segments)-1]
+	segment := &updated.Segments[len(updated.Segments)-1]
 	segment.Records = append(segment.Records, record)
 	segment.LastSequence = record.Sequence
-	encoded, err := json.Marshal(j.document)
+	encoded, err := json.Marshal(updated)
 	for err == nil && len(encoded) > maxAuditBytes {
-		if len(j.document.Segments) == 1 {
+		if len(updated.Segments) == 1 {
 			// Close the former segment before dropping it so there is always
 			// at least one record retained at the current cursor.
-			previous := &j.document.Segments[0]
+			previous := &updated.Segments[0]
 			if len(previous.Records) == 1 {
 				return errors.New("audit journal rotation is not bounded")
 			}
 			previous.Records = previous.Records[:len(previous.Records)-1]
 			previous.LastSequence = record.Sequence - 1
-			j.document.Segments = append(j.document.Segments, auditSegment{
+			updated.Segments = append(updated.Segments, auditSegment{
 				FirstSequence: record.Sequence, LastSequence: record.Sequence, Records: []AuditRecord{record},
 			})
 		}
-		j.document.retireFirstSegment()
-		encoded, err = json.Marshal(j.document)
+		updated.retireFirstSegment()
+		encoded, err = json.Marshal(updated)
 	}
 	if err != nil || len(encoded) == 0 {
 		return errors.New("audit journal rotation is not bounded")
 	}
-	return j.store.Save(ctx, j.evidence, encoded)
+	if err := j.store.Save(ctx, j.evidence, encoded); err != nil {
+		return err
+	}
+	j.document = updated
+	return nil
 }
 
 func (d *auditDocument) retireFirstSegment() {
@@ -256,12 +269,14 @@ func (j *auditJournal) loadLocked(ctx context.Context) error {
 		j.document = auditDocument{Version: auditSchemaVersion, Evidence: j.evidence, Session: j.session}
 		return nil
 	}
-	if err != nil || len(data) == 0 || len(data) > maxAuditBytes || json.Unmarshal(data, &j.document) != nil {
+	var candidate auditDocument
+	if err != nil || len(data) == 0 || len(data) > maxAuditBytes || json.Unmarshal(data, &candidate) != nil {
 		return errors.New("audit journal cannot be loaded")
 	}
-	if err := j.document.validate(j.evidence, j.session); err != nil {
+	if err := candidate.validate(j.evidence, j.session); err != nil {
 		return err
 	}
+	j.document = candidate
 	return nil
 }
 
@@ -281,47 +296,55 @@ func (j *auditJournal) updateSession(session providersession.SessionRef) {
 // recoverCursor binds a fresh supervisor to retained audit evidence before it
 // may emit a recovered event. Missing, corrupt, or cursor-mismatched evidence
 // is deliberately rejected rather than making prior work appear to survive.
-func (j *auditJournal) recoverCursor(ctx context.Context, evidence string, session providersession.SessionRef, cursor uint64) error {
+func (j *auditJournal) recoverCursor(ctx context.Context, evidence string, session providersession.SessionRef, cursor uint64, incarnation ...providersession.Correlation) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.document.Version != 0 || !safeEvidence(evidence) {
 		return errors.New("audit recovery evidence is ambiguous")
 	}
-	j.evidence, j.session = evidence, session
+	var candidate auditDocument
 	data, err := j.store.Load(ctx, evidence)
-	if err != nil || len(data) == 0 || len(data) > maxAuditBytes || json.Unmarshal(data, &j.document) != nil {
+	if err != nil || len(data) == 0 || len(data) > maxAuditBytes || json.Unmarshal(data, &candidate) != nil {
 		return errors.New("audit recovery evidence is missing")
 	}
-	if err := j.document.validate(evidence, session); err != nil || j.document.LastEvent != cursor {
+	if err := candidate.validate(evidence, session); err != nil || candidate.LastEvent != cursor {
 		return errors.New("audit recovery cursor is invalid")
 	}
+	if err := candidate.validateRecoveryIncarnation(session, cursor, incarnation); err != nil {
+		return err
+	}
+	j.evidence, j.session, j.document = evidence, session, candidate
 	return nil
 }
 
 // recoverCursorAfterIdleShutdown accepts either the exact idle cursor or one
 // subsequent clean local shutdown event. Any other event suffix remains
 // ambiguous and is rejected.
-func (j *auditJournal) recoverCursorAfterIdleShutdown(ctx context.Context, evidence string, session providersession.SessionRef, cursor uint64) (uint64, error) {
+func (j *auditJournal) recoverCursorAfterIdleShutdown(ctx context.Context, evidence string, session providersession.SessionRef, cursor uint64, incarnation ...providersession.Correlation) (uint64, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.document.Version != 0 || !safeEvidence(evidence) {
 		return 0, errors.New("audit recovery evidence is ambiguous")
 	}
-	j.evidence, j.session = evidence, session
+	var candidate auditDocument
 	data, err := j.store.Load(ctx, evidence)
-	if err != nil || len(data) == 0 || len(data) > maxAuditBytes || json.Unmarshal(data, &j.document) != nil {
+	if err != nil || len(data) == 0 || len(data) > maxAuditBytes || json.Unmarshal(data, &candidate) != nil {
 		return 0, errors.New("audit recovery evidence is missing")
 	}
-	if err := j.document.validate(evidence, session); err != nil || j.document.LastEvent < cursor || j.document.LastEvent > cursor+1 {
+	if err := candidate.validate(evidence, session); err != nil || candidate.LastEvent < cursor || candidate.LastEvent > cursor+1 {
 		return 0, errors.New("audit recovery cursor is invalid")
 	}
-	if j.document.LastEvent == cursor {
+	if err := candidate.validateRecoveryIncarnation(session, cursor, incarnation); err != nil {
+		return 0, err
+	}
+	if candidate.LastEvent == cursor {
+		j.evidence, j.session, j.document = evidence, session, candidate
 		return cursor, nil
 	}
 	var suffix *AuditRecord
-	for segmentIndex := range j.document.Segments {
-		for recordIndex := range j.document.Segments[segmentIndex].Records {
-			record := &j.document.Segments[segmentIndex].Records[recordIndex]
+	for segmentIndex := range candidate.Segments {
+		for recordIndex := range candidate.Segments[segmentIndex].Records {
+			record := &candidate.Segments[segmentIndex].Records[recordIndex]
 			if record.EventSequence == cursor+1 {
 				if suffix != nil {
 					return 0, errors.New("audit recovery suffix is ambiguous")
@@ -333,7 +356,79 @@ func (j *auditJournal) recoverCursorAfterIdleShutdown(ctx context.Context, evide
 	if suffix == nil || suffix.Operation != "disconnect" || suffix.Outcome != "failed" || suffix.Lifecycle != "disconnected" || suffix.Summary != string(DisconnectShutdown) || suffix.Session != session || suffix.Correlation != (providersession.Correlation{}) {
 		return 0, errors.New("audit recovery suffix is unsafe")
 	}
+	j.evidence, j.session, j.document = evidence, session, candidate
 	return cursor + 1, nil
+}
+
+// validateRecoveryIncarnation binds the retained idle event to its snapshot owner.
+func (d auditDocument) validateRecoveryIncarnation(session providersession.SessionRef, cursor uint64, incarnation []providersession.Correlation) error {
+	if len(incarnation) == 0 {
+		return nil
+	}
+	if len(incarnation) != 1 || !validID(incarnation[0].ProcessIncarnationID) || !validID(incarnation[0].ConnectionID) {
+		return errors.New("audit recovery incarnation is invalid")
+	}
+	for _, segment := range d.Segments {
+		for _, record := range segment.Records {
+			if record.EventSequence != cursor {
+				continue
+			}
+			if record.Session != session || record.Summary != "thread_idle" || record.Correlation.ProcessIncarnationID != incarnation[0].ProcessIncarnationID || record.Correlation.ConnectionID != incarnation[0].ConnectionID {
+				return errors.New("audit recovery incarnation does not match snapshot")
+			}
+			return nil
+		}
+	}
+	return errors.New("audit recovery idle evidence is missing")
+}
+
+// makeStoreDirectory durably installs any missing directory entries before writes.
+func makeStoreDirectory(directory string) error {
+	var missing []string
+	current := filepath.Clean(directory)
+	for {
+		if _, err := os.Stat(current); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		missing = append(missing, current)
+		parent := filepath.Dir(current)
+		if parent == current {
+			return errors.New("store directory has no existing ancestor")
+		}
+		current = parent
+	}
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return err
+	}
+	for _, created := range missing {
+		if err := SyncDirectory(created); err != nil {
+			return err
+		}
+		if err := SyncDirectory(filepath.Dir(created)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SyncDirectory commits package-owned directory entries where directory fsync is supported.
+// Windows has no directory-fsync claim; native Windows durability needs separate proof.
+func SyncDirectory(directory string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	file, err := os.Open(directory)
+	if err != nil {
+		return err
+	}
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 func (r AuditRecord) validContent(provider string, requireUnsetSequence bool) error {
