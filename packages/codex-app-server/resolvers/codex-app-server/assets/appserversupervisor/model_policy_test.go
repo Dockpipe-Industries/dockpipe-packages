@@ -262,7 +262,6 @@ func TestPolicySelectionsRejectClosedTransportBeforeDisconnectProjection(t *test
 	for name, operation := range operations {
 		t.Run(name, func(t *testing.T) {
 			s, _, _, _ := initializedUnselectedLifecycle(t)
-			t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 			_ = selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})
 			s.mu.Lock()
 			modelRef, nativeRef, capabilityRef := s.modelCatalog.CatalogRef, s.nativePolicyCatalog.CatalogRef, s.capabilityCatalog.CatalogRef
@@ -276,6 +275,33 @@ func TestPolicySelectionsRejectClosedTransportBeforeDisconnectProjection(t *test
 				t.Fatalf("closed client selection error = %v", err)
 			}
 			requireDisconnected(t, s, DisconnectLifecycleRejected)
+		})
+	}
+}
+
+func TestSelectAgentPolicyRejectsUnsupportedPairsBeforePinning(t *testing.T) {
+	cases := map[string]func(*LifecyclePolicy){
+		"unknown sandbox": func(policy *LifecyclePolicy) {
+			policy.Sandbox = "unrecognized"
+		},
+		"native auto review": func(policy *LifecyclePolicy) {
+			policy.Reviewer = providerApprovalsReviewerAuto
+			policy.AutoReview = true
+		},
+	}
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			s, _, _, policy := initializedUnselectedLifecycle(t)
+			change(&policy)
+			client, _ := s.lifecycleReady()
+			before := protocolRequestID(client)
+			if _, err := s.SelectAgentPolicy(context.Background(), policy); !errors.Is(err, ErrModelPolicyRejected) {
+				t.Fatalf("unsupported policy error = %v", err)
+			}
+			if protocolRequestID(client) != before || s.effectivePolicy != nil {
+				t.Fatal("unsupported policy dispatched a request or pinned model settings")
+			}
+			requireDisconnected(t, s, DisconnectPolicyMismatch)
 		})
 	}
 }

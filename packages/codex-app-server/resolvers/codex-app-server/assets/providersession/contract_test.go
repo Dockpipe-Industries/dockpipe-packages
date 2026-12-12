@@ -233,6 +233,44 @@ func TestCancellationReasonsAreNeutralAndBounded(t *testing.T) {
 	}
 }
 
+func TestRequestEventsRequireMatchingSession(t *testing.T) {
+	session := SessionRef{Provider: "example", SessionID: "session"}
+	approval := ApprovalRequest{
+		Correlation: decisionCorrelation(), Reason: ApprovalReasonWorkspaceChange, AllowedDecisions: []string{DecisionApprove, DecisionDeny},
+	}
+	input := UserInputRequest{Correlation: decisionCorrelation(), PromptRef: "prompt"}
+	cases := []struct {
+		name        string
+		kind        EventKind
+		approval    *ApprovalRequest
+		input       *UserInputRequest
+		correlation *Correlation
+	}{
+		{"approval", EventApprovalRequested, &approval, nil, &approval.Correlation},
+		{"user input", EventUserInputRequested, nil, &input, &input.Correlation},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			event := Event{
+				ContractVersion: ContractVersion,
+				Sequence:        1,
+				OccurredAt:      time.Now(),
+				Session:         session,
+				Kind:            test.kind,
+				Approval:        test.approval,
+				UserInput:       test.input,
+			}
+			if err := event.Validate(); err != nil {
+				t.Fatalf("matching request session: %v", err)
+			}
+			test.correlation.SessionID = "other-session"
+			if err := event.Validate(); err == nil {
+				t.Fatal("accepted a request for another session")
+			}
+		})
+	}
+}
+
 func TestCancellationEventRequiresMatchingSession(t *testing.T) {
 	session := SessionRef{Provider: "example", SessionID: "session"}
 	intent := CancellationIntent{Session: session, Correlation: decisionCorrelation(), Reason: CancellationReasonUserRequested}

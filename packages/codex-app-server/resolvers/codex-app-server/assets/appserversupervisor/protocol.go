@@ -146,6 +146,7 @@ func (c *protocolClient) initialize(parent context.Context, deadline time.Durati
 }
 
 type pendingRPC struct {
+	method   string
 	response chan json.RawMessage
 	applied  <-chan struct{}
 }
@@ -161,7 +162,7 @@ func (c *protocolClient) requestOrdered(ctx context.Context, method string, para
 	c.nextID++
 	id := c.nextID
 	response := make(chan json.RawMessage, 1)
-	c.pending[id] = pendingRPC{response: response, applied: applied}
+	c.pending[id] = pendingRPC{method: method, response: response, applied: applied}
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
@@ -200,8 +201,8 @@ func (c *protocolClient) write(ctx context.Context, value map[string]any, before
 		c.fail(DisconnectRequestDeadline)
 		return ctx.Err()
 	}
-	// Claim consumption is synchronous. Once it succeeds, dispatch is
-	// possible even if the transport closes before Write reports its result.
+	// Only this caller can dispatch. A claim worker that outlives its
+	// deadline cannot send a prompt or release the transport writer.
 	if err := c.prepareWrite(ctx, beforeWrite); err != nil {
 		<-c.writer
 		return err
@@ -230,34 +231,64 @@ func (c *protocolClient) write(ctx context.Context, value map[string]any, before
 	}
 }
 
+// ErrClaimRejected proves that the start request never reached stdin.
+var ErrClaimRejected = errors.New("continuation claim rejected before dispatch")
+
 func (c *protocolClient) prepareWrite(ctx context.Context, beforeWrite []func() error) error {
+	if err := ctx.Err(); err != nil {
+		return errors.Join(ErrClaimRejected, err)
+	}
 	select {
 	case <-c.done:
 		return errors.New("transport failed")
 	default:
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	for _, claim := range beforeWrite {
-		if claim != nil {
-			if err := claim(); err != nil {
-				return err
+		if claim == nil {
+			continue
+		}
+		result := make(chan error, 1)
+		go func() {
+			if ctx.Err() != nil {
+				result <- ctx.Err()
+				return
 			}
+			result <- claim()
+		}()
+		select {
+		case err := <-result:
+			if err != nil {
+				return errors.Join(ErrClaimRejected, err)
+			}
+		case <-ctx.Done():
+			return errors.Join(ErrClaimRejected, ctx.Err())
+		case <-c.done:
+			return ErrClaimRejected
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(ErrClaimRejected, err)
 		}
 	}
-	// After a successful claim the only remaining step is the write.
-	// Rechecking cancellation here could strand an unsent continuation.
 	return nil
 }
 
 func (c *protocolClient) read(stdout io.ReadCloser) {
 	defer close(c.readDone)
 	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 4096), 1<<20)
+	scanner.Buffer(make([]byte, 4096), maxWireFrameBytes)
+	scanner.Split(c.splitFrame)
 	for scanner.Scan() {
 		c.touch()
-		if !c.handle(scanner.Bytes()) {
+		frame := scanner.Bytes()
+		if len(frame) >= maxFrameBytes {
+			projected, ok := c.projectHistory(frame)
+			if !ok {
+				c.fail(DisconnectMalformedInput)
+				return
+			}
+			frame = projected
+		}
+		if !c.handle(frame) {
 			return
 		}
 	}

@@ -279,3 +279,62 @@ func TestAuditRetentionPreservesIdleAcrossPersistenceByteRotation(t *testing.T) 
 		t.Fatal("protected idle evidence exceeded retention bound")
 	}
 }
+
+type syncFailingAuditStore struct {
+	FileAuditStore
+	syncErr error
+}
+
+func (s *syncFailingAuditStore) Save(ctx context.Context, evidence string, data []byte) error {
+	return s.FileAuditStore.save(ctx, evidence, data, func(directory string) error {
+		if s.syncErr != nil {
+			return s.syncErr
+		}
+		return SyncDirectory(directory)
+	})
+}
+
+func TestInstalledAuditDurabilityFailureReconcilesJournalBeforeNextAppend(t *testing.T) {
+	session := providersession.SessionRef{Provider: "test", SessionID: "session"}
+	syncErr := errors.New("directory sync failed after rename")
+	store := &syncFailingAuditStore{FileAuditStore: FileAuditStore{Root: t.TempDir()}, syncErr: syncErr}
+	journal := newAuditJournal(session, "installed-evidence", store)
+	err := journal.append(context.Background(), auditTestRecord(session, 1))
+	var installed *AuditInstallError
+	if !errors.As(err, &installed) || !errors.Is(err, syncErr) {
+		t.Fatalf("post-install error lost its classification: %v", err)
+	}
+	data, err := store.Load(context.Background(), "installed-evidence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document auditDocument
+	if json.Unmarshal(data, &document) != nil || document.LastEvent != 1 || journal.document.LastEvent != 1 {
+		t.Fatal("installed document and retained cursor disagree")
+	}
+	store.syncErr = nil
+	if err := journal.append(context.Background(), auditTestRecord(session, 1)); err == nil {
+		t.Fatal("already installed event was retried as a new append")
+	}
+	if err := journal.append(context.Background(), auditTestRecord(session, 2)); err != nil {
+		t.Fatalf("later append could not extend installed evidence: %v", err)
+	}
+}
+
+func TestAuditAcceptsFullLengthNativeCorrelationIdentifiers(t *testing.T) {
+	session := providersession.SessionRef{Provider: strings.Repeat("p", 128), SessionID: strings.Repeat("s", 128)}
+	record := auditTestRecord(session, 1)
+	record.Correlation = providersession.Correlation{
+		ProcessIncarnationID: strings.Repeat("p", 128), ConnectionID: strings.Repeat("c", 128),
+		SessionID: session.SessionID, InteractionID: strings.Repeat("t", 128),
+		ActivityID: strings.Repeat("a", 128), RequestID: strings.Repeat("r", 128), DecisionID: strings.Repeat("d", 128),
+	}
+	data, err := json.Marshal(record)
+	if err != nil || len(data) <= 1024 || len(data) > maxAuditRecordBytes {
+		t.Fatalf("full correlation fixture size = %d, err=%v", len(data), err)
+	}
+	journal := newAuditJournal(session, "long-correlation", &memoryAuditStore{})
+	if err := journal.append(context.Background(), record); err != nil {
+		t.Fatalf("accepted native identifiers exceed audit bound: %v", err)
+	}
+}

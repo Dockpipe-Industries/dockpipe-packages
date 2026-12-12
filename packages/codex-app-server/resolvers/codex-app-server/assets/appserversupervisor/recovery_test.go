@@ -158,12 +158,14 @@ func TestRecoveryReconcilesOnlyPersistedIdleSessionOnFreshChild(t *testing.T) {
 	if !scanner.Scan() || !strings.Contains(scanner.Text(), `"initialized"`) {
 		t.Fatal("missing fresh initialized notification")
 	}
-	request := lifecycleRequest(t, scanner, "thread/read", 2)
+	_ = lifecycleRequest(t, scanner, "model/list", 2)
+	_, _ = child.stdoutW.Write([]byte(response(2, modelCatalogFixture)))
+	request := lifecycleRequest(t, scanner, "thread/read", 3)
 	params := requestParams(t, request)
 	if params["threadId"] != "thread-1" || params["includeTurns"] != false {
 		t.Fatalf("reconciliation params = %#v", request)
 	}
-	_, _ = child.stdoutW.Write([]byte(response(2, `{"thread":{"id":"thread-1","status":"idle"}}`)))
+	_, _ = child.stdoutW.Write([]byte(response(3, `{"thread":{"id":"thread-1","status":"idle"}}`)))
 	result := <-done
 	if result.err != nil {
 		t.Fatal(result.err)
@@ -177,6 +179,17 @@ func TestRecoveryReconcilesOnlyPersistedIdleSessionOnFreshChild(t *testing.T) {
 	}
 	if err := providersession.ValidateNextSequence(cursor, event.Sequence); err != nil {
 		t.Fatal(err)
+	}
+	turnDone := make(chan error, 1)
+	go func() {
+		_, err := recovered.StartPromptTurn(context.Background(), result.ref, policy, "recovered follow-up")
+		turnDone <- err
+	}()
+	turn := lifecycleRequest(t, scanner, "turn/start", 4)
+	assertSelectedPolicy(t, turn, policy)
+	_, _ = child.stdoutW.Write([]byte(response(4, `{"thread":{"id":"thread-1"},"turn":{"id":"turn-2","status":"inProgress"}}`)))
+	if err := <-turnDone; err != nil {
+		t.Fatalf("recovered reference has no effective policy: %v", err)
 	}
 }
 
@@ -315,17 +328,17 @@ func TestRecoveryReconciliationFailuresDisconnect(t *testing.T) {
 	policy, session, evidence := recoveryPolicy(t), providersession.SessionRef{Provider: "test", SessionID: "thread-1"}, "recovery-safe"
 	for name, action := range map[string]func(*testing.T, *fakeChild){
 		"response_mismatch": func(t *testing.T, c *fakeChild) {
-			_, _ = c.stdoutW.Write([]byte(response(2, `{"thread":{"id":"thread-2","status":"idle"}}`)))
+			_, _ = c.stdoutW.Write([]byte(response(3, `{"thread":{"id":"thread-2","status":"idle"}}`)))
 		},
 		"non_idle": func(t *testing.T, c *fakeChild) {
-			_, _ = c.stdoutW.Write([]byte(response(2, `{"thread":{"id":"thread-1","status":"active"}}`)))
+			_, _ = c.stdoutW.Write([]byte(response(3, `{"thread":{"id":"thread-1","status":"active"}}`)))
 		},
-		"malformed_response": func(t *testing.T, c *fakeChild) { _, _ = c.stdoutW.Write([]byte(response(2, `[]`))) },
+		"malformed_response": func(t *testing.T, c *fakeChild) { _, _ = c.stdoutW.Write([]byte(response(3, `[]`))) },
 		"reroute": func(t *testing.T, c *fakeChild) {
-			_, _ = c.stdoutW.Write([]byte(response(2, `{"thread":{"id":"thread-1","status":"idle"},"modelRerouted":true}`)))
+			_, _ = c.stdoutW.Write([]byte(response(3, `{"thread":{"id":"thread-1","status":"idle"},"modelRerouted":true}`)))
 		},
 		"provider_error": func(t *testing.T, c *fakeChild) {
-			_, _ = c.stdoutW.Write([]byte(`{"jsonrpc":"2.0","id":2,"error":{"message":"private"}}` + "\n"))
+			_, _ = c.stdoutW.Write([]byte(`{"jsonrpc":"2.0","id":3,"error":{"message":"private"}}` + "\n"))
 		},
 		"transport_loss": func(t *testing.T, c *fakeChild) { _ = c.stdoutW.Close() }, "child_exit": func(t *testing.T, c *fakeChild) { c.exit(errors.New("lost")) },
 	} {
@@ -344,7 +357,9 @@ func TestRecoveryReconciliationFailuresDisconnect(t *testing.T) {
 			scanner.Scan()
 			_, _ = child.stdoutW.Write([]byte(response(1, `{"userAgent":"codex/0.144.1","codexHome":"C:/codex","platformFamily":"windows","platformOs":"windows"}`)))
 			scanner.Scan()
-			_ = lifecycleRequest(t, scanner, "thread/read", 2)
+			_ = lifecycleRequest(t, scanner, "model/list", 2)
+			_, _ = child.stdoutW.Write([]byte(response(2, modelCatalogFixture)))
+			_ = lifecycleRequest(t, scanner, "thread/read", 3)
 			action(t, child)
 			if err := <-done; !errors.Is(err, ErrRecoveryRejected) {
 				t.Fatalf("recover error = %v", err)
@@ -371,7 +386,9 @@ func TestRecoveryReconciliationFailuresDisconnect(t *testing.T) {
 		scanner.Scan()
 		_, _ = child.stdoutW.Write([]byte(response(1, `{"userAgent":"codex/0.144.1","codexHome":"C:/codex","platformFamily":"windows","platformOs":"windows"}`)))
 		scanner.Scan()
-		_ = lifecycleRequest(t, scanner, "thread/read", 2)
+		_ = lifecycleRequest(t, scanner, "model/list", 2)
+		_, _ = child.stdoutW.Write([]byte(response(2, modelCatalogFixture)))
+		_ = lifecycleRequest(t, scanner, "thread/read", 3)
 		if err := <-done; !errors.Is(err, ErrRecoveryRejected) {
 			t.Fatal(err)
 		}
@@ -640,5 +657,90 @@ func TestIdleStorageDoesNotHoldSupervisorStateLockAndRejectsChangedCursor(t *tes
 				t.Fatal("state change during save was reported current")
 			}
 		}
+	}
+}
+
+type gatedSnapshotStore struct {
+	memorySnapshotStore
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *gatedSnapshotStore) Load(ctx context.Context, evidence string) ([]byte, error) {
+	close(s.entered)
+	select {
+	case <-s.release:
+		return s.memorySnapshotStore.Load(ctx, evidence)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestRecoveryReservesStartupBeforeJournalOrCursorAdoption(t *testing.T) {
+	for _, baseline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("baseline-%t", baseline), func(t *testing.T) {
+			policy := recoveryPolicy(t)
+			session := providersession.SessionRef{Provider: "test", SessionID: "thread-1"}
+			evidence := "reserved-startup"
+			store := &gatedSnapshotStore{entered: make(chan struct{}), release: make(chan struct{})}
+			saveRecoverySnapshot(t, &store.memorySnapshotStore, validRecoverySnapshot(policy, session, evidence))
+			audits := saveAuditCursor(t, evidence, session, 7)
+			s, err := NewWithStores(session, fakeLauncher{start: func(context.Context) (Child, error) {
+				return nil, errors.New("fixture stops before initialization")
+			}}, testDeadlines(), testInitialization(), store, audits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := providersession.RecoveryRequest{Session: session, RecoveryEvidence: evidence}
+			done := make(chan error, 1)
+			go func() {
+				if baseline {
+					_, _, err := s.RecoverBaseline(context.Background(), request, policy)
+					done <- err
+				} else {
+					_, err := s.Recover(context.Background(), request, policy)
+					done <- err
+				}
+			}()
+			<-store.entered
+			if err := s.Start(context.Background()); !errors.Is(err, ErrAlreadyStarted) {
+				t.Fatalf("Start stole recovery ownership: %v", err)
+			}
+			if _, err := s.Recover(context.Background(), request, policy); !errors.Is(err, ErrRecoveryRejected) {
+				t.Fatal("second recovery did not lose startup ownership")
+			}
+			if _, _, err := s.RecoverBaseline(context.Background(), request, policy); !errors.Is(err, ErrRecoveryRejected) {
+				t.Fatal("baseline recovery did not lose startup ownership")
+			}
+			s.mu.RLock()
+			unchanged := s.state != providersession.StateDisconnected && s.sequence == 0 && s.session == session
+			s.mu.RUnlock()
+			if !unchanged || s.audit.document.Version != 0 {
+				t.Fatal("losing startup call changed winning recovery state")
+			}
+			close(store.release)
+			if err := <-done; !errors.Is(err, ErrRecoveryRejected) {
+				t.Fatalf("fixture recovery result = %v", err)
+			}
+		})
+	}
+}
+
+func TestPendingTurnAndPolicyChangeInvalidateIdleSnapshot(t *testing.T) {
+	store := &checkedSnapshotStore{}
+	s := idlePersistenceFixture(t, store)
+	s.lifecycle.startPending = true
+	if reason := s.persistIdle(1); reason != "" || len(store.data) != 0 {
+		t.Fatal("a queued turn allowed idle persistence")
+	}
+	s.lifecycle.startPending = false
+	store.check = func(context.Context) error {
+		s.mu.Lock()
+		s.lifecycle.selectedPolicyKey[0]++
+		s.mu.Unlock()
+		return nil
+	}
+	if reason := s.persistIdle(1); reason != DisconnectPersistenceFailure {
+		t.Fatalf("selection drift during snapshot save was accepted: %s", reason)
 	}
 }

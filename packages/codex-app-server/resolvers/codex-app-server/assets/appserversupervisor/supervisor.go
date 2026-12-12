@@ -119,7 +119,11 @@ func (l HostLauncher) validateLaunch() error {
 		return errors.New("direct codex executable is required")
 	}
 	name := strings.ToLower(filepath.Base(l.Executable))
-	if name != "codex" && name != "codex.exe" {
+	// The npm installation exposes a codex symlink. Launch the verified
+	// absolute target without following the original link a second time.
+	npmLauncher := filepath.Join("@openai", "codex", "bin", "codex.js")
+	directScript := filepath.IsAbs(l.Executable) && strings.HasSuffix(filepath.Clean(l.Executable), string(filepath.Separator)+npmLauncher)
+	if name != "codex" && name != "codex.exe" && !directScript {
 		return errors.New("only the direct codex app-server executable is permitted")
 	}
 	if isShell(name) || len(l.Args) != 2 || l.Args[0] != "app-server" || l.Args[1] != "--stdio" {
@@ -202,6 +206,7 @@ type ShutdownRecord struct {
 	ExitedAt        time.Time
 	Forced          bool
 	ExitSuccessful  bool
+	NoChild         bool
 }
 
 type launchResult struct {
@@ -252,6 +257,7 @@ type Supervisor struct {
 	published      atomic.Uint64
 	publication    sync.Mutex
 	advanced       chan struct{}
+	publishing     *AuditRecord
 	auditFailed    bool
 	disconnectOnce sync.Once
 	shutdownOnce   sync.Once
@@ -337,6 +343,24 @@ func newWithStoresAndIdentity(session providersession.SessionRef, launcher Launc
 	}, nil
 }
 
+// The journal serializes writes. A filesystem sync may ignore cancellation,
+// so detach the wait on timeout and close the supervisor to further delivery.
+func (s *Supervisor) persistRecord(ctx context.Context, record AuditRecord) bool {
+	if s.audit == nil || ctx.Err() != nil {
+		return false
+	}
+	result := make(chan error, 1)
+	go func() {
+		result <- s.audit.append(ctx, record)
+	}()
+	select {
+	case err := <-result:
+		return err == nil && ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func (s *Supervisor) auditOperation(operation, outcome, lifecycle, summary string, correlation providersession.Correlation, started time.Time) bool {
 	return s.auditOperationContext(context.Background(), operation, outcome, lifecycle, summary, correlation, started)
 }
@@ -351,7 +375,7 @@ func (s *Supervisor) auditOperationContext(parent context.Context, operation, ou
 	s.mu.RLock()
 	record := AuditRecord{Version: auditSchemaVersion, Operation: operation, Outcome: outcome, Lifecycle: lifecycle, Summary: summary, Session: s.session, Correlation: correlation, Progress: auditProgress(s.sequence), Latency: auditLatency(started)}
 	s.mu.RUnlock()
-	if err := s.audit.append(ctx, record); err != nil || ctx.Err() != nil {
+	if !s.persistRecord(ctx, record) {
 		s.auditFailure()
 		return false
 	}
@@ -382,13 +406,14 @@ func (s *Supervisor) publishOrderedContext(parent context.Context, event provide
 		}
 		s.publication.Lock()
 	}
-	abandoned := s.auditFailed || event.Sequence <= s.published.Load()
-	s.publication.Unlock()
-	if abandoned {
+	if s.auditFailed || event.Sequence <= s.published.Load() {
+		s.publication.Unlock()
 		return DisconnectAuditFailure
 	}
 	record := AuditRecord{Version: auditSchemaVersion, EventSequence: event.Sequence, Operation: operation, Outcome: outcome, Lifecycle: lifecycle, Summary: event.Summary, Session: event.Session, Correlation: event.Correlation, Progress: auditProgress(event.Sequence), Latency: "none"}
-	if s.audit == nil || s.audit.append(ctx, record) != nil || ctx.Err() != nil {
+	s.publishing = &record
+	s.publication.Unlock()
+	if !s.persistRecord(ctx, record) {
 		if event.Kind == providersession.EventRecoveryRequired {
 			s.publication.Lock()
 			if !s.auditFailed {
@@ -403,14 +428,14 @@ func (s *Supervisor) publishOrderedContext(parent context.Context, event provide
 	}
 	if beforeDelivery != nil {
 		if reason := beforeDelivery(); reason != "" {
-			s.publication.Lock()
-			if !s.auditFailed {
-				s.advanceLocked(event.Sequence)
-			}
-			s.publication.Unlock()
+			s.failDelivery(reason)
 			return reason
 		}
 	}
+	return s.deliverOrdered(ctx, event)
+}
+
+func (s *Supervisor) deliverOrdered(ctx context.Context, event providersession.Event) DisconnectReason {
 	for {
 		s.publication.Lock()
 		if s.auditFailed {
@@ -419,28 +444,45 @@ func (s *Supervisor) publishOrderedContext(parent context.Context, event provide
 		}
 		if event.State == providersession.StateDisconnected || event.Kind == providersession.EventRecoveryRequired {
 			s.deliverTerminal(event)
-		} else {
+			s.advanceLocked(event.Sequence)
+			s.publication.Unlock()
+			return ""
+		}
+		if ctx.Err() != nil {
+			s.publication.Unlock()
+			s.auditFailure()
+			return DisconnectAuditFailure
+		}
+		s.mu.RLock()
+		staleIdle := event.Summary == "thread_idle" && (s.lifecycle.startPending || s.lifecycle.active)
+		if !staleIdle {
 			select {
 			case s.events <- event:
-			default:
-				// A full queue must not keep an audit failure from closing delivery.
+				s.mu.RUnlock()
+				s.advanceLocked(event.Sequence)
 				s.publication.Unlock()
-				select {
-				case <-ctx.Done():
-					s.auditFailure()
-					return DisconnectAuditFailure
-				case <-time.After(time.Millisecond):
-					continue
-				}
+				return ""
+			default:
 			}
 		}
-		s.advanceLocked(event.Sequence)
+		s.mu.RUnlock()
 		s.publication.Unlock()
-		return ""
+		if staleIdle {
+			s.failDelivery(DisconnectPersistenceFailure)
+			return DisconnectPersistenceFailure
+		}
+		// Retry without holding either lock so terminal failures remain deliverable.
+		select {
+		case <-ctx.Done():
+			s.auditFailure()
+			return DisconnectAuditFailure
+		case <-time.After(time.Millisecond):
+		}
 	}
 }
 
 func (s *Supervisor) advanceLocked(sequence uint64) {
+	s.publishing = nil
 	s.published.Store(sequence)
 	close(s.advanced)
 	s.advanced = make(chan struct{})
@@ -468,20 +510,58 @@ func (s *Supervisor) publish(event providersession.Event, operation, outcome, li
 }
 
 func (s *Supervisor) auditFailure() {
+	s.failDelivery(DisconnectAuditFailure)
+}
+
+func (s *Supervisor) failDelivery(reason DisconnectReason) {
 	s.publication.Lock()
 	defer s.publication.Unlock()
 	if s.auditFailed {
 		return
 	}
 	s.auditFailed = true
+	sequence := s.published.Load() + 1
+	pending := s.publishing
+	// A failed idle snapshot invalidates the provisional idle transition.
+	// Replace it at the next stream position. For other audited events the
+	// failure is distinct and invalidates the gap rather than reusing its ID.
+	if pending != nil && pending.Summary != "thread_idle" {
+		sequence = pending.EventSequence + 1
+	}
 	s.mu.Lock()
 	s.state = providersession.StateDisconnected
 	s.clearPrivateStateLocked()
-	event := providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.published.Load() + 1, OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventStateChanged, State: providersession.StateDisconnected, Summary: string(DisconnectAuditFailure)}
+	event := providersession.Event{
+		ContractVersion: providersession.ContractVersion, Sequence: sequence,
+		OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventStateChanged,
+		State: providersession.StateDisconnected, Summary: string(reason),
+	}
 	s.mu.Unlock()
 	s.startShutdown()
 	s.deliverTerminal(event)
-	s.advanceLocked(event.Sequence)
+	s.advanceLocked(sequence)
+	if pending != nil && s.audit != nil {
+		go s.recordDeliveryFailure(*pending, event)
+	}
+}
+
+// Best effort only. Never delay cleanup or the terminal notification on a
+// second write to a journal that may itself be the source of the failure.
+func (s *Supervisor) recordDeliveryFailure(record AuditRecord, terminal providersession.Event) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.deadlines.Request)
+	defer cancel()
+	failedSequence := record.EventSequence
+	record.EventSequence = 0
+	record.Outcome = "failed"
+	if err := s.audit.append(ctx, record); err != nil {
+		return
+	}
+	if terminal.Sequence > failedSequence {
+		record.EventSequence = terminal.Sequence
+	}
+	record.Operation, record.Lifecycle, record.Summary = "disconnect", "disconnected", terminal.Summary
+	record.Correlation = providersession.Correlation{}
+	_ = s.audit.append(ctx, record)
 }
 
 // Events contains state projections only. It carries no raw child data.
@@ -534,18 +614,24 @@ func (s *Supervisor) RecoveryEvidence() string {
 // Start launches one child under a bounded startup context. A later Start is
 // rejected, including after failure, so no active work can be replayed.
 func (s *Supervisor) Start(ctx context.Context) error {
-	return s.start(ctx, true)
+	if !s.reserveStartup() {
+		return ErrAlreadyStarted
+	}
+	return s.startReserved(ctx, true)
 }
 
-func (s *Supervisor) start(ctx context.Context, emitReady bool) error {
+func (s *Supervisor) reserveStartup() bool {
 	s.mu.Lock()
 	if s.started || s.state == providersession.StateDisconnected {
 		s.mu.Unlock()
-		return ErrAlreadyStarted
+		return false
 	}
 	s.started = true
 	s.mu.Unlock()
+	return true
+}
 
+func (s *Supervisor) startReserved(ctx context.Context, emitReady bool) error {
 	startupCtx, cancel := context.WithTimeout(ctx, s.deadlines.Startup)
 	defer cancel()
 	launched := make(chan launchResult, 1)
@@ -557,6 +643,13 @@ func (s *Supervisor) start(ctx context.Context, emitReady bool) error {
 	select {
 	case result := <-launched:
 		if result.err != nil || result.child == nil {
+			if result.child == nil {
+				s.mu.Lock()
+				s.record.NoChild = true
+				s.mu.Unlock()
+			} else {
+				go reapChild(result.child)
+			}
 			s.disconnect(DisconnectStartupFailure)
 			if result.err != nil {
 				return fmt.Errorf("start app server child: %w", result.err)
@@ -576,7 +669,7 @@ func (s *Supervisor) start(ctx context.Context, emitReady bool) error {
 		if s.state == providersession.StateDisconnected || startupCtx.Err() != nil {
 			s.mu.Unlock()
 			go reapChild(result.child)
-			s.disconnect(DisconnectStartupDeadline)
+			s.expireStartup()
 			return ErrStartupDeadline
 		}
 		s.child, s.stdin, s.stdout = result.child, stdin, stdout
@@ -613,9 +706,16 @@ func (s *Supervisor) start(ctx context.Context, emitReady bool) error {
 		return nil
 	case <-startupCtx.Done():
 		go reapLateLaunch(launched)
-		s.disconnect(DisconnectStartupDeadline)
+		s.expireStartup()
 		return ErrStartupDeadline
 	}
+}
+
+func (s *Supervisor) expireStartup() {
+	s.mu.Lock()
+	s.state = providersession.StateDisconnected
+	s.mu.Unlock()
+	go s.disconnect(DisconnectStartupDeadline)
 }
 
 func reapLateLaunch(launched <-chan launchResult) {

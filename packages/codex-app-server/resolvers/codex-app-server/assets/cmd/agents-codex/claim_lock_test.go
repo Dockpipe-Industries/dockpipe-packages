@@ -21,7 +21,7 @@ func TestIdleClaimSurvivesOwnerExitOnlyBeforeDispatch(t *testing.T) {
 			path := filepath.Join(root, "thread.idle")
 			marker := filepath.Join(root, "owner-ready")
 			claim := idleClaim{Evidence: "prior-evidence", Model: "model", Reasoning: "medium"}
-			if err := publishIdle(path, claim); err != nil {
+			if _, err := publishIdle(path, claim); err != nil {
 				t.Fatal(err)
 			}
 			executable, err := os.Executable()
@@ -71,7 +71,7 @@ func TestIdleClaimSurvivesOwnerExitOnlyBeforeDispatch(t *testing.T) {
 func TestConsumedClaimRestoresOriginalEvidenceWhenWriteWasSkipped(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "thread.idle")
 	claim := idleClaim{Evidence: "original", Model: "model", Reasoning: "high"}
-	if err := publishIdle(path, claim); err != nil {
+	if _, err := publishIdle(path, claim); err != nil {
 		t.Fatal(err)
 	}
 	reservation, err := reserveIdle(path, "cancelled", inputMessage{})

@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,6 +27,7 @@ type setupResult struct {
 	turn      appserversupervisor.LifecycleReference
 	attempted bool
 	err       error
+	claim     *dispatchClaim
 }
 
 type adapter struct {
@@ -46,8 +48,12 @@ func main() {
 	ctx, stopOutput := context.WithCancel(ctx)
 	defer stopOutput()
 	output := newOutputStream(os.Stdout, stopOutput)
-	output.write(run(ctx, os.Stdin, output))
+	result := run(ctx, os.Stdin, output)
+	output.write(result)
 	output.close()
+	if result.unconfirmedShutdown {
+		os.Exit(1)
+	}
 }
 
 func run(ctx context.Context, input io.Reader, output *outputStream) outputMessage {
@@ -219,21 +225,32 @@ func (a *adapter) setup(ctx context.Context, prompt string) setupResult {
 	if err := ctx.Err(); err != nil {
 		return setupResult{err: err}
 	}
-	attempted := false
+	claim := &dispatchClaim{done: make(chan struct{})}
+	var armed atomic.Bool
 	turn, err := a.supervisor.StartPromptTurnWithClaim(ctx, thread, a.policy, prompt, func() error {
+		if !claim.start() {
+			return context.Canceled
+		}
+		defer close(claim.done)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := a.reservation.consume(); err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		attempted = true
+		armed.Store(true)
 		return nil
 	})
 	if turn.Session.SessionID == "" {
 		turn.Session = thread.Session
 	}
-	return setupResult{turn: turn, attempted: attempted, err: err}
+	return setupResult{
+		turn: turn, attempted: armed.Load() && !errors.Is(err, appserversupervisor.ErrClaimRejected),
+		err: err, claim: claim,
+	}
 }
 
 func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-chan inputMessage) outputMessage {
@@ -247,8 +264,10 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 	var pending <-chan error
 	var pendingOperation string
 	var pendingDecision string
+	var automaticDenial *providersession.ApprovalRequest
 	var approvalAnswered bool
 	var completed outputMessage
+	var disconnect string
 	var knownIdle bool
 	var cancelRequested bool
 	var cancelling bool
@@ -268,6 +287,15 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 	signals := ctx.Done()
 
 	for completed.Type == "" || setup != nil || pendingDecision != "" || (!knownIdle && idleExpiry != nil) {
+		if automaticDenial != nil && pending == nil && completed.Type == "" {
+			correlation := automaticDenial.Correlation
+			pending = dispatch(func() error {
+				return a.supervisor.Decide(childCtx, providersession.ApprovalDecision{
+					Correlation: correlation, Decision: providersession.DecisionDeny,
+				})
+			})
+			automaticDenial = nil
+		}
 		if cancelRequested && completed.Type == "" && pendingOperation == "steer" && pending != nil {
 			// An unanswered steer owns the lifecycle lock. Shut down the
 			// transport now and preserve the unconfirmed outcome.
@@ -293,7 +321,10 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 		case result := <-setup:
 			setup = nil
 			active = result
-			if result.err == nil && deferred != nil && !cancelRequested && completed.Type == "" {
+			if result.err == nil && disconnect != "" && completed.Type == "" {
+				completed = disconnectedTurn(disconnect, cancelRequested)
+			}
+			if result.err == nil && deferred != nil && !cancelRequested && completed.Type == "" && pending == nil {
 				pending = a.control(childCtx, result.turn, *deferred, approval)
 				if pending != nil {
 					pendingOperation = deferred.Operation
@@ -351,11 +382,8 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 				approval = event.Approval
 				approvalAnswered = false
 				details := a.supervisor.ApprovalPresentation(approval.Correlation)
-				if details == "" {
-					correlation := approval.Correlation
-					pending = dispatch(func() error {
-						return a.supervisor.Decide(childCtx, providersession.ApprovalDecision{Correlation: correlation, Decision: providersession.DecisionDeny})
-					})
+				if details == "" || !slices.Contains(approval.AllowedDecisions, providersession.DecisionApprove) {
+					automaticDenial = approval
 					approval = nil
 				} else {
 					a.output.write(outputMessage{Type: "approval", ID: approval.Correlation.DecisionID, Text: details})
@@ -390,12 +418,9 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 				idleExpiry = idleTimer.C
 			case event.State == providersession.StateDisconnected:
 				idleExpiry = nil
+				disconnect = event.Summary
 				if completed.Type == "" && setup == nil {
-					if event.Summary == string(appserversupervisor.DisconnectApprovalDenied) && !cancelRequested {
-						completed = terminal("failure", "The requested approval was declined.")
-					} else {
-						completed = terminal("unknown", "Codex disconnected before confirming the turn outcome.")
-					}
+					completed = disconnectedTurn(disconnect, cancelRequested)
 				}
 			}
 		case <-idleExpiry:
@@ -412,30 +437,55 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 	return a.finish(active, completed, knownIdle)
 }
 
+func disconnectedTurn(reason string, cancelRequested bool) outputMessage {
+	if reason == string(appserversupervisor.DisconnectApprovalDenied) && !cancelRequested {
+		return terminal("failure", "The requested approval was declined.")
+	}
+	return terminal("unknown", "Codex disconnected before confirming the turn outcome.")
+}
+
 func (a *adapter) finish(active setupResult, completed outputMessage, knownIdle bool) outputMessage {
 	shutdownCtx, stopShutdown := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stopShutdown()
 	shutdownErr := a.supervisor.Shutdown(shutdownCtx)
-	reservationErr := a.reservation.finish(!active.attempted)
+	record := a.supervisor.ShutdownRecord()
+	completed.unconfirmedShutdown = !errors.Is(shutdownErr, appserversupervisor.ErrNotStarted) &&
+		(shutdownErr != nil || (record.ExitedAt.IsZero() && !record.NoChild))
+	canClean := !completed.unconfirmedShutdown
 	if !active.attempted {
-		discardAttempt(a.state, a.claim.Directory)
-		if reservationErr != nil {
+		reservationErr, restored := active.claim.finish(shutdownCtx, func() error {
+			if canClean {
+				discardAttempt(a.state, a.claim.Directory)
+			}
+			return a.reservation.finish(true)
+		})
+		if reservationErr != nil || !restored {
 			return continuationLost(completed)
 		}
 		return completed
 	}
+	reservationErr := a.reservation.finish(false)
+	if canClean && a.reservation != nil {
+		discardAttempt(a.state, a.reservation.claim.Directory)
+	}
 	if completed.Status == "unknown" || active.turn.Session.SessionID == "" {
+		if canClean {
+			discardAttempt(a.state, a.claim.Directory)
+		}
 		return completed
 	}
 	if reservationErr != nil || shutdownErr != nil || !knownIdle || a.supervisor.VerifyIdleContinuation(shutdownCtx) != nil {
+		if canClean {
+			discardAttempt(a.state, a.claim.Directory)
+		}
 		return continuationLost(completed)
 	}
 	path := claimPath(a.state, a.policy.Workspace, active.turn.Session.SessionID)
-	if err := publishIdle(path, a.claim); err != nil {
+	if published, err := publishIdle(path, a.claim); err != nil {
+		if canClean && !published {
+			discardAttempt(a.state, a.claim.Directory)
+		}
 		return continuationLost(completed)
-	}
-	if a.reservation != nil {
-		discardAttempt(a.state, a.reservation.claim.Directory)
 	}
 	return completed
 }

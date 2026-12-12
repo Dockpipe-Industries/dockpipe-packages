@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -236,6 +238,7 @@ func TestPipeonIntegrationContainsNoProtocolLeak(t *testing.T) {
 		if configured == editorRoot {
 			adapterPath = filepath.Join(root, "src", "extension.ts")
 		}
+		before := len(paths)
 		if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -255,6 +258,9 @@ func TestPipeonIntegrationContainsNoProtocolLeak(t *testing.T) {
 			return nil
 		}); err != nil {
 			t.Fatal(err)
+		}
+		if len(paths) == before {
+			t.Fatalf("configured source root contains no eligible files: %s", root)
 		}
 	}
 	if editorRoot != "" && !visitedAdapter {
@@ -358,7 +364,55 @@ func TestClaimRefusalNeverWrites(t *testing.T) {
 	err := client.write(ctx, map[string]any{"method": "turn/start"}, func() error {
 		return context.Canceled
 	})
-	if err != context.Canceled || len(client.writer) != 0 {
+	if !errors.Is(err, context.Canceled) || len(client.writer) != 0 {
 		t.Fatal("refused claim must return immediately and release the writer")
+	}
+}
+
+func TestResumeHistoryBudgetRequiresMatchingStableRequest(t *testing.T) {
+	client := protocolClient{stableWire: true, pending: map[uint64]pendingRPC{1: {method: "thread/resume"}}}
+	frame := []byte(`{"id":1,"result":{"thread":{"id":"exact","turns":["` + strings.Repeat("a", maxFrameBytes) + `"]},"model":"current"}}`)
+	projected, ok := client.projectHistory(frame)
+	if !ok || string(projected) != `{"id":1,"result":{"thread":{"id":"exact","turns":[]},"model":"current"}}` {
+		t.Fatal("did not retain exact resume metadata")
+	}
+	client.pending[1] = pendingRPC{}
+	if _, ok := client.projectHistory(frame); ok {
+		t.Fatal("accepted an oversized ordinary response")
+	}
+}
+
+func TestClaimTimeoutCannotDispatchAfterReturn(t *testing.T) {
+	child := newFakeChild()
+	client := newProtocolClient(child.stdinW, child.stdoutR, time.Second, func(DisconnectReason) {})
+	defer child.stdoutW.Close()
+	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		result <- client.write(ctx, map[string]any{"method": "turn/start"}, func() error {
+			close(started)
+			<-release
+			close(finished)
+			return nil
+		})
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrClaimRejected) {
+			t.Fatalf("unexpected cancellation: %v", err)
+		}
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("stalled claim held the caller")
+	}
+	close(release)
+	<-finished
+	child.stdinW.Close()
+	if data, err := io.ReadAll(child.stdinR); err != nil || len(data) != 0 {
+		t.Fatal("late claim wrote to the provider")
 	}
 }

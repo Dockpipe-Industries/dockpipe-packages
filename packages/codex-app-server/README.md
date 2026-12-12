@@ -5,7 +5,10 @@ Dockpipe Agents. The resolver advertises the `agents.chat` capability, and Agent
 loads `assets/agents-provider.json` from the installed resolver. It requires a
 signed-in Codex CLI, Python 3.9 or newer, and Go 1.22 or newer on `PATH`. The
 launcher builds the standard-library-only bridge in the user's cache and runs it
-in the requested workspace.
+in the requested workspace. The launcher resolves executable links before
+use. Supported Codex targets are the direct executable and the npm package's
+`@openai/codex/bin/codex.js` entry point. Keep both tools and the build cache
+outside the workspace.
 
 The adapter starts one direct Codex App Server stdio session for a turn. It
 streams text, validated tool activity, bounded plan and diff previews, token
@@ -19,15 +22,28 @@ advertised for the model, including `none` and `minimal` where available. With n
 explicit effort, the adapter requires the pinned `high` default to be
 advertised for the selected model. A native thread can be resumed for a new prompt
 when this adapter has verified its idle state in the same workspace and policy.
+The ordinary frame limit is 1 MiB. A stable thread resume response can
+carry up to 16 MiB including prior turns. The resolver discards that history
+before validating the remaining metadata against the ordinary limit. Larger
+frames fail closed. No experimental resume flags are used.
+
 A turn takes a per-thread operating-system lock before startup. The original
 claim remains available after a preflight failure or process exit. The bridge
-durably consumes the claim at the prompt write boundary and restores it only
-when the transport confirms no write could have occurred. After dispatch, a successor claim
+consumes the claim at the prompt write boundary and restores it only when the
+transport confirms no write could have occurred. A metadata operation that
+outlasts cleanup can leave continuation unavailable even after a confirmed
+no-write result. After dispatch, a successor claim
 requires a terminal event, a correlated idle notification, and a durable clean
 child shutdown. A loss of continuation is reported alongside the confirmed
 turn outcome. Agents supplies a private
 `state_dir` outside the workspace. Standalone use defaults to the user's
 Dockpipe configuration directory.
+
+The bridge syncs claim files and their containing directories where supported.
+Windows continuation uses file sync and same-directory renames for
+process-level recovery. Directory metadata syncing and power-loss durability
+remain unqualified on Windows. The bridge exits with a nonzero code when it cannot
+confirm that its native child stopped, even if it reports a confirmed turn result.
 
 Interactive turns use Codex's workspace-write sandbox with network disabled,
 user-reviewed approvals, and the workspace as the writable root. The approval

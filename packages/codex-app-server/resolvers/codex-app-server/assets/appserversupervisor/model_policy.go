@@ -462,11 +462,17 @@ func (s *Supervisor) SelectBaselinePolicy(ctx context.Context, model, reasoning 
 
 // SelectAgentPolicy selects the exact model and matching native sandbox mode.
 func (s *Supervisor) SelectAgentPolicy(ctx context.Context, policy LifecyclePolicy) (providersession.EffectivePolicySnapshot, error) {
+	if err := policy.validate(); err != nil {
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
+	}
 	readOnly := policy.Sandbox == providerSandboxReadOnly
 	if readOnly {
 		if err := s.bindReadOnlyWorkspace(ctx, policy); err != nil {
 			return providersession.EffectivePolicySnapshot{}, err
 		}
+	} else if policy.Sandbox != providerSandboxWorkspaceWrite || policy.ApprovalPolicy != providerApprovalPolicyUntrusted ||
+		policy.Reviewer != providerApprovalsReviewerUser || policy.AutoReview {
+		return providersession.EffectivePolicySnapshot{}, s.rejectModelPolicy(DisconnectPolicyMismatch)
 	}
 	return s.selectAgentPolicy(ctx, policy.Model, policy.ReasoningEffort, readOnly)
 }
@@ -474,9 +480,6 @@ func (s *Supervisor) SelectAgentPolicy(ctx context.Context, policy LifecyclePoli
 // bindReadOnlyWorkspace ties configuration readback to the path used by this
 // connection. A later lifecycle request must supply that exact workspace.
 func (s *Supervisor) bindReadOnlyWorkspace(ctx context.Context, policy LifecyclePolicy) error {
-	if err := policy.validate(); err != nil {
-		return s.rejectModelPolicy(DisconnectPolicyMismatch)
-	}
 	client, ready := s.lifecycleReady()
 	if !ready {
 		return s.rejectModelPolicy(DisconnectLifecycleRejected)

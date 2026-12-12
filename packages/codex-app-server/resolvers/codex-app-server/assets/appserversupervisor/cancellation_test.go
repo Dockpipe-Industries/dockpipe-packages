@@ -184,6 +184,56 @@ func TestCancellationDistinguishesInterruptMismatchFromNormalCompletion(t *testi
 	})
 }
 
+func TestNormalCompletionBeforeInterruptAcknowledgementKeepsIdle(t *testing.T) {
+	s, child, scanner, _, turn := startEventTurn(t)
+	intent := cancellationIntent(turn)
+	done := beginCancellation(t, s, scanner, intent)
+	sendNotification(t, child, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`)
+	if event := nextEvent(t, s); event.Summary != "turn_completed" || event.Correlation != intent.Correlation {
+		t.Fatalf("terminal = %+v", event)
+	}
+	acknowledgeInterrupt(t, child, 4, `{}`)
+	if err := <-done; !errors.Is(err, ErrCancellationTurnFinished) {
+		t.Fatalf("late interrupt acknowledgement = %v", err)
+	}
+	if err := s.Cancel(context.Background(), intent); !errors.Is(err, ErrCancellationTurnFinished) {
+		t.Fatalf("cancel after completion = %v", err)
+	}
+
+	sendNotification(t, child, "thread/status/changed", `{"threadId":"thread-1","status":"idle"}`)
+	if event := nextEvent(t, s); event.Summary != "thread_idle" || s.State() == providersession.StateDisconnected {
+		t.Fatalf("idle was lost after a late cancellation: %+v", event)
+	}
+}
+
+func TestCancellationContinuesAfterARecoverableProviderError(t *testing.T) {
+	s, child, scanner, _, turn := startEventTurn(t)
+	intent := cancellationIntent(turn)
+	done := beginCancellation(t, s, scanner, intent)
+	payload := map[string]any{
+		"threadId":      turn.Session.SessionID,
+		"turnId":        turn.Correlation.InteractionID,
+		"error":         map[string]string{"message": "native diagnostic"},
+		willRepeatField: true,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendNotification(t, child, "error", string(raw))
+	if event := nextEvent(t, s); event.Summary != "error_other" || event.Correlation != intent.Correlation {
+		t.Fatalf("recoverable error event = %+v", event)
+	}
+	acknowledgeInterrupt(t, child, 4, `{}`)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	sendNotification(t, child, "turn/completed", `{"threadId":"thread-1","turn":{"id":"turn-1","status":"interrupted"}}`)
+	if event := nextEvent(t, s); event.State != providersession.StateCancelled || event.Correlation != intent.Correlation {
+		t.Fatalf("cancellation was lost after recoverable error: %+v", event)
+	}
+}
+
 func TestCancellationDeadlineStopsWaitingForTheLifecycleLane(t *testing.T) {
 	s, _, _, _, turn := startEventTurn(t)
 	if !s.lifecycleMu.LockContext(context.Background()) {

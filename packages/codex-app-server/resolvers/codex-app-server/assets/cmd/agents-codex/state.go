@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 
 	"dockpipe.packages/codex-app-server/appserversupervisor"
 )
@@ -35,13 +37,21 @@ func sessionDirectory(requested, workspace string) (string, error) {
 	if !filepath.IsAbs(requested) {
 		return "", errors.New("state must have an absolute path outside the workspace")
 	}
-	if insideWorkspace(workspace, filepath.Clean(requested)) {
+	requested = filepath.Clean(requested)
+	if insideWorkspace(workspace, requested) {
 		return "", errors.New("state must be outside the workspace")
 	}
-	if err := appserversupervisor.MakeStoreDirectory(requested); err != nil {
+	candidate, err := stateDirectoryCandidate(requested)
+	if err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(requested)
+	if insideWorkspace(workspace, candidate) {
+		return "", errors.New("state must be outside the workspace")
+	}
+	if err := appserversupervisor.MakeStoreDirectory(candidate); err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(candidate)
 	if err != nil {
 		return "", err
 	}
@@ -53,6 +63,33 @@ func sessionDirectory(requested, workspace string) (string, error) {
 		return "", errors.New("state must be in a directory writable only by its owner")
 	}
 	return resolved, nil
+}
+
+// stateDirectoryCandidate resolves the nearest existing parent before any
+// directory is created, including symlinked parents of a missing leaf.
+func stateDirectoryCandidate(path string) (string, error) {
+	var missing []string
+	for {
+		_, err := os.Lstat(path)
+		if err == nil {
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return "", err
+			}
+			info, err := os.Stat(resolved)
+			if err != nil || !info.IsDir() {
+				return "", errors.Join(errors.New("state parent must be a directory"), err)
+			}
+			slices.Reverse(missing)
+			return filepath.Join(append([]string{resolved}, missing...)...), nil
+		}
+		parent := filepath.Dir(path)
+		if !errors.Is(err, os.ErrNotExist) || parent == path {
+			return "", err
+		}
+		missing = append(missing, filepath.Base(path))
+		path = parent
+	}
 }
 
 func insideWorkspace(workspace, path string) bool {
@@ -79,6 +116,55 @@ type idleReservation struct {
 	claim    idleClaim
 	lock     *os.File
 	consumed bool
+}
+
+// dispatchClaim coordinates a timed-out writer callback with reservation
+// cleanup. Finalization never races the callback's filesystem operations.
+type dispatchClaim struct {
+	mutex   sync.Mutex
+	started bool
+	closed  bool
+	done    chan struct{}
+}
+
+func (claim *dispatchClaim) start() bool {
+	claim.mutex.Lock()
+	defer claim.mutex.Unlock()
+	if claim.closed {
+		return false
+	}
+	claim.started = true
+	return true
+}
+
+func (claim *dispatchClaim) finish(ctx context.Context, restore func() error) (error, bool) {
+	if claim == nil {
+		return restore(), true
+	}
+	claim.mutex.Lock()
+	claim.closed = true
+	started := claim.started
+	claim.mutex.Unlock()
+	if !started {
+		return restore(), true
+	}
+	select {
+	case <-claim.done:
+		return restore(), true
+	default:
+	}
+	select {
+	case <-claim.done:
+		return restore(), true
+	case <-ctx.Done():
+		// Preserve the reservation until the uninterruptible filesystem
+		// operation settles, even if the caller cannot keep waiting.
+		go func() {
+			<-claim.done
+			_ = restore()
+		}()
+		return nil, false
+	}
 }
 
 // reserveIdle locks the thread without moving its durable claim. A process
@@ -201,10 +287,12 @@ func (store stagedStore) Save(ctx context.Context, evidence string, data []byte)
 	return store.current.Save(ctx, evidence, data)
 }
 
-func publishIdle(path string, claim idleClaim) error {
+// publishIdle reports whether the rename installed the claim even if the
+// subsequent metadata sync failed. Its referenced evidence must then be kept.
+func publishIdle(path string, claim idleClaim) (bool, error) {
 	file, err := os.CreateTemp(filepath.Dir(path), ".idle-*")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer os.Remove(file.Name())
 	writeErr := json.NewEncoder(file).Encode(claim)
@@ -213,10 +301,10 @@ func publishIdle(path string, claim idleClaim) error {
 	}
 	closeErr := file.Close()
 	if writeErr != nil || closeErr != nil {
-		return errors.Join(writeErr, closeErr)
+		return false, errors.Join(writeErr, closeErr)
 	}
 	if err := os.Rename(file.Name(), path); err != nil {
-		return err
+		return false, err
 	}
-	return appserversupervisor.SyncDirectory(filepath.Dir(path))
+	return true, appserversupervisor.SyncDirectory(filepath.Dir(path))
 }

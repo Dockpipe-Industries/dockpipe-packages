@@ -22,10 +22,23 @@ func initializedUnselectedLifecycle(t *testing.T) (*Supervisor, *fakeChild, *buf
 	t.Helper()
 	child := newFakeChild()
 	s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, testDeadlines())
+	cleanupLifecycleFixture(t, s, child)
 	if err := startInitialized(t, s, child, ""); err != nil {
 		t.Fatal(err)
 	}
 	return s, child, bufio.NewScanner(child.stdinR), testLifecyclePolicy(t)
+}
+
+func cleanupLifecycleFixture(t *testing.T, s *Supervisor, child *fakeChild) {
+	t.Helper()
+	t.Cleanup(func() {
+		child.exit(nil)
+		_ = child.stdoutW.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = s.Shutdown(ctx)
+		_ = child.stdinR.Close()
+	})
 }
 
 func initializedSelectedLifecycle(t *testing.T) (*Supervisor, *fakeChild, *bufio.Scanner, LifecyclePolicy) {
@@ -198,10 +211,10 @@ func initializedStableLifecycle(t *testing.T) (*Supervisor, *fakeChild, *bufio.S
 	if err != nil {
 		t.Fatal(err)
 	}
+	cleanupLifecycleFixture(t, s, child)
 	if err := startInitialized(t, s, child, ""); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 	return s, child, bufio.NewScanner(child.stdinR)
 }
 
@@ -250,7 +263,6 @@ func TestTurnStartPublishesRunningAfterCancellation(t *testing.T) {
 	for _, test := range tests {
 		t.Run(string(test.state), func(t *testing.T) {
 			s, child, scanner, policy := initializedSelectedLifecycle(t)
-			t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 			thread := startThreadForTest(t, s, child, scanner, policy)
 			if event := nextEvent(t, s); event.State != providersession.StateReady {
 				t.Fatal(event)
@@ -274,9 +286,27 @@ func TestTurnStartPublishesRunningAfterCancellation(t *testing.T) {
 	}
 }
 
+func TestTurnClaimRejectionLeavesConnectedIdleThread(t *testing.T) {
+	s, child, scanner, policy := initializedSelectedLifecycle(t)
+	thread := startThreadForTest(t, s, child, scanner, policy)
+	result, err := s.StartPromptTurnWithClaim(context.Background(), thread, policy, "local prompt", func() error {
+		return errors.New("private claim diagnostic")
+	})
+	if result != (LifecycleReference{}) || err != ErrClaimRejected {
+		t.Fatalf("claim failure returned reference %+v, error %v", result, err)
+	}
+	if s.State() != providersession.StateReady {
+		t.Fatalf("claim rejection closed the connected thread: %s", s.State())
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.lifecycle.startPending || s.lifecycle.active || s.lifecycle.threadID != thread.Session.SessionID {
+		t.Fatalf("claim rejection altered accepted thread state: %+v", s.lifecycle)
+	}
+}
+
 func TestWaitingForLifecycleLaneHonorsCallerDeadline(t *testing.T) {
 	s, _, _, policy := initializedSelectedLifecycle(t)
-	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 
@@ -308,7 +338,6 @@ func TestWaitingForLifecycleLaneHonorsCallerDeadline(t *testing.T) {
 
 func TestTurnStartedDeliveryObservesCallerCancellation(t *testing.T) {
 	s, child, scanner, policy := initializedSelectedLifecycle(t)
-	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 	thread := startThreadForTest(t, s, child, scanner, policy)
 	// Fill the queue without an event consumer, so accepting the transport
 	// reply can reach the publication boundary but cannot deliver its event.
@@ -429,7 +458,6 @@ func TestStableSteerRejectsRerouteWithMatchingTurnID(t *testing.T) {
 
 func TestStartThreadCannotCommitReplyAfterLosingConnection(t *testing.T) {
 	s, child, scanner, policy := initializedSelectedLifecycle(t)
-	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
 	done := make(chan LifecycleReference, 1)
 	failures := make(chan error, 1)
 	go func() {

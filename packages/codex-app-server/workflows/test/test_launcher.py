@@ -31,6 +31,26 @@ class LauncherTests(unittest.TestCase):
                 with patch.dict(os.environ, XDG_CACHE_HOME=str(root / "private")):
                     self.assertTrue(adapter.tool_cache().is_relative_to(root / "private"))
 
+    @unittest.skipUnless(os.name == "posix", "POSIX executable aliases")
+    def test_launch_uses_checked_target_even_when_intermediate_link_changes(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            project = root / "project"
+            external = root / "tools"
+            project.mkdir()
+            external.mkdir()
+            (external / "go").touch(mode=0o700)
+            alias = root / "bin"
+            alias.symlink_to(project / "link", target_is_directory=True)
+            link = project / "link"
+            link.symlink_to(external, target_is_directory=True)
+            with patch.object(Path, "cwd", return_value=project):
+                with patch.object(os, "get_exec_path", return_value=[str(alias)]):
+                    selected = adapter.installed_tool("go")
+            link.unlink()
+            link.symlink_to(project, target_is_directory=True)
+            self.assertEqual(Path(selected), external / "go")
+
     def test_dependency_lookup_ignores_workspace_and_relative_paths(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch).resolve()
