@@ -90,7 +90,9 @@ class CodeReviewTests(unittest.TestCase):
 
     def test_uncommitted_review_confirms_scope_without_changing_draft(self):
         self.backend.edit(self.cid, draft="Keep saved draft")
+        self.backend.add_run(self.cid, status="success", source="prompt")
         self.chat.refresh()
+        self.assertTrue(self.chat.run_panel.delegate_button.isEnabled())
         self.chat.composer.setPlainText("Keep pending draft")
 
         def mark_review(cid, lead, target, *, expected_settings):
@@ -120,9 +122,11 @@ class CodeReviewTests(unittest.TestCase):
         self.assertIn("Review findings.", self.chat.transcript.toPlainText())
         self.chat.show_activity.setChecked(True)
         panel = self.chat.run_panel
-        self.assertTrue(panel.select_run(self.backend.state["runs"][0]["id"]))
+        review_run = next(run for run in self.backend.state["runs"] if run["source"] == "review")
+        self.assertTrue(panel.select_run(review_run["id"]))
         self.assertIn("Read-only review", panel.runs.currentItem().text(0))
         self.assertFalse(panel.steer.isVisible())
+        self.assertFalse(panel.delegate_button.isEnabled())
 
     def test_review_does_not_run_after_model_change_during_confirmation(self):
         self.provider["capabilities"].append("model")
@@ -176,10 +180,17 @@ class CodeReviewTests(unittest.TestCase):
         self.chat.refresh()
         self.assertTrue(self.chat.capture_output.isVisible())
         self.chat.capture_output.setChecked(True)
-        self.backend.review.side_effect = lambda cid, *_args, **_options: self.backend.add_run(cid, source="review")
+
+        def mark_review(cid, expected_lead, target, *, expected_settings=None):
+            self.backend.add_run(cid, source="review")
+
+        self.backend.review.side_effect = mark_review
         self.choose_uncommitted_scope()
         with patch("ui_main.confirm_text", return_value=True):
             self.chat.start_review.trigger()
+        self.backend.review.assert_called_once_with(
+            self.cid, "fake", {"type": "uncommittedChanges"}, expected_settings=("", ""),
+        )
         self.assertTrue(self.chat.capture_output.isHidden())
         self.assertTrue(self.chat.capture_output.isChecked())
         self.assertEqual(self.chat.composer.draft_text(), "Prompt after review")
@@ -188,6 +199,7 @@ class CodeReviewTests(unittest.TestCase):
         self.chat.refresh()
         self.assertTrue(self.chat.capture_output.isVisible())
         self.assertTrue(self.chat.capture_output.isChecked())
+        self.assertFalse(self.chat.run_panel.delegate_button.isEnabled())
         with patch.object(self.backend, "send", side_effect=ValueError("The provider could not start.")) as send:
             self.chat.send.click()
         self.assertTrue(self.chat.capture_output.isChecked())

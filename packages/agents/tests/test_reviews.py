@@ -132,6 +132,28 @@ print(json.dumps(done), flush=True)
             time.sleep(0.01)
         self.fail(f"Review did not reach expected state: {runs}")
 
+    def test_review_thread_owned_by_another_chat_settles_without_rebinding(self):
+        other = self.backend.create()
+        with self.backend.db:
+            self.backend.db.execute(
+                "INSERT INTO threads VALUES (?,?,?,?)", (other, "fixture", True, "readonly-native")
+            )
+        target = {"type": "uncommittedChanges"}
+        self.backend.review(self.cid, "fixture", target)
+        run = self.wait_run(lambda run: run["status"] == "unknown")
+        self.assertNotIn(run["id"], self.backend.turns)
+        bindings = self.backend.db.execute("SELECT conversation,thread FROM threads")
+        self.assertEqual([tuple(row) for row in bindings], [(other, "readonly-native")])
+        self.assertTrue(any(
+            "Review continuation was not confirmed" in message["text"]
+            for message in self.backend.messages(self.cid)
+        ))
+
+        with self.backend.db:
+            self.backend.db.execute("UPDATE threads SET thread='different' WHERE conversation=?", (other,))
+        self.backend.review(self.cid, "fixture", target)
+        self.wait_run(lambda run: run["status"] == "success")
+
     def test_single_saved_route_preserves_draft_and_prompt_recovery(self):
         self.backend.edit(self.cid, models={"fixture": "saved-model"}, reasoning={"fixture": "high"})
         with self.backend.db:

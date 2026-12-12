@@ -1,9 +1,11 @@
 """A bounded, one-turn JSON Lines connection to an installed resolver."""
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import queue
+import selectors
 import signal
 import subprocess
 import sys
@@ -18,9 +20,76 @@ CANCEL_CONFIRM_SECONDS = 6
 # A source adapter can probe its toolchain for 10 seconds and build for 120.
 MAX_INSPECTION_SECONDS = 10 + 120 + 30
 TERMINAL = {"success", "failure", "cancelled", "unknown"}
+_STDOUT_CHUNK_BYTES = 16 * 1024
+_STDOUT_WAIT_SECONDS = 0.05
 
 
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+
+
+def _windows_stdout_chunks(descriptor, finished):
+    # Python before 3.12 has no Windows os.set_blocking(). Configure only
+    # the parent's anonymous byte pipe read end, and use ReadFile directly
+    # to distinguish an empty open pipe from EOF on those versions.
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    dword_pointer = ctypes.POINTER(wintypes.DWORD)
+    set_state = kernel.SetNamedPipeHandleState
+    set_state.argtypes = (wintypes.HANDLE, dword_pointer, dword_pointer, dword_pointer)
+    set_state.restype = wintypes.BOOL
+    read_file = kernel.ReadFile
+    read_file.argtypes = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD, dword_pointer, wintypes.LPVOID)
+    read_file.restype = wintypes.BOOL
+
+    handle = msvcrt.get_osfhandle(descriptor)
+    byte_pipe_nowait = wintypes.DWORD(1)  # PIPE_READMODE_BYTE | PIPE_NOWAIT
+    broken_pipe = 109  # ERROR_BROKEN_PIPE
+    no_data = 232  # ERROR_NO_DATA
+    disconnected = 233  # ERROR_PIPE_NOT_CONNECTED
+    if not set_state(handle, ctypes.byref(byte_pipe_nowait), None, None):
+        error = ctypes.get_last_error()
+        if error not in (broken_pipe, disconnected):
+            raise ctypes.WinError(error)
+        # The writer already closed. Remaining bytes and EOF cannot block.
+
+    buffer = ctypes.create_string_buffer(_STDOUT_CHUNK_BYTES)
+    count = wintypes.DWORD()
+    while not finished.is_set():
+        if read_file(handle, buffer, len(buffer), ctypes.byref(count), None):
+            if count.value:
+                yield ctypes.string_at(buffer, count.value)
+                continue
+        else:
+            error = ctypes.get_last_error()
+            if error in (broken_pipe, disconnected):
+                yield b""
+                return
+            if error != no_data:
+                raise ctypes.WinError(error)
+        finished.wait(_STDOUT_WAIT_SECONDS)
+
+
+def _stdout_chunks(descriptor, finished):
+    if os.name == "nt":
+        yield from _windows_stdout_chunks(descriptor, finished)
+        return
+
+    os.set_blocking(descriptor, False)
+    with selectors.DefaultSelector() as selector:
+        selector.register(descriptor, selectors.EVENT_READ)
+        while not finished.is_set():
+            if not selector.select(timeout=_STDOUT_WAIT_SECONDS):
+                continue
+            try:
+                chunk = os.read(descriptor, _STDOUT_CHUNK_BYTES)
+            except BlockingIOError:
+                continue
+            yield chunk
+            if not chunk:
+                return
 
 
 def display_field(value, limit):
@@ -422,21 +491,42 @@ class Turn:
                 pass
 
     def _pump(self):
-        # A descendant may keep stdout open even after the adapter exits.
-        with self.process.stdout as stream:
-            while not self.finished.is_set():
-                try:
-                    line = stream.readline(MAX_LINE + 1)
-                except OSError:
-                    line = None
-                while not self.finished.is_set():
-                    try:
-                        self.lines.put(line, timeout=0.2)
-                        break
-                    except queue.Full:
-                        continue
-                if not line:
-                    return
+        # The reader owns the descriptor until it exits, even if a native
+        # descendant keeps the other end open after adapter shutdown.
+        pending = bytearray()
+        try:
+            with self.process.stdout as stream, closing(_stdout_chunks(stream.fileno(), self.finished)) as chunks:
+                for chunk in chunks:
+                    if not chunk:
+                        if not pending or self._queue_stdout(bytes(pending)):
+                            self._queue_stdout(b"")
+                        return
+
+                    scan_from = len(pending)
+                    pending.extend(chunk)
+                    while pending:
+                        newline = pending.find(b"\n", scan_from, MAX_LINE)
+                        if newline < 0:
+                            if len(pending) > MAX_LINE:
+                                self._queue_stdout(bytes(pending[:MAX_LINE + 1]))
+                                return
+                            break
+                        line_size = newline + 1
+                        if not self._queue_stdout(bytes(pending[:line_size])):
+                            return
+                        del pending[:line_size]
+                        scan_from = 0
+        except (OSError, ValueError):
+            self._queue_stdout(None)
+
+    def _queue_stdout(self, line):
+        while not self.finished.is_set():
+            try:
+                self.lines.put(line, timeout=_STDOUT_WAIT_SECONDS)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def _pipe_timeout(self, maximum):
         """Share the remaining Stop budget across EOF reads and both I/O joins."""

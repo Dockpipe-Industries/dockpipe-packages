@@ -267,7 +267,9 @@ An optional `inspect` list advertises one or more of `models`, `account`, `usage
 `skills`, `mcp`, `plugins`, `threads`, `archived_threads` and `thread_messages`.
 A separate process receives a single
 `{"v":1,"op":"inspect","section":"models"}` request and emits `option` records
-with `id`, `text` and optional `efforts`, followed by `done`. Lookups are limited
+with `id`, `text` and optional `efforts`, followed by `done`. Each option requires
+an `id` of 1–256 characters and `text` of 1–4096 characters. Section-specific
+UTF-8 byte limits also apply where specified below. Lookups are limited
 to 160 seconds including adapter startup, 1 MiB and 1,000 rows.
 
 The `workspace_files` capability enables the `workspace_files` inspection

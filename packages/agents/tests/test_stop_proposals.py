@@ -103,3 +103,31 @@ class StopProposalTests(unittest.TestCase):
         self.finish_recording(turn)
         self.assertEqual(self.backend.run(run["id"])["status"], "approval")
         self.assertIn(run["id"], self.backend.proposals)
+
+    def test_busy_history_reports_uncommitted_proposal_stop_and_allows_retry(self):
+        run, turn = self.start_classified_success()
+        self.finish_recording(turn)
+        rid = run["id"]
+        acquired = threading.Event()
+        release = threading.Event()
+
+        def hold_history():
+            with self.backend.lock:
+                acquired.set()
+                release.wait(timeout=3)
+
+        holder = threading.Thread(target=hold_history)
+        holder.start()
+        try:
+            self.assertTrue(acquired.wait(timeout=1))
+            with self.assertRaisesRegex(ValueError, "Retry Stop"):
+                self.backend.cancel(rid)
+        finally:
+            release.set()
+            holder.join(timeout=4)
+
+        self.assertIn(rid, self.backend.proposals)
+        self.assertEqual(self.backend.run(rid)["status"], "approval")
+        self.backend.cancel(rid)
+        self.assertEqual(self.backend.run(rid)["status"], "cancelled")
+        self.assertNotIn(rid, self.backend.proposals)

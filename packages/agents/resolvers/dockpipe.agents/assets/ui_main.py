@@ -438,7 +438,7 @@ class ConversationWindow(AgentsSurface):
         run_id = requested_run or self._linked_run
         if run_id is None:
             return False
-        error_source = ("linked_run", run_id)
+        error_source = ("linked_run", self.conversation_id, run_id)
 
         index = next((index for index, run in enumerate(self._runs) if run["id"] == run_id), None)
         if index is not None and not requested_run:
@@ -860,6 +860,9 @@ class ConversationWindow(AgentsSurface):
         self._close_catalog()
         self._close_file_search()
         self.composer.cancel_attachment()
+        source = self._flash_source
+        if isinstance(source, tuple) and source[:2] == ("linked_run", self.conversation_id):
+            self._clear_error(source)
         self.conversation_id = identity
         self._linked_run = None
         self._model_dirty = False

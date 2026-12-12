@@ -331,6 +331,10 @@ class Backend(History):
         self.providers = providers
         self.turns = {}
         self._reaping_turns = {}
+        # Stop must reach processes while history I/O holds self.lock. This
+        # registry never performs database work or invokes a Turn under its lock.
+        self._process_lock = threading.Lock()
+        self._owned_processes = {}
         self.inspections = {}
         self._active_thread_action = None
         self._closing_worker = None
@@ -351,6 +355,8 @@ class Backend(History):
         completed = [rid for rid, turn in self._reaping_turns.items() if not turn.worker.is_alive()]
         for rid in completed:
             del self._reaping_turns[rid]
+            with self._process_lock:
+                self._owned_processes.pop(rid, None)
 
     def _retire_turn(self, rid):
         """Remove active-run tracking while retaining any outstanding reaper."""
@@ -358,6 +364,9 @@ class Backend(History):
         turn = self.turns.pop(rid, None)
         if turn is not None and turn.worker.is_alive():
             self._reaping_turns[rid] = turn
+        elif turn is not None:
+            with self._process_lock:
+                self._owned_processes.pop(rid, None)
 
     def _provider(self, name):
         provider = self.providers.get(name)
@@ -658,6 +667,9 @@ class Backend(History):
             self.db.execute("BEGIN IMMEDIATE")
             if not run_id or self._uncertain_writer() != run_id:
                 raise ValueError("The previous writer has changed or is still active.")
+            cleanup = self._reaping_turns.get(run_id)
+            if cleanup is not None and cleanup.worker.is_alive():
+                raise ValueError("Wait for the previous writer's launch and cleanup before confirming it stopped.")
             self._release_writer(run_id)
 
     def _include_question(self, run):
@@ -938,9 +950,13 @@ class Backend(History):
                 if not turn.request["read_only"]:
                     self._reserve_writer(rid)
                 turn.start_gate = allow_dispatch
+                with self._process_lock:
+                    self._owned_processes[rid] = turn
                 try:
                     turn.worker.start()
                 except RuntimeError:
+                    with self._process_lock:
+                        self._owned_processes.pop(rid, None)
                     self._release_writer(rid)
                     run = self.run(rid)
                     source = UNSENT_SOURCES.get(run["source"], run["source"])
@@ -1421,19 +1437,17 @@ class Backend(History):
         row = self.db.execute(
             "SELECT thread FROM threads WHERE conversation=? AND provider=? AND read_only=?", pair
         ).fetchone()
-        if not row or row[0] != thread:
-            raise ValueError("Unexpected provider thread.")
+        return row is not None and row[0] == thread
 
     def _confirm_review_thread(self, run, turn, event):
         """Only a clean terminal receipt may establish a new review binding."""
         thread = turn.review_thread
-        if not thread or event.get("thread") != thread:
+        if not thread or event.get("thread") != thread or not self._bind_thread(run, turn, thread):
             self.append(
                 run["id"], "system",
                 "Review continuation was not confirmed. No new thread was linked. Check the provider before continuing.",
             )
             return False
-        self._bind_thread(run, turn, thread)
         return True
 
     def _event(self, rid, event):
@@ -1512,8 +1526,8 @@ class Backend(History):
                     if expected is not None and event["thread"] != expected:
                         raise ValueError("Unexpected review thread.")
                     turn.review_thread = event["thread"]
-                else:
-                    self._bind_thread(run, turn, event["thread"])
+                elif not self._bind_thread(run, turn, event["thread"]):
+                    raise ValueError("Unexpected provider thread.")
             elif kind == "delta":
                 self.append(rid, "assistant", event["text"])
             elif kind == "terminal":
@@ -1697,7 +1711,24 @@ class Backend(History):
                 raise
 
     def cancel(self, run_id):
-        with self.lock:
+        with self._process_lock:
+            owned = list(self._owned_processes.items())
+        cancelled = set()
+        for rid, turn in owned:
+            if rid == run_id or turn.parent_run == run_id:
+                turn.cancel()
+                cancelled.add(rid)
+
+        # A provider event may hold the history lock while SQLite waits. Host
+        # cancellation intent already reached each process and must not wait
+        # behind that I/O. Its eventual outcome still records the real result.
+        if not self.lock.acquire(blocking=False):
+            # A completed turn may still own a pending proposal. Its Stop
+            # requires a history commit even when a reaper remains registered.
+            if not any(rid in cancelled and not turn.finished.is_set() for rid, turn in owned):
+                raise ValueError("History is busy. Retry Stop if the request remains open.")
+            return
+        try:
             cancelled_proposals = []
             # Ownership is authoritative for live processes. Even the first
             # history SELECT can block behind another connection's exclusive
@@ -1710,10 +1741,10 @@ class Backend(History):
                 targets.append(run_id)
             # Stop real processes even if the subsequent history write fails.
             for rid in targets:
-                if rid in self.turns:
+                if rid in self.turns and rid not in cancelled:
                     self.turns[rid].cancel()
             for rid, turn in self._reaping_turns.items():
-                if rid == run_id or turn.parent_run == run_id:
+                if rid not in cancelled and (rid == run_id or turn.parent_run == run_id):
                     turn.cancel()
             with self.event_transaction(True):
                 for rid in targets:
@@ -1729,6 +1760,8 @@ class Backend(History):
                     """, (status, rid))
             for rid in cancelled_proposals:
                 self.proposals.pop(rid)
+        finally:
+            self.lock.release()
 
     def close(self):
         with self.lock:

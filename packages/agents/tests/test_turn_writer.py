@@ -216,7 +216,8 @@ time.sleep(10)
             turn = Turn(workspace, provider, {"op": "start"}, collect)
 
             def held_stream():
-                # Simulate a second process retaining stdout after group teardown.
+                # Deliberately ignore the shutdown signal to test the join
+                # deadline independently of the real interruptible reader.
                 with turn.process.stdout as stream:
                     turn.lines.put(stream.readline())
                     blocked.set()

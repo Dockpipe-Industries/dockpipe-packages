@@ -27,6 +27,7 @@ except ModuleNotFoundError as error:
 from backend import Backend, PartialStartError, SummaryAvailability
 from providers import Provider
 from ui_activity import ITEM_DATA
+from ui_common import LIVE_STATUSES
 from ui_main import create_window
 from ui_question import QuestionDialog
 
@@ -77,9 +78,12 @@ class FakeBackend:
 
     def can_delegate(self, conversation_id):
         conversation = next(item for item in self.state["conversations"] if item["id"] == conversation_id)
+        runs = [run for run in self.state["runs"] if run["conversation"] == conversation_id]
+        if any(run.get("source") == "review" and run["status"] in LIVE_STATUSES for run in runs):
+            return False
         matching = [
-            run for run in self.state["runs"]
-            if run["conversation"] == conversation_id and run["provider"] == conversation["lead"] and not run["parent"]
+            run for run in runs
+            if run.get("source") != "review" and run["provider"] == conversation["lead"] and not run["parent"]
         ]
         return (
             bool(matching and matching[-1]["status"] in {"running", "success", "approval"})
@@ -1389,22 +1393,25 @@ class AgentsSurfaceTests(unittest.TestCase):
 
     def test_manual_selection_preserves_link_queued_after_claim(self):
         original = self.backend.create()
-        queued = self.backend.create()
+        earlier = self.backend.create()
+        newer = self.backend.create()
         chosen = self.backend.create()
         chat = self.show_view("chat", original)
-        self.backend.focus(queued)
+        self.backend.focus(earlier)
         snapshot = self.backend.snapshot
 
         def queue_new_link():
-            self.backend.focus(queued)
+            self.assertEqual(chat._pending_focus, (earlier, ""))
+            self.assertIsNone(self.backend.focused)
+            self.backend.focus(newer)
             return snapshot()
 
         with patch.object(self.backend, "snapshot", side_effect=queue_new_link):
             self.assertTrue(chat._open_thread(chosen))
         self.assertEqual(chat.conversation_id, chosen)
-        self.assertEqual(self.backend.focused, (queued, ""))
+        self.assertEqual(self.backend.focused, (newer, ""))
         chat.refresh()
-        self.assertEqual(chat.conversation_id, queued)
+        self.assertEqual(chat.conversation_id, newer)
 
     def test_failed_manual_switch_preserves_claimed_dashboard_link(self):
         original = self.backend.create()
@@ -1505,6 +1512,34 @@ class AgentsSurfaceTests(unittest.TestCase):
             self.assertTrue(chat.flash.isVisible())
             self.assertIn("Draft could not be saved", chat.flash.text())
             self.assertFalse(chat.show_activity.isChecked())
+
+    def test_leaving_chat_discards_its_linked_run_error_only_after_selection_succeeds(self):
+        original = self.backend.create()
+        other = self.backend.create()
+        run = self.backend.add_run(original, status="success")
+        chat = self.show_view("chat", original)
+        self.backend.focus(original, run["id"])
+        with patch.object(self.backend, "selected_run", side_effect=sqlite3.OperationalError("run lookup is busy")):
+            chat.refresh()
+        self.assertIsNone(chat._linked_run)
+        self.assertEqual(chat._pending_focus, (original, run["id"]))
+        self.assertIn("run lookup is busy", chat.flash.text())
+
+        with patch.object(chat, "_save_draft", return_value=False):
+            self.assertFalse(chat._open_thread(other))
+        self.assertEqual(chat.conversation_id, original)
+        self.assertTrue(chat.flash.isVisible())
+        self.assertIn("run lookup is busy", chat.flash.text())
+
+        with patch.object(self.backend, "messages", side_effect=sqlite3.OperationalError("transcript is busy")):
+            self.assertTrue(chat._open_thread(other))
+        self.assertIn("transcript is busy", chat.flash.text())
+        self.assertNotIn("run lookup is busy", chat.flash.text())
+
+        chat._show_error("An independent action failed")
+        self.assertTrue(chat._open_thread(original))
+        self.assertTrue(chat.flash.isVisible())
+        self.assertEqual(chat.flash.text(), "An independent action failed")
 
     def test_focus_retries_draft_save_then_direct_run_lookup(self):
         original = self.backend.create()
@@ -2063,6 +2098,15 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.backend.delegate(conversation_id, "fake", "Check the isolated case")
         worker = self._wait_for_status("running")
         self.assertEqual(worker["parent"], run["id"])
+        for _ in range(200):
+            if any(
+                row["run"] == worker["id"] and row["text"] == "Working on an isolated task."
+                for row in self.backend.messages(conversation_id)
+            ):
+                break
+            QTest.qWait(10)
+        else:
+            self.fail("The adapter did not produce worker output before Stop.")
         active = create_window(observer, "active")
         self.widgets.append(active)
         active.show()
@@ -2072,7 +2116,7 @@ class AgentsSurfaceTests(unittest.TestCase):
         QTest.mouseClick(active.open_button, Qt.MouseButton.LeftButton)
         chat.refresh()
         self.assertEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), worker["id"])
-        self.backend.cancel(worker["id"])
+        QTest.mouseClick(chat.run_panel.stop, Qt.MouseButton.LeftButton)
         self._wait_for_status("cancelled")
 
     def _wait_for_status(self, status):
