@@ -34,6 +34,7 @@ const (
 	InspectSearchThreads         InspectionSection = "search_threads"
 	InspectSearchArchivedThreads InspectionSection = "search_archived_threads"
 	InspectSearchMessages        InspectionSection = "search_messages"
+	InspectWorkspaceFiles        InspectionSection = "workspace_files"
 )
 
 var (
@@ -48,7 +49,7 @@ func (s InspectionSection) Supported() bool {
 	switch s {
 	case InspectModels, InspectAccount, InspectUsage, InspectSkills, InspectMCP, InspectPlugins,
 		InspectThreads, InspectArchivedThreads, InspectThreadMessages,
-		InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages:
+		InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages, InspectWorkspaceFiles:
 		return true
 	default:
 		return false
@@ -65,10 +66,11 @@ func (s InspectionSection) supportsPages() bool {
 	}
 }
 
-// SupportsSearch reports whether a section takes a title or message filter.
+// SupportsSearch reports whether a section accepts a text query.
 func (s InspectionSection) SupportsSearch() bool {
 	switch s {
-	case InspectThreads, InspectArchivedThreads, InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages:
+	case InspectThreads, InspectArchivedThreads, InspectSearchThreads, InspectSearchArchivedThreads,
+		InspectSearchMessages, InspectWorkspaceFiles:
 		return true
 	default:
 		return false
@@ -93,7 +95,7 @@ func (request InspectionRequest) Validate() error {
 		if request.Thread != "" {
 			return errInspectionResponse
 		}
-	case InspectSearchThreads, InspectSearchArchivedThreads:
+	case InspectSearchThreads, InspectSearchArchivedThreads, InspectWorkspaceFiles:
 		if request.Thread != "" || strings.TrimSpace(request.Search) == "" {
 			return errInspectionResponse
 		}
@@ -242,6 +244,9 @@ func (s *Supervisor) inspect(ctx context.Context,
 		return s.inspectThreadList(ctx, client, workspace, request, cursor)
 	case InspectThreadMessages, InspectSearchMessages:
 		return s.inspectThreadMessages(ctx, client, workspace, request, historyCursor)
+	case InspectWorkspaceFiles:
+		options, err := s.inspectWorkspaceFiles(ctx, client, workspace, request.Search)
+		return InspectionPage{Options: options}, err
 	}
 	options, err := s.inspectMetadata(ctx, client, workspace, request.Section)
 	return InspectionPage{Options: options}, err
