@@ -184,6 +184,27 @@ func TestCancellationDistinguishesInterruptMismatchFromNormalCompletion(t *testi
 	})
 }
 
+func TestCancellationDeadlineStopsWaitingForTheLifecycleLane(t *testing.T) {
+	s, _, _, _, turn := startEventTurn(t)
+	if !s.lifecycleMu.LockContext(context.Background()) {
+		t.Fatal("could not acquire lifecycle lane")
+	}
+	defer s.lifecycleMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := s.Cancel(ctx, cancellationIntent(turn)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("queued cancellation = %v", err)
+	}
+	if s.State() != providersession.StateRunning {
+		t.Fatal("a cancellation that never took the lane changed the turn state")
+	}
+	select {
+	case event := <-s.Events():
+		t.Fatalf("queued cancellation emitted an event: %+v", event)
+	default:
+	}
+}
+
 func TestCancellationFailsClosedOnTimeoutMissingTerminalTransportChildExitProviderErrorAndReroute(t *testing.T) {
 	t.Run("interrupt_timeout", func(t *testing.T) {
 		s, child, scanner, _, turn := startEventTurn(t)

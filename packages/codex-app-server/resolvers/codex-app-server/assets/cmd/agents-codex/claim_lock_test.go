@@ -68,6 +68,31 @@ func TestIdleClaimSurvivesOwnerExitOnlyBeforeDispatch(t *testing.T) {
 	}
 }
 
+func TestConsumedClaimRestoresOriginalEvidenceWhenWriteWasSkipped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "thread.idle")
+	claim := idleClaim{Evidence: "original", Model: "model", Reasoning: "high"}
+	if err := publishIdle(path, claim); err != nil {
+		t.Fatal(err)
+	}
+	reservation, err := reserveIdle(path, "cancelled", inputMessage{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reservation.consume(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("claim remains eligible after consumption: %v", err)
+	}
+	if err := reservation.finish(true); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := readIdle(path)
+	if err != nil || restored != claim {
+		t.Fatalf("no-write outcome did not restore the original evidence: %+v, %v", restored, err)
+	}
+}
+
 func waitClaimFixture(t *testing.T, marker string) {
 	t.Helper()
 	deadline := time.NewTimer(3 * time.Second)
