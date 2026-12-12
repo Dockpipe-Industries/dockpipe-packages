@@ -662,7 +662,9 @@ func (a *adapter) finishBy(active setupResult, completed outputMessage, knownIdl
 	canClean := !completed.unconfirmedShutdown &&
 		(errors.Is(shutdownErr, appserversupervisor.ErrNotStarted) || a.supervisor.WaitDisconnect(shutdownCtx) == nil)
 	reservationErr, finalized := active.claim.finish(shutdownCtx, func() error {
-		return a.finalizeContinuation(shutdownCtx, active, completed, knownIdle, canClean, shutdownErr)
+		return a.finalizeContinuation(active, completed, knownIdle, canClean, shutdownErr, func() error {
+			return a.supervisor.VerifyIdleContinuation(shutdownCtx)
+		})
 	})
 	if reservationErr != nil || !finalized {
 		return continuationLost(completed)
@@ -670,7 +672,12 @@ func (a *adapter) finishBy(active setupResult, completed outputMessage, knownIdl
 	return completed
 }
 
-func (a *adapter) finalizeContinuation(ctx context.Context, active setupResult, completed outputMessage, knownIdle, canClean bool, shutdownErr error) error {
+func (a *adapter) finalizeContinuation(active setupResult,
+	completed outputMessage,
+	knownIdle, canClean bool,
+	shutdownErr error,
+	verifyIdle func() error,
+) error {
 	if !active.attempted {
 		if canClean {
 			discardAttempt(a.state, a.claim.Directory)
@@ -689,17 +696,14 @@ func (a *adapter) finalizeContinuation(ctx context.Context, active setupResult, 
 	if completed.Status == "unknown" || active.turn.Session.SessionID == "" {
 		return retireUnrecoverable()
 	}
-	if shutdownErr != nil || !canClean || !knownIdle || a.supervisor.VerifyIdleContinuation(ctx) != nil {
+	if shutdownErr != nil || !canClean || !knownIdle || verifyIdle() != nil {
 		return errors.Join(errors.New("Codex continuation could not be verified"), retireUnrecoverable())
 	}
-	if err := ctx.Err(); err != nil {
-		return errors.Join(err, retireUnrecoverable())
-	}
+	// Verification authorizes publication while this worker holds the lock.
+	// The caller's wait can expire independently. A failed stage leaves both
+	// evidence sets and the consumed anchor intact.
 	path := claimPath(a.state, a.policy.Workspace, active.turn.Session.SessionID)
-	recoverable, err := publishSuccessor(path, a.claim, a.reservation)
-	if !recoverable {
-		return errors.Join(err, retireUnrecoverable())
-	}
+	_, err := publishSuccessor(path, a.claim, a.reservation)
 	if a.reservation != nil {
 		err = errors.Join(err, a.reservation.lock.Close())
 	}
