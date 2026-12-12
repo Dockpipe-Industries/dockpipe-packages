@@ -86,22 +86,25 @@ MCP tools. This is a tool prohibition, not an operating-system
 sandbox: installed CLI customizations, hooks and existing provider configuration
 still belong to the user and may run. Do not use it to contain an untrusted CLI.
 
+When launched by Agents on a supported POSIX host, the adapter may inherit
+parent-owned group cleanup. This requires `DOCKPIPE_AGENTS_GROUP_OWNER` to match
+the adapter's direct parent PID, and the adapter to be both its session leader
+and process-group leader. In that mode metadata probes and the native CLI stay
+in the adapter's group. The adapter terminates and waits only its direct child;
+Agents contains the whole group before reaping its adapter leader, including
+when forced Stop kills the adapter itself. An unmatched environment value or
+nonleader adapter does not enable this mode. Standalone execution retains the
+adapter-owned child groups described below.
+
 POSIX exit checks use `waitid(WNOWAIT)` where supported. On macOS runtimes
 without it, a `kqueue` `EVFILT_PROC/NOTE_EXIT` observer registers immediately after
 launch, before readers or prompt dispatch. The leader remains unreaped while
 stdout is drained. Cleanup sends TERM and KILL before reaping the leader, so the
 numeric process-group identity remains reserved during both signals. If neither
 observer can be established, the turn is refused before its prompt is sent.
-Successful metadata probes may use a bounded natural-exit wait without an
-observer; a successfully reaped child is never group-signalled afterward.
-Aborted probes and refused turns contain the launched group before reaping
-whenever they still own an unreaped leader, including descendants started before
-prompt dispatch. There is one limitation on runtimes without either observer:
-if cancellation arrives during a metadata probe's natural-exit wait, it may be
-detected after that wait has reaped the leader. Descendants which already closed
-the inherited stdout may then survive. The adapter reports cancellation and
-never signals the now-unreserved numeric group ID. Turn prompts are refused on
-such runtimes; this fallback applies only to metadata probes. Failure to confirm
+Metadata checks also fail closed without a non-reaping observer. The adapter
+checks the output size and encoding while it still owns the leader. Cleanup
+can then terminate the group before waiting for the process. Failure to confirm
 natural turn exit yields `unknown`, rather than using cleanup's exit status as
 completion evidence. Windows terminates the direct CLI child; descendant process
 cleanup and native Windows execution still need qualification. No live model
@@ -131,7 +134,9 @@ pending. Regression tests also cover more than 32 buffered records with slow
 delivery, independent containment during a blocked emit, aborted unobserved
 startup descendants, cancellation arriving during a blocking exit poll, and
 sticky failure after an event is dropped, canonical executable selection through
-retargeted aliases, and allocation failure before process launch. Fixture success is not live provider
+retargeted aliases, and allocation failure before process launch, strict inherited-group ownership
+guards, and parent containment of the native CLI and its descendant after the
+adapter is killed. Fixture success is not live provider
 qualification. Authorized live Claude-only chat, interruption,
 resume, supported installed versions, macOS/Windows execution and distribution
 remain acceptance work; no live credentials or model calls were used here.

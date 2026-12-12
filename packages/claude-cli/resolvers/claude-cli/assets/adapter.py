@@ -197,6 +197,18 @@ def installed_cli():
     raise AdapterError("Claude CLI executable missing; install Claude Code separately")
 
 
+def agents_owns_process_group():
+    """Accept delegated group cleanup only from the direct parent of this leader."""
+    if os.name != "posix":
+        return False
+    identifier = os.getpid()
+    return (
+        os.environ.get("DOCKPIPE_AGENTS_GROUP_OWNER") == str(os.getppid())
+        and os.getsid(0) == identifier
+        and os.getpgrp() == identifier
+    )
+
+
 def supports_nonreaping_wait():
     """Whether this platform can observe a child exit while reserving its PID."""
     return all(hasattr(os, name) for name in ("waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT", "CLD_EXITED"))
@@ -310,7 +322,7 @@ def _stop_process_locked(process):
     try:
         if process.returncode is not None:
             return
-        if os.name != "posix":
+        if os.name != "posix" or getattr(process, "shared_group", False):
             if process.poll() is None:
                 process.terminate()
             try:
@@ -355,15 +367,7 @@ def wait_for_exit(process, cancelled, expires):
         if remaining <= 0:
             raise AdapterError("Claude CLI did not exit before its deadline")
         if os.name == "posix" and observer is None:
-            try:
-                # This fallback is used by metadata probes only. A reaped child
-                # cannot be group-signalled later, even if descendants survived.
-                status = process.wait(timeout=min(0.05, remaining))
-                if cancelled.is_set():
-                    raise AdapterError("Turn cancelled while awaiting Claude CLI exit")
-                return status
-            except subprocess.TimeoutExpired:
-                continue
+            raise AdapterError("Cannot confirm CLI exit without releasing process-group ownership")
         if observer is not None:
             if observer.poll(timeout=min(0.05, remaining)):
                 # Natural exit has been observed while retaining the group. Clean
@@ -398,16 +402,18 @@ def probe(executable: list[str], arguments: list[str], cancelled):
     def collect():
         output.put(process.stdout.read(MAX_LINE_BYTES + 1))
 
+    shared_group = agents_owns_process_group()
     launched_at = time.monotonic()
     process = subprocess.Popen(
         [*executable, *arguments],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        start_new_session=os.name == "posix",
+        start_new_session=os.name == "posix" and not shared_group,
     )
     try:
         process.launched_at = launched_at
+        process.shared_group = shared_group
         prepare_exit_observer(process)
         collector = threading.Thread(target=collect, daemon=True)
         collector.start()
@@ -422,10 +428,12 @@ def probe(executable: list[str], arguments: list[str], cancelled):
                 break
             except queue.Empty:
                 continue
-        returncode = wait_for_exit(process, cancelled, deadline)
-        if len(data) > MAX_LINE_BYTES or returncode:
+        if len(data) > MAX_LINE_BYTES:
+            raise AdapterError("Claude CLI dependency response exceeded the size limit")
+        decoded = data.decode("utf-8", errors="strict")
+        if wait_for_exit(process, cancelled, deadline):
             raise AdapterError("Claude CLI dependency or authentication check failed")
-        return data.decode("utf-8", errors="strict")
+        return decoded
     except (queue.Empty, subprocess.TimeoutExpired):
         raise AdapterError("Claude CLI dependency check timed out") from None
     finally:
@@ -711,16 +719,18 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
     reader = None
     writer = None
     monitor = None
+    shared_group = agents_owns_process_group()
     launched_at = time.monotonic()
     process = subprocess.Popen(
         arguments,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        start_new_session=os.name == "posix",
+        start_new_session=os.name == "posix" and not shared_group,
     )
     try:
         process.launched_at = launched_at
+        process.shared_group = shared_group
         prepare_exit_observer(process)
         if os.name == "posix" and process.exit_observer is None:
             raise AdapterError("This runtime cannot safely observe Claude turn completion")
