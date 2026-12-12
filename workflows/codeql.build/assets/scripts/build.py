@@ -38,6 +38,10 @@ def main():
     build_catalog(inputs, environment)
     build_vm_tools(environment, platform.system())
 
+    # This standalone module is outside the catalog's root go.mod.
+    codex = ROOT / "packages/codex-app-server/resolvers/codex-app-server/assets"
+    subprocess.run(["go", "build", "./..."], cwd=codex, env=environment, check=True)
+
 
 if __name__ == '__main__':
     main()
