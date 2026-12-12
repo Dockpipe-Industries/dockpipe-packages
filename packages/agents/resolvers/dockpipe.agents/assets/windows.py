@@ -73,6 +73,8 @@ def snapshot(state):
                 "id": view,
                 "title": title,
                 "state": "running",
+                "details": {},
+                "actions": [],
                 "display": {
                     "kind": "native-window",
                     "process_id": pid,

@@ -29,12 +29,15 @@ Opening a page does not start either provider.
 
 ## Use the desktop
 
-The **Agents** entry uses the existing package surface. Choose **Open chat**,
+The **Agents** entry uses the existing package surface. Choose **Actions → Open chat**,
 then **New**. Select a lead and optionally enter its model. Use **Chat options**
 for reasoning effort when supported. **Browse models** lists models and their reasoning
-options when the lead advertises discovery. Account, rate limit, skill and
+options when the lead advertises discovery. Once a Codex thread is bound, start
+a new conversation to change its model or effort. Account, rate limit, skill and
 configured plugin and MCP views are read-only. Each lookup launches the selected
-provider on request and can contact its service. Results are transient. Send with Ctrl+Enter, search the current
+provider on request and can contact its service. Results are transient.
+
+Send with Ctrl+Enter, search the current
 transcript with Ctrl+F and search thread names with Ctrl+Shift+F. Reviewing a
 text attachment or a selected passage lets you put it into an unsent draft.
 The selected Dockpipe workspace determines the working directory and history.
@@ -46,8 +49,10 @@ The selected Dockpipe workspace determines the working directory and history.
 | `agents.attention` | Review pending decisions, failed runs and unknown outcomes |
 | `agents.recent` | Return to recent conversations |
 
-Use the corresponding surface actions to open the views. On Linux/X11 the host
-can attach a running window from the dashboard's Add widget picker. The package
+To add an activity view on Linux/X11, choose **Agents → Actions → Active agents**
+and leave the window running. In **Dashboard → Add widget**, select **Active agents**
+under live package displays and choose **Add widget**. Repeat for **Needs attention**
+or **Recent conversations**. The package
 reports a process ID and boot/start token only for an XCB display. The host
 verifies window ownership. Other platforms use standalone Qt windows. A dashboard
 selection queues the exact conversation and run for chat to pick up when visible.
@@ -56,7 +61,8 @@ dashboard lists by default. Close views before uninstalling.
 
 ## Routing and permissions
 
-A lead receives new prompts. Only one writable turn can run per workspace. Switching lead preserves separate native threads.
+A lead receives new prompts. Only one writable turn can run per workspace.
+Switching lead preserves separate native threads.
 **Enable multiple providers** permits a worker from the other provider. **Send
 to both** starts two billable read-only turns after a preview. Each provider
 has a separate read-only thread so it cannot inherit a writable conversation.

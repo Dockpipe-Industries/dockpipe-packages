@@ -242,6 +242,8 @@ class ConversationTests(unittest.TestCase):
                 with register(self.state, "attention", "xcb"):
                     item = snapshot(self.state)["resources"][0]
                     self.assertEqual(item["launch_id"], "opaque-12")
+                    self.assertEqual(item["details"], {})
+                    self.assertEqual(item["actions"], [])
                     self.assertEqual(item["display"]["process_id"], os.getpid())
                     with patch("windows.process_token", return_value="boot:99"):
                         self.assertFalse(snapshot(self.state)["resources"])
