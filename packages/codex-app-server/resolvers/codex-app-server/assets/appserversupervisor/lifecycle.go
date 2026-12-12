@@ -557,15 +557,31 @@ func (s *Supervisor) StartPromptInputTurnWithClaim(ctx context.Context,
 	prompt PromptInput,
 	beforeWrite func() error,
 ) (LifecycleReference, error) {
-	if strings.TrimSpace(prompt.Text) == "" || len(prompt.Text) > maxTransientPromptBytes || !utf8.ValidString(prompt.Text) || strings.ContainsRune(prompt.Text, '\x00') {
+	var images InlineImages
+	if prompt.Image.dataURL != "" {
+		images.dataURLs = []string{prompt.Image.dataURL}
+	}
+	return s.StartPromptImagesTurnWithClaim(ctx, reference, policy, prompt.Text, images, beforeWrite)
+}
+
+// StartPromptImagesTurnWithClaim sends text followed by the validated images
+// in attachment order, under the same policy and claim as a text-only turn.
+func (s *Supervisor) StartPromptImagesTurnWithClaim(ctx context.Context,
+	reference LifecycleReference,
+	policy LifecyclePolicy,
+	prompt string,
+	images InlineImages,
+	beforeWrite func() error,
+) (LifecycleReference, error) {
+	if strings.TrimSpace(prompt) == "" || len(prompt) > maxTransientPromptBytes || !utf8.ValidString(prompt) || strings.ContainsRune(prompt, '\x00') {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
-	input := []any{nativePromptInputItem{Type: "text", Text: prompt.Text}}
-	hasImage := prompt.Image.dataURL != ""
-	if hasImage {
-		input = append(input, nativePromptInputItem{Type: "image", URL: prompt.Image.dataURL})
+	input := make([]any, 0, len(images.dataURLs)+1)
+	input = append(input, nativePromptInputItem{Type: "text", Text: prompt})
+	for _, dataURL := range images.dataURLs {
+		input = append(input, nativePromptInputItem{Type: "image", URL: dataURL})
 	}
-	return s.startTurn(ctx, reference, policy, input, hasImage, beforeWrite)
+	return s.startTurn(ctx, reference, policy, input, len(images.dataURLs) != 0, beforeWrite)
 }
 
 // startTurn keeps the private provider input inside the supervisor package.

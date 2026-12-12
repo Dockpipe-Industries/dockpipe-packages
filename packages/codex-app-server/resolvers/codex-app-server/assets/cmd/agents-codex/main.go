@@ -31,6 +31,11 @@ type setupResult struct {
 	claim     *dispatchClaim
 }
 
+type turnPrompt struct {
+	text   string
+	images appserversupervisor.InlineImages
+}
+
 type adapter struct {
 	start       promptDispatch
 	supervisor  *appserversupervisor.Supervisor
@@ -72,11 +77,12 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	if ctx.Err() != nil {
 		return terminal("cancelled", "")
 	}
-	request, err := decodeMessage(scanner.Bytes())
+	line := scanner.Bytes()
+	request, err := decodeMessage(line)
 	if err != nil || request.Version != 1 {
 		return terminal("failure", "Invalid Codex adapter request.")
 	}
-	var prompt appserversupervisor.PromptInput
+	var prompt turnPrompt
 	var inspectionRequest appserversupervisor.InspectionRequest
 	var inspectionCursor string
 	switch request.Operation {
@@ -87,16 +93,20 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			(request.Thread != "" && !identifier.MatchString(request.Thread)) {
 			return terminal("failure", "Invalid Codex start request.")
 		}
-		image, err := request.inlineImage()
-		if err != nil {
-			return terminal("failure", "Codex requires a valid inline PNG or JPEG image within the attachment limits.")
+		if request.Images != nil && len(line) > maxMultiImageRequestBytes {
+			return terminal("failure", "The complete multiple-image request exceeds 1 MiB.")
 		}
-		prompt = appserversupervisor.PromptInput{Text: request.Prompt, Image: image}
+		images, err := request.inlineImages()
+		if err != nil {
+			return terminal("failure", "Codex requires valid inline PNG or JPEG images within the attachment limits.")
+		}
+		prompt = turnPrompt{text: request.Prompt, images: images}
 		request.Image = nil
+		request.Images = nil
 	case "inspect":
 		if request.Prompt != "" || request.Model != "" ||
 			request.Reasoning != "" || request.ReadOnly || request.ID != "" ||
-			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.TerminalOutput {
+			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.Images != nil || request.TerminalOutput {
 			return terminal("failure", "Invalid Codex inspection request.")
 		}
 		inspectionRequest, inspectionCursor, err = request.inspectionRequest()
@@ -137,7 +147,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			if err != nil {
 				return
 			}
-			if message.Image != nil || message.TerminalOutput || message.Search != nil || message.Cursor != nil || message.Thread != "" {
+			if message.Image != nil || message.Images != nil || message.TerminalOutput || message.Search != nil || message.Cursor != nil || message.Thread != "" {
 				continue
 			}
 			select {
@@ -224,7 +234,7 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	return &adapter{supervisor: supervisor, policy: policy, output: output, claim: claim, reservation: reservation, state: state, thread: request.Thread, model: request.Model, reasoning: request.Reasoning}, nil
 }
 
-func (a *adapter) setup(ctx context.Context, prompt appserversupervisor.PromptInput) setupResult {
+func (a *adapter) setup(ctx context.Context, prompt turnPrompt) setupResult {
 	var thread appserversupervisor.LifecycleReference
 	var err error
 	if a.thread == "" {
@@ -268,7 +278,7 @@ func (a *adapter) setup(ctx context.Context, prompt appserversupervisor.PromptIn
 			return setupResult{turn: thread, err: err, claim: claim}
 		}
 	}
-	turn, err := a.supervisor.StartPromptInputTurnWithClaim(ctx, thread, a.policy, prompt, func() error {
+	turn, err := a.supervisor.StartPromptImagesTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.images, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -292,12 +302,12 @@ func (a *adapter) setup(ctx context.Context, prompt appserversupervisor.PromptIn
 	}
 }
 
-func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.PromptInput, controls <-chan inputMessage) outputMessage {
+func (a *adapter) run(ctx, childCtx context.Context, prompt turnPrompt, controls <-chan inputMessage) outputMessage {
 	return a.runTurn(ctx, childCtx, prompt, controls, a.supervisor.Events(), a.answer)
 }
 
 func (a *adapter) runTurn(ctx, childCtx context.Context,
-	prompt appserversupervisor.PromptInput,
+	prompt turnPrompt,
 	controls <-chan inputMessage,
 	events <-chan providersession.Event,
 	answerQuestion func(context.Context, providersession.UserInputResponse) <-chan error,

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -35,30 +36,40 @@ func verifyFixtureImageInput(input []fixtureTurnInput) error {
 			return err
 		}
 	}
-	if len(input) != 2 || input[0] != (fixtureTurnInput{Type: "text", Text: fixtureImagePrompt}) ||
-		input[1].Type != "image" || input[1].Text != "" ||
-		fmt.Sprintf("%x", sha256.Sum256([]byte(input[1].URL))) != os.Getenv(fixtureImageDigest) {
+	digests := strings.Split(os.Getenv(fixtureImageDigest), ",")
+	if len(input) != 1+len(digests) || input[0] != (fixtureTurnInput{Type: "text", Text: fixtureImagePrompt}) {
 		return errors.New("incorrect native image input")
+	}
+	for index, attachment := range input[1:] {
+		digest := fmt.Sprintf("%x", sha256.Sum256([]byte(attachment.URL)))
+		if attachment.Type != "image" || attachment.Text != "" || digest != digests[index] {
+			return errors.New("incorrect native image attachment")
+		}
 	}
 	return nil
 }
 
 func fixtureImage(t *testing.T) (string, json.RawMessage) {
 	t.Helper()
-	var buffer bytes.Buffer
-	encoder := png.Encoder{CompressionLevel: png.NoCompression}
-	// An early native userMessage echo is larger than the replay buffer's
-	// ordinary payload budget, without exceeding the image attachment limit.
-	bitmap := image.NewRGBA(image.Rect(0, 0, 320, 320))
-	if err := encoder.Encode(&buffer, bitmap); err != nil {
-		t.Fatal(err)
-	}
-	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buffer.Bytes())
+	dataURL := fixturePNGURL(t, 320, 320)
 	raw, err := json.Marshal(dataURL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return dataURL, raw
+}
+
+func fixturePNGURL(t *testing.T, width, height int) string {
+	t.Helper()
+	var buffer bytes.Buffer
+	encoder := png.Encoder{CompressionLevel: png.NoCompression}
+	// An early native userMessage echo is larger than the replay buffer's
+	// ordinary payload budget, without exceeding the image attachment limit.
+	bitmap := image.NewRGBA(image.Rect(0, 0, width, height))
+	if err := encoder.Encode(&buffer, bitmap); err != nil {
+		t.Fatal(err)
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buffer.Bytes())
 }
 
 func TestBridgeDispatchesAnInlineImageAndRechecksTheResumedModel(t *testing.T) {
@@ -98,6 +109,11 @@ func TestBridgeDispatchesAnInlineImageAndRechecksTheResumedModel(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("valid attachment did not reach turn/start: %v", err)
 	}
+	assertNoImageInState(t, state)
+}
+
+func assertNoImageInState(t *testing.T, state string) {
+	t.Helper()
 	if err := filepath.WalkDir(state, func(path string, entry fs.DirEntry, readErr error) error {
 		if readErr != nil || entry.IsDir() {
 			return readErr
@@ -112,6 +128,79 @@ func TestBridgeDispatchesAnInlineImageAndRechecksTheResumedModel(t *testing.T) {
 	}
 }
 
+func TestBridgeDispatchesMultipleImagesInOrderAndEnforcesWireLimit(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	t.Setenv(fixtureImageModalities, "text,image")
+	dataURLs := []string{fixturePNGURL(t, 160, 320), fixturePNGURL(t, 161, 320)}
+	rawImages, err := json.Marshal(dataURLs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(fixtureImageDigest, fmt.Sprintf("%x,%x", sha256.Sum256([]byte(dataURLs[0])), sha256.Sum256([]byte(dataURLs[1]))))
+
+	request := inputMessage{Version: 1, Operation: "start", Prompt: fixtureImagePrompt, Images: rawImages, StateDir: state}
+	over := runPaddedImageRequest(t, request, maxMultiImageRequestBytes+1)
+	checkEvents(t, over, "failure", "done")
+	if !strings.Contains(over[0].Text, "exceeds 1 MiB") {
+		t.Fatalf("oversized request lacked its limit error: %+v", over)
+	}
+	if _, err := os.Stat(state); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("oversized image request opened continuation state: %v", err)
+	}
+
+	initial := runPaddedImageRequest(t, request, maxMultiImageRequestBytes)
+	checkEvents(t, initial, "success", "thread", "delta", "done")
+	if initial[1].Text != "image received" || initial[2].Text != "" {
+		t.Fatalf("multiple images did not leave a clean continuation: %+v", initial)
+	}
+	assertNoImageInState(t, state)
+
+	request.Thread = initial[0].Thread
+	marker := filepath.Join(t.TempDir(), "images-dispatched")
+	t.Setenv(fixtureImageMarker, marker)
+	t.Setenv(fixtureImageModalities, "text")
+	rejected := runPaddedImageRequest(t, request, maxMultiImageRequestBytes)
+	checkEvents(t, rejected, "failure", "thread", "done")
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("model policy rejection did not prevent dispatch: %v", err)
+	}
+
+	t.Setenv(fixtureImageModalities, "text,image")
+	resumed := runPaddedImageRequest(t, request, maxMultiImageRequestBytes)
+	checkEvents(t, resumed, "success", "thread", "delta", "done")
+	if resumed[0].Thread != request.Thread || resumed[2].Text != "" {
+		t.Fatalf("model policy rejection consumed the continuation: %+v", resumed)
+	}
+}
+
+func TestBridgePreservesSingleImageRequestOverOneMiB(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	dataURL, rawImage := fixtureImage(t)
+	t.Setenv(fixtureImageDigest, fmt.Sprintf("%x", sha256.Sum256([]byte(dataURL))))
+	t.Setenv(fixtureImageModalities, "text,image")
+
+	request := inputMessage{Version: 1, Operation: "start", Prompt: fixtureImagePrompt, Image: rawImage, StateDir: state}
+	messages := runPaddedImageRequest(t, request, maxMultiImageRequestBytes+1)
+	checkEvents(t, messages, "success", "thread", "delta", "done")
+}
+
+func runPaddedImageRequest(t *testing.T, request inputMessage, frameBytes int) []outputMessage {
+	t.Helper()
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ending = "\r\n"
+	raw = append(raw, bytes.Repeat([]byte(" "), frameBytes-len(raw)-len(ending))...)
+	raw = append(raw, ending...)
+	return scriptedTurnWithInput(t, func(writer io.Writer) error {
+		_, err := writer.Write(raw)
+		return err
+	}, func(outputMessage) ([]inputMessage, bool) {
+		return nil, false
+	})
+}
+
 func TestBridgeRejectsUnsupportedImageRequestShapesBeforeOpeningState(t *testing.T) {
 	_, state := fakeEnvironment(t)
 	tests := []inputMessage{
@@ -119,7 +208,15 @@ func TestBridgeRejectsUnsupportedImageRequestShapesBeforeOpeningState(t *testing
 		{Operation: "start", Prompt: "fixture", Image: json.RawMessage(`["data:image/png;base64,invalid"]`)},
 		{Operation: "start", Prompt: "fixture", Image: json.RawMessage(`"https://example.invalid/test.png"`)},
 		{Operation: "start", Prompt: "fixture", Image: json.RawMessage(`"data:image/png;base64,invalid"`)},
+		{Operation: "start", Prompt: "fixture", Images: json.RawMessage(`null`)},
+		{Operation: "start", Prompt: "fixture", Images: json.RawMessage(`[]`)},
+		{Operation: "start", Prompt: "fixture", Images: json.RawMessage(`["data:image/png;base64,invalid"]`)},
+		{Operation: "start", Prompt: "fixture", Images: json.RawMessage(`["invalid",null]`)},
+		{Operation: "start", Prompt: "fixture", Images: json.RawMessage(`["invalid",8]`)},
+		{Operation: "start", Prompt: "fixture", Images: json.RawMessage(`["a","b","c","d","e"]`)},
+		{Operation: "start", Prompt: "fixture", Image: json.RawMessage(`null`), Images: json.RawMessage(`["invalid","invalid"]`)},
 		{Operation: "inspect", Section: "models", Image: json.RawMessage(`null`)},
+		{Operation: "inspect", Section: "models", Images: json.RawMessage(`null`)},
 		{Operation: "inspect", Section: "models", TerminalOutput: true},
 	}
 	for _, request := range tests {
@@ -142,6 +239,7 @@ func TestBridgeIgnoresAnImageSentOnControl(t *testing.T) {
 		steer := "Continue the fixture."
 		return []inputMessage{
 			{Operation: "cancel", Image: json.RawMessage(`"data:image/png;base64,invalid"`)},
+			{Operation: "cancel", Images: json.RawMessage(`["invalid","invalid"]`)},
 			{Operation: "cancel", TerminalOutput: true},
 			{Operation: "steer", Text: &steer},
 		}, false
