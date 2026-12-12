@@ -83,8 +83,10 @@ class CatalogTests(unittest.TestCase):
             browsing = {"threads", "archived_threads", "thread_messages"}
             if name == "codex-app-server":
                 self.assertTrue(browsing.issubset(provider.inspection))
+                self.assertIn("thread_pages", provider.capabilities)
             elif name == "claude-cli":
                 self.assertTrue(browsing.isdisjoint(provider.inspection))
+                self.assertNotIn("thread_pages", provider.capabilities)
 
     def test_independent_archives(self):
         self.verify_catalog(set(), enabled=False)
