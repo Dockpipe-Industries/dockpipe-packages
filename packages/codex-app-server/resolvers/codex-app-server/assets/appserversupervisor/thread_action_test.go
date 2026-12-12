@@ -2,9 +2,11 @@ package appserversupervisor
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -20,7 +22,7 @@ const (
 func threadActionRequestFixture(action string) ThreadActionRequest {
 	request := ThreadActionRequest{
 		Action: action, Thread: threadActionFixtureID, Expected: threadActionFixtureExpected,
-		Search: "title", Cursor: "native+page/2",
+		Search: "title", Cursor: "native+page/2", IncludeDescendants: action == "archive",
 	}
 	if action == "rename" {
 		request.Name = "New reviewed name"
@@ -63,12 +65,27 @@ func TestThreadActionValidatesExactReviewedOptionAndName(t *testing.T) {
 		func(request *ThreadActionRequest) { request.Name = "unexpected rename" },
 		func(request *ThreadActionRequest) { request.Search = "line\nline" },
 		func(request *ThreadActionRequest) { request.Cursor = "cursor with spaces" },
+		func(request *ThreadActionRequest) { request.IncludeDescendants = true },
 	} {
 		invalid := threadActionRequestFixture("restore")
 		mutate(&invalid)
 		if err := invalid.Validate(); err == nil {
 			t.Fatal("restore accepted an invalid action, filter, target or payload")
 		}
+	}
+}
+
+func TestThreadActionRequiresCascadeConsentBeforeLaunching(t *testing.T) {
+	request := threadActionRequestFixture("archive")
+	request.IncludeDescendants = false
+	launched := false
+	launcher := fakeLauncher{start: func(context.Context) (Child, error) {
+		launched = true
+		return nil, errors.New("unexpected launch")
+	}}
+	err := applyThreadAction(context.Background(), launcher, t.TempDir(), request)
+	if launched || !errors.Is(err, errInvalidThreadAction) {
+		t.Fatalf("archive without native cascade consent reached startup: %v", err)
 	}
 }
 
@@ -258,6 +275,84 @@ func TestThreadActionRejectsRestoreReplyOutsideVerifiedScope(t *testing.T) {
 	}
 }
 
+func TestThreadActionAcceptsArchiveDescendantsWithoutUsingThemAsConfirmation(t *testing.T) {
+	for _, parentNotice := range []bool{false, true} {
+		name := "descendants only"
+		if parentNotice {
+			name = "includes selected thread"
+		}
+		t.Run(name, func(t *testing.T) {
+			workspace := t.TempDir()
+			request := threadActionRequestFixture("archive")
+			child, scanner, done, _ := startThreadActionFixture(t, workspace, request, nil)
+			writeThreadActionPage(t, child, scanner, workspace, request, threadActionFixtureTitle)
+			writeThreadActionRead(t, child, scanner, workspace, request.Thread, "idle")
+			params := threadActionFixtureParams(t, scanner, "thread/archive", 4)
+			if want := (map[string]any{"threadId": request.Thread}); !reflect.DeepEqual(params, want) {
+				t.Fatalf("archive dispatched unexpected native arguments: %+v", params)
+			}
+			writeThreadActionResponse(t, child, 4, "{}")
+			sendNotification(t, child, "thread/archived", `{"threadId":"grandchild-thread"}`)
+			sendNotification(t, child, "thread/archived", `{"threadId":"child-thread"}`)
+			if parentNotice {
+				sendNotification(t, child, "thread/archived", `{"threadId":"native-thread"}`)
+				if err := <-done; err != nil {
+					t.Fatalf("the consented cascade prevented confirmation: %v", err)
+				}
+			} else {
+				_ = child.stdoutW.Close()
+				if err := <-done; !errors.Is(err, ErrThreadActionUnconfirmed) || errors.Is(err, ErrThreadActionConfirmed) {
+					t.Fatalf("descendants falsely confirmed the selected thread: %v", err)
+				}
+			}
+			if scanner.Scan() {
+				t.Fatalf("archive sent an additional native request: %s", scanner.Text())
+			}
+		})
+	}
+}
+
+func TestThreadActionKeepsExactReplyAndNoticeWhenTransportCloses(t *testing.T) {
+	workspace := t.TempDir()
+	request := threadActionRequestFixture("rename")
+	child := newFakeChild()
+	releaseWriter := make(chan struct{})
+	defer close(releaseWriter)
+	native := threadActionBlockedWriter{
+		exitOnCloseChild: exitOnCloseChild{child}, release: releaseWriter,
+	}
+	scanner, done, _ := startThreadActionWithChild(t, workspace, request, child, native)
+	writeThreadActionPage(t, child, scanner, workspace, request, threadActionFixtureTitle)
+	writeThreadActionRead(t, child, scanner, workspace, request.Thread, "idle")
+	_ = lifecycleRequest(t, scanner, "thread/name/set", 4)
+	sendNotification(t, child, "thread/name/updated", `{"threadId":"native-thread","threadName":"New reviewed name"}`)
+	writeThreadActionResponse(t, child, 4, "{}")
+	if err := child.stdoutW.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The writer stays blocked after sending the frame, so the reader observes
+	// the reply, confirmation and EOF before the action caller resumes.
+	if err := <-done; err != nil {
+		t.Fatalf("closed transport erased an already confirmed rename: %v", err)
+	}
+}
+
+type threadActionBlockedWriter struct {
+	exitOnCloseChild
+	release <-chan struct{}
+}
+
+func (c threadActionBlockedWriter) Stdin() io.WriteCloser { return c }
+
+func (c threadActionBlockedWriter) Write(data []byte) (int, error) {
+	count, err := c.exitOnCloseChild.Write(data)
+	if bytes.Contains(data, []byte(`"method":"thread/name/set"`)) {
+		<-c.release
+	}
+	return count, err
+}
+
 func TestThreadActionSeparatesShutdownUncertaintyFromConfirmedWrite(t *testing.T) {
 	workspace := t.TempDir()
 	request := threadActionRequestFixture("archive")
@@ -268,8 +363,20 @@ func TestThreadActionSeparatesShutdownUncertaintyFromConfirmedWrite(t *testing.T
 	_ = lifecycleRequest(t, scanner, "thread/archive", 4)
 	writeThreadActionResponse(t, child, 4, "{}")
 	sendNotification(t, child, "thread/archived", `{"threadId":"native-thread"}`)
-	if err := <-done; !errors.Is(err, ErrInspectionShutdownUnconfirmed) || errors.Is(err, ErrThreadActionUnconfirmed) {
+	if err := <-done; !errors.Is(err, ErrInspectionShutdownUnconfirmed) ||
+		!errors.Is(err, ErrThreadActionConfirmed) || errors.Is(err, ErrThreadActionUnconfirmed) {
 		t.Fatalf("child exit uncertainty altered a confirmed native action: %v", err)
+	}
+}
+
+func TestThreadActionDoesNotConfirmPreflightRefusalWithShutdownUncertainty(t *testing.T) {
+	workspace := t.TempDir()
+	request := threadActionRequestFixture("archive")
+	child, scanner, done, _ := startThreadActionFixture(t, workspace, request, newBudgetShutdownChild())
+	writeThreadActionPage(t, child, scanner, workspace, request, "abandoned review")
+	if err := <-done; !errors.Is(err, ErrInspectionShutdownUnconfirmed) ||
+		errors.Is(err, ErrThreadActionConfirmed) || errors.Is(err, ErrThreadActionUnconfirmed) {
+		t.Fatalf("preflight refusal was confused with a possible write: %v", err)
 	}
 }
 
@@ -282,6 +389,14 @@ func startThreadActionFixture(t *testing.T, workspace string, request ThreadActi
 	if shutdownChild != nil {
 		child, native = shutdownChild.fakeChild, shutdownChild
 	}
+	scanner, done, cancel := startThreadActionWithChild(t, workspace, request, child, native)
+	return child, scanner, done, cancel
+}
+
+func startThreadActionWithChild(t *testing.T, workspace string, request ThreadActionRequest,
+	child *fakeChild, native Child,
+) (*bufio.Scanner, <-chan error, context.CancelFunc) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	t.Cleanup(func() {
 		cancel()
@@ -301,7 +416,7 @@ func startThreadActionFixture(t *testing.T, workspace string, request ThreadActi
 	if !scanner.Scan() || !strings.Contains(scanner.Text(), `"method":"initialized"`) {
 		t.Fatal("expected inspection-mode initialized notice")
 	}
-	return child, scanner, done, cancel
+	return scanner, done, cancel
 }
 
 func writeThreadActionPage(t *testing.T, child *fakeChild, scanner *bufio.Scanner, workspace string, request ThreadActionRequest, title string) {

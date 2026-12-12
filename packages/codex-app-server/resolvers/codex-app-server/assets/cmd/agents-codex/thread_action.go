@@ -73,6 +73,11 @@ func decodeThreadAction(line []byte) (appserversupervisor.ThreadActionRequest, b
 			if value != json.Number("1") {
 				return empty, false
 			}
+		case "include_descendants":
+			if value != true {
+				return empty, false
+			}
+			request.IncludeDescendants = true
 		case "op":
 			if value != "thread_action" {
 				return empty, false
@@ -99,17 +104,21 @@ func applyThreadAction(parent context.Context, input *bufio.Scanner, workspace, 
 	defer cancel()
 	go readInspectionCancellation(input, cancel)
 	err := appserversupervisor.ApplyThreadAction(ctx, executable, workspace, request)
-	if err == nil {
-		return outputMessage{Type: "done", Status: "success", Thread: request.Thread, ID: request.Action}
+	return threadActionResult(request, err, ctx.Err())
+}
+
+func threadActionResult(request appserversupervisor.ThreadActionRequest, err, cancellation error) outputMessage {
+	var result outputMessage
+	switch {
+	case err == nil || errors.Is(err, appserversupervisor.ErrThreadActionConfirmed):
+		result = outputMessage{Type: "done", Status: "success", Thread: request.Thread, ID: request.Action}
+	case errors.Is(err, appserversupervisor.ErrThreadActionUnconfirmed):
+		result = terminal("unknown", "The provider change could not be confirmed. Refresh provider threads before continuing.")
+	case cancellation != nil:
+		result = terminal("cancelled", "")
+	default:
+		result = terminal("failure", "Could not verify this provider thread. Refresh provider threads before continuing.")
 	}
-	if errors.Is(err, appserversupervisor.ErrThreadActionUnconfirmed) ||
-		errors.Is(err, appserversupervisor.ErrInspectionShutdownUnconfirmed) {
-		result := terminal("unknown", "The provider change could not be confirmed. Refresh provider threads before continuing.")
-		result.unconfirmedShutdown = errors.Is(err, appserversupervisor.ErrInspectionShutdownUnconfirmed)
-		return result
-	}
-	if ctx.Err() != nil {
-		return terminal("cancelled", "")
-	}
-	return terminal("failure", "Could not verify this provider thread. Refresh provider threads before continuing.")
+	result.unconfirmedShutdown = errors.Is(err, appserversupervisor.ErrInspectionShutdownUnconfirmed)
+	return result
 }

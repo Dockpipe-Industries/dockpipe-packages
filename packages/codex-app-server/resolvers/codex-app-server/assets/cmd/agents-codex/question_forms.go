@@ -34,6 +34,7 @@ func projectField(prompt providersession.UserInputPrompt) questionField {
 			Description: option.Description,
 		})
 	}
+	distinguishChoices(field.Options)
 	return field
 }
 

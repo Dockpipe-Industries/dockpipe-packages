@@ -14,19 +14,23 @@ var (
 	// ErrThreadActionUnconfirmed indicates that the native write may have
 	// happened. Recheck the provider's state before attempting another action.
 	ErrThreadActionUnconfirmed = errors.New("codex thread action could not be confirmed")
-	errInvalidThreadAction     = errors.New("invalid codex thread action")
-	errStaleThreadAction       = errors.New("codex thread selection changed or is active")
+	// ErrThreadActionConfirmed accompanies a shutdown error only after the
+	// native reply and matching notice have already confirmed the write.
+	ErrThreadActionConfirmed = errors.New("codex thread action was confirmed")
+	errInvalidThreadAction   = errors.New("invalid codex thread action")
+	errStaleThreadAction     = errors.New("codex thread selection changed or is active")
 )
 
 // ThreadActionRequest identifies one reviewed selection from an active or
 // archived title-list page. Expected is the exact title and timestamp option.
 type ThreadActionRequest struct {
-	Action   string
-	Thread   string
-	Expected string
-	Name     string
-	Search   string
-	Cursor   string
+	Action             string
+	Thread             string
+	Expected           string
+	Name               string
+	Search             string
+	Cursor             string
+	IncludeDescendants bool // Confirms the native archive cascade for this thread.
 }
 
 type threadActionOperation struct {
@@ -51,7 +55,8 @@ func threadActionOperationFor(action string) (threadActionOperation, bool) {
 // Validate checks the action target, exact reviewed row, and title-list query.
 func (request ThreadActionRequest) Validate() error {
 	operation, ok := threadActionOperationFor(request.Action)
-	if !ok || !validID(request.Thread) || !validExpectedThreadOption(request.Expected) {
+	if !ok || !validID(request.Thread) || !validExpectedThreadOption(request.Expected) ||
+		request.IncludeDescendants != (request.Action == "archive") {
 		return errInvalidThreadAction
 	}
 	if request.Action == "rename" {
@@ -103,13 +108,13 @@ func ApplyThreadAction(parent context.Context, executable, workspace string, req
 	if !valid {
 		return errInvalidThreadAction
 	}
-	if err := request.Validate(); err != nil {
-		return err
-	}
 	return applyThreadAction(parent, inspectionLauncher(executable), cleanWorkspace, request)
 }
 
 func applyThreadAction(parent context.Context, launcher Launcher, workspace string, request ThreadActionRequest) error {
+	if err := request.Validate(); err != nil {
+		return err
+	}
 	operation, _ := threadActionOperationFor(request.Action)
 	observation := &threadActionObservation{request: request, operation: operation, confirmed: make(chan struct{})}
 	supervisor, err := newInspectionSupervisor(launcher, observation)
@@ -122,7 +127,11 @@ func applyThreadAction(parent context.Context, launcher Launcher, workspace stri
 	if err == nil {
 		err = supervisor.applyThreadAction(ctx, workspace, observation)
 	}
-	return errors.Join(err, supervisor.shutdownInspection())
+	shutdownErr := supervisor.shutdownInspection()
+	if err == nil && shutdownErr != nil {
+		return errors.Join(ErrThreadActionConfirmed, shutdownErr)
+	}
+	return errors.Join(err, shutdownErr)
 }
 
 func (s *Supervisor) applyThreadAction(ctx context.Context, workspace string, observation *threadActionObservation) error {
@@ -166,7 +175,7 @@ func (s *Supervisor) applyThreadAction(ctx context.Context, workspace string, ob
 	if request.Action == "rename" {
 		params["name"] = request.Name
 	}
-	reply, err := client.requestOrdered(actionCtx, observation.operation.method, params, nil, func() error {
+	reply, err := client.requestThreadAction(actionCtx, observation.operation.method, params, func() error {
 		observation.mayDispatch.Store(true)
 		return nil
 	})
@@ -179,16 +188,7 @@ func (s *Supervisor) applyThreadAction(ctx context.Context, workspace string, ob
 	if !validThreadActionReply(reply, workspace, request) {
 		return ErrThreadActionUnconfirmed
 	}
-	select {
-	case <-observation.confirmed:
-		if s.ownsLifecycleClient(client) {
-			return nil
-		}
-	case <-client.done:
-	case <-actionCtx.Done():
-		return errors.Join(actionCtx.Err(), ErrThreadActionUnconfirmed)
-	}
-	return ErrThreadActionUnconfirmed
+	return observation.waitConfirmation(actionCtx, client.done)
 }
 
 func inactiveInspectionThread(thread inspectionThread) bool {
@@ -224,6 +224,23 @@ type threadActionObservation struct {
 	notices     int
 }
 
+// The caller has validated the reply. Preserve an already matched notice
+// when the reader closes the transport immediately afterward.
+func (o *threadActionObservation) waitConfirmation(ctx context.Context, disconnected <-chan struct{}) error {
+	select {
+	case <-o.confirmed:
+		return nil
+	case <-disconnected:
+	case <-ctx.Done():
+	}
+	select {
+	case <-o.confirmed:
+		return nil
+	default:
+		return errors.Join(ctx.Err(), ErrThreadActionUnconfirmed)
+	}
+}
+
 func (o *threadActionObservation) handleNotification(method string, raw json.RawMessage) DisconnectReason {
 	o.notices++
 	if o.notices > maxInspectionNotices {
@@ -252,7 +269,15 @@ func (o *threadActionObservation) handleNotification(method string, raw json.Raw
 		return DisconnectMalformedEnvelope
 	}
 	var threadID string
-	if json.Unmarshal(fields["threadId"], &threadID) != nil || threadID != o.request.Thread {
+	if json.Unmarshal(fields["threadId"], &threadID) != nil || !validID(threadID) {
+		return DisconnectCorrelationMismatch
+	}
+	if threadID != o.request.Thread {
+		if method == "thread/archived" && o.request.IncludeDescendants {
+			// The native cascade can emit a separate archive notice for
+			// each descendant. Only the selected thread confirms the action.
+			return ""
+		}
 		return DisconnectCorrelationMismatch
 	}
 	if method == "thread/status/changed" {
