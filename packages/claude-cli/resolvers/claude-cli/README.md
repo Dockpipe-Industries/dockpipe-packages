@@ -44,13 +44,19 @@ Malformed frames and frames larger than one MiB fail without forwarding their
 contents. A bounded queue applies output backpressure. If the host stops
 reading, the adapter stops the child and abandons stalled delivery after a
 bounded period without write progress. Terminal delivery requires an open, draining
-host. Turn processing and host delivery share one five-minute deadline that starts
-after dependency probes complete; each metadata probe has a separate five-second
-limit. The host write-idle limit remains independent of that shared turn budget.
+host. Turn processing and ordinary event enqueueing share one five-minute deadline
+that starts after dependency probes complete; each metadata probe has a separate
+five-second limit. Cleanup and final delivery can extend beyond the turn deadline.
+Final delivery has its own two-second absolute budget, including queued events.
+The host write-idle limit remains independent of both budgets.
 A successful direct-child exit is insufficient to confirm completion: the adapter
 drains the reader through stdout EOF, including buffered trailing records. If an
 inherited pipe prevents EOF for two seconds after child exit, the outcome is
-`unknown` and the owned process group is cleaned up.
+`unknown` and the owned process group is cleaned up. This EOF deadline applies
+even when a descendant continues producing records. A reader fault also yields
+`unknown`; it is never treated as clean EOF. Cancellation remains active while
+waiting for the child to exit after EOF. Prompts must encode as strict UTF-8
+before any probe or turn process starts.
 
 Permissions remain in Claude Code. The adapter explicitly uses `--permission-mode
 default`, without bypass flags or auto-approved tool lists. Existing provider and
@@ -62,8 +68,12 @@ MCP tools. This is a tool prohibition, not an operating-system
 sandbox: installed CLI customizations, hooks and existing provider configuration
 still belong to the user and may run. Do not use it to contain an untrusted CLI.
 
-POSIX cancellation terminates the owned process group, then escalates to SIGKILL
-and reaps the child. Windows terminates the direct CLI child; descendant process
+POSIX exit checks use `waitid(WNOWAIT)` where available, retaining the leader
+without reaping it while stdout is drained. Cleanup sends TERM and KILL before
+reaping the leader, so the numeric process-group identity remains reserved during
+both signals. Platforms without nonreaping exit observation clean up the reserved
+group before obtaining the final wait status; teardown cannot be mistaken for a
+successful zero exit. A reaped leader is never signalled again. Windows terminates the direct CLI child; descendant process
 cleanup and native Windows execution still need qualification. No live model
 calls are made by the package tests.
 
@@ -81,7 +91,9 @@ usage, tool labels, permission refusal, signed-out and revoked authentication,
 malformed and oversized output, missing executable, unsupported capabilities,
 cancellation, EOF, shared post-probe deadlines, reader/writer startup failures,
 buffered malformed/duplicate/conflicting records after child exit, descendant-held
-stdout, turn timeout and POSIX process reaping. Fixture success is not
+stdout, continuous descendant output, reader faults, cancellation after stdout
+EOF, invalid Unicode prompts, final delivery bounds, turn timeout and POSIX
+signal-before-reap ordering with and without nonreaping observation. Fixture success is not
 live provider qualification. Authorized live Claude-only chat, interruption,
 resume, supported installed versions, macOS/Windows execution and distribution
 remain acceptance work; no live credentials or model calls were used here.

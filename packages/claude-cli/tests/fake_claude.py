@@ -88,6 +88,20 @@ if scenario == "trailing_duplicate":
     event(result)
 if scenario == "trailing_conflict":
     event({"type": "system", "session_id": "conflicting-session"})
+if scenario == "closed_stdout_wait":
+    sys.stdout.close()
+    time.sleep(0.5)
+if scenario == "flood_after_exit":
+    child_code = (
+        "import json,time\n"
+        "for _ in range(3000):\n"
+        " print(json.dumps({'type':'system'}),flush=True)\n"
+        " time.sleep(0.01)\n"
+    )
+    descendant = subprocess.Popen([sys.executable, "-c", child_code])
+    if pid_file:
+        with open(pid_file + ".child", "w", encoding="utf-8") as stream:
+            stream.write(str(descendant.pid))
 if scenario == "held_stdout":
     descendant = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     if pid_file:
