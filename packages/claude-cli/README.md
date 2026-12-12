@@ -41,15 +41,18 @@ the tool name, excluding inputs and outputs. Token counts use the final Claude
 are outside this version's host contract. An exit without a provider result is
 `unknown`, never successful. A provider error or permission denial fails clearly.
 Malformed frames and frames larger than one MiB fail without forwarding their
-contents. A bounded queue applies output backpressure. Turns have a five-minute
+contents. A bounded queue applies output backpressure. If the host stops
+reading, the adapter stops the child and abandons stalled delivery after a
+bounded wait. Terminal delivery requires an open, draining host. Turns have a five-minute
 limit; metadata probes each have a five-second limit.
 
 Permissions remain in Claude Code. The adapter explicitly uses `--permission-mode
 default`, without bypass flags or auto-approved tool lists. Existing provider and
 managed permission rules still apply. Permission requests cannot be approved by
 this JSONL protocol; use the provider terminal to resolve a denied request and
-retry. With `read_only:true`, the adapter passes `--tools ""` to disable all model
-tools, including read tools. This is a tool prohibition, not an operating-system
+retry. With `read_only:true`, the adapter requires safe mode, disables built-in
+tools, restricts MCP configuration to an empty selection and explicitly denies
+MCP tools. This is a tool prohibition, not an operating-system
 sandbox: installed CLI customizations, hooks and existing provider configuration
 still belong to the user and may run. Do not use it to contain an untrusted CLI.
 

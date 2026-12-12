@@ -1,7 +1,6 @@
 """Portable protocol and process ownership tests using a fake installed CLI."""
 
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -26,21 +25,19 @@ class AdapterTests(unittest.TestCase):
     def run_adapter(self, scenario="success", request=None, cancel=False, close_input=False):
         """Keep host input open until completion, as required by the cancel protocol."""
         with tempfile.TemporaryDirectory() as directory:
-            executable = Path(directory) / "claude"
-            executable.write_text(f"#!{sys.executable}\n" + FAKE.read_text().split("\n", 1)[1])
-            executable.chmod(0o700)
             capture = Path(directory) / "capture.json"
             environment = {
                 **os.environ,
-                "CLAUDE_CLI_BIN": str(executable),
                 "FAKE_CLAUDE_SCENARIO": scenario,
                 "FAKE_CLAUDE_CAPTURE": str(capture),
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
+            command = [sys.executable, str(Path(__file__).with_name("launch_fixture.py"))]
             if scenario == "missing":
+                command = [sys.executable, str(ADAPTER)]
                 environment["CLAUDE_CLI_BIN"] = str(Path(directory) / "missing")
             process = subprocess.Popen(
-                [sys.executable, str(ADAPTER)], stdin=subprocess.PIPE,
+                command, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment,
             )
             try:
@@ -82,17 +79,20 @@ class AdapterTests(unittest.TestCase):
         arguments = captured["arguments"]
         self.assertEqual(arguments[arguments.index("--resume") + 1], "native-session-123")
         self.assertEqual(arguments[arguments.index("--tools") + 1], "")
+        self.assertEqual(arguments[arguments.index("--disallowedTools") + 1], "mcp__*")
+        self.assertIn("--strict-mcp-config", arguments)
+        self.assertIn("--safe-mode", arguments)
         self.assertEqual(arguments[arguments.index("--permission-mode") + 1], "default")
         self.assertNotIn(captured["prompt"], arguments)
         self.assertNotIn("--dangerously-skip-permissions", arguments)
 
     def test_refuses_a_different_session_and_preserves_unknown_usage(self):
-        events = adapter.ClaudeEvents("expected")
+        emit = mock.Mock()
+        events = adapter.ClaudeEvents(emit, "expected")
         with self.assertRaises(adapter.AdapterError):
             events.accept({"type": "system", "session_id": "other"})
 
-        with mock.patch.object(adapter, "emit") as emit:
-            events.accept({"type": "result", "subtype": "success"})
+        events.accept({"type": "result", "subtype": "success"})
         emit.assert_not_called()
 
     def test_expected_failures(self):
@@ -129,13 +129,58 @@ class AdapterTests(unittest.TestCase):
             environment = {
                 **os.environ, "FAKE_CLAUDE_SCENARIO": "hang", "FAKE_CLAUDE_PID": str(pid_file),
             }
-            with mock.patch.dict(os.environ, environment), mock.patch.object(adapter, "TURN_SECONDS", 0.1):
-                with mock.patch("sys.stdout", new=io.StringIO()):
-                    status, _ = adapter.run_turn(str(FAKE), adapter.StartRequest("test"), threading.Event())
+            with mock.patch.dict(os.environ, environment), mock.patch.object(adapter, "TURN_SECONDS", 1):
+                status, _ = adapter.run_turn(
+                    [sys.executable, str(FAKE)], adapter.StartRequest("test"), threading.Event(), mock.Mock()
+                )
             self.assertEqual(status, "failure")
-            pid = int(pid_file.read_text())
-            with self.assertRaises(ProcessLookupError):
+            self.assert_exited(int(pid_file.read_text()))
+            self.assert_exited(int(pid_file.with_suffix(".child").read_text()))
+
+    def assert_exited(self, pid):
+        for _ in range(100):
+            try:
                 os.kill(pid, 0)
+                stat = Path(f"/proc/{pid}/stat")
+                if stat.exists() and stat.read_bytes().rsplit(b") ", 1)[1].startswith(b"Z "):
+                    return
+            except (ProcessLookupError, FileNotFoundError):
+                return
+            time.sleep(0.02)
+        self.fail(f"Fixture process {pid} survived cleanup")
+
+    def test_nested_json_is_a_protocol_error(self):
+        nested = "[" * 2000 + "0" + "]" * 2000
+        payload = '{"v":1,"op":"start","prompt":"test","state_dir":' + nested + '}\n'
+        result = subprocess.run(
+            [sys.executable, str(ADAPTER)], input=payload, text=True, capture_output=True,
+            check=True, timeout=5,
+        )
+        self.assertEqual(json.loads(result.stdout)["status"], "failure")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX child liveness probe")
+    def test_blocked_output_cannot_prevent_child_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid = Path(directory) / "pid"
+            environment = {**os.environ, "FAKE_CLAUDE_SCENARIO": "flood", "FAKE_CLAUDE_PID": str(pid)}
+            with subprocess.Popen(
+                [sys.executable, str(Path(__file__).with_name("launch_fixture.py"))],
+                env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            ) as process:
+                try:
+                    process.stdin.write(b'{"v":1,"op":"start","prompt":"test"}\n')
+                    process.stdin.flush()
+                    for _ in range(200):
+                        if pid.exists() and pid.stat().st_size:
+                            break
+                        time.sleep(0.02)
+                    process.stdin.write(b'{"op":"cancel"}\n')
+                    process.stdin.flush()
+                    self.assertEqual(process.wait(timeout=6), 0)
+                    self.assert_exited(int(pid.read_text()))
+                finally:
+                    if process.poll() is None:
+                        process.kill()
 
 
 if __name__ == "__main__":

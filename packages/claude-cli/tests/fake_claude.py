@@ -4,6 +4,7 @@
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -17,7 +18,7 @@ if arguments == ["--help"]:
         print("--print")
     else:
         print("--print --input-format --output-format --include-partial-messages "
-              "--verbose --resume --model --permission-mode --tools")
+              "--verbose --resume --model --permission-mode --tools --safe-mode --strict-mcp-config --disallowedTools")
     sys.exit(0)
 if arguments == ["auth", "status"]:
     print(json.dumps({"loggedIn": scenario != "signed_out"}))
@@ -35,7 +36,16 @@ if pid_file:
     with open(pid_file, "w", encoding="utf-8") as stream:
         stream.write(str(os.getpid()))
 
+if scenario == "flood":
+    message = {"type": "assistant", "message": {"content": [{"type": "text", "text": "a" * 65536}]}}
+    while True:
+        print(json.dumps(message), flush=True)
+
 if scenario == "hang":
+    if pid_file:
+        descendant = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        with open(pid_file + ".child", "w", encoding="utf-8") as stream:
+            stream.write(str(descendant.pid))
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     time.sleep(30)
 if scenario == "malformed":

@@ -55,9 +55,44 @@ class StartRequest:
         return cls(prompt, value.get("model"), value.get("thread"), value.get("read_only", False))
 
 
-def emit(event_type: str, **fields):
-    """Write exactly one framed provider event; never write CLI diagnostics."""
-    print(json.dumps({"type": event_type, **fields}), flush=True)
+class HostWriter:
+    """Bound delivery without making child cleanup depend on a draining host."""
+
+    def __init__(self, cancelled):
+        self.cancelled = cancelled
+        self.frames = queue.Queue(maxsize=8)
+        self.worker = threading.Thread(target=self._write, daemon=True)
+        self.worker.start()
+
+    def _write(self):
+        try:
+            while True:
+                frame = self.frames.get()
+                if frame is None:
+                    return
+                remaining = memoryview(frame)
+                while remaining:
+                    count = os.write(sys.stdout.fileno(), remaining)
+                    if not count:
+                        raise BrokenPipeError
+                    remaining = remaining[count:]
+        except OSError:
+            self.cancelled.set()
+
+    def emit(self, event_type, **fields):
+        frame = json.dumps({"type": event_type, **fields}, ensure_ascii=False)
+        try:
+            self.frames.put((frame + "\n").encode("utf-8"), timeout=0.5)
+        except queue.Full as error:
+            raise AdapterError("Host stopped consuming provider events") from error
+
+    def finish(self, status, text):
+        try:
+            self.emit("done", status=status, text=text)
+            self.frames.put(None, timeout=0.5)
+        except (AdapterError, queue.Full):
+            return
+        self.worker.join(timeout=1)
 
 
 def stop_process(process):
@@ -84,10 +119,10 @@ def stop_process(process):
         process.wait(timeout=2)
 
 
-def probe(executable: str, arguments: list[str], cancelled):
+def probe(executable: list[str], arguments: list[str], cancelled):
     """Run a bounded metadata probe without exposing its output or credentials."""
     process = subprocess.Popen(
-        [executable, *arguments],
+        [*executable, *arguments],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -98,7 +133,8 @@ def probe(executable: str, arguments: list[str], cancelled):
     def collect():
         output.put(process.stdout.read(MAX_LINE_BYTES + 1))
 
-    threading.Thread(target=collect, daemon=True).start()
+    collector = threading.Thread(target=collect, daemon=True)
+    collector.start()
     try:
         deadline = time.monotonic() + PREFLIGHT_SECONDS
         while True:
@@ -119,10 +155,12 @@ def probe(executable: str, arguments: list[str], cancelled):
         raise AdapterError("Claude CLI dependency check timed out") from None
     finally:
         stop_process(process)
-        process.stdout.close()
+        collector.join(timeout=0.5)
+        if not collector.is_alive():
+            process.stdout.close()
 
 
-def validate_cli(executable: str, cancelled):
+def validate_cli(executable: list[str], cancelled, read_only):
     """Require a v2 CLI with structured streaming, resume, and provider-owned sign-in."""
     version = probe(executable, ["--version"], cancelled)
     if not re.match(r"2\.\d+\.\d+", version.strip()):
@@ -132,6 +170,8 @@ def validate_cli(executable: str, cancelled):
         "--print", "--output-format", "--include-partial-messages", "--verbose",
         "--resume", "--model", "--permission-mode", "--tools", "--input-format",
     )
+    if read_only:
+        required_flags += ("--strict-mcp-config", "--disallowedTools", "--safe-mode")
     if any(flag not in help_text for flag in required_flags):
         raise AdapterError("Claude CLI lacks required structured streaming capabilities")
     auth = json.loads(probe(executable, ["auth", "status"], cancelled))
@@ -142,7 +182,8 @@ def validate_cli(executable: str, cancelled):
 class ClaudeEvents:
     """Normalize Claude CLI records while avoiding duplicate complete-message text."""
 
-    def __init__(self, expected_thread=None):
+    def __init__(self, emit, expected_thread=None):
+        self.emit = emit
         self.expected_thread = expected_thread
         self.reported_thread = False
         self.saw_delta = False
@@ -158,7 +199,7 @@ class ClaudeEvents:
             if not self.reported_thread:
                 self.expected_thread = thread
                 self.reported_thread = True
-                emit("thread", thread=thread)
+                self.emit("thread", thread=thread)
         event_type = record["type"]
         if event_type == "stream_event":
             event = record.get("event", {})
@@ -167,7 +208,7 @@ class ClaudeEvents:
             delta = event.get("delta", {})
             if event.get("type") == "content_block_delta" and isinstance(delta, dict):
                 if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
-                    emit("delta", text=delta["text"])
+                    self.emit("delta", text=delta["text"])
                     self.saw_delta = True
         elif event_type == "assistant":
             message = record.get("message", {})
@@ -178,9 +219,9 @@ class ClaudeEvents:
                     raise AdapterError("Malformed Claude CLI content block")
                 if block.get("type") == "text" and not self.saw_delta:
                     if isinstance(block.get("text"), str):
-                        emit("delta", text=block["text"])
+                        self.emit("delta", text=block["text"])
                 elif block.get("type") == "tool_use":
-                    emit("tool", text=str(block.get("name", "tool")))
+                    self.emit("tool", text=str(block.get("name", "tool")))
             self.saw_delta = False
         elif event_type == "result":
             if self.result is not None:
@@ -197,7 +238,7 @@ class ClaudeEvents:
                 raise AdapterError("Malformed Claude CLI token counts")
             if input_tokens < 0 or output_tokens < 0:
                 raise AdapterError("Malformed Claude CLI token counts")
-            emit("usage", input=input_tokens, output=output_tokens)
+            self.emit("usage", input=input_tokens, output=output_tokens)
 
 
 def read_host_line():
@@ -222,7 +263,7 @@ def watch_control(cancelled):
             return
         try:
             value = json.loads(line)
-        except (ValueError, UnicodeError):
+        except (ValueError, RecursionError):
             cancelled.set()
             return
         if not isinstance(value, dict) or value.get("op") == "cancel":
@@ -258,14 +299,15 @@ def read_events(stream, events, cancelled):
                 continue
 
 
-def run_turn(executable: str, request: StartRequest, cancelled):
+def run_turn(executable: list[str], request: StartRequest, cancelled, emit):
     """Own one Claude process and return one terminal status after cleanup."""
     arguments = [
-        executable, "--print", "--input-format", "text", "--output-format", "stream-json",
+        *executable, "--print", "--input-format", "text", "--output-format", "stream-json",
         "--verbose", "--include-partial-messages", "--permission-mode", "default",
     ]
     if request.read_only:
-        arguments.extend(["--tools", ""])
+        arguments.extend(["--safe-mode", "--tools", "", "--strict-mcp-config"])
+        arguments.extend(["--disallowedTools", "mcp__*"])
     if request.model:
         arguments.extend(["--model", request.model])
     if request.thread:
@@ -282,7 +324,7 @@ def run_turn(executable: str, request: StartRequest, cancelled):
         target=read_events, args=(process.stdout, events, cancelled), daemon=True,
     )
     reader.start()
-    normalized = ClaudeEvents(request.thread)
+    normalized = ClaudeEvents(emit, request.thread)
     deadline = time.monotonic() + TURN_SECONDS
     try:
         def write_prompt():
@@ -324,16 +366,20 @@ def run_turn(executable: str, request: StartRequest, cancelled):
     finally:
         cancelled.set()
         stop_process(process)
-        reader.join(timeout=2)
-        writer.join(timeout=2)
-        process.stdout.close()
-        if not process.stdin.closed:
+        # A descendant can retain an inherited pipe. Never acquire a buffered
+        # stream lock from the main thread while the owning thread is blocked.
+        reader.join(timeout=0.5)
+        writer.join(timeout=0.5)
+        if not reader.is_alive():
+            process.stdout.close()
+        if not writer.is_alive() and not process.stdin.closed:
             process.stdin.close()
 
 
-def main():
+def main(command=None):
     """Serve one Agents v1 turn without invoking a shell or handling credentials."""
     cancelled = threading.Event()
+    output = HostWriter(cancelled)
     for signal_name in ("SIGTERM", "SIGINT"):
         signal.signal(getattr(signal, signal_name), lambda *_: cancelled.set())
     try:
@@ -342,21 +388,23 @@ def main():
             raise AdapterError("Missing or oversized start request")
         request = StartRequest.parse(raw)
         threading.Thread(target=watch_control, args=(cancelled,), daemon=True).start()
-        executable = shutil.which(os.environ.get("CLAUDE_CLI_BIN", "claude"))
-        if not executable:
-            raise AdapterError("Claude CLI executable missing; install Claude Code separately")
-        validate_cli(executable, cancelled)
+        if command is None:
+            executable = shutil.which(os.environ.get("CLAUDE_CLI_BIN", "claude"))
+            if not executable:
+                raise AdapterError("Claude CLI executable missing; install Claude Code separately")
+            command = [executable]
+        validate_cli(command, cancelled, request.read_only)
         if cancelled.is_set():
             status, text = "cancelled", "Turn cancelled"
         else:
-            status, text = run_turn(executable, request, cancelled)
+            status, text = run_turn(command, request, cancelled, output.emit)
     except AdapterError as error:
         status, text = "failure", str(error)
-    except (ValueError, UnicodeError, OSError, TypeError, AttributeError):
+    except (ValueError, RecursionError, OSError, TypeError, AttributeError, subprocess.TimeoutExpired):
         status, text = "failure", "Claude CLI protocol or process failure"
     if cancelled.is_set() and status == "failure" and text.startswith("Turn cancelled"):
         status, text = "cancelled", "Turn cancelled"
-    emit("done", status=status, text=text)
+    output.finish(status, text)
 
 
 if __name__ == "__main__":
