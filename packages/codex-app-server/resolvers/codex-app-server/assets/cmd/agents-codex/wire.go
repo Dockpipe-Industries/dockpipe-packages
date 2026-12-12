@@ -33,6 +33,7 @@ type inputMessage struct {
 	Reasoning      string          `json:"reasoning"`
 	Thread         string          `json:"thread"`
 	Search         json.RawMessage `json:"search,omitempty"`
+	Cursor         json.RawMessage `json:"cursor,omitempty"`
 	ReadOnly       bool            `json:"read_only"`
 	TerminalOutput bool            `json:"terminal_output,omitempty"`
 	StateDir       string          `json:"state_dir"`
@@ -69,22 +70,26 @@ func (message inputMessage) inlineImage() (appserversupervisor.InlineImage, erro
 	return appserversupervisor.ParseInlineImage(dataURL)
 }
 
-func (message inputMessage) inspectionRequest() (appserversupervisor.InspectionRequest, error) {
+func (message inputMessage) inspectionRequest() (appserversupervisor.InspectionRequest, string, error) {
 	request := appserversupervisor.InspectionRequest{
 		Section: appserversupervisor.InspectionSection(message.Section),
 		Thread:  message.Thread,
 	}
 	if message.Search != nil {
 		if request.Section != appserversupervisor.InspectThreads && request.Section != appserversupervisor.InspectArchivedThreads {
-			return request, errors.New("search requires a thread list section")
+			return request, "", errors.New("search requires a thread list section")
 		}
 		var search *string
 		if json.Unmarshal(message.Search, &search) != nil || search == nil {
-			return request, errors.New("search must be a string")
+			return request, "", errors.New("search must be a string")
 		}
 		request.Search = *search
 	}
-	return request, request.Validate()
+	var cursor string
+	if message.Cursor != nil && (json.Unmarshal(message.Cursor, &cursor) != nil || cursor == "") {
+		return request, "", appserversupervisor.ErrInspectionCursor
+	}
+	return request, cursor, request.Validate()
 }
 
 func validText(value string) bool {
@@ -108,6 +113,7 @@ type outputMessage struct {
 	ReasoningOutput     *uint64           `json:"reasoning_output,omitempty"`
 	Status              string            `json:"status,omitempty"`
 	Efforts             []string          `json:"efforts,omitempty"`
+	NextCursor          string            `json:"next_cursor,omitempty"`
 	Options             *[]questionOption `json:"options,omitempty"`
 	unconfirmedShutdown bool
 }

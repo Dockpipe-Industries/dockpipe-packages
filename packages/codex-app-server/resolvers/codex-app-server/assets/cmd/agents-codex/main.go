@@ -78,9 +78,10 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	}
 	var prompt appserversupervisor.PromptInput
 	var inspectionRequest appserversupervisor.InspectionRequest
+	var inspectionCursor string
 	switch request.Operation {
 	case "start":
-		if request.Section != "" || request.Choice != nil || request.Search != nil || !validText(request.Prompt) ||
+		if request.Section != "" || request.Choice != nil || request.Search != nil || request.Cursor != nil || !validText(request.Prompt) ||
 			(request.Model != "" && !identifier.MatchString(request.Model)) ||
 			(request.Reasoning != "" && !identifier.MatchString(request.Reasoning)) ||
 			(request.Thread != "" && !identifier.MatchString(request.Thread)) {
@@ -98,7 +99,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.TerminalOutput {
 			return terminal("failure", "Invalid Codex inspection request.")
 		}
-		inspectionRequest, err = request.inspectionRequest()
+		inspectionRequest, inspectionCursor, err = request.inspectionRequest()
 		if err != nil {
 			return terminal("failure", "Invalid Codex inspection request.")
 		}
@@ -119,7 +120,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		return terminal("failure", err.Error())
 	}
 	if request.Operation == "inspect" {
-		return inspect(ctx, scanner, workspace, codex, inspectionRequest, output)
+		return inspect(ctx, scanner, workspace, codex, inspectionRequest, inspectionCursor, output)
 	}
 	adapter, err := newAdapter(request, workspace, codex, output)
 	if err != nil {
@@ -136,7 +137,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			if err != nil {
 				return
 			}
-			if message.Image != nil || message.TerminalOutput || message.Search != nil || message.Thread != "" {
+			if message.Image != nil || message.TerminalOutput || message.Search != nil || message.Cursor != nil || message.Thread != "" {
 				continue
 			}
 			select {

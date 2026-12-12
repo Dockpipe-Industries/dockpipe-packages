@@ -137,6 +137,14 @@ identify the role and position within the returned preview. Text longer
 than 4096 UTF-8 bytes is truncated with a marker inside that limit. Thread
 browsing uses read-only native requests and the ordinary 1 MiB reply limit.
 
+The `thread_pages` capability adds an optional `next_cursor` on the successful
+`done` event of a browsable section. Send it back as `cursor` with the same
+section and filters. Cursors use up to 2048 printable ASCII bytes without
+spaces. Thread-list cursors come from Codex. History cursors are bound to the
+thread ID, workspace and exact returned turns. Each history continuation
+returns the preceding page in chronological order. A changed thread history
+requires starting again without a cursor.
+
 ## Validation
 
 Use the pinned Dockpipe CLI and an explicit Go toolchain to run the package hook.

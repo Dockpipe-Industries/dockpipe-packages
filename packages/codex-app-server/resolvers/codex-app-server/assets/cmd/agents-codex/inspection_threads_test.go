@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +19,7 @@ const (
 	fixtureInspectionExtraRPC    = "AGENTS_CODEX_FIXTURE_INSPECTION_EXTRA_RPC"
 	fixtureThreadID              = "fixture-thread-id"
 	fixtureThreadTruncation      = "\n[Message truncated]"
+	fixtureNativeThreadCursor    = "native!cursor+/~"
 )
 
 var fixtureThreadSearch = strings.Repeat("é", 128)
@@ -44,11 +47,140 @@ func TestInspectThreadListsAreScopedAndBounded(t *testing.T) {
 				t.Fatalf("unexpected projected thread rows: %+v", messages[:2])
 			}
 			assertThreadInspectionProjection(t, messages[:2])
+			if messages[2].NextCursor != fixtureNativeThreadCursor {
+				t.Fatal("first thread list page did not preserve the native cursor")
+			}
+			request.Cursor = inspectionCursorJSON(t, messages[2].NextCursor)
+			final := scriptedTurn(t, request, func(outputMessage) (*inputMessage, bool) { return nil, false })
+			checkEvents(t, final, "success", "option", "done")
+			if final[0].ID != "fixture-last" || final[1].NextCursor != "" {
+				t.Fatalf("final native list page was incorrect: %+v", final)
+			}
+			assertThreadInspectionProjection(t, final[:1])
 		})
 	}
+	t.Run("repeated native cursor", func(t *testing.T) {
+		t.Setenv(fixtureInspectionMode, "threads-repeated-cursor")
+		request := inputMessage{Version: 1, Operation: "inspect", Section: "threads", Cursor: inspectionCursorJSON(t, fixtureNativeThreadCursor)}
+		messages := scriptedTurn(t, request, func(outputMessage) (*inputMessage, bool) { return nil, false })
+		assertInvalidThreadCursor(t, messages, fixtureNativeThreadCursor)
+	})
 	if _, err := os.Stat(unusedState); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("thread inspection opened continuation state: %v", err)
 	}
+}
+
+func TestInspectThreadHistoryPagesAreBoundToScopedHistory(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	t.Setenv(fixtureInspectionMode, "thread-history-pages")
+	request := inputMessage{Version: 1, Operation: "inspect", Section: "thread_messages", Thread: fixtureThreadID, StateDir: state}
+	noControls := func(outputMessage) (*inputMessage, bool) { return nil, false }
+	start := scriptedTurn(t, request, noControls)
+	assertFixtureHistoryPage(t, start, 72, 135, 1, true)
+	cursor := start[len(start)-1].NextCursor
+	request.Cursor = inspectionCursorJSON(t, cursor)
+
+	earlier := scriptedTurn(t, request, noControls)
+	assertFixtureHistoryPage(t, earlier, 8, 71, 65, true)
+	request.Cursor = inspectionCursorJSON(t, earlier[len(earlier)-1].NextCursor)
+	final := scriptedTurn(t, request, noControls)
+	assertFixtureHistoryPage(t, final, 1, 7, 129, false)
+	if _, err := os.Stat(state); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("history paging opened continuation state: %v", err)
+	}
+
+	request.Cursor = inspectionCursorJSON(t, cursor)
+	t.Run("changed history", func(t *testing.T) {
+		t.Setenv(fixtureInspectionMode, "thread-history-pages-changed")
+		messages := scriptedTurn(t, request, noControls)
+		assertInvalidThreadCursor(t, messages, cursor)
+	})
+	t.Run("invalid end index", func(t *testing.T) {
+		tampered := rewriteFixtureHistoryCursor(t, cursor, func(data []byte) {
+			binary.BigEndian.PutUint32(data[len(data)-4:], 2)
+		})
+		invalid := request
+		invalid.Cursor = inspectionCursorJSON(t, tampered)
+		assertInvalidThreadCursor(t, scriptedTurn(t, invalid, noControls), tampered)
+	})
+	for _, name := range []string{"different workspace", "different thread", "unknown version"} {
+		t.Run(name, func(t *testing.T) {
+			marker := filepath.Join(t.TempDir(), "unexpected-launch")
+			t.Setenv(fixtureInspectionStartMarker, marker)
+			invalid := request
+			switch name {
+			case "different workspace":
+				original, err := os.Getwd()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chdir(t.TempDir()); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := os.Chdir(original); err != nil {
+						t.Error(err)
+					}
+				})
+			case "different thread":
+				invalid.Thread = "other-thread"
+			case "unknown version":
+				invalid.Cursor = inspectionCursorJSON(t, rewriteFixtureHistoryCursor(t, cursor, func(data []byte) {
+					data[0]++
+				}))
+			}
+			assertInvalidThreadCursor(t, scriptedTurn(t, invalid, noControls), cursor)
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("malformed or unscoped history cursor started a native read: %v", err)
+			}
+		})
+	}
+}
+
+func assertFixtureHistoryPage(t *testing.T, messages []outputMessage, first, last, startPosition int, expectCursor bool) {
+	t.Helper()
+	count := last - first + 1
+	if len(messages) != count+1 {
+		t.Fatalf("expected %d messages and a terminal result, got %d events", count, len(messages))
+	}
+	for index, message := range messages[:count] {
+		if message.ID != fmt.Sprintf("assistant-%d", index+startPosition) ||
+			message.Text != fmt.Sprintf("Paged history %d", index+first) || message.NextCursor != "" {
+			t.Fatalf("message %d has unexpected paging content: %+v", index, message)
+		}
+	}
+	done := messages[count]
+	if done.Type != "done" || done.Status != "success" || (done.NextCursor != "") != expectCursor ||
+		strings.Contains(done.NextCursor, "Paged history") || strings.Contains(done.NextCursor, fixtureThreadID) {
+		t.Fatal("incorrect history page terminal result")
+	}
+}
+
+func assertInvalidThreadCursor(t *testing.T, messages []outputMessage, cursor string) {
+	t.Helper()
+	checkEvents(t, messages, "failure", "done")
+	if messages[0].NextCursor != "" || strings.Contains(messages[0].Text, cursor) {
+		t.Fatal("failed inspection emitted an opaque cursor")
+	}
+}
+
+func inspectionCursorJSON(t *testing.T, cursor string) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func rewriteFixtureHistoryCursor(t *testing.T, cursor string, update func([]byte)) string {
+	t.Helper()
+	data, err := base64.RawURLEncoding.Strict().DecodeString(cursor)
+	if err != nil {
+		t.Fatal("expected a canonical binary history cursor")
+	}
+	update(data)
+	return base64.RawURLEncoding.EncodeToString(data)
 }
 
 func TestInspectThreadHistoryProjectsOnlyRecentMessages(t *testing.T) {
@@ -96,6 +228,7 @@ func TestInspectThreadRejectsChangedScopesAndMalformedResponses(t *testing.T) {
 		{mode: "thread-message-alias", section: "thread_messages", thread: fixtureThreadID},
 		{mode: "thread-history-oversized", section: "thread_messages", thread: fixtureThreadID},
 		{mode: "threads-malformed", section: "threads"},
+		{mode: "threads-malformed-cursor", section: "threads"},
 	} {
 		t.Run(test.mode, func(t *testing.T) {
 			t.Setenv(fixtureInspectionMode, test.mode)
@@ -127,6 +260,16 @@ func TestInspectRejectsIncompatibleThreadFiltersBeforeNativeLaunch(t *testing.T)
 		{Operation: "inspect", Section: "thread_messages"},
 		{Operation: "inspect", Section: "thread_messages", Thread: "../other-thread"},
 		{Operation: "inspect", Section: "thread_messages", Thread: fixtureThreadID, Search: json.RawMessage(`""`)},
+		{Operation: "start", Prompt: "Unexpected start", Cursor: json.RawMessage(`"native"`)},
+		{Operation: "inspect", Section: "models", Cursor: json.RawMessage(`"native"`)},
+		{Operation: "inspect", Section: "threads", Cursor: json.RawMessage(`""`)},
+		{Operation: "inspect", Section: "threads", Cursor: json.RawMessage(`null`)},
+		{Operation: "inspect", Section: "threads", Cursor: json.RawMessage(`5`)},
+		{Operation: "inspect", Section: "threads", Cursor: inspectionCursorJSON(t, "space separated")},
+		{Operation: "inspect", Section: "threads", Cursor: inspectionCursorJSON(t, "é")},
+		{Operation: "inspect", Section: "threads", Cursor: inspectionCursorJSON(t, "control\x7f")},
+		{Operation: "inspect", Section: "threads", Cursor: inspectionCursorJSON(t, strings.Repeat("x", 2049))},
+		{Operation: "inspect", Section: "thread_messages", Thread: fixtureThreadID, Cursor: inspectionCursorJSON(t, "not-a-history-cursor")},
 	} {
 		request.Version = 1
 		messages := scriptedTurn(t, request, func(outputMessage) (*inputMessage, bool) { return nil, false })
@@ -175,6 +318,7 @@ func fakeInspectionThreadReply(request fakeRequest, mode, privateMarker string) 
 			SortDirection string  `json:"sortDirection"`
 			Archived      *bool   `json:"archived"`
 			Search        *string `json:"searchTerm"`
+			Cursor        *string `json:"cursor"`
 		}
 		archived := mode == "archived_threads"
 		if decoder.Decode(&params) != nil || params.Cwd != workspace || params.Limit != 32 || !params.StateOnly ||
@@ -199,7 +343,21 @@ func fakeInspectionThreadReply(request fakeRequest, mode, privateMarker string) 
 			"id": "fixture-unnamed", "cwd": workspace, "updatedAt": 1735603200,
 			"name": nil, "preview": "First preview line\r\n" + privateMarker,
 		}
-		return map[string]any{"data": []any{matching, foreign, preview}, "nextCursor": privateMarker}, nil
+		if params.Cursor != nil {
+			if *params.Cursor != fixtureNativeThreadCursor {
+				return nil, errors.New("incorrect native thread list cursor")
+			}
+			matching["id"] = "fixture-last"
+			if mode == "threads-repeated-cursor" {
+				return map[string]any{"data": []any{matching}, "nextCursor": fixtureNativeThreadCursor}, nil
+			}
+			return map[string]any{"data": []any{foreign, matching}, "nextCursor": nil}, nil
+		}
+		nextCursor := fixtureNativeThreadCursor
+		if mode == "threads-malformed-cursor" {
+			nextCursor = "invalid native cursor"
+		}
+		return map[string]any{"data": []any{matching, foreign, preview}, "nextCursor": nextCursor}, nil
 	}
 
 	var params struct {
@@ -236,6 +394,17 @@ func fakeInspectionThreadReply(request fakeRequest, mode, privateMarker string) 
 }
 
 func fakeInspectionHistory(mode, privateMarker string) []any {
+	if mode == "thread-history-pages" || mode == "thread-history-pages-changed" {
+		items := make([]map[string]string, 0, 135)
+		for index := 1; index <= 135; index++ {
+			text := fmt.Sprintf("Paged history %d", index)
+			if mode == "thread-history-pages-changed" && index == 1 {
+				text = "Updated older history"
+			}
+			items = append(items, map[string]string{"type": "agentMessage", "text": text})
+		}
+		return []any{map[string]any{"items": items}}
+	}
 	var old []any
 	for index := 1; index <= 66; index++ {
 		old = append(old, map[string]string{"type": "agentMessage", "id": privateMarker, "text": fmt.Sprintf("Stored message %d", index)})
