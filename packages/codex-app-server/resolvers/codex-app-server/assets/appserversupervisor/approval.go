@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -712,6 +713,10 @@ func (s *Supervisor) approvalPresentationLocked(kind pendingKind, params serverR
 		cwd, valid := boundedLocalPath(params.Cwd)
 		if !valid || !validToolText(cwd, maxLocalPathBytes) || strings.ContainsAny(cwd, "\r\n\t") ||
 			!validToolText(params.Command, 4096) || strings.TrimSpace(params.Command) == "" {
+			return ""
+		}
+		canonical, err := filepath.EvalSymlinks(cwd)
+		if err != nil || canonical != cwd {
 			return ""
 		}
 		for root := range s.lifecycle.declaredRoots {

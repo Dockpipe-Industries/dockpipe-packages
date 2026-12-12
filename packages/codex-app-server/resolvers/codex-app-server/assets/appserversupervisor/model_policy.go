@@ -167,7 +167,7 @@ func (s *Supervisor) Catalog(ctx context.Context) (providersession.ModelReasonin
 	}
 	stored := cloneModelReasoningCatalog(catalog)
 	s.modelCatalog = &stored
-	s.defaultModel, s.defaultReasoning = advertisedDefaults(result)
+	s.defaultModel = advertisedDefaultModel(result)
 	s.mu.Unlock()
 	return cloneModelReasoningCatalog(catalog), nil
 }
@@ -525,7 +525,6 @@ type modelCatalogResponse struct {
 type modelCatalogEntry struct {
 	ID                        string            `json:"id"`
 	IsDefault                 bool              `json:"isDefault"`
-	DefaultReasoningEffort    string            `json:"defaultReasoningEffort"`
 	SupportedReasoningEfforts []json.RawMessage `json:"supportedReasoningEfforts"`
 }
 
@@ -552,46 +551,29 @@ func (s *Supervisor) PreferredModelReasoning(ctx context.Context, requested, eff
 		}
 	}
 
-	selected := ""
-	desired := effort
-	if desired == "" {
-		desired = PinnedReasoningEffort
+	if effort == "" {
+		effort = PinnedReasoningEffort
 	}
-	for _, option := range catalog.Options {
-		if option.ModelRef != model {
-			continue
-		}
-		if option.ReasoningRef == desired {
-			return model, desired, nil
-		}
-		if selected == "" || option.ReasoningRef == s.defaultReasoning[model] {
-			selected = option.ReasoningRef
-		}
-	}
-	if selected == "" || effort != "" {
+	selection := providersession.ModelReasoningSelection{CatalogRef: catalog.CatalogRef, ModelRef: model, ReasoningRef: effort}
+	if selection.Validate(catalog) != nil {
 		return "", "", ErrModelPolicyRejected
 	}
-	return model, selected, nil
+	return model, effort, nil
 }
 
-func advertisedDefaults(result json.RawMessage) (string, map[string]string) {
+func advertisedDefaultModel(result json.RawMessage) string {
 	var response modelCatalogResponse
 	if json.Unmarshal(result, &response) != nil {
-		return "", nil
+		return ""
 	}
 	var defaultModel string
-	defaultReasoning := make(map[string]string, len(response.Data))
 	for _, raw := range response.Data {
 		var model modelCatalogEntry
-		if json.Unmarshal(raw, &model) != nil {
-			continue
-		}
-		if model.IsDefault && (defaultModel == "" || model.ID < defaultModel) {
+		if json.Unmarshal(raw, &model) == nil && model.IsDefault && (defaultModel == "" || model.ID < defaultModel) {
 			defaultModel = model.ID
 		}
-		defaultReasoning[model.ID] = model.DefaultReasoningEffort
 	}
-	return defaultModel, defaultReasoning
+	return defaultModel
 }
 
 type modelCatalogEffort struct {

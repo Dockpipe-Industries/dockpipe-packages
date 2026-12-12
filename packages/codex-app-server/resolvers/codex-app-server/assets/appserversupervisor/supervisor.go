@@ -224,7 +224,6 @@ type Supervisor struct {
 	initializationInfo     InitializationInfo
 	modelCatalog           *providersession.ModelReasoningCatalog
 	defaultModel           string
-	defaultReasoning       map[string]string
 	nativePolicyCatalog    *NativePolicyCatalog
 	capabilityCatalog      *CapabilityCatalog
 	effectivePolicy        *providersession.EffectivePolicySnapshot

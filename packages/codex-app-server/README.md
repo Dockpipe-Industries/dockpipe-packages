@@ -16,8 +16,8 @@ An interrupted transport with an unconfirmed outcome reports `unknown`.
 An Agents start request can name a model advertised by Codex, or use the
 provider's advertised default. A request can select `low`, `medium`, `high`,
 or `xhigh` reasoning when that model advertises the requested effort. With no
-explicit effort, the adapter prefers `high` and uses an advertised effort if
-the model lacks it. A native thread can be resumed for a new prompt
+explicit effort, the adapter requires the pinned `high` default to be
+advertised for the selected model. A native thread can be resumed for a new prompt
 when this adapter has verified its idle state in the same workspace and policy.
 A turn consumes that prior idle claim before dispatch. The adapter saves a new
 claim only after a terminal event, an idle notification, and child shutdown.
