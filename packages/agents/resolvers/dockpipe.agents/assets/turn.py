@@ -182,6 +182,7 @@ class Turn:
         self.cancelled_before_launch = False
         self.dispatch_started = False
         self.startup_failed_before_dispatch = False
+        self.confirmed_action_shutdown = False
         self.writer_stopped = False
         self.forced_kill = False
         self.lock = threading.Lock()
@@ -219,6 +220,9 @@ class Turn:
             if self.writer_shutdown.is_set() or self.completion_received:
                 return False
             operation = message.get("op")
+            if operation == "start" and self.stopping:
+                self.cancelled_before_launch = True
+                return False
             if operation in ("inspect", "thread_action") and self._inspection_stopped_locked():
                 return False
             if operation in ("start", "inspect", "thread_action"):
@@ -480,22 +484,13 @@ class Turn:
             self.deadline_at = time.monotonic() + MAX_SECONDS
             return True
 
-    def _late_session_drained(self):
-        """Verify a cancelled, unsent adapter has no remaining session members."""
-        if not self.owns_group or sys.platform != "linux":
-            return False
-        try:
-            # Leave the process unreaped so the session ID stays pinned.
-            os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOWAIT)
-        except OSError:
-            return False
-        return session_drained(self.process.pid)
-
     def _startup_session_drained(self, deadline):
         """Observe an undispatched child's exit before reaping its pinned group."""
         if not self.owns_group or sys.platform != "linux":
             return False
         while True:
+            if time.monotonic() >= deadline:
+                return False
             try:
                 observed = os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
             except OSError:
@@ -555,6 +550,13 @@ class Turn:
             if self._line(final=True):
                 raise ValueError("Unexpected data after completion.")
             code = self._finish_process()
+            if (
+                self.request.get("op") == "thread_action" and code != 0
+                and result["status"] == "success"
+                and result.get("thread") == self.request["thread"]
+                and result.get("id") == self.request["action"]
+            ):
+                self.confirmed_action_shutdown = True
             with self.lock:
                 timely = self.cancelled_at is None and time.monotonic() < self.deadline_at
             if result["status"] != "success" or code == 0 and timely:
@@ -577,28 +579,32 @@ class Turn:
             if deadline is not None:
                 deadline.cancel()
             self.kill()
+            undispatched_chat = (
+                not self.inspection and not self.dispatch_started
+                and (self.cancelled_before_launch or self.startup_failed_before_dispatch)
+            )
             if self.process:
-                late_chat = not self.inspection and self.cancelled_before_launch
-                startup_unsent = not self.inspection and self.startup_failed_before_dispatch
-                drained = late_chat and self._late_session_drained()
-                startup_by = time.monotonic() + self._pipe_timeout(1)
-                if startup_unsent:
-                    drained = self._startup_session_drained(startup_by)
+                cleanup_by = time.monotonic() + self._pipe_timeout(1)
+                if undispatched_chat:
+                    with self.lock:
+                        if self.cancelled_at is not None:
+                            cleanup_by = self.cancelled_at + CANCEL_CONFIRM_SECONDS
+                drained = undispatched_chat and self._startup_session_drained(cleanup_by)
                 while True:
                     try:
                         with self.reap_lock:
-                            timeout = 1 if self.inspection or late_chat else self._pipe_timeout(1)
-                            if startup_unsent:
-                                timeout = max(0, startup_by - time.monotonic())
+                            timeout = 1 if self.inspection else self._pipe_timeout(1)
+                            if undispatched_chat:
+                                timeout = max(0, cleanup_by - time.monotonic())
                             self.process.wait(timeout=timeout)
                     except subprocess.TimeoutExpired:
-                        if not self.inspection and not late_chat:
+                        if not self.inspection:
                             reap_pending = True
                             break
-                        # Keep the inspection slot or undispatched chat
-                        # reservation while the late child is still alive.
+                        # Inspection slots remain owned until the child exits.
+                        # Chat ownership continues after its bounded callback.
                     else:
-                        if late_chat or startup_unsent:
+                        if undispatched_chat:
                             self.writer_stopped = drained
                         break
                 if self.reader.ident is None:
@@ -609,11 +615,13 @@ class Turn:
                     self.process.stdin.close()
                 elif self.writer.is_alive():
                     self.writer.join(timeout=self._pipe_timeout(1))
-            if self.startup_failed_before_dispatch and not self.writer_stopped:
+            if undispatched_chat and not self.writer_stopped:
                 terminal = {
                     "type": "done", "status": "unknown",
                     "text": "Prompt was not sent, but provider shutdown is unconfirmed. Check its processes before continuing.",
                 }
+            elif self.cancelled_before_launch and not self.dispatch_started and self.writer_stopped:
+                terminal = {"type": "done", "status": "cancelled"}
             try:
                 self.callback(terminal)
             finally:

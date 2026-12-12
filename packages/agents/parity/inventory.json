@@ -654,7 +654,7 @@
       "schema_file": "ClientRequest.json",
       "operation": "thread/archive",
       "status": "implemented",
-      "ui": "Chat options > Provider catalog > Provider threads > Titles > Archive",
+      "ui": "Chat options > Provider catalog > Provider threads > Titles > Archive with descendants",
       "test": "tests/test_ui_provider_threads.py test_archive_confirms_exact_native_row_and_uses_current_page_cursor",
       "anchors": [
         {
@@ -670,7 +670,7 @@
           "literal": "\"thread/archive\""
         }
       ],
-      "limitation": "Requires confirmation of an indexed inactive thread in this workspace. No automatic retry after uncertain delivery. Threads bound to local conversations cannot be archived."
+      "limitation": "Requires confirmation of an indexed inactive thread in this workspace. No automatic retry after uncertain delivery. The target cannot be bound to a local conversation. Explicit consent covers eligible descendants even across workspaces."
     },
     {
       "id": "ClientRequest:thread/compact/start",
@@ -1266,7 +1266,7 @@
       "schema_file": "ServerNotification.json",
       "operation": "thread/archived",
       "status": "implemented",
-      "ui": "Chat options > Provider catalog > Provider threads > Titles > Archive",
+      "ui": "Chat options > Provider catalog > Provider threads > Titles > Archive with descendants",
       "test": "tests/test_ui_provider_threads.py test_archive_confirms_exact_native_row_and_uses_current_page_cursor",
       "anchors": [
         {
@@ -1615,7 +1615,7 @@
     {
       "id": "desktop:archive",
       "operation": "thread/archive + thread/unarchive",
-      "ui": "Chat options > Archive or Chat options > Provider catalog > Provider threads > Titles > Archive or Restore",
+      "ui": "Chat options > Archive or Chat options > Provider catalog > Provider threads > Titles > Archive with descendants or Restore",
       "test": "README.md native matrix: archive",
       "anchors": [
         {
@@ -1628,7 +1628,7 @@
         }
       ],
       "supported_route": "Local archive and retention, plus confirmed provider archive and restore from active and archived title lists.",
-      "limitation": "Native changes apply only to inactive indexed workspace threads. Local cleanup does not remove provider history."
+      "limitation": "The selected target must be an inactive indexed workspace thread. Archive can also affect eligible descendants outside the workspace. Restoring the parent may leave descendants archived. Local cleanup does not remove provider history."
     },
     {
       "id": "desktop:multimodal",

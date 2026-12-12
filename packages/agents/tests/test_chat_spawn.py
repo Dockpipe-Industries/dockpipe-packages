@@ -9,6 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -29,7 +30,6 @@ class PendingSpawn:
         self.allow_spawn_return = threading.Event()
         self.reap_entered = threading.Event()
         self.allow_reap = threading.Event()
-        self.first_wait = True
 
     def launch(self, turn):
         self.child = self.spawn(turn)
@@ -44,15 +44,12 @@ class PendingSpawn:
         return getattr(self.child, name)
 
     def wait(self, timeout):
-        if self.first_wait:
-            self.first_wait = False
-            raise subprocess.TimeoutExpired(self.child.args, timeout)
+        started = time.monotonic()
         self.reap_entered.set()
-        if not self.allow_reap.wait(timeout=6):
-            self.child.kill()
-            self.child.communicate(timeout=2)
-            raise RuntimeError("test did not release the reap gate")
-        return self.child.wait(timeout=timeout)
+        if not self.allow_reap.wait(timeout=timeout):
+            raise subprocess.TimeoutExpired(self.child.args, timeout)
+        remaining = max(0, timeout - (time.monotonic() - started))
+        return self.child.wait(timeout=remaining)
 
     def release(self):
         self.allow_spawn_return.set()
@@ -131,7 +128,7 @@ class ChatSpawnTests(unittest.TestCase):
 
     def assert_undispatched_outcome(self, backend, rid, turn, *, writer_stopped):
         run = backend.run(rid)
-        self.assertEqual(run["status"], "cancelled")
+        self.assertEqual(run["status"], "cancelled" if writer_stopped else "unknown")
         self.assertEqual(run["source"], "unsent_prompt")
         self.assertEqual(backend.conversation(self.cid)["draft"], self.prompt)
         self.assertIsNotNone(turn.process.returncode)
@@ -196,6 +193,29 @@ class ChatSpawnTests(unittest.TestCase):
             )
         finally:
             reopened.close()
+
+    def test_late_child_reports_unknown_within_budget_and_keeps_reaping_owner(self):
+        recorded = threading.Event()
+        original_record = self.backend._record
+
+        def record(rid, event):
+            original_record(rid, event)
+            if event["type"] == "done":
+                recorded.set()
+
+        with patch.object(self.backend, "_record", side_effect=record), patch("turn.CANCEL_CONFIRM_SECONDS", 0.25):
+            with self.blocked_turn() as (rid, turn, pending):
+                self.backend.cancel(rid)
+                pending.allow_spawn_return.set()
+                self.assertTrue(pending.reap_entered.wait(timeout=2), "late child never reached bounded reap")
+                self.assertTrue(recorded.wait(timeout=1), "late adapter confirmation exceeded Stop budget")
+                self.assertEqual(self.backend.run(rid)["status"], "unknown")
+                self.assertEqual(self.backend.run(rid)["source"], "unsent_prompt")
+                self.assertEqual(self.backend.conversation(self.cid)["draft"], self.prompt)
+                self.assertEqual(self.writer_reservation(), rid)
+                self.assertTrue(turn.worker.is_alive(), "pending child lost its cleanup owner")
+                self.assertFalse(self.marker.exists())
+        self.assert_undispatched_outcome(self.backend, rid, turn, writer_stopped=False)
 
     def test_stop_during_failed_launch_preserves_cancellation_and_draft(self):
         entered = threading.Event()

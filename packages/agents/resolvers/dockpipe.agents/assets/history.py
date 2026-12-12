@@ -1,6 +1,6 @@
 """Workspace history. Only the chat owner may reconcile interrupted runs."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import groupby
@@ -205,6 +205,26 @@ class History:
         self.db.execute("UPDATE conversations SET updated=? WHERE id=?", (time.time(), cid))
         self.append(rid, "user", prompt)
         return rid
+
+    @contextmanager
+    def event_transaction(self, stopping):
+        """Keep SQLite lock waits out of the Stop budget, including commit.
+
+        The caller holds the history lock throughout. A busy database follows
+        the same recovery path as any other failure to record an event.
+        """
+        if not stopping:
+            with self.db:
+                yield
+            return
+
+        timeout = self.db.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.db.execute("PRAGMA busy_timeout=0")
+        try:
+            with self.db:
+                yield
+        finally:
+            self.db.execute(f"PRAGMA busy_timeout={timeout:d}")
 
     def append(self, rid, role, text):
         self.db.execute(

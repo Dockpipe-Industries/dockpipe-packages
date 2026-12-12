@@ -53,14 +53,17 @@ can contain sensitive text. Agents keeps them out of local history and
 doesn't send them to a model or attach them to your current chat.
 
 When the provider supports thread changes, use **Titles** to select an
-active thread and choose **Rename…** or **Archive…**. Turn on **Archived
+active thread and choose **Rename…** or **Archive with descendants…**. Turn on **Archived
 only** to **Restore…** a thread. Review the provider, thread ID, title or
 preview and update time. These actions change provider history, which
 other applications may share. Close any external session using that
 thread. **Chat options → Archive** still affects only the local chat.
 
-Finish running turns before making a change. Agents protects threads
-linked to its local conversations from provider archiving. If the title
+Finish running turns before making a change. You cannot select a thread
+linked to a local conversation as the archive target. Codex may archive
+eligible spawned descendants too, including threads in other workspaces.
+Agents checks the selected parent only. Confirm the entire scope using
+the checkbox or cancel. Restoring the parent may leave descendants archived. If the title
 or page changes, search and review again. Closing the browser cannot undo
 a dispatched change. After any uncertain result, check both active and
 archived threads before trying another action.
@@ -168,7 +171,10 @@ without waiting for the operating system to finish launching it. A process
 that arrives after cancellation is terminated before receiving your prompt.
 The workspace stays reserved during cleanup. If you close the window during
 startup, the desktop process can remain in the background until cleanup
-finishes and the unsent draft is saved.
+finishes and the unsent draft is saved. A pending provider thread change
+also retains workspace ownership until its worker exits. While stopping,
+Agents continues to record output when storage is available. If SQLite is
+busy, Agents reports a storage failure without waiting for the lock.
 
 If a writable provider exits without confirming shutdown, Agents reserves the
 workspace across restarts. Read-only work remains available. Check the provider
@@ -290,10 +296,15 @@ the selected `thread` ID and `expected` (the displayed title or preview,
 one LF, then its UTC timestamp). The optional `search` and `cursor` refer
 to the original title-list page. A rename also requires `name`, a
 printable title of up to 256 UTF-8 bytes with normalized spacing.
+Archive additionally requires the `archive_descendants` capability and
+explicit `"include_descendants": true` consent. Omit this field otherwise.
 Revalidate the identity, workspace, list entry and inactive status
 before writing. Return only `done`. Success must include the exact
 `thread` ID and the requested action as `id`. Use `unknown` if the
 provider might have changed the thread without confirming the result.
+An exact success receipt followed by EOF and a nonzero exit means the
+change was confirmed but provider shutdown is uncertain. Check for a
+remaining process before continuing.
 
 One process handles one turn. The first UTF-8 JSON line contains `v: 1`,
 `op: "start"`, `prompt`, `read_only` and the private `state_dir`. Optional

@@ -2,6 +2,7 @@
 
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
+import re
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QTextCursor
@@ -26,7 +27,7 @@ from PySide6.QtWidgets import (
 import backend
 from backend import validate_title_search
 from ui_common import BACKEND_ERRORS, plain_label
-from ui_composer import confirm_text
+from ui_composer import confirm_text, normalize_editor_text
 from ui_history_pages import HistoryPages
 
 
@@ -56,10 +57,12 @@ class ProviderThreadsDialog(QDialog):
         self.paging = "thread_pages" in capabilities
         self.message_search = self.supports_message_search(provider)
         self.thread_actions = callable(thread_action) and self.supports_thread_actions(provider)
+        self.archive_descendants = self.thread_actions and self.supports_archive_descendants(provider)
         self._thread_action = thread_action
         self.future = None
         self._action_future = None
-        self._writing = False
+        self._pending_action = None
+        self._action_notice = ""
         self._direction = 0
         self._section = None
         self._preview_section = None
@@ -180,6 +183,13 @@ class ProviderThreadsDialog(QDialog):
             and {"threads", "archived_threads"}.issubset(provider.get("inspect", ()))
         )
 
+    @staticmethod
+    def supports_archive_descendants(provider):
+        return (
+            ProviderThreadsDialog.supports_thread_actions(provider)
+            and "archive_descendants" in provider.get("capabilities", ())
+        )
+
     def _searching_messages(self):
         return self.search_mode.currentData() == "messages"
 
@@ -206,7 +216,7 @@ class ProviderThreadsDialog(QDialog):
     def _action_target(self):
         item = self.threads.currentItem()
         if (
-            self._closed or self._writing or self.future is not None or not self.thread_actions
+            self._closed or self._pending_action or self.future is not None or not self.thread_actions
             or self._searching_messages() or item is None
         ):
             return None
@@ -223,9 +233,10 @@ class ProviderThreadsDialog(QDialog):
         visible = self.thread_actions and not self._searching_messages()
         archived = self.archived.isChecked()
         enabled = self._action_target() is not None
-        self.archive_button.setText("Restore…" if archived else "Archive…")
-        self.archive_button.setVisible(visible)
-        self.archive_button.setEnabled(enabled)
+        self.archive_button.setText("Restore…" if archived else "Archive with descendants…")
+        archive_available = archived or self.archive_descendants
+        self.archive_button.setVisible(visible and archive_available)
+        self.archive_button.setEnabled(enabled and archive_available)
         self.rename_button.setVisible(visible and not archived)
         self.rename_button.setEnabled(enabled and not archived)
 
@@ -239,7 +250,7 @@ class ProviderThreadsDialog(QDialog):
             pending.cancel()
 
     def _invalidate(self):
-        if self._writing and not self._closed:
+        if self._pending_action and not self._closed:
             return
         self._cancel()
         self.threads.clear()
@@ -247,6 +258,7 @@ class ProviderThreadsDialog(QDialog):
         self.message_pages.reset()
         self._clear_preview()
         self._preview_section = None
+        self._action_notice = ""
         self.status.setText("Press Enter to search.")
         self._update_action_buttons()
 
@@ -258,7 +270,7 @@ class ProviderThreadsDialog(QDialog):
         self.query.clear()
 
     def _selection_changed(self):
-        if self._writing:
+        if self._pending_action:
             return
         self._cancel()
         self._clear_preview()
@@ -274,7 +286,7 @@ class ProviderThreadsDialog(QDialog):
             self.status.setText("Up to 32 matches per page. Titles may include prompt excerpts.")
 
     def search(self):
-        if self._closed or self._writing:
+        if self._closed or self._pending_action:
             return
         self._invalidate()
         query = self.query.text().strip()
@@ -311,7 +323,7 @@ class ProviderThreadsDialog(QDialog):
             self.open_selected()
 
     def _open_preview(self, section):
-        if self._closed or self._writing:
+        if self._closed or self._pending_action:
             return
         self.message_pages.reset()
         self._clear_preview()
@@ -328,7 +340,7 @@ class ProviderThreadsDialog(QDialog):
         self._load(self._preview_section, direction, **arguments)
 
     def _load(self, section, direction, **arguments):
-        if self._closed or self._writing:
+        if self._closed or self._pending_action:
             return
         self._cancel()
         self._direction = direction
@@ -357,6 +369,8 @@ class ProviderThreadsDialog(QDialog):
         target = self._action_target()
         if target is None or target.archived != (action == "restore"):
             return
+        if action == "archive" and not self.archive_descendants:
+            return
         title, updated = target.expected.split("\n", 1)
         name = None
         if action == "rename":
@@ -373,9 +387,10 @@ class ProviderThreadsDialog(QDialog):
                 return
 
         verb = action.capitalize()
+        action_label = "Archive thread and eligible spawned descendants" if action == "archive" else verb
         details = (
             f"Provider · {self.provider_name}\nNative thread · {target.thread}\n"
-            f"Current title or preview · {title}\nUpdated at (UTC) · {updated}\nAction · {verb}"
+            f"Current title or preview · {title}\nUpdated at (UTC) · {updated}\nAction · {action_label}"
         )
         if name is not None:
             details += f"\nNew title · {name}"
@@ -383,19 +398,37 @@ class ProviderThreadsDialog(QDialog):
             "This changes the provider’s thread index. Local chats, drafts, and history use a separate store. "
             "Other open provider sessions may be using this thread and may see the change."
         )
-        if not confirm_text(self, f"{verb} provider thread", description, details, f"{verb} thread"):
+        review_options = {}
+        dispatch_options = {}
+        review_title = f"{verb} provider thread"
+        confirm_label = f"{verb} thread"
+        if action == "archive":
+            review_title = "Archive provider thread and descendants"
+            confirm_label = "Archive with descendants"
+            description += (
+                " Archiving can include all eligible spawned descendants, including threads in other workspaces. "
+                "Restoring the parent may leave those descendants archived."
+            )
+            review_options["opt_in"] = "Include eligible descendants, even in other workspaces"
+            dispatch_options["include_descendants"] = True
+        elif action == "restore":
+            description += " Restoring this thread may leave its descendants archived."
+        if not confirm_text(self, review_title, description, details, confirm_label, **review_options):
             return
         if self._action_target() != target:
             self._show_stale_action()
             return
 
-        self._writing = True
+        self._pending_action = action
         self._set_page_controls(False)
-        self.status.setText("Changing the provider thread… The provider request can continue after this window closes.")
+        changing = "Archiving the provider thread and eligible descendants…" if action == "archive" else (
+            "Changing the provider thread…"
+        )
+        self.status.setText(f"{changing} The provider request can continue after this window closes.")
         try:
             self._action_future = self._thread_action(
                 self.provider_id, action, target.thread, target.expected,
-                name=name, search=target.search, cursor=target.cursor,
+                name=name, search=target.search, cursor=target.cursor, **dispatch_options,
             )
         except ValueError as error:
             self._action_finished(confirmed=False, rejection=str(error))
@@ -426,26 +459,55 @@ class ProviderThreadsDialog(QDialog):
             return
         try:
             confirmed = self._action_future.result() is None
+        except backend.ConfirmedThreadActionShutdownError:
+            self._action_finished(
+                confirmed=True,
+                warning="Provider shutdown is unconfirmed. Check running processes before continuing.",
+            )
+            return
         except (CancelledError, *BACKEND_ERRORS):
             confirmed = False
         self._action_finished(confirmed=confirmed)
 
-    def _action_finished(self, *, confirmed, rejection=""):
+    def _action_finished(self, *, confirmed, rejection="", warning=""):
         self._poll.stop()
         self._action_future = None
-        self._writing = False
+        action = self._pending_action
+        self._pending_action = None
         if self._closed:
             return
         self._set_page_controls(True)
         if confirmed:
+            messages = {
+                "archive": "Archive confirmed. Eligible descendants may also be archived.",
+                "restore": "Restore confirmed. Descendants may remain archived.",
+                "rename": "Rename confirmed.",
+            }
+            notice = messages[action]
+            if warning:
+                self._invalidate()
+                self.status.setText(f"{notice} {warning}")
+                return
             self.search()
             if self.future is not None:
-                self.status.setText("Provider change confirmed. Refreshing the first page…")
+                self._action_notice = notice
+                self.status.setText(f"{notice} Refreshing the first page…")
+            else:
+                self.status.setText(f"{notice} {self.status.text()}")
         else:
             self._invalidate()
-            self.status.setText(
-                rejection or "Could not confirm the provider change. Search again to verify before taking another action."
-            )
+            message = "Could not confirm the provider change. Search again to verify before taking another action."
+            if action == "archive":
+                message = (
+                    "Could not confirm the archive. The thread and its descendants may have changed. "
+                    "Search again to verify before taking another action."
+                )
+            elif action == "restore":
+                message = (
+                    "Could not confirm the restore. Descendants may remain archived. "
+                    "Search again to verify before taking another action."
+                )
+            self.status.setText(rejection or message)
 
     def _clear_preview(self):
         self.preview.setExtraSelections([])
@@ -458,6 +520,7 @@ class ProviderThreadsDialog(QDialog):
         cursor = QTextCursor(document)
         highlights = []
         query = self.query.text().strip() if matching else ""
+        pattern = re.compile(re.escape(query), re.IGNORECASE) if query else None
         palette = self.preview.palette()
         for index, row in enumerate(rows):
             if index:
@@ -465,10 +528,16 @@ class ProviderThreadsDialog(QDialog):
             role = "You" if row["id"].startswith("user-") else "Assistant"
             cursor.insertText(role + "\n")
             start = cursor.position()
-            cursor.insertText(row["text"])
-            if query:
-                match = document.find(query, start)
-                if not match.isNull():
+            text = row["text"]
+            cursor.insertText(text)
+            if pattern is not None:
+                found = pattern.search(text)
+                if found:
+                    match = QTextCursor(document)
+                    start_offset = len(normalize_editor_text(text[:found.start()]).encode("utf-16-le")) // 2
+                    end_offset = len(normalize_editor_text(text[:found.end()]).encode("utf-16-le")) // 2
+                    match.setPosition(start + start_offset)
+                    match.setPosition(start + end_offset, QTextCursor.MoveMode.KeepAnchor)
                     # Appending the next row must not extend a hit at the end.
                     match.setKeepPositionOnInsert(True)
                     highlight = QTextEdit.ExtraSelection()
@@ -496,7 +565,7 @@ class ProviderThreadsDialog(QDialog):
             self.status.setText("Could not search provider threads. Check the provider setup and try again.")
 
     def poll_result(self):
-        if self._writing:
+        if self._pending_action:
             self._poll_action()
             return
         if self.future is None or not self.future.done():
@@ -507,13 +576,17 @@ class ProviderThreadsDialog(QDialog):
         pending = self.future
         self.future = None
         self._update_action_buttons()
+        notice = self._action_notice
+        self._action_notice = ""
         try:
             rows = pending.result()
         except CancelledError:
             self.status.setText("Lookup cancelled.")
+            self._append_action_notice(notice)
             return
         except BACKEND_ERRORS:
             self._show_error()
+            self._append_action_notice(notice)
             return
         next_cursor = getattr(rows, "next_cursor", None) if self.paging else None
         self._pages.accept(self._direction, next_cursor)
@@ -547,6 +620,11 @@ class ProviderThreadsDialog(QDialog):
             self.status.setText("No matching provider threads on this page.")
         else:
             self.status.setText("No matching provider threads in this workspace.")
+        self._append_action_notice(notice)
+
+    def _append_action_notice(self, notice):
+        if notice:
+            self.status.setText(f"{notice} {self.status.text()}")
 
     @staticmethod
     def _compact_thread_match(text):
@@ -554,7 +632,6 @@ class ProviderThreadsDialog(QDialog):
         if len(lines) < 3:
             return text
         title, timestamp, excerpt = lines
-        excerpt = " ".join(excerpt.split())
         if len(excerpt) > MAX_LIST_EXCERPT:
             excerpt = excerpt[:MAX_LIST_EXCERPT] + "…"
         return f"{title}\n{timestamp}\n{excerpt}"

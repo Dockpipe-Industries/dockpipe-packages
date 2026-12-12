@@ -624,6 +624,9 @@ class ConversationWindow(AgentsSurface):
                         callable(getattr(self.backend, "thread_action", None))
                         and ProviderThreadsDialog.supports_thread_actions(provider)
                     )
+                    or self._catalog.archive_descendants != (
+                        self._catalog.thread_actions and ProviderThreadsDialog.supports_archive_descendants(provider)
+                    )
                 ))
             ):
                 self._close_catalog()
@@ -690,6 +693,9 @@ class ConversationWindow(AgentsSurface):
 
     def _apply_catalog_model(self, dialog, model, effort):
         if dialog is not self._catalog:
+            return
+        if self._model_dirty:
+            dialog.show_error("Save or correct the model edit in the chat before applying catalog settings.")
             return
 
         try:

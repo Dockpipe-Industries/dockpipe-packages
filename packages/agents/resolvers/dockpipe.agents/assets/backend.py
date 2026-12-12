@@ -80,6 +80,10 @@ class ThreadPage(list):
         self.next_cursor: str | None = next_cursor
 
 
+class ConfirmedThreadActionShutdownError(ValueError):
+    """A correlated native change succeeded, but provider shutdown is uncertain."""
+
+
 class WorkerStartError(ValueError):
     """A failed worker attempt was committed without dispatch."""
 
@@ -419,7 +423,8 @@ class Backend(History):
         *,
         name=None,
         search="",
-        cursor=None):
+        cursor=None,
+        include_descendants=False):
         """Perform one reviewed native metadata change without editing local history.
 
         Mutation ownership lasts through native cleanup, even if its Future is
@@ -428,6 +433,12 @@ class Backend(History):
         """
         if action not in ("archive", "restore", "rename"):
             raise ValueError("Unsupported native thread action.")
+        if type(include_descendants) is not bool:
+            raise ValueError("Descendant confirmation must be a boolean.")
+        if action == "archive" and not include_descendants:
+            raise ValueError("Review archiving this thread and its descendants before confirming.")
+        if action != "archive" and include_descendants:
+            raise ValueError("Only archive accepts descendant confirmation.")
         if not isinstance(thread, str) or not THREAD_ID.fullmatch(thread):
             raise ValueError("Select a valid native thread identity.")
         validate_thread_expected(expected)
@@ -477,6 +488,11 @@ class Backend(History):
                 return
             if not claim_completion():
                 return
+            if turn.confirmed_action_shutdown:
+                future.set_exception(ConfirmedThreadActionShutdownError(
+                    "Thread change was confirmed, but provider shutdown is unconfirmed. Refresh before making another change."
+                ))
+                return
             if event["status"] == "success":
                 if event.get("thread") == thread and event.get("id") == action:
                     future.set_result(None)
@@ -505,6 +521,8 @@ class Backend(History):
             if len(self.inspections) >= 4:
                 raise ValueError("No free metadata operation slots.")
             if action == "archive":
+                if "archive_descendants" not in provider.capabilities:
+                    raise ValueError("This provider cannot confirm descendant archiving.")
                 bound = self.db.execute(
                     "SELECT 1 FROM threads WHERE provider=? AND thread=? LIMIT 1", (provider_id, thread)
                 ).fetchone()
@@ -517,6 +535,8 @@ class Backend(History):
                 "thread": thread,
                 "expected": expected,
             }
+            if action == "archive":
+                request["include_descendants"] = True
             if name is not None:
                 request["name"] = name
             if search:
@@ -1229,7 +1249,7 @@ class Backend(History):
             turn is not None
             and (
                 status == "failure" and turn.launch_failed
-                or status == "cancelled" and turn.cancelled_before_launch
+                or turn.cancelled_before_launch and not turn.dispatch_started and status in ("failure", "cancelled", "unknown")
                 or turn.startup_failed_before_dispatch and status in ("failure", "cancelled", "unknown")
             )
         )
@@ -1276,7 +1296,7 @@ class Backend(History):
                 self.storage_failure = "Unable to save the outcome. Reopen Agents to reconcile history."
 
     def _event(self, rid, event):
-        with self.lock, self.db:
+        with self.lock, self.event_transaction(getattr(self.turns.get(rid), "stopping", False)):
             kind = event["type"]
             if kind in ("decision_received", "answer_received"):
                 receipts = self.pending_receipts.get(rid, {})
@@ -1591,12 +1611,15 @@ class Backend(History):
         chat_deadline = started + CHAT_CLOSE_SECONDS
         for _, turn in active:
             turn.worker.join(timeout=max(0, chat_deadline - time.monotonic()))
-        pending = [turn for _, turn in active if turn.worker.is_alive()]
+        action_workers = [turn for _, turn in inspections if turn.request.get("op") == "thread_action"]
+        owned_workers = [turn for _, turn in active]
+        owned_workers.extend(action_workers)
+        pending = [turn for turn in owned_workers if turn.worker.is_alive()]
         if not pending:
             self._finish_close([])
             return
 
-        # A late launch still owns its history transaction and writer slot.
+        # Late chat launches and native mutations retain workspace ownership.
         # Keep SQLite available to the worker without stalling window close.
         cleanup = threading.Thread(target=self._finish_close, args=(pending,), daemon=False)
         try:

@@ -4,7 +4,9 @@ from concurrent.futures import Future
 import unittest
 from unittest.mock import Mock, patch
 
-from test_ui_surfaces import QApplication, FakeBackend, QTest, Qt, create_window
+from test_ui_surfaces import QApplication, FakeBackend, QTest, Qt, QTimer, create_window
+
+from PySide6.QtWidgets import QCheckBox, QDialogButtonBox
 
 
 class ProviderThreadsTests(unittest.TestCase):
@@ -266,7 +268,7 @@ class ProviderThreadsTests(unittest.TestCase):
         }])
         self.assertIn("<b>Excerpt</b>", browser.threads.currentItem().text())
         self.assertTrue(browser.threads.currentItem().text().endswith("…"))
-        self.assertEqual(len(browser.threads.currentItem().text().splitlines()), 3)
+        self.assertIn("<b>Excerpt</b>\nmore", browser.threads.currentItem().text())
         self.assertTrue(browser.thread_pages.isHidden())
         self.assertEqual(len(self.pending), 2)
         browser.threads.itemActivated.emit(browser.threads.currentItem())
@@ -358,8 +360,10 @@ class ProviderThreadsTests(unittest.TestCase):
         browser.search_button.click()
         self.backend.inspect.assert_called_with("fake", "search_archived_threads", search="release")
 
-    def action_browser(self, *, paged=False):
+    def action_browser(self, *, paged=False, archive_descendants=True):
         self.provider["capabilities"].append("thread_actions")
+        if archive_descendants:
+            self.provider["capabilities"].append("archive_descendants")
         if paged:
             self.provider["capabilities"].append("thread_pages")
         self.backend.thread_action = Mock(side_effect=lambda *args, **kwargs: Future())
@@ -376,6 +380,7 @@ class ProviderThreadsTests(unittest.TestCase):
         selected = "Release title\n2026-01-02T12:00:00Z"
         self.finish_page(browser, [{"id": "native-2", "text": selected}], "third-page")
         self.assertTrue(browser.rename_button.isVisible())
+        self.assertEqual(browser.archive_button.text(), "Archive with descendants…")
 
         with patch("ui_provider_threads.confirm_text", return_value=False) as confirm:
             browser.archive_button.click()
@@ -383,6 +388,9 @@ class ProviderThreadsTests(unittest.TestCase):
         self.assertIn("provider’s thread index", confirm.call_args.args[2])
         self.assertIn("Local chats", confirm.call_args.args[2])
         self.assertIn("Other open provider sessions", confirm.call_args.args[2])
+        self.assertIn("other workspaces", confirm.call_args.args[2])
+        self.assertIn("leave those descendants archived", confirm.call_args.args[2])
+        self.assertIn("other workspaces", confirm.call_args.kwargs["opt_in"])
         self.assertIn("Provider · Fake provider", confirm.call_args.args[3])
         self.assertIn("Native thread · native-2", confirm.call_args.args[3])
         self.assertIn("Current title or preview · Release title", confirm.call_args.args[3])
@@ -391,7 +399,8 @@ class ProviderThreadsTests(unittest.TestCase):
         with patch("ui_provider_threads.confirm_text", return_value=True):
             browser.archive_button.click()
         self.backend.thread_action.assert_called_once_with(
-            "fake", "archive", "native-2", selected, name=None, search="release", cursor="second-page",
+            "fake", "archive", "native-2", selected,
+            name=None, search="release", cursor="second-page", include_descendants=True,
         )
         self.assertFalse(browser.archive_button.isEnabled())
         self.assertFalse(browser.rename_button.isEnabled())
@@ -404,6 +413,70 @@ class ProviderThreadsTests(unittest.TestCase):
         self.assertEqual(browser.thread_pages.label.text(), "Page 1")
         self.assertEqual(browser.threads.count(), 0)
         self.assertEqual(self.backend.snapshot()["conversations"], before)
+        self.assertIn("Eligible descendants may also be archived", browser.status.text())
+        self.finish_page(browser, [])
+        self.assertIn("Eligible descendants may also be archived", browser.status.text())
+
+    def test_archive_confirmation_requires_separate_checkbox_opt_in(self):
+        browser = self.action_browser()
+        self.load_titles(browser)
+        observed = {}
+
+        def opt_in_then_archive():
+            dialog = QApplication.activeModalWidget()
+            try:
+                checkbox = dialog.findChild(QCheckBox, "reviewOptIn")
+                footer = dialog.findChild(QDialogButtonBox)
+                archive = next(button for button in footer.buttons() if button.text() == "Archive with descendants")
+                cancel = footer.button(QDialogButtonBox.StandardButton.Cancel)
+                observed["unchecked"] = not checkbox.isChecked()
+                observed["disabled"] = not archive.isEnabled()
+                observed["cancel_default"] = cancel.isDefault()
+                archive.click()
+                observed["undispatched"] = not self.backend.thread_action.called
+                checkbox.click()
+                observed["enabled"] = archive.isEnabled()
+                archive.click()
+            finally:
+                if QApplication.activeModalWidget() is dialog:
+                    dialog.reject()
+
+        QTimer.singleShot(0, opt_in_then_archive)
+        browser.archive_button.click()
+        self.assertEqual(observed, {
+            "unchecked": True, "disabled": True, "cancel_default": True, "undispatched": True, "enabled": True,
+        })
+        self.assertTrue(self.backend.thread_action.call_args.kwargs["include_descendants"])
+
+    def test_archive_cascade_capability_is_required_only_for_archive(self):
+        browser = self.action_browser(archive_descendants=False)
+        self.load_titles(browser)
+        self.assertTrue(browser.archive_button.isHidden())
+        self.assertTrue(browser.rename_button.isEnabled())
+        browser._archive_or_restore()
+        self.backend.thread_action.assert_not_called()
+        browser.archived.click()
+        self.load_titles(browser)
+        self.assertTrue(browser.archive_button.isEnabled())
+        self.assertEqual(browser.archive_button.text(), "Restore…")
+
+    def test_confirmed_restore_with_uncertain_shutdown_does_not_retry(self):
+        from backend import ConfirmedThreadActionShutdownError
+
+        browser = self.action_browser()
+        browser.archived.click()
+        self.load_titles(browser)
+        before = self.backend.inspect.call_count
+        with patch("ui_provider_threads.confirm_text", return_value=True):
+            browser.archive_button.click()
+        browser._action_future.set_exception(ConfirmedThreadActionShutdownError("private provider details"))
+        browser.poll_result()
+        self.assertIn("Restore confirmed", browser.status.text())
+        self.assertIn("shutdown is unconfirmed", browser.status.text())
+        self.assertNotIn("private provider details", browser.status.text())
+        self.assertEqual(browser.threads.count(), 0)
+        self.assertEqual(self.backend.inspect.call_count, before)
+        self.backend.thread_action.assert_called_once()
 
     def test_restore_failure_clears_stale_rows_and_requires_explicit_search(self):
         browser = self.action_browser()
@@ -412,11 +485,13 @@ class ProviderThreadsTests(unittest.TestCase):
         self.assertEqual(browser.archive_button.text(), "Restore…")
         self.assertTrue(browser.rename_button.isHidden())
         before = self.backend.inspect.call_count
-        with patch("ui_provider_threads.confirm_text", return_value=True):
+        with patch("ui_provider_threads.confirm_text", return_value=True) as confirm:
             browser.archive_button.click()
         self.backend.thread_action.assert_called_once_with(
             "fake", "restore", "t1", "Same title\n2026-01-01T12:00:00Z", name=None, search="", cursor=None,
         )
+        self.assertNotIn("opt_in", confirm.call_args.kwargs)
+        self.assertIn("descendants archived", confirm.call_args.args[2])
         browser._action_future.set_exception(ValueError("private provider details"))
         browser.poll_result()
         self.assertEqual(browser.threads.count(), 0)
@@ -497,8 +572,8 @@ class ProviderThreadsTests(unittest.TestCase):
         browser = self.action_browser()
         self.load_titles(browser)
 
-        def lose_ability(*_):
-            self.provider["capabilities"].remove("thread_actions")
+        def lose_ability(*_args, **_options):
+            self.provider["capabilities"].remove("archive_descendants")
             return True
 
         with patch("ui_provider_threads.confirm_text", side_effect=lose_ability):
@@ -513,7 +588,7 @@ class ProviderThreadsTests(unittest.TestCase):
         with patch("ui_provider_threads.confirm_text", return_value=True):
             browser.archive_button.click()
         self.assertEqual(browser.status.text(), "This thread is linked to a local chat.")
-        self.assertFalse(browser._writing)
+        self.assertIsNone(browser._pending_action)
         self.assertIsNone(browser._action_future)
         self.backend.inspect.assert_called_once()
 
@@ -545,3 +620,25 @@ class ProviderThreadsTests(unittest.TestCase):
         excerpt = "p" * 104 + query + "z"
         self.finish_page(browser, [{"id": "t1", "text": "Title\nTimestamp\n" + excerpt}])
         self.assertTrue(browser.threads.currentItem().text().endswith(query + "…"))
+
+    def test_message_hit_highlights_raw_nonbreaking_space_after_unicode_prefix(self):
+        browser = self.message_search_browser()
+        query = "release\u00a0notes"
+        browser.query.setText(query)
+        browser.search_button.click()
+        self.finish_page(browser, [{"id": "t1", "text": "Title"}])
+        browser.match_button.click()
+        match = "RELEASE\u00a0notes"
+        self.finish_page(browser, [{"id": "user-1", "text": f"Before\r\n🚲 {match} after"}])
+        highlights = browser.preview.extraSelections()
+        self.assertEqual(len(highlights), 1)
+        self.assertEqual(highlights[0].cursor.selection().toRawText(), match)
+        self.assertEqual(browser.preview.textCursor().position(), highlights[0].cursor.selectionStart())
+
+    def test_message_excerpt_preserves_repeated_spaces(self):
+        browser = self.message_search_browser()
+        browser.query.setText("release  notes")
+        browser.search_button.click()
+        row = "Title\nTimestamp\nSee release  notes for details."
+        self.finish_page(browser, [{"id": "t1", "text": row}])
+        self.assertEqual(browser.threads.currentItem().text(), row)

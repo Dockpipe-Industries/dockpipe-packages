@@ -34,7 +34,7 @@ model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
 resume, cancel, model, reasoning, read_only, steer, approval, question, question_forms, image,
-images, thread_pages, thread_actions, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
+images, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
@@ -156,7 +156,10 @@ the compiled archives.
    thread ID from A must fail without returning any messages.
 5. With `thread_actions` and a synthetic thread unbound to the local store,
    cancel a rename in A. Verify the name did not change. Confirm a rename,
-   verify the new title, then archive the thread from **Titles**.
+   verify the new title, then open **Archive with descendants** from
+   **Titles**. Require the `archive_descendants` capability. Check that
+   confirmation stays disabled until consent covers eligible descendants
+   across workspaces. Confirm only on the isolated synthetic history.
    Confirm the result moves to **Archived only** and remains readable.
    Restore it and check the title and original messages. Verify that
    stale selections and direct actions from B fail without changing A,

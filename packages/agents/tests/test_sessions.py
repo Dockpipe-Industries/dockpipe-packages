@@ -570,6 +570,26 @@ class ConversationTests(unittest.TestCase):
         self.assertTrue(any("No adapter receipt arrived" in row["text"]
                             for row in self.backend.messages(self.cid)))
 
+    def test_stopping_turn_never_waits_for_history_writer(self):
+        with self.backend.db:
+            rid, turn = self.backend._schedule(
+                self.cid, self.providers["first"], "fixture", {"read_only": True}
+            )
+        self.backend.turns[rid] = turn
+        turn.cancel()
+        self.backend.db.execute("PRAGMA busy_timeout=2000")
+        with closing(sqlite3.connect(self.state / "history.sqlite3")) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            with self.assertRaisesRegex(ValueError, "Could not record"):
+                self.backend._record(rid, {"type": "delta", "text": "blocked"})
+            self.assertLess(time.monotonic() - started, 1)
+        timeout = self.backend.db.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.assertEqual(timeout, 2000)
+        self.backend._record(rid, {"type": "delta", "text": "available"})
+        self.backend._record(rid, {"type": "done", "status": "cancelled"})
+        self.assertIn("available", [row["text"] for row in self.backend.messages(self.cid)])
+
     def test_output_during_cancellation_is_retained(self):
         self.backend.send(self.cid, "hold")
         run = self.wait("running")[0]

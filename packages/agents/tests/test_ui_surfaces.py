@@ -817,6 +817,40 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("Reasoning changed", picker.status.text())
         self.assertIs(chat._catalog, picker)
 
+    def test_catalog_reasoning_change_cannot_erase_a_failed_model_edit(self):
+        conversation_id = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["inspect"] = ["models"]
+        provider["capabilities"].append("reasoning")
+        self.backend.edit(conversation_id, models={"fake": "model-a"}, reasoning={"fake": "low"})
+        chat = self.show_view("chat", conversation_id)
+        chat.catalog_actions["models"].trigger()
+        self.backend.inspections[-1][2].set_result([
+            {"id": "model-a", "text": "Current model", "efforts": ["low", "high"]},
+        ])
+        picker = chat._catalog
+        picker.poll_result()
+        picker.entries.setCurrentRow(1)
+        picker.effort.setCurrentIndex(picker.effort.findData("high"))
+
+        chat.model.setText("bad model")
+        chat._mark_model_dirty("bad model")
+        with patch.object(self.backend, "edit", side_effect=ValueError("Invalid model ID")):
+            self.assertFalse(chat._save_model())
+        picker.apply.click()
+        self.assertIs(chat._catalog, picker)
+        self.assertIn("Save or correct the model edit", picker.status.text())
+        self.assertIn("Model could not be saved", chat.flash.text())
+        self.assertEqual(chat.model.text(), "bad model")
+        self.assertTrue(chat._model_dirty)
+        self.assertEqual(self.backend.state["conversations"][0]["reasoning"], {"fake": "low"})
+
+        chat.model.setText("model-a")
+        self.assertTrue(chat._save_model())
+        picker.apply.click()
+        self.assertIsNone(chat._catalog)
+        self.assertEqual(self.backend.state["conversations"][0]["reasoning"], {"fake": "high"})
+
     def test_live_run_disables_model_settings_without_blocking_navigation(self):
         conversation_id = self.backend.create()
         other = self.backend.create()

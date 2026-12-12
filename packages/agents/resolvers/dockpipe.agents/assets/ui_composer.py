@@ -5,6 +5,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -88,9 +89,9 @@ class Composer(QPlainTextEdit):
             QMessageBox.warning(self, "Could not add context", str(error))
 
 
-def confirm_text(parent, title, description, content, action):
+def confirm_text(parent, title, description, content, action, *, opt_in=None):
     """Show the exact reviewed text and make cancellation the default action."""
-    dialog, _ = _text_dialog(parent, title, description, content, action, read_only=True)
+    dialog, _ = _text_dialog(parent, title, description, content, action, read_only=True, opt_in=opt_in)
     dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
     return dialog.exec() == QDialog.DialogCode.Accepted
 
@@ -107,7 +108,7 @@ def request_context(parent):
         dialog.deleteLater()
 
 
-def _text_dialog(parent, title, description, content, action, *, read_only):
+def _text_dialog(parent, title, description, content, action, *, read_only, opt_in=None):
     dialog = QDialog(parent)
     dialog.setWindowTitle(title)
     dialog.resize(560, 400)
@@ -125,6 +126,12 @@ def _text_dialog(parent, title, description, content, action, *, read_only):
     cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
     confirm.setAutoDefault(False)
     cancel.setDefault(True)
+    if opt_in is not None:
+        checkbox = QCheckBox(opt_in)
+        checkbox.setObjectName("reviewOptIn")
+        confirm.setEnabled(False)
+        checkbox.toggled.connect(confirm.setEnabled)
+        layout.addWidget(checkbox)
     confirm.clicked.connect(dialog.accept)
     cancel.clicked.connect(dialog.reject)
     layout.addWidget(buttons, alignment=Qt.AlignmentFlag.AlignRight)
