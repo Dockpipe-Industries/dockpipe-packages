@@ -819,6 +819,7 @@ class ConversationWindow(AgentsSurface):
             self._show_error(f"Model could not be saved · {error}")
             return False
 
+        conversation["models"] = choices
         self._model_dirty = False
         if self.flash.text().startswith("Model could not be saved"):
             self.flash.hide()
@@ -1087,7 +1088,7 @@ class ConversationWindow(AgentsSurface):
 
     def _toggle_archive(self):
         archived = bool(self._conversation().get("archived"))
-        if self._save_draft():
+        if archived or (self._save_draft() and self._save_model()):
             self._edit_thread(archived=not archived)
 
     def _delete_thread(self):
@@ -1183,9 +1184,11 @@ class ConversationWindow(AgentsSurface):
         return run["status"] == "question" and run.get("question_id") == question_id
 
     def _delegate(self):
-        conversation = self._conversation()
+        if not self._save_model():
+            return
+        conversation_id = self.conversation_id
         try:
-            eligible = self.backend.worker_options(self.conversation_id)
+            eligible = self.backend.worker_options(conversation_id)
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
@@ -1204,24 +1207,31 @@ class ConversationWindow(AgentsSurface):
         if not accepted or not objective:
             return
 
+        if self.conversation_id != conversation_id:
+            self._show_error("The active conversation changed. Review the worker request again.")
+            return
+        try:
+            route = self.backend.worker_route(conversation_id, provider)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
         name = provider_name(self._providers, provider)
-        model = conversation.get("models", {}).get(provider) or "Provider default"
+        model = route["model"] or "Provider default"
+        effort = route["reasoning"] or "Provider default"
         workspace = self._snapshot.get("workspace")
         description = (
-            f"Provider: {name}\nModel: {model}\nWorkspace: {workspace}\n"
+            f"Provider: {name}\nModel: {model}\nReasoning: {effort}\nWorkspace: {workspace}\n"
             "Access: Read-only · Result: Text reply in this chat\n"
             "A new provider call may be billed."
         )
         if not confirm_text(self, "Review worker task", description, objective, "Start worker"):
             return
 
-        current = self._conversation()
-        checked_routing = ("id", "lead", "both", "models")
-        if any(current.get(field) != conversation.get(field) for field in checked_routing):
+        if self.conversation_id != conversation_id or self._model_dirty:
             self._show_error("The conversation settings changed. Review the worker request again.")
             return
 
-        self._perform(self.backend.delegate, self.conversation_id, provider, objective)
+        self._perform(self.backend.delegate, conversation_id, provider, objective, reviewed_route=route)
 
     def _summarize(self):
         conversation_id = self.conversation_id

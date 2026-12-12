@@ -54,6 +54,31 @@ class TranscriptPagesTests(unittest.TestCase):
         transcript.update_messages("other", [], {}, set())
         self.assertTrue(transcript.earlier_button.isHidden())
 
+    def test_loading_start_of_same_reply_removes_truncation_heading(self):
+        def load(cid, before=None):
+            message = {
+                "role": "assistant",
+                "run": "run",
+                "provider": "codex",
+                "first_sequence": 10,
+                "last_sequence": 19,
+                "has_earlier": True,
+                "text": "Later fragments",
+            }
+            if before == 10:
+                message.update(first_sequence=1, last_sequence=9, has_earlier=False, text="Start of reply")
+            return [message]
+
+        dialog = EarlierMessages(None, load, "chat", 20, {})
+        self.addCleanup(dialog.close)
+        self.assertIn("Earlier text may be on the preceding page", dialog.page.toPlainText())
+        dialog.older.click()
+        self.assertFalse(dialog.older.isEnabled())
+        self.assertIn("Start of reply", dialog.page.toPlainText())
+        self.assertNotIn("Earlier text may be on the preceding page", dialog.page.toPlainText())
+        dialog.newer.click()
+        self.assertIn("Earlier text may be on the preceding page", dialog.page.toPlainText())
+
     def test_search_match_normalizes_line_breaks_in_both_endpoints(self):
         raw_text = "A\r\n😀a\r\nbXX"
         messages = [{"role": "assistant", "text": raw_text, "last_sequence": 11, "run": "run"}]
@@ -122,6 +147,28 @@ class TranscriptPagesTests(unittest.TestCase):
         self.assertEqual(transcript.textCursor().selectedText(), "needle")
         query.query.clear()
         self.assertFalse(transcript.textCursor().hasSelection())
+
+    def test_find_releases_ownership_after_reader_moves_and_selects_same_text(self):
+        transcript = Transcript()
+        self.addCleanup(transcript.close)
+        query = TranscriptSearch(transcript)
+        self.addCleanup(query.close)
+        transcript.update_messages("chat", [{"role": "assistant", "text": "needle and more"}], {}, set())
+        query.open_search()
+        query.query.setText("needle")
+        found = transcript.textCursor()
+        self.assertEqual(found.selectedText(), "needle")
+
+        manual = transcript.document().find("more")
+        manual.clearSelection()
+        transcript.setTextCursor(manual)
+        transcript.update_messages("chat", [{"role": "assistant", "text": "needle and more text"}], {}, set())
+        query.refresh_matches()
+        self.assertFalse(transcript.textCursor().hasSelection())
+
+        transcript.setTextCursor(found)
+        query.query.clear()
+        self.assertEqual(transcript.textCursor().selectedText(), "needle")
 
     def test_streamed_lf_keeps_existing_break_and_selected_second_match(self):
         transcript = Transcript()

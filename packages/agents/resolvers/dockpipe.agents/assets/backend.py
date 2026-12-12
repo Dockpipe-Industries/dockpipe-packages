@@ -465,18 +465,34 @@ class Backend(History):
             except ValueError:
                 return False
 
-    def delegate(self, cid, provider, objective):
+    def worker_route(self, cid, provider):
+        with self.lock:
+            return self._worker_route(self.conversation(cid), provider)
+
+    def _worker_route(self, chat, provider):
+        return {
+            "parent": self._parent(chat),
+            "lead": chat["lead"],
+            "both": bool(chat["both"]),
+            "provider": provider,
+            "model": json.loads(chat["models"]).get(provider, ""),
+            "reasoning": json.loads(chat["reasoning"]).get(provider, ""),
+        }
+
+    def delegate(self, cid, provider, objective, *, reviewed_route=None):
         with self.lock, self.db:
             chat = self.conversation(cid)
-            parent = self._parent(chat)
+            route = self._worker_route(chat, provider)
+            if reviewed_route is not None and reviewed_route != route:
+                raise ValueError("Worker settings changed. Review the task again.")
+            parent = route["parent"]
             worker = self._provider(provider)
             if worker.id not in self.worker_options(cid):
                 raise ValueError("Enable this provider before delegating.")
             if self.worker_budget_reached(cid):
                 raise ValueError("Worker budget reached. Start a new lead turn.")
             self._reserve(1)
-            model = json.loads(chat["models"]).get(provider, "")
-            request = self._request(chat, worker, objective, model, child=True, read_only=True)
+            request = self._request(chat, worker, objective, route["model"], child=True, read_only=True)
             self._start([self._schedule(cid, worker, objective, request, parent, "worker")])
 
     def preview_summary(self, cid):
@@ -605,7 +621,10 @@ class Backend(History):
                 # Only the host can establish that no adapter process launched.
                 # Adapter failures and unknown outcomes may have consumed reports.
                 source = run["source"]
-                if status == "failure" and turn.launch_failed:
+                if (
+                    status == "failure" and turn.launch_failed
+                    or status == "cancelled" and turn.cancelled_before_launch
+                ):
                     source = UNSENT_SOURCES.get(source, source)
                 self.db.execute("""
                     UPDATE runs SET status=?,source=?,approval_id='',approval_text='' WHERE id=?
@@ -728,6 +747,9 @@ class Backend(History):
             choice = "Allow" if allow else "Deny"
             if proposal:
                 self.append(run_id, "system", choice + " worker request")
+                if not allow:
+                    # Keep the proposal retryable until its denial is durable.
+                    self.db.commit()
             else:
                 # Commit consumption first. Even a crash between commit and
                 # delivery must never offer this decision a second time.

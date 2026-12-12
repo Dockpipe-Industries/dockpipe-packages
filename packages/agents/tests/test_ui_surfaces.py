@@ -1282,6 +1282,63 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertTrue(chat.show_activity.isChecked())
         self.assertEqual(chat.run_panel.runs.currentItem().data(0, ITEM_DATA), current["id"])
 
+    def test_archive_requires_a_saved_model_and_restore_remains_available(self):
+        cid = self.backend.create()
+        chat = self.show_view("chat", cid)
+        chat.model.setText("pending")
+        chat._mark_model_dirty("pending")
+        with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("busy")) as save:
+            chat._toggle_archive()
+            save.assert_called_once_with(cid, models={"fake": "pending"})
+        self.assertFalse(self.backend.state["conversations"][0]["archived"])
+        self.assertTrue(chat._model_dirty)
+
+        chat._toggle_archive()
+        self.assertTrue(self.backend.state["conversations"][0]["archived"])
+        chat._toggle_archive()
+        self.assertFalse(self.backend.state["conversations"][0]["archived"])
+
+    def test_delegate_reviews_persisted_model_and_rechecks_it_under_lock(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        workspace = root / "workspace"
+        workspace.mkdir()
+        adapter = Path(__file__).with_name("worker.py").resolve()
+        provider = Provider("fake", "Fake provider", ("model", "read_only"), adapter)
+        self.backend = Backend(workspace, root / "state", {"fake": provider})
+        self.addCleanup(self.backend.close)
+        cid = self.backend.create()
+        self.backend.edit(cid, models={"fake": "model-a"})
+        with self.backend.db:
+            rid = self.backend.add_run(cid, "fake", "lead")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (rid,))
+
+        chat = self.show_view("chat", cid)
+        chat.model.setText("model-b")
+        chat._mark_model_dirty("model-b")
+
+        def change_model(*args):
+            self.assertIn("Model: model-b", args[2])
+            self.backend.edit(cid, models={"fake": "model-c"})
+            return True
+
+        with (
+            patch.object(chat, "_pick_provider", return_value="fake"),
+            patch("ui_main.QInputDialog.getMultiLineText", return_value=("read files", True)),
+            patch.object(self.backend, "_start") as start,
+        ):
+            with patch("ui_main.confirm_text", side_effect=change_model):
+                chat._delegate()
+            start.assert_not_called()
+            self.assertIn("Worker settings changed", chat.flash.text())
+            with patch("ui_main.confirm_text", return_value=True) as confirm:
+                chat._delegate()
+            self.assertIn("Model: model-c", confirm.call_args.args[2])
+            start.assert_called_once()
+            turn = start.call_args.args[0][0][1]
+            self.assertEqual(turn.request["model"], "model-c")
+
     def test_delegate_checks_latest_lead_run(self):
         conversation_id = self.backend.create()
         self.backend.state["providers"][0]["capabilities"].append("read_only")

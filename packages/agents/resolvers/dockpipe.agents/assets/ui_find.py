@@ -14,6 +14,8 @@ class TranscriptSearch(QWidget):
         super().__init__()
         self.transcript = transcript
         self._selected_match = None
+        self._follow_selection = True
+        self.transcript.selectionChanged.connect(self._selection_changed)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
@@ -61,7 +63,7 @@ class TranscriptSearch(QWidget):
             return
 
         current = self.transcript.textCursor()
-        if current.hasSelection() and not self._owns_selection(current):
+        if not self._follow_selection or (current.hasSelection() and not self._owns_selection(current)):
             match = self.transcript.document().find(query)
             self.status.setText("No matches" if match.isNull() else "")
             return
@@ -85,6 +87,7 @@ class TranscriptSearch(QWidget):
         shortcut.activated.connect(action)
 
     def _query_changed(self, *_):
+        self._follow_selection = True
         enabled = bool(self.query.text())
         self.previous.setEnabled(enabled)
         self.next.setEnabled(enabled)
@@ -114,6 +117,7 @@ class TranscriptSearch(QWidget):
             return
 
         self.status.clear()
+        self._follow_selection = True
         self._selected_match = self._selection_range(match)
         self.transcript.setTextCursor(match)
         self.transcript.ensureCursorVisible()
@@ -124,12 +128,20 @@ class TranscriptSearch(QWidget):
     def _selection_range(self, cursor):
         return self.transcript.selection_generation, cursor.selectionStart(), cursor.selectionEnd()
 
+    def _selection_changed(self):
+        if self.transcript.updating_messages or self._selected_match is None:
+            return
+        if not self._owns_selection(self.transcript.textCursor()):
+            self._selected_match = None
+            self._follow_selection = False
+
     def _clear_selection(self):
         cursor = self.transcript.textCursor()
-        if self._owns_selection(cursor):
+        owned = self._owns_selection(cursor)
+        self._selected_match = None
+        if owned:
             cursor.clearSelection()
             self.transcript.setTextCursor(cursor)
-        self._selected_match = None
 
     def _close_search(self):
         self.hide()

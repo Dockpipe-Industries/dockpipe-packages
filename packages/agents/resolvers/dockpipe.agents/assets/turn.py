@@ -140,6 +140,7 @@ class Turn:
         self.process = None
         # Host-owned evidence; adapter events cannot assert non-dispatch.
         self.launch_failed = False
+        self.cancelled_before_launch = False
         self.writer_stopped = False
         self.forced_kill = False
         self.lock = threading.Lock()
@@ -360,6 +361,7 @@ class Turn:
         try:
             with self.lock:
                 if self.stopping:
+                    self.cancelled_before_launch = True
                     terminal = {"type": "done", "status": "cancelled"}
                     return
                 self.process = subprocess.Popen(

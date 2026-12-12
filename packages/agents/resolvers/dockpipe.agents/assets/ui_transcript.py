@@ -21,6 +21,7 @@ class Transcript(QTextBrowser):
         self._workers = set()
         self._last_text_start = 0
         self.selection_generation = 0
+        self.updating_messages = False
         self._loader = None
         self.earlier_button = QPushButton("Transcript starts partway through history · View earlier text…", self)
         self.earlier_button.hide()
@@ -57,6 +58,17 @@ class Transcript(QTextBrowser):
         scroll = self.verticalScrollBar()
         position = scroll.value()
         follow = position >= scroll.maximum() - 12
+        self.updating_messages = True
+        try:
+            self._render_messages(messages, providers, same_view)
+        finally:
+            self.updating_messages = False
+        self._messages = [message.copy() for message in messages]
+        self._names = names
+        scroll.setValue(scroll.maximum() if follow or not same_view else position)
+        return True
+
+    def _render_messages(self, messages, providers, same_view):
         count = len(self._messages)
         cursor = QTextCursor(self.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
@@ -85,11 +97,6 @@ class Transcript(QTextBrowser):
                 current.setPosition(selection_start)
                 current.setPosition(selection_end, QTextCursor.MoveMode.KeepAnchor)
                 self.setTextCursor(current)
-
-        self._messages = [message.copy() for message in messages]
-        self._names = names
-        scroll.setValue(scroll.maximum() if follow or not same_view else position)
-        return True
 
     def _rebuild(self, messages, providers):
         self.selection_generation += 1
@@ -154,7 +161,7 @@ class Transcript(QTextBrowser):
 
     @staticmethod
     def _same_message(first, second):
-        fields = ("role", "provider", "run")
+        fields = ("role", "provider", "run", "parent", "first_sequence", "has_earlier")
         return all(first.get(field) == second.get(field) for field in fields)
 
     def _sender(self, message, providers):

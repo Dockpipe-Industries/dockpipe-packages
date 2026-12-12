@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -16,7 +17,7 @@ sys.path.insert(0, str(ASSETS))
 
 from backend import Backend, PartialStartError, validate_model
 from providers import Provider, load_provider
-from turn import decode
+from turn import Turn, decode
 from windows import register, snapshot
 
 
@@ -75,6 +76,8 @@ class ConversationTests(unittest.TestCase):
         self.assertTrue(self.requests_ready())
         self.backend.cancel(run["id"])
         self.wait("cancelled")
+        self.assertEqual(self.backend.run(run["id"])["source"], "prompt")
+        self.assertEqual(self.backend.last_prompt(self.cid), "thread after cancel")
         thread = self.backend.db.execute("SELECT thread FROM threads").fetchone()[0]
         self.release_fixture_writer()
         self.backend.send(self.cid, "continue")
@@ -261,6 +264,54 @@ class ConversationTests(unittest.TestCase):
             self.backend._event(rid, {"type": "done", "status": "failure", "launch_failed": True})
         self.assertEqual(self.backend.last_prompt(self.cid), "sent but failed")
 
+    def test_prelaunch_cancellation_preserves_last_prompt_and_worker_reports(self):
+        self.backend.send(self.cid, "sent lead")
+        self.wait("success")
+        self.release_fixture_writer()
+        self.backend.delegate(self.cid, "first", "report")
+        self.wait("success", 2)
+        preview = self.backend.preview_summary(self.cid)
+
+        for summary in (False, True):
+            with self.subTest(summary=summary):
+                release = threading.Event()
+                staged = []
+
+                def create_held_turn(workspace, provider, request, callback):
+                    turn = Turn(workspace, provider, request, callback)
+
+                    def run_after_release():
+                        release.wait()
+                        turn._run()
+
+                    turn.worker = threading.Thread(target=run_after_release, daemon=True)
+                    staged.append(turn)
+                    return turn
+
+                try:
+                    with patch("backend.Turn", side_effect=create_held_turn), patch("turn.subprocess.Popen") as launch:
+                        if summary:
+                            self.backend.summarize(self.cid, preview)
+                        else:
+                            self.backend.send(self.cid, "never dispatched")
+                        run = self.wait("running")[0]
+                        self.backend.cancel(run["id"])
+                        release.set()
+                        staged[0].worker.join(timeout=2)
+                        self.assertFalse(staged[0].worker.is_alive())
+                        launch.assert_not_called()
+                finally:
+                    release.set()
+                    for turn in staged:
+                        turn.worker.join(timeout=2)
+                cancelled = self.backend.run(run["id"])
+                self.assertEqual(cancelled["status"], "cancelled")
+                self.assertEqual(cancelled["source"], "unsent_summary" if summary else "unsent_prompt")
+                self.assertEqual(self.backend.last_prompt(self.cid), "sent lead")
+                self.assertEqual(self.backend.preview_summary(self.cid), preview)
+                self.assertTrue(self.backend.can_summarize(self.cid))
+                self.assertFalse(self.backend.preference("workspace_writer"))
+
     def test_summary_launch_failure_preserves_reports_for_review(self):
         self.backend.send(self.cid, "lead")
         self.wait("success")
@@ -278,7 +329,7 @@ class ConversationTests(unittest.TestCase):
 
     def test_adapter_failure_cannot_claim_summary_was_unsent(self):
         # Wire fields cannot confer host-owned launch evidence.
-        for status in ("failure", "unknown"):
+        for status in ("failure", "unknown", "cancelled"):
             with self.subTest(status=status), self.backend.lock, self.backend.db:
                 request = {"read_only": True}
                 rid, turn = self.backend._schedule(
@@ -286,7 +337,7 @@ class ConversationTests(unittest.TestCase):
                 )
                 self.backend.turns[rid] = turn
                 self.backend._event(rid, {
-                    "type": "done", "status": status, "launch_failed": True,
+                    "type": "done", "status": status, "launch_failed": True, "cancelled_before_launch": True,
                 })
                 self.assertEqual(self.backend.run(rid)["source"], "summary")
 
@@ -605,6 +656,25 @@ class ConversationTests(unittest.TestCase):
             self.backend.send(self.cid, "fresh", read_only=True)
             self.wait("success", count)
         self.assertFalse(self.backend.db.execute("SELECT * FROM threads").fetchall())
+
+    def test_failed_proposal_denial_commit_can_be_retried(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "split")
+        run = self.wait("approval")[0]
+        self.backend.db.execute("PRAGMA busy_timeout=0")
+        with closing(sqlite3.connect(self.state / "history.sqlite3")) as observer:
+            observer.execute("BEGIN")
+            observer.execute("SELECT * FROM runs").fetchall()
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                self.backend.decide(run["id"], run["approval_id"], False)
+            self.assertIn(run["id"], self.backend.proposals)
+            pending = self.backend.run(run["id"])
+            self.assertEqual(pending["status"], "approval")
+            self.assertEqual(pending["approval_id"], run["approval_id"])
+        self.backend.decide(run["id"], run["approval_id"], False)
+        self.assertEqual(self.backend.run(run["id"])["status"], "success")
+        self.assertNotIn(run["id"], self.backend.proposals)
+        self.assertEqual(str(self.backend.messages(self.cid)).count("Deny worker request"), 1)
 
     def test_failed_proposal_cancellation_can_be_retried(self):
         self.backend.edit(self.cid, both=True)
