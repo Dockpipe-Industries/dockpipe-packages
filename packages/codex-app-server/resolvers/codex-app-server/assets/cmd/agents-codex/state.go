@@ -171,47 +171,32 @@ func (claim *dispatchClaim) prepare(ctx context.Context, reservation *idleReserv
 	}
 }
 
-// close prevents a delayed write callback from beginning after the transport
-// has returned. A commit still in progress may have made the claim unavailable.
-func (claim *dispatchClaim) close() (commitStarted, commitRunning bool) {
+// seal prevents a delayed callback from beginning after the transport returns.
+func (claim *dispatchClaim) seal() (commitStarted bool, done <-chan struct{}) {
 	claim.mutex.Lock()
 	defer claim.mutex.Unlock()
 	claim.closed = true
-	if !claim.commitStarted {
-		return false, false
-	}
-	select {
-	case <-claim.done:
-		return true, false
-	default:
-		return true, true
-	}
+	return claim.commitStarted, claim.done
 }
 
 func (claim *dispatchClaim) finish(ctx context.Context, cleanup func() error) (error, bool) {
-	if claim == nil {
-		return cleanup(), true
+	var done <-chan struct{}
+	if claim != nil {
+		_, done = claim.seal()
 	}
-	claim.close()
-	done := claim.done
-	if done == nil {
-		return cleanup(), true
-	}
-	select {
-	case <-done:
-		return cleanup(), true
-	default:
-	}
-	select {
-	case <-done:
-		return cleanup(), true
-	case <-ctx.Done():
-		// A prepared claim survives process exit. Until then keep the lock
-		// while a filesystem syscall may still be changing its location.
-		go func() {
+	result := make(chan error, 1)
+	go func() {
+		if done != nil {
 			<-done
-			_ = cleanup()
-		}()
+		}
+		result <- cleanup()
+	}()
+	select {
+	case err := <-result:
+		return err, true
+	case <-ctx.Done():
+		// The worker retains the reservation lock until its filesystem
+		// operations settle or the process exits.
 		return nil, false
 	}
 }

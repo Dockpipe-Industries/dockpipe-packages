@@ -477,7 +477,7 @@ func isEarlyTurnNotification(method string) bool {
 	switch method {
 	case "turn/started", "item/started", "item/updated", "item/completed", "item/agentMessage/delta", "item/reasoning/textDelta",
 		"item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/fileChange/patchUpdated", "thread/tokenUsage/updated",
-		"turn/plan/updated", "turn/diff/updated":
+		"item/plan/delta", "turn/plan/updated", "turn/diff/updated":
 		return true
 	default:
 		return false

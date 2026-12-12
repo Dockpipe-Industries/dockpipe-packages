@@ -234,7 +234,7 @@ func projectInspectionConfig(raw json.RawMessage, section InspectionSection) ([]
 			var source string
 			var found bool
 			name, source, found = strings.Cut(key, "@")
-			if found && !validID(source) {
+			if found && !validConfigName(source) {
 				return nil, errInspectionResponse
 			}
 			digest := sha256.Sum256([]byte(key))
@@ -243,11 +243,7 @@ func projectInspectionConfig(raw json.RawMessage, section InspectionSection) ([]
 		var entry struct {
 			Enabled *bool `json:"enabled"`
 		}
-		validName := validMCPName(name)
-		if section == InspectPlugins {
-			validName = validID(name)
-		}
-		if !validName || !uniqueJSONObjectKeys(entries[key]) || json.Unmarshal(entries[key], &entry) != nil {
+		if !validConfigName(name) || !uniqueJSONObjectKeys(entries[key]) || json.Unmarshal(entries[key], &entry) != nil {
 			return nil, errInspectionResponse
 		}
 		enabled := entry.Enabled == nil || *entry.Enabled
@@ -256,7 +252,8 @@ func projectInspectionConfig(raw json.RawMessage, section InspectionSection) ([]
 	return options, nil
 }
 
-func validMCPName(name string) bool {
+// Native MCP names and each segment of a plugin key use the same ASCII set.
+func validConfigName(name string) bool {
 	if len(name) == 0 || len(name) > 128 {
 		return false
 	}

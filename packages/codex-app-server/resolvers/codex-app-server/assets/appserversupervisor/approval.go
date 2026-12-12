@@ -49,7 +49,10 @@ type pendingRequest struct {
 	prompt           *providersession.UserInputPrompt
 	input            *pendingUserInputState
 	decisionInFlight bool
+	decision         string
 	expired          bool
+	expiresAt        time.Time
+	cancelResponse   context.CancelFunc
 	timer            *time.Timer
 }
 
@@ -139,11 +142,11 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 		s.mu.Unlock()
 		return DisconnectMalformedEnvelope
 	}
-	// A native user-input tool call sends its request with a call ID but
+	// Native user-input and permission tools send their request with a call ID
 	// without a separate item/started notification.
-	standaloneQuestion := s.initialization.StableWire && kind == pendingUserInput && s.lifecycle.itemID == ""
+	standaloneRequest := s.initialization.StableWire && (kind == pendingUserInput || kind == pendingPermission) && s.lifecycle.itemID == ""
 	if params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID ||
-		(!standaloneQuestion && params.ItemID != s.lifecycle.itemID) {
+		(!standaloneRequest && params.ItemID != s.lifecycle.itemID) {
 		if params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID {
 			s.lastNotification = "approval_turn_mismatch"
 		} else {
@@ -156,10 +159,6 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 		s.lastNotification = "approval_not_running"
 		s.mu.Unlock()
 		return DisconnectEventOrdering
-	}
-	if kind == pendingPermission && !s.permissionScopeDeclared(params.Permissions) {
-		s.mu.Unlock()
-		return DisconnectUnsupportedEvent
 	}
 	s.lifecycle.requestCounter++
 	requestRef := "request-" + strconv.FormatUint(s.lifecycle.requestCounter, 10)
@@ -179,9 +178,6 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 		}
 		pending.prompt = &prompt
 		pending.input = &input
-		if standaloneQuestion {
-			s.lifecycle.turnNotified = true
-		}
 	} else {
 		approval := providersession.ApprovalRequest{
 			Correlation:      correlation,
@@ -194,8 +190,12 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 		}
 		pending.approval = &approval
 	}
+	if standaloneRequest {
+		s.lifecycle.turnNotified = true
+	}
 	s.lifecycle.pending = pending
-	pending.timer = time.AfterFunc(s.deadlines.Request, func() { s.expirePending(correlation) })
+	pending.expiresAt = time.Now().Add(s.deadlines.Request)
+	pending.timer = time.AfterFunc(time.Until(pending.expiresAt), func() { s.expirePending(correlation) })
 	s.sequence++
 	event := providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.sequence, OccurredAt: nowUTC(), Session: s.session, Correlation: correlation}
 	if kind == pendingUserInput {
@@ -289,7 +289,7 @@ func classifyServerRequest(method string, params serverRequestParams) (pendingKi
 		}
 		return pendingFileChange, providersession.ApprovalReasonWorkspaceChange, []string{providersession.DecisionApprove, providersession.DecisionDeny}, ""
 	case "item/permissions/requestApproval":
-		if len(params.Permissions) == 0 || unsafeApprovalExtension(params) {
+		if !validPermissionProfile(params.Permissions) || unsafeApprovalExtension(params) {
 			return 0, "", nil, DisconnectUnsupportedEvent
 		}
 		return pendingPermission, providersession.ApprovalReasonPermission, []string{providersession.DecisionDeny}, ""
@@ -600,18 +600,17 @@ func (s *Supervisor) RespondUserInput(parent context.Context, response providers
 		return s.rejectUserInputResponse(DisconnectDecisionRejected, ErrUserInputResponseRejected)
 	}
 	client, providerID, correlation := s.client, pending.providerID, pending.correlation
-	pending.decisionInFlight = true
+	ctx, cancel := pending.beginResponse(parent, "")
 	// Clear all prompt content and private mapping before the provider write.
 	pending.prompt = nil
 	pending.input = nil
 	s.mu.Unlock()
-	ctx, cancel := context.WithTimeout(parent, s.deadlines.Request)
 	defer cancel()
 	if client == nil || client.respond(ctx, providerID, result) != nil {
-		s.fail(DisconnectTransportClosed)
+		s.handleResponseFailure(pending)
 		return ErrUserInputResponseUnavailable
 	}
-	if !s.auditOperationContext(ctx, "user_input", "delivered", "waiting", "user_input_delivered", correlation, started) {
+	if !s.auditOperationContext(parent, "user_input", "delivered", "waiting", "user_input_delivered", correlation, started) || s.responseExpired(pending) {
 		return ErrUserInputResponseUnavailable
 	}
 	return nil
@@ -638,25 +637,97 @@ func (s *Supervisor) rejectUserInputResponse(reason DisconnectReason, err error)
 	return err
 }
 
-func (s *Supervisor) permissionScopeDeclared(raw json.RawMessage) bool {
+func validPermissionProfile(raw json.RawMessage) bool {
 	fields, ok := objectFields(raw, "fileSystem", "network")
-	if !ok || presentJSON(fields["network"]) {
+	if !ok {
 		return false
 	}
-	fileSystem, ok := objectFields(fields["fileSystem"], "read", "write")
-	if !ok || presentJSON(fileSystem["read"]) {
+	if network := fields["network"]; presentJSON(network) {
+		var permissions struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if _, ok := objectFields(network, "enabled"); !ok || json.Unmarshal(network, &permissions) != nil {
+			return false
+		}
+	}
+	fileSystem := fields["fileSystem"]
+	if !presentJSON(fileSystem) {
+		return true
+	}
+	var permissions struct {
+		Read  []string          `json:"read"`
+		Write []string          `json:"write"`
+		Depth *uint64           `json:"globScanMaxDepth"`
+		Rules []json.RawMessage `json:"entries"`
+	}
+	if _, ok := objectFields(fileSystem, "read", "write", "globScanMaxDepth", "entries"); !ok ||
+		json.Unmarshal(fileSystem, &permissions) != nil || (permissions.Depth != nil && *permissions.Depth == 0) {
 		return false
 	}
-	var roots []string
-	if json.Unmarshal(fileSystem["write"], &roots) != nil || len(roots) == 0 {
-		return false
+	for _, paths := range [][]string{permissions.Read, permissions.Write} {
+		for _, path := range paths {
+			if !validPermissionPath(path) {
+				return false
+			}
+		}
 	}
-	for _, root := range roots {
-		if !s.lifecycle.declaredRoots[root] {
+	for _, rule := range permissions.Rules {
+		fields, ok := objectFields(rule, "access", "path")
+		var access string
+		if !ok || json.Unmarshal(fields["access"], &access) != nil ||
+			(access != "read" && access != "write" && access != "deny") || !validPermissionRulePath(fields["path"]) {
 			return false
 		}
 	}
 	return true
+}
+
+func validPermissionRulePath(raw json.RawMessage) bool {
+	fields, ok := objectFields(raw, "type", "path", "pattern", "value")
+	var kind string
+	if !ok || len(fields) != 2 || json.Unmarshal(fields["type"], &kind) != nil {
+		return false
+	}
+	var path string
+	switch kind {
+	case "path":
+		return json.Unmarshal(fields["path"], &path) == nil && validPermissionPath(path)
+	case "glob_pattern":
+		return json.Unmarshal(fields["pattern"], &path) == nil && validPermissionPath(path)
+	case "special":
+		return validPermissionSpecialPath(fields["value"])
+	default:
+		return false
+	}
+}
+
+func validPermissionSpecialPath(raw json.RawMessage) bool {
+	fields, ok := objectFields(raw, "kind", "path", "subpath")
+	var kind string
+	if !ok || json.Unmarshal(fields["kind"], &kind) != nil {
+		return false
+	}
+	switch kind {
+	case "root", "minimal", "tmpdir", "slash_tmp":
+		return len(fields) == 1
+	case "project_roots", "unknown":
+		var subpath *string
+		if subpathValue := fields["subpath"]; len(subpathValue) != 0 &&
+			(json.Unmarshal(subpathValue, &subpath) != nil || (subpath != nil && !validPermissionPath(*subpath))) {
+			return false
+		}
+		var path string
+		if kind == "project_roots" {
+			return len(fields["path"]) == 0
+		}
+		return json.Unmarshal(fields["path"], &path) == nil && validPermissionPath(path)
+	default:
+		return false
+	}
+}
+
+func validPermissionPath(path string) bool {
+	return path != "" && len(path) <= maxLocalPathBytes && !strings.ContainsRune(path, '\x00')
 }
 
 // Decide maps the existing neutral one-turn approve/deny decision to the
@@ -688,20 +759,19 @@ func (s *Supervisor) Decide(parent context.Context, decision providersession.App
 		return s.rejectDecision(DisconnectDecisionRejected)
 	}
 	client := s.client
-	pending.decisionInFlight = true
+	ctx, cancel := pending.beginResponse(parent, decision.Decision)
 	providerID, result := pending.providerID, pending.decisionResult(decision.Decision)
 	s.mu.Unlock()
+	defer cancel()
 	if result == nil {
 		s.fail(DisconnectApprovalDenied)
 		return ErrDecisionUnavailable
 	}
-	ctx, cancel := context.WithTimeout(parent, s.deadlines.Request)
-	defer cancel()
 	if client == nil || client.respond(ctx, providerID, result) != nil {
-		s.fail(DisconnectTransportClosed)
+		s.handleResponseFailure(pending)
 		return ErrDecisionUnavailable
 	}
-	if !s.auditOperationContext(ctx, "approval", "delivered", "waiting", "approval_delivered", decision.Correlation, started) {
+	if !s.auditOperationContext(parent, "approval", "delivered", "waiting", "approval_delivered", decision.Correlation, started) || s.responseExpired(pending) {
 		return ErrDecisionUnavailable
 	}
 	if decision.Decision == providersession.DecisionDeny {
@@ -711,6 +781,27 @@ func (s *Supervisor) Decide(parent context.Context, decision providersession.App
 		s.fail(DisconnectApprovalDenied)
 	}
 	return nil
+}
+
+// beginResponse is called with the supervisor lock held.
+func (pending *pendingRequest) beginResponse(parent context.Context, decision string) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithDeadline(parent, pending.expiresAt)
+	pending.decisionInFlight = true
+	pending.decision = decision
+	pending.cancelResponse = cancel
+	return ctx, cancel
+}
+
+func (s *Supervisor) responseExpired(pending *pendingRequest) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return pending.expired
+}
+
+func (s *Supervisor) handleResponseFailure(pending *pendingRequest) {
+	if !s.responseExpired(pending) && time.Now().Before(pending.expiresAt) {
+		s.fail(DisconnectTransportClosed)
+	}
 }
 
 func (pending *pendingRequest) decisionResult(decision string) map[string]any {
@@ -741,6 +832,9 @@ func (s *Supervisor) expirePending(correlation providersession.Correlation) {
 	pending, client := s.lifecycle.pending, s.client
 	responseUnclaimed := !pending.decisionInFlight
 	pending.expired = true
+	if pending.cancelResponse != nil {
+		pending.cancelResponse()
+	}
 	s.mu.Unlock()
 	operation := "approval"
 	if pending.kind == pendingUserInput {
@@ -788,6 +882,10 @@ func (s *Supervisor) handleServerRequestResolved(params eventParams) DisconnectR
 	}
 	if pending.timer != nil {
 		pending.timer.Stop()
+	}
+	if pending.decision == providersession.DecisionDeny {
+		s.mu.Unlock()
+		return DisconnectApprovalDenied
 	}
 	s.lifecycle.pending = nil
 	s.state = providersession.StateRunning

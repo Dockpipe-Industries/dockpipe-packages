@@ -231,6 +231,11 @@ func TestCancellationReasonsAreNeutralAndBounded(t *testing.T) {
 	if err := intent.Validate(); err == nil {
 		t.Fatal("unbounded cancellation reason must be rejected")
 	}
+	intent.Reason = CancellationReasonUserRequested
+	intent.Correlation.SessionID = "another-session"
+	if err := intent.Validate(); err == nil {
+		t.Fatal("conflicting cancellation session IDs must be rejected")
+	}
 }
 
 func TestRequestEventsRequireMatchingSession(t *testing.T) {

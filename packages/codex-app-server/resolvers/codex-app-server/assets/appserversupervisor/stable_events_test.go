@@ -13,22 +13,111 @@ import (
 	"dockpipe.packages/codex-app-server/providersession"
 )
 
-func TestStableNotificationFieldsRetainOnlySafeMetadata(t *testing.T) {
+func TestStableNativeProgressPublishesOnlyCorrelatedMetadata(t *testing.T) {
+	activity := make(chan TransientActivity, 8)
+	s, child, scanner := initializedStableLifecycleWithActivity(t, func(value TransientActivity) {
+		activity <- value
+	})
+	policy := selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})
+	thread := startStableFixtureThread(t, s, child, scanner, policy)
+	_ = nextEvent(t, s)
+	started := make(chan error, 1)
+	go func() {
+		_, err := s.StartTurn(context.Background(), thread, policy, "fixture-input")
+		started <- err
+	}()
+	_ = lifecycleRequest(t, scanner, "turn/start", 3)
+	_, _ = child.stdoutW.Write([]byte(response(3, `{"turn":{"id":"turn-1","status":"inProgress"}}`)))
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	if event := nextEvent(t, s); event.Summary != "turn_started" {
+		t.Fatalf("start event = %+v", event)
+	}
+
 	for _, fixture := range []struct {
-		method string
-		extra  map[string]any
+		method   string
+		itemType string
+		extra    map[string]any
 	}{
-		{method: "item/reasoning/textDelta", extra: map[string]any{"delta": "private", "contentIndex": 0}},
-		{method: "item/reasoning/summaryTextDelta", extra: map[string]any{"delta": "private", "summaryIndex": 0}},
-		{method: "item/mcpToolCall/progress", extra: map[string]any{"message": "private"}},
+		{"item/reasoning/textDelta", "reasoning", map[string]any{"delta": "private", "contentIndex": 0}},
+		{"item/reasoning/summaryTextDelta", "reasoning", map[string]any{"delta": "private", "summaryIndex": 0}},
+		{"item/mcpToolCall/progress", "mcpToolCall", map[string]any{"message": "private"}},
 	} {
+		item := map[string]string{"id": "item-1", "type": fixture.itemType, "status": "inProgress"}
+		params := map[string]any{"threadId": "thread-1", "turnId": "turn-1", "item": item}
+		sendStableFixture(t, child, "item/started", params)
+		if event := nextEvent(t, s); event.Summary != "item_started" {
+			t.Fatalf("item start = %+v", event)
+		}
+
 		fields := map[string]any{"threadId": "thread-1", "turnId": "turn-1", "itemId": "item-1"}
 		for name, value := range fixture.extra {
 			fields[name] = value
 		}
-		raw, err := json.Marshal(fields)
-		if err != nil || !notificationShapeAllowed(fixture.method, raw) {
-			t.Fatalf("native %s fields were rejected", fixture.method)
+		sendStableFixture(t, child, fixture.method, fields)
+		event := nextEvent(t, s)
+		if event.Kind != providersession.EventProgress || event.Summary != "item_progress" ||
+			event.Correlation.SessionID != "thread-1" || event.Correlation.InteractionID != "turn-1" ||
+			event.Correlation.ActivityID != "item-1" {
+			t.Fatalf("%s projected unexpected progress: %+v", fixture.method, event)
+		}
+		item["status"] = "completed"
+		sendStableFixture(t, child, "item/completed", params)
+		if event := nextEvent(t, s); event.Summary != "item_completed" {
+			t.Fatalf("item completion = %+v", event)
+		}
+	}
+
+	select {
+	case value := <-activity:
+		if value.Tool != "MCP tool call" || value.Delta != "" || value.InputTokens != nil || value.OutputTokens != nil {
+			t.Fatalf("unexpected activity = %+v", value)
+		}
+	default:
+		t.Fatal("the fixture omitted the expected safe tool label")
+	}
+	select {
+	case value := <-activity:
+		t.Fatalf("native progress leaked into transient content: %+v", value)
+	default:
+	}
+}
+
+func sendStableFixture(t *testing.T, child *fakeChild, method string, fields map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendNotification(t, child, method, string(raw))
+}
+
+func TestStablePlanDeltaBeforeTurnAcknowledgementPublishesInOrder(t *testing.T) {
+	s, child, scanner := initializedStableLifecycle(t)
+	policy := selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})
+	thread := startStableFixtureThread(t, s, child, scanner, policy)
+	_ = nextEvent(t, s)
+	started := make(chan error, 1)
+	go func() {
+		_, err := s.StartTurn(context.Background(), thread, policy, "fixture-input")
+		started <- err
+	}()
+	_ = lifecycleRequest(t, scanner, "turn/start", 3)
+	sendStableFixture(t, child, "item/started", map[string]any{
+		"threadId": "thread-1", "turnId": "turn-1",
+		"item": map[string]string{"id": "plan-1", "type": "plan", "status": "inProgress"},
+	})
+	sendStableFixture(t, child, "item/plan/delta", map[string]any{
+		"threadId": "thread-1", "turnId": "turn-1", "itemId": "plan-1", "delta": "private plan detail",
+	})
+	_, _ = child.stdoutW.Write([]byte(response(3, `{"turn":{"id":"turn-1","status":"inProgress"}}`)))
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{"turn_started", "item_started", "item_progress"} {
+		if event := nextEvent(t, s); event.Summary != expected {
+			t.Fatalf("early plan event = %+v, want %q", event, expected)
 		}
 	}
 }

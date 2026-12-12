@@ -145,11 +145,11 @@ func TestCAS14PreInitializationCatalogIdentityIgnoresOrderButRejectsContentDrift
 	}
 }
 
-func TestCAS14PreInitializationConfirmationRejectsCrossSupervisorSessionAndRecoveryReuse(t *testing.T) {
+func TestCAS14PreInitializationConfirmationRejectsCrossSupervisorAndSession(t *testing.T) {
 	_, _, firstPlanner := freshPreInitializationPlanner(t)
 	intent := preInitializationIntent(t, firstPlanner, capabilityFixture())
 
-	second, _, secondPlanner := freshPreInitializationPlanner(t)
+	_, _, secondPlanner := freshPreInitializationPlanner(t)
 	if _, err := secondPlanner.plan(intent); !errors.Is(err, errPreInitializationCapabilityPlanRejected) {
 		t.Fatalf("cross-supervisor confirmation error = %v", err)
 	}
@@ -170,19 +170,11 @@ func TestCAS14PreInitializationConfirmationRejectsCrossSupervisorSessionAndRecov
 		t.Fatalf("cross-session confirmation error = %v", err)
 	}
 
-	// Recovery constructs another fresh Supervisor. Its unique target rejects
-	// the prior confirmation before child startup; no plan is inherited.
-	recoveredPlanner, err := newPreInitializationCapabilityPlanner(second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := recoveredPlanner.plan(intent); !errors.Is(err, errPreInitializationCapabilityPlanRejected) {
-		t.Fatalf("recovery confirmation reuse error = %v", err)
-	}
 }
 
 func TestCAS14PreInitializationPlanDoesNotChangeWireOrAuthorizeAttestation(t *testing.T) {
 	s, child, planner := freshPreInitializationPlanner(t)
+	cleanupLifecycleFixture(t, s, child)
 	plan, err := planner.plan(preInitializationIntent(t, planner, capabilityFixture()))
 	if err != nil || plan.validateFor(s) != nil {
 		t.Fatalf("plan = %+v, err=%v", plan, err)

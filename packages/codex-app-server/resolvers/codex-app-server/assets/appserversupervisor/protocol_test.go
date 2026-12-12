@@ -160,27 +160,65 @@ func TestInitializeDeadlineFailsClosed(t *testing.T) {
 	}
 }
 
-func TestSchemaAndCapabilityRejection(t *testing.T) {
-	for name, fixture := range map[string]struct {
-		result string
-		reason DisconnectReason
-	}{
-		"schema":     {result: `{"protocolVersion":"v1","serverInfo":{"name":"codex","version":"0.144.1"},"capabilities":{"stableV2":true}}`, reason: DisconnectUnsupportedSchema},
-		"capability": {result: `{"protocolVersion":"v2","serverInfo":{"name":"codex","version":"0.144.1"},"capabilities":{"stableV2":false}}`, reason: DisconnectUnsupportedSchema},
-	} {
-		t.Run(name, func(t *testing.T) {
-			child := newFakeChild()
-			s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, testDeadlines())
-			done, id := beginInitialize(t, s, child)
-			_, _ = child.stdoutW.Write([]byte(response(id, fixture.result)))
-			if err := <-done; err == nil {
-				t.Fatal("expected initialization rejection")
+func TestInitializationRequiresNativeFields(t *testing.T) {
+	for _, missing := range []string{"userAgent", "codexHome", "platformFamily", "platformOs"} {
+		t.Run(missing, func(t *testing.T) {
+			fields := map[string]string{
+				"userAgent":      "codex/0.144.1",
+				"codexHome":      "C:/codex",
+				"platformFamily": "windows",
+				"platformOs":     "windows",
 			}
-			event := nextEvent(t, s)
-			if event.State != "disconnected" || event.Summary != string(fixture.reason) {
-				t.Fatalf("event = %+v", event)
+			delete(fields, missing)
+			data, err := json.Marshal(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, reason := projectInitialization(data, testInitialization()); reason != DisconnectUnsupportedSchema {
+				t.Fatalf("missing %s returned %q", missing, reason)
 			}
 		})
+	}
+}
+
+func TestCancelledWriterWaitPreservesSession(t *testing.T) {
+	client := &protocolClient{writer: make(chan struct{}, 1), done: make(chan struct{})}
+	client.writer <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := client.write(ctx, nil)
+	if !errors.Is(err, ErrClaimRejected) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("queued cancellation = %v", err)
+	}
+	select {
+	case <-client.done:
+		t.Fatal("closed before dispatch")
+	default:
+	}
+}
+
+type cancellingWriter struct {
+	cancel context.CancelFunc
+}
+
+func (w cancellingWriter) Write(data []byte) (int, error) {
+	w.cancel()
+	return len(data), nil
+}
+func (cancellingWriter) Close() error { return nil }
+
+func TestCancellationDuringWriteAlwaysDisconnects(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := &protocolClient{
+		writer:   make(chan struct{}, 1),
+		stdin:    cancellingWriter{cancel},
+		done:     make(chan struct{}),
+		failFunc: func(DisconnectReason) {},
+	}
+	err := client.write(ctx, nil)
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrClaimRejected) || client.failureReason() != DisconnectRequestDeadline {
+		t.Fatalf("in-flight cancellation = %v, reason = %v", err, client.failureReason())
 	}
 }
 
@@ -496,5 +534,21 @@ func TestSplitCRLFDoesNotReducePayloadLimit(t *testing.T) {
 	data[len(data)-1] = 'x'
 	if _, _, err := split(data, false); !errors.Is(err, bufio.ErrTooLong) {
 		t.Fatal("allowed an oversized ordinary frame")
+	}
+}
+
+func TestCatalogDefaultMatchesOmittedReasoningSelection(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "agents-provider.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var descriptor struct {
+		DefaultEffort string `json:"default_effort"`
+	}
+	if err := json.Unmarshal(data, &descriptor); err != nil {
+		t.Fatal(err)
+	}
+	if descriptor.DefaultEffort != PinnedReasoningEffort {
+		t.Fatalf("catalog default %q differs from the adapter default", descriptor.DefaultEffort)
 	}
 }

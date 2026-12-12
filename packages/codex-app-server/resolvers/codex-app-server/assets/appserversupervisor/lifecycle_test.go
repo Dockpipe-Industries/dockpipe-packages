@@ -108,6 +108,47 @@ func selectLifecyclePolicyForTest(t *testing.T, s *Supervisor, model, reasoning 
 	return policy
 }
 
+func requireLifecycleClient(t *testing.T, s *Supervisor) *protocolClient {
+	t.Helper()
+	client, ready := s.lifecycleReady()
+	if !ready {
+		t.Fatal("the fixture lost its initialized protocol client")
+	}
+	return client
+}
+
+func cancelWhileWaitingForWriter(t *testing.T, s *Supervisor, operation func(context.Context) error) error {
+	t.Helper()
+	client := requireLifecycleClient(t, s)
+	before := protocolRequestID(client)
+	client.writer <- struct{}{}
+	defer func() { <-client.writer }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- operation(ctx) }()
+
+	until := time.After(500 * time.Millisecond)
+	for protocolRequestID(client) == before {
+		select {
+		case <-until:
+			t.Fatal("operation did not reach the protocol writer")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if live := requireLifecycleClient(t, s); live != client {
+			t.Fatal("cancelled request replaced its live protocol client")
+		}
+		return err
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("a queued request did not return on cancellation")
+		return nil
+	}
+}
+
 func protocolRequestID(client *protocolClient) uint64 {
 	client.mu.Lock()
 	defer client.mu.Unlock()
@@ -203,6 +244,11 @@ func startDriftFixtureTurn(t *testing.T, s *Supervisor, child *fakeChild, scanne
 
 func initializedStableLifecycle(t *testing.T) (*Supervisor, *fakeChild, *bufio.Scanner) {
 	t.Helper()
+	return initializedStableLifecycleWithActivity(t, nil)
+}
+
+func initializedStableLifecycleWithActivity(t *testing.T, sink func(TransientActivity)) (*Supervisor, *fakeChild, *bufio.Scanner) {
+	t.Helper()
 	child := newFakeChild()
 	initialization := testInitialization()
 	initialization.StableWire = true
@@ -212,6 +258,11 @@ func initializedStableLifecycle(t *testing.T) (*Supervisor, *fakeChild, *bufio.S
 		t.Fatal(err)
 	}
 	cleanupLifecycleFixture(t, s, child)
+	if sink != nil {
+		if err := s.SetActivitySink(sink); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := startInitialized(t, s, child, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +361,7 @@ func TestWaitingForLifecycleLaneHonorsCallerDeadline(t *testing.T) {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 
-	client, _ := s.lifecycleReady()
+	client := requireLifecycleClient(t, s)
 	before := protocolRequestID(client)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
@@ -710,6 +761,23 @@ func TestLifecycleSteerRejectsNonSteerableAndBadResponse(t *testing.T) {
 	}
 }
 
+// requestDeadline lets the fixture expire a request after observing its frame.
+type requestDeadline struct {
+	context.Context
+	elapsed <-chan struct{}
+}
+
+func (c requestDeadline) Done() <-chan struct{} { return c.elapsed }
+
+func (c requestDeadline) Err() error {
+	select {
+	case <-c.elapsed:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
 func TestLifecycleProtocolAndDeadlineFailuresFailClosed(t *testing.T) {
 	for name, fixture := range map[string]struct {
 		frame  string
@@ -739,10 +807,12 @@ func TestLifecycleProtocolAndDeadlineFailuresFailClosed(t *testing.T) {
 	}
 	t.Run("deadline", func(t *testing.T) {
 		s, _, scanner, policy := initializedSelectedLifecycle(t)
-		s.deadlines.Request = 20 * time.Millisecond
+		elapsed := make(chan struct{})
+		ctx := requestDeadline{Context: context.Background(), elapsed: elapsed}
 		done := make(chan error, 1)
-		go func() { _, err := s.StartThread(context.Background(), policy); done <- err }()
+		go func() { _, err := s.StartThread(ctx, policy); done <- err }()
 		_ = lifecycleRequest(t, scanner, "thread/start", 2)
+		close(elapsed)
 		if err := <-done; err == nil {
 			t.Fatal("expected deadline")
 		}
@@ -750,6 +820,48 @@ func TestLifecycleProtocolAndDeadlineFailuresFailClosed(t *testing.T) {
 		event := nextEvent(t, s)
 		if event.Summary != string(DisconnectRequestDeadline) {
 			t.Fatalf("event = %+v", event)
+		}
+	})
+}
+
+func TestLifecycleCancellationBeforeDispatchKeepsSession(t *testing.T) {
+	t.Run("start thread", func(t *testing.T) {
+		s, _, _, policy := initializedSelectedLifecycle(t)
+		err := cancelWhileWaitingForWriter(t, s, func(ctx context.Context) error {
+			_, err := s.StartThread(ctx, policy)
+			return err
+		})
+		if !errors.Is(err, ErrClaimRejected) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("start thread cancellation = %v", err)
+		}
+	})
+	for _, method := range []string{"read", "resume"} {
+		t.Run(method, func(t *testing.T) {
+			s, child, scanner, policy := initializedSelectedLifecycle(t)
+			thread := startThreadForTest(t, s, child, scanner, policy)
+			err := cancelWhileWaitingForWriter(t, s, func(ctx context.Context) error {
+				if method == "read" {
+					_, err := s.ReadThread(ctx, thread, policy)
+					return err
+				}
+				_, err := s.ResumeThread(ctx, thread, policy)
+				return err
+			})
+			if !errors.Is(err, ErrClaimRejected) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s cancellation = %v", method, err)
+			}
+		})
+	}
+	t.Run("steer", func(t *testing.T) {
+		s, _, _, policy, turn := startEventTurn(t)
+		err := cancelWhileWaitingForWriter(t, s, func(ctx context.Context) error {
+			return s.SteerTurn(ctx, turn, policy, "fixture-input")
+		})
+		if !errors.Is(err, ErrClaimRejected) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("steer cancellation = %v", err)
+		}
+		if s.State() != providersession.StateRunning {
+			t.Fatalf("cancelled steer terminated the active turn: %s", s.State())
 		}
 	})
 }
@@ -818,7 +930,7 @@ func TestLifecyclePolicyAndTransportGate(t *testing.T) {
 
 func TestCAS14LifecycleRequiresCompletePinnedSelectionsBeforeRequest(t *testing.T) {
 	s, _, _, policy := initializedUnselectedLifecycle(t)
-	client := s.client
+	client := requireLifecycleClient(t, s)
 	before := protocolRequestID(client)
 	if _, err := s.StartThread(context.Background(), policy); !errors.Is(err, ErrLifecycleRejected) {
 		t.Fatalf("missing selection error = %v", err)
@@ -853,7 +965,7 @@ func TestCAS14LifecycleBlocksNonBaselineSandboxAndEnabledCapabilities(t *testing
 		t.Run(name, func(t *testing.T) {
 			s, _, _, _ := initializedUnselectedLifecycle(t)
 			policy := selectLifecyclePolicyForTest(t, s, "model-stable-b", "medium", test.native, test.capabilities)
-			client := s.client
+			client := requireLifecycleClient(t, s)
 			before := protocolRequestID(client)
 			if _, err := s.StartThread(context.Background(), policy); !errors.Is(err, ErrLifecycleRejected) {
 				t.Fatalf("unsupported lifecycle dimension error = %v", err)
@@ -905,7 +1017,7 @@ func TestCAS14MappedAttestationCapabilityRejectsEveryLifecycleOperationBeforeReq
 			s.mu.Unlock()
 			thread := s.lifecycleReference("")
 			turn := s.lifecycleReference("turn-1")
-			client := s.client
+			client := requireLifecycleClient(t, s)
 			before := protocolRequestID(client)
 			if err := operation(s, thread, turn, policy); !errors.Is(err, ErrLifecycleRejected) {
 				t.Fatalf("mapped attestation capability lifecycle error = %v", err)
@@ -961,7 +1073,7 @@ func TestCAS14MappedNonBaselineSandboxRejectsEveryLifecycleOperationBeforeReques
 			s.mu.Unlock()
 			thread := s.lifecycleReference("")
 			turn := s.lifecycleReference("turn-1")
-			client := s.client
+			client := requireLifecycleClient(t, s)
 			before := protocolRequestID(client)
 			if err := operation(s, thread, turn, policy); !errors.Is(err, ErrLifecycleRejected) {
 				t.Fatalf("mapped non-baseline sandbox lifecycle error = %v", err)
@@ -1010,7 +1122,7 @@ func TestCAS14LifecycleOperationsRejectCallerPolicyDriftBeforeRequest(t *testing
 					t.Fatal(event)
 				}
 			}
-			client := s.client
+			client := requireLifecycleClient(t, s)
 			before := protocolRequestID(client)
 			drifted := policy
 			drifted.Model = PinnedModel
@@ -1040,7 +1152,7 @@ func TestCAS14LifecycleRejectsCatalogAndEffectiveSnapshotDriftBeforeRequest(t *t
 		t.Run(name, func(t *testing.T) {
 			s, child, scanner, policy := initializedSelectedLifecycle(t)
 			thread := startThreadForTest(t, s, child, scanner, policy)
-			client := s.client
+			client := requireLifecycleClient(t, s)
 			before := protocolRequestID(client)
 			s.mu.Lock()
 			mutate(s)
@@ -1133,7 +1245,7 @@ func TestCAS14NativeAutoReviewThreadRejectsEveryPolicyDriftBeforeRequest(t *test
 						t.Fatal(event)
 					}
 				}
-				client := s.client
+				client := requireLifecycleClient(t, s)
 				before := protocolRequestID(client)
 				if drift.mutateStored != nil {
 					s.mu.Lock()

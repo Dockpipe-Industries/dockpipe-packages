@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"dockpipe.packages/codex-app-server/providersession"
@@ -103,8 +102,6 @@ func (f FileAuditStore) Load(ctx context.Context, evidence string) ([]byte, erro
 	return data, nil
 }
 
-var auditTemporaryFiles atomic.Uint64
-
 // Save installs the bounded document atomically and reports post-rename sync
 // failures as AuditInstallError so journals can retain the installed cursor.
 func (f FileAuditStore) Save(ctx context.Context, evidence string, data []byte) error {
@@ -129,11 +126,11 @@ func (f FileAuditStore) save(ctx context.Context, evidence string, data []byte, 
 	if err := MakeStoreDirectory(filepath.Dir(path)); err != nil {
 		return err
 	}
-	temporary := path + fmt.Sprintf(".tmp-%d", auditTemporaryFiles.Add(1))
-	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	file, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	temporary := file.Name()
 	if _, err = file.Write(data); err == nil {
 		err = file.Sync()
 	}

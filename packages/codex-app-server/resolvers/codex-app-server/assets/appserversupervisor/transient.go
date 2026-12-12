@@ -31,13 +31,10 @@ func projectPlan(explanation string, plan []planStep) string {
 		return ""
 	}
 	var text strings.Builder
-	text.WriteString("Plan update")
-	if explanation != "" {
-		text.WriteByte('\n')
-		text.WriteString(explanation)
-	}
+	// Only the bounded step rows precede the explanation delimiter.
+	text.WriteString("Plan update v1")
 	for _, item := range plan {
-		if !validToolText(item.Step, 512) || strings.ContainsAny(item.Step, "\r\n") || strings.TrimSpace(item.Step) == "" {
+		if !validToolText(item.Step, 512) || strings.ContainsAny(item.Step, "\r\n\u2028\u2029") || strings.TrimSpace(item.Step) == "" {
 			return ""
 		}
 		switch item.Status {
@@ -49,6 +46,10 @@ func projectPlan(explanation string, plan []planStep) string {
 		text.WriteString(item.Status)
 		text.WriteString("] ")
 		text.WriteString(item.Step)
+	}
+	if explanation != "" {
+		text.WriteString("\nExplanation\n")
+		text.WriteString(explanation)
 	}
 	if text.Len() > maxTransientToolBytes {
 		return ""

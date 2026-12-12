@@ -30,8 +30,9 @@ const (
 )
 
 var (
-	errInspectionResponse     = errors.New("codex inspection returned unsupported metadata")
-	ErrInspectionNeedsAccount = errors.New("codex usage inspection needs an existing ChatGPT account")
+	errInspectionResponse            = errors.New("codex inspection returned unsupported metadata")
+	ErrInspectionNeedsAccount        = errors.New("codex usage inspection needs an existing ChatGPT account")
+	ErrInspectionShutdownUnconfirmed = errors.New("codex inspection child termination could not be confirmed")
 )
 
 // Supported reports whether a section has a bounded native read projection.
@@ -78,11 +79,12 @@ func Inspect(parent context.Context, executable, workspace string, section Inspe
 	shutdownCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
 	defer stop()
 	shutdownErr := supervisor.Shutdown(shutdownCtx)
-	if err != nil {
-		return nil, err
+	record := supervisor.ShutdownRecord()
+	if !errors.Is(shutdownErr, ErrNotStarted) && (shutdownErr != nil || (record.ExitedAt.IsZero() && !record.NoChild)) {
+		return nil, errors.Join(err, shutdownErr, ErrInspectionShutdownUnconfirmed)
 	}
-	if shutdownErr != nil {
-		return nil, shutdownErr
+	if err != nil || shutdownErr != nil {
+		return nil, errors.Join(err, shutdownErr)
 	}
 	return options, nil
 }

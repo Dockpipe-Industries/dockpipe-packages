@@ -385,6 +385,9 @@ func (s *Supervisor) StartThread(ctx context.Context, policy LifecyclePolicy) (L
 	defer close(applied)
 	result, err := s.lifecycleRequestOrdered(ctx, client, "thread/start", params, applied)
 	if err != nil {
+		if errors.Is(err, ErrClaimRejected) {
+			return LifecycleReference{}, errors.Join(ErrLifecycleUnavailable, err)
+		}
 		s.fail(client.failureReason())
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
@@ -474,6 +477,9 @@ func (s *Supervisor) threadOperation(ctx context.Context, method string, referen
 	}
 	result, err := s.lifecycleRequest(ctx, client, method, params)
 	if err != nil {
+		if errors.Is(err, ErrClaimRejected) {
+			return LifecycleReference{}, errors.Join(ErrLifecycleUnavailable, err)
+		}
 		s.fail(client.failureReason())
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
@@ -727,6 +733,9 @@ func (s *Supervisor) steerTurn(ctx context.Context, reference LifecycleReference
 	}
 	result, err := s.lifecycleRequest(ctx, client, "turn/steer", params)
 	if err != nil {
+		if errors.Is(err, ErrClaimRejected) {
+			return errors.Join(ErrLifecycleUnavailable, err)
+		}
 		s.fail(client.failureReason())
 		return ErrLifecycleUnavailable
 	}

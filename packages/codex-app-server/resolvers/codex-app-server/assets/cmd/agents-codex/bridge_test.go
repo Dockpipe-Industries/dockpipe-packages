@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -158,7 +159,8 @@ func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
 	}
 	first := scriptedTurn(t, start, steerOnDelta)
 	checkEvents(t, first, "success", "thread", "tool", "tool", "delta", "usage", "done")
-	if first[0].Thread != "thread-fixture" || first[1].Text != "Plan update\n- [pending] Inspect workspace" || first[2].Text != "Diff update\n+example" || first[3].Text != "draft" || *first[4].Input != 11 || *first[4].Output != 2 {
+	wantPlan := "Plan update v1\n- [pending] Inspect workspace\nExplanation\nEarlier work:\n- [completed] Build"
+	if first[0].Thread != "thread-fixture" || first[1].Text != wantPlan || first[2].Text != "Diff update\n+example" || first[3].Text != "draft" || *first[4].Input != 11 || *first[4].Output != 2 {
 		t.Fatalf("unexpected streamed events: %+v", first)
 	}
 
@@ -192,6 +194,82 @@ func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Join(state, "attempts"))
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("unreachable predecessor or disconnected attempt was retained: %v, %v", entries, err)
+	}
+}
+
+func TestBridgeRestoresClaimAfterCancelledCommitWithNoWrite(t *testing.T) {
+	workspace, state := fakeEnvironment(t)
+	request := inputMessage{Version: 1, Operation: "start", Prompt: "request approval", StateDir: state}
+	first := scriptedTurn(t, request, func(message outputMessage) (*inputMessage, bool) {
+		if message.Type == "approval" {
+			allow := true
+			return &inputMessage{Operation: "decision", ID: message.ID, Allow: &allow}, false
+		}
+		return nil, false
+	})
+	checkEvents(t, first, "success", "thread", "tool", "approval", "decision_received", "done")
+
+	workspace, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Thread = first[0].Thread
+	codex, err := codexExecutable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := newOutputStream(io.Discard, nil)
+	defer output.close()
+	bridge, err := newAdapter(request, workspace, codex, output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior := bridge.reservation.claim
+	syncStarted := make(chan struct{})
+	releaseSync := make(chan struct{})
+	var unblock sync.Once
+	defer unblock.Do(func() { close(releaseSync) })
+	syncCount := 0
+	bridge.reservation.syncDirectory = func(path string) error {
+		syncCount++
+		if syncCount == 2 {
+			close(syncStarted)
+			<-releaseSync
+		}
+		return appserversupervisor.SyncDirectory(path)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	setup := make(chan setupResult, 1)
+	go func() { setup <- bridge.setup(ctx, request.Prompt) }()
+	select {
+	case <-syncStarted:
+		cancel()
+	case <-ctx.Done():
+		t.Fatal("resume did not reach the blocked pre-write commit")
+	}
+	var active setupResult
+	select {
+	case active = <-setup:
+		if !errors.Is(active.err, appserversupervisor.ErrClaimRejected) || active.attempted {
+			t.Fatalf("transport did not report a confirmed no-write: %+v", active)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("setup waited for an uncancellable filesystem sync")
+	}
+	unblock.Do(func() { close(releaseSync) })
+	if completed := bridge.finish(active, terminal("cancelled", ""), false); completed.Text != "" {
+		t.Fatalf("successful no-write rollback was not confirmed: %+v", completed)
+	}
+
+	restored, err := reserveIdle(claimPath(state, workspace, request.Thread), "next", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.finish(true)
+	if restored.claim != prior {
+		t.Fatalf("restored claim does not match the previous idle evidence: %+v", restored.claim)
 	}
 }
 
@@ -637,7 +715,10 @@ func runFakeCodex() error {
 				continue
 			}
 			if prompt == "stream and steer" {
-				notice("turn/plan/updated", map[string]any{"threadId": threadID, "turnId": turnID, "plan": []map[string]string{{"step": "Inspect workspace", "status": "pending"}}})
+				notice("turn/plan/updated", map[string]any{
+					"threadId": threadID, "turnId": turnID, "explanation": "Earlier work:\n- [completed] Build",
+					"plan": []map[string]string{{"step": "Inspect workspace", "status": "pending"}},
+				})
 				notice("turn/diff/updated", map[string]string{"threadId": threadID, "turnId": turnID, "diff": "+example"})
 			}
 			if prompt != "stream and steer" {

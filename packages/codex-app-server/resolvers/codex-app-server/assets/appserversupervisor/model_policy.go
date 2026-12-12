@@ -164,6 +164,9 @@ func (s *Supervisor) loadModelCatalog(ctx context.Context) (providersession.Mode
 
 	result, err := s.lifecycleRequest(ctx, client, "model/list", map[string]any{})
 	if err != nil {
+		if errors.Is(err, ErrClaimRejected) {
+			return providersession.ModelReasoningCatalog{}, errors.Join(ErrModelPolicyUnavailable, err)
+		}
 		s.fail(client.failureReason())
 		return providersession.ModelReasoningCatalog{}, ErrModelPolicyUnavailable
 	}
@@ -572,7 +575,9 @@ func (s *Supervisor) selectAgentPolicy(ctx context.Context, model, reasoning, re
 			return providersession.EffectivePolicySnapshot{}, err
 		}
 		if err := s.verifyReadOnlyConfig(ctx, readOnlyWorkspace); err != nil {
-			s.fail(DisconnectUnsafeConfiguration)
+			if !errors.Is(err, ErrClaimRejected) {
+				s.fail(DisconnectUnsafeConfiguration)
+			}
 			return providersession.EffectivePolicySnapshot{}, err
 		}
 	}
