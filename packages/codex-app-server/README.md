@@ -14,14 +14,16 @@ cancellation. A cancellation is confirmed by the matching terminal event.
 An interrupted transport with an unconfirmed outcome reports `unknown`.
 
 An Agents start request can name a model advertised by Codex, or use the
-provider's advertised default. A request can select `low`, `medium`, `high`,
-or `xhigh` reasoning when that model advertises the requested effort. With no
+provider's advertised default. A request can select any reasoning effort
+advertised for the model, including `none` and `minimal` where available. With no
 explicit effort, the adapter requires the pinned `high` default to be
 advertised for the selected model. A native thread can be resumed for a new prompt
 when this adapter has verified its idle state in the same workspace and policy.
-A turn consumes that prior idle claim before dispatch. The adapter saves a new
-claim only after a terminal event, an idle notification, and child shutdown.
-It never retries or replays an uncertain prompt. Agents supplies a private
+A turn reserves that prior idle claim before startup. A refusal before prompt
+dispatch restores the original evidence. After dispatch, a successor claim
+requires a terminal event, a correlated idle notification, and a durable clean
+child shutdown. A loss of continuation is reported alongside the confirmed
+turn outcome. Agents supplies a private
 `state_dir` outside the workspace. Standalone use defaults to the user's
 Dockpipe configuration directory.
 
@@ -38,9 +40,35 @@ mode. Codex model traffic and normal session storage still use the installed CLI
 The bridge accepts one JSONL start request with `v`, `op`, and `prompt`, plus
 optional `thread`, `model`, `reasoning`, `read_only`, and `state_dir`. Subsequent lines can
 request `cancel`, `steer` with `text`, or `decision` with `id` and `allow`. Output
-uses `thread`, `delta`, `tool`, `approval`, `usage`, and `done` messages. One
+uses `thread`, `delta`, `tool`, `approval`, `decision_received`, `usage`, and
+`done` messages. The decision receipt confirms that the supervisor delivered
+the correlated response. One
 `done` terminates every request. Provider-native free-form questions leave the
 turn outcome unknown.
+
+## Provider inspection
+
+Agents can explicitly send `{"v":1,"op":"inspect","section":"models"}` in the
+workspace. The adapter emits `option` events with `id` and `text`, then one
+`done` event. Model options also carry the advertised `efforts`. Inspection
+accepts `state_dir` for transport compatibility and leaves continuation state
+untouched.
+
+| Section | Projected information |
+| --- | --- |
+| `models` | Visible model IDs and their advertised reasoning efforts |
+| `account` | Current sign-in status and a recognized ChatGPT plan |
+| `usage` | Remaining percentages for the primary and secondary ChatGPT quota windows, using an existing sign-in |
+| `skills` | Skill names and enabled state for the current workspace |
+| `mcp` | Configured server names and enabled state from Codex configuration |
+| `plugins` | Configured plugin names and enabled state from Codex configuration |
+
+Inspection initializes a dedicated App Server and sends only the reads needed
+for the selected section. The bridge bounds response size, row count, and
+request time. Account reads disable proactive token refresh. Usage uses the
+provider's authenticated rate-limit API. MCP connection health, tool and
+resource discovery, marketplace inventory, and interactive sign-in are outside
+this inspection interface. [Codex App Server protocol](https://developers.openai.com/codex/app-server)
 
 ## Validation
 
@@ -53,7 +81,7 @@ GO_BIN=/absolute/path/to/go \
 
 The tests exercise the native protocol and exact correlation, including an
 offline subprocess fixture for streaming, steering, approval, cancellation,
-read-only rejection, and verified-idle continuation. Live Codex, native sandbox
+read-only rejection, verified-idle continuation, and metadata projection. Live Codex, native sandbox
 execution, and platform-specific installation require separate qualification.
 
 ## Source provenance

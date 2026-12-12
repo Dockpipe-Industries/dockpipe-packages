@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -66,20 +67,22 @@ func saveRecoverySnapshot(t *testing.T, store *memorySnapshotStore, snapshot rec
 	store.data[snapshot.Evidence] = data
 }
 
-func saveAuditCursor(t *testing.T, evidence string, session providersession.SessionRef, cursor uint64) {
+func saveAuditCursor(t *testing.T, evidence string, session providersession.SessionRef, cursor uint64) *memoryAuditStore {
 	t.Helper()
 	records := make([]AuditRecord, 0, cursor)
 	for sequence := uint64(1); sequence <= cursor; sequence++ {
-		records = append(records, AuditRecord{Version: auditSchemaVersion, Sequence: sequence, EventSequence: sequence, Operation: "event", Outcome: "completed", Lifecycle: "idle", Summary: "thread_idle", Session: session, Progress: "low", Latency: "none"})
+		records = append(records, AuditRecord{Version: auditSchemaVersion, Sequence: sequence, EventSequence: sequence, Operation: "event", Outcome: "completed", Lifecycle: "idle", Summary: "thread_idle", Session: session, Correlation: providersession.Correlation{ProcessIncarnationID: "process-old", ConnectionID: "connection-old", SessionID: session.SessionID}, Progress: "low", Latency: "none"})
 	}
 	document := auditDocument{Version: auditSchemaVersion, Evidence: evidence, Session: session, LastEvent: cursor, Segments: []auditSegment{{FirstSequence: 1, LastSequence: cursor, Records: records}}}
 	data, err := json.Marshal(document)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := defaultAuditStore.Save(context.Background(), evidence, data); err != nil {
+	store := &memoryAuditStore{}
+	if err := store.Save(context.Background(), evidence, data); err != nil {
 		t.Fatal(err)
 	}
+	return store
 }
 
 func newStoredIdleSupervisor(t *testing.T, store SnapshotStore) (*Supervisor, providersession.SessionRef, uint64, LifecyclePolicy) {
@@ -125,7 +128,7 @@ func TestRecoveryReconcilesOnlyPersistedIdleSessionOnFreshChild(t *testing.T) {
 	}
 
 	child := newFakeChild()
-	recovered, err := NewWithSnapshotStore(session, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, testDeadlines(), testInitialization(), store)
+	recovered, err := NewWithStores(session, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, testDeadlines(), testInitialization(), store, prior.audit.store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +189,7 @@ func TestCAS14BaselineRecoveryReselectsPolicyBeforeSecondTurn(t *testing.T) {
 	auditStore := &memoryAuditStore{}
 	records := make([]AuditRecord, 0, 8)
 	for sequence := uint64(1); sequence <= 7; sequence++ {
-		records = append(records, AuditRecord{Version: auditSchemaVersion, Sequence: sequence, EventSequence: sequence, Operation: "event", Outcome: "completed", Lifecycle: "idle", Summary: "thread_idle", Session: session, Progress: "low", Latency: "none"})
+		records = append(records, AuditRecord{Version: auditSchemaVersion, Sequence: sequence, EventSequence: sequence, Operation: "event", Outcome: "completed", Lifecycle: "idle", Summary: "thread_idle", Session: session, Correlation: providersession.Correlation{ProcessIncarnationID: "process-old", ConnectionID: "connection-old", SessionID: session.SessionID}, Progress: "low", Latency: "none"})
 	}
 	records = append(records, AuditRecord{Version: auditSchemaVersion, Sequence: 8, EventSequence: 8, Operation: "disconnect", Outcome: "failed", Lifecycle: "disconnected", Summary: string(DisconnectShutdown), Session: session, Progress: "low", Latency: "none"})
 	document, err := json.Marshal(auditDocument{Version: auditSchemaVersion, Evidence: evidence, Session: session, LastEvent: 8, Segments: []auditSegment{{FirstSequence: 1, LastSequence: 8, Records: records}}})
@@ -329,9 +332,9 @@ func TestRecoveryReconciliationFailuresDisconnect(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			store := &memorySnapshotStore{}
 			saveRecoverySnapshot(t, store, validRecoverySnapshot(policy, session, evidence))
-			saveAuditCursor(t, evidence, session, 7)
+			auditStore := saveAuditCursor(t, evidence, session, 7)
 			child := newFakeChild()
-			s, _ := NewWithSnapshotStore(session, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, testDeadlines(), testInitialization(), store)
+			s, _ := NewWithStores(session, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, testDeadlines(), testInitialization(), store, auditStore)
 			done := make(chan error, 1)
 			go func() {
 				_, err := s.Recover(context.Background(), providersession.RecoveryRequest{Session: session, RecoveryEvidence: evidence}, policy)
@@ -354,11 +357,11 @@ func TestRecoveryReconciliationFailuresDisconnect(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
 		store := &memorySnapshotStore{}
 		saveRecoverySnapshot(t, store, validRecoverySnapshot(policy, session, evidence))
-		saveAuditCursor(t, evidence, session, 7)
+		auditStore := saveAuditCursor(t, evidence, session, 7)
 		child := newFakeChild()
 		deadlines := testDeadlines()
 		deadlines.Request = 20 * time.Millisecond
-		s, _ := NewWithSnapshotStore(session, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, deadlines, testInitialization(), store)
+		s, _ := NewWithStores(session, fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}, deadlines, testInitialization(), store, auditStore)
 		done := make(chan error, 1)
 		go func() {
 			_, err := s.Recover(context.Background(), providersession.RecoveryRequest{Session: session, RecoveryEvidence: evidence}, policy)
@@ -428,5 +431,162 @@ func TestRecoverySourceKeepsPersistenceAndProtocolBoundaries(t *testing.T) {
 		if strings.Contains(lower, forbidden) {
 			t.Fatalf("recovery source contains forbidden %q", forbidden)
 		}
+	}
+}
+
+type checkedSnapshotStore struct {
+	memorySnapshotStore
+	check func(context.Context) error
+}
+
+func (s *checkedSnapshotStore) Save(ctx context.Context, evidence string, data []byte) error {
+	if s.check != nil {
+		if err := s.check(ctx); err != nil {
+			return err
+		}
+	}
+	return s.memorySnapshotStore.Save(ctx, evidence, data)
+}
+
+func idlePersistenceFixture(t *testing.T, store SnapshotStore) *Supervisor {
+	t.Helper()
+	session := providersession.SessionRef{Provider: "test", SessionID: "thread-1"}
+	s, err := NewWithStores(session, fakeLauncher{start: func(context.Context) (Child, error) {
+		t.Fatal("persistence fixture must not launch")
+		return nil, nil
+	}}, testDeadlines(), testInitialization(), store, &memoryAuditStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.lifecycle.threadStatus = "idle"
+	s.lifecycle.policyKey = recoveryPolicy(t).key()
+	s.sequence = 1
+	record := auditTestRecord(session, 1)
+	record.Summary = "thread_idle"
+	record.Correlation = providersession.Correlation{ProcessIncarnationID: s.processRef, ConnectionID: s.connectionRef, SessionID: session.SessionID}
+	if err := s.audit.append(context.Background(), record); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestPersistenceCompletionIsRecordedOnlyAfterSnapshotSave(t *testing.T) {
+	for _, failSave := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failure-%t", failSave), func(t *testing.T) {
+			store := &checkedSnapshotStore{}
+			s := idlePersistenceFixture(t, store)
+			store.check = func(ctx context.Context) error {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Fatal("snapshot save has no deadline")
+				}
+				s.audit.mu.Lock()
+				defer s.audit.mu.Unlock()
+				records := s.audit.document.Segments[0].Records
+				last := records[len(records)-1]
+				if last.Operation != "persistence" || last.Outcome != "accepted" {
+					t.Fatalf("save preceded attempt evidence: %+v", last)
+				}
+				if failSave {
+					return errors.New("snapshot write failed")
+				}
+				return nil
+			}
+			reason := s.persistIdle(1)
+			if failSave && reason != DisconnectPersistenceFailure || !failSave && reason != "" {
+				t.Fatalf("persistence reason = %s", reason)
+			}
+			records := s.audit.document.Segments[0].Records
+			expected := "completed"
+			if failSave {
+				expected = "accepted"
+			}
+			if records[len(records)-1].Outcome != expected {
+				t.Fatalf("last persistence outcome = %s", records[len(records)-1].Outcome)
+			}
+		})
+	}
+}
+
+func TestPersistenceDefersEarlyIdleAndBoundsSnapshotSave(t *testing.T) {
+	store := &checkedSnapshotStore{}
+	s := idlePersistenceFixture(t, store)
+	s.lifecycle.active, s.lifecycle.turnID = true, "turn-1"
+	if reason := s.persistIdle(1); reason != "" || len(store.data) != 0 {
+		t.Fatalf("early idle attempted persistence: %s", reason)
+	}
+	s.lifecycle.active, s.lifecycle.turnID = false, ""
+	s.deadlines.Request = 20 * time.Millisecond
+	store.check = func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	started := time.Now()
+	if reason := s.persistIdle(1); reason != DisconnectPersistenceFailure || time.Since(started) > time.Second {
+		t.Fatalf("snapshot deadline was not propagated: %s", reason)
+	}
+}
+
+func TestRecoveryRequiredSurvivesRejectedAuditAndDisconnectedState(t *testing.T) {
+	session := providersession.SessionRef{Provider: "test", SessionID: "thread-1"}
+	store := &failingAuditStore{err: errors.New("audit unavailable")}
+	s, err := NewWithStores(session, fakeLauncher{start: func(context.Context) (Child, error) {
+		t.Fatal("recovery rejection must not launch")
+		return nil, nil
+	}}, testDeadlines(), testInitialization(), nil, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.state = providersession.StateDisconnected
+	s.recoveryRequired("audit_rejected")
+	if event := nextEvent(t, s); event.Kind != providersession.EventRecoveryRequired || event.Summary != "audit_rejected" {
+		t.Fatalf("recovery-required event suppressed: %+v", event)
+	}
+}
+
+func TestIdleContinuationRequiresCurrentSnapshotAndCleanShutdownSuffix(t *testing.T) {
+	for _, scenario := range []string{"clean", "child_exit", "no_suffix", "forced", "missing_snapshot", "wrong_incarnation"} {
+		t.Run(scenario, func(t *testing.T) {
+			session := providersession.SessionRef{Provider: "test", SessionID: "thread-1"}
+			evidence := "continuation-evidence"
+			policy := recoveryPolicy(t)
+			snapshots := &memorySnapshotStore{}
+			snapshot := validRecoverySnapshot(policy, session, evidence)
+			if scenario == "wrong_incarnation" {
+				snapshot.Process = "unrelated-process"
+			}
+			if scenario != "missing_snapshot" {
+				saveRecoverySnapshot(t, snapshots, snapshot)
+			}
+			audits := saveAuditCursor(t, evidence, session, 7)
+			if scenario != "no_suffix" {
+				journal := newAuditJournal(session, evidence, audits)
+				record := auditTestRecord(session, 8)
+				record.Operation, record.Outcome, record.Lifecycle = "disconnect", "failed", "disconnected"
+				record.Summary = string(DisconnectShutdown)
+				if scenario == "child_exit" {
+					record.Summary = string(DisconnectChildExit)
+				}
+				if err := journal.append(context.Background(), record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s, err := NewWithStoresAndIdentity(session, fakeLauncher{start: func(context.Context) (Child, error) {
+				t.Fatal("verification must not launch")
+				return nil, nil
+			}}, testDeadlines(), testInitialization(), snapshots, audits, DurableIdentity{
+				RecoveryEvidence: evidence, ProcessIncarnationID: "process-old", ConnectionID: "connection-old",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.state = providersession.StateDisconnected
+			s.record.RequestedAt = time.Now()
+			s.record.Forced = scenario == "forced"
+			close(s.shutdownDone)
+			err = s.VerifyIdleContinuation(context.Background())
+			if (err == nil) != (scenario == "clean") {
+				t.Fatalf("continuation verification = %v", err)
+			}
+		})
 	}
 }

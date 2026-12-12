@@ -58,27 +58,32 @@ var (
 )
 
 type lifecycleState struct {
-	threadID          string
-	turnID            string
-	itemID            string
-	itemType          string
-	itemStreamed      bool
-	active            bool
-	steerable         bool
-	threadNotified    bool
-	turnNotified      bool
-	threadStatus      string
-	warningNotified   bool
-	errorCount        uint8
-	tokenTotal        uint64
-	policyKey         [sha256.Size]byte
-	selectedPolicyKey [sha256.Size]byte
-	declaredRoots     map[string]bool
-	pending           *pendingRequest
-	cancellation      *pendingCancellation
-	requestCounter    uint64
-	startPending      bool
-	readOnly          bool
+	threadID               string
+	turnID                 string
+	itemID                 string
+	itemType               string
+	itemChanges            []providerFileChange
+	deferredIdle           bool
+	earlyNotifications     []earlyNotification
+	earlyNotificationBytes int
+	itemStreamed           bool
+	active                 bool
+	steerable              bool
+	threadNotified         bool
+	turnNotified           bool
+	threadStatus           string
+	warningNotified        bool
+	errorCount             uint8
+	tokenTotal             uint64
+	policyKey              [sha256.Size]byte
+	selectedPolicyKey      [sha256.Size]byte
+	declaredRoots          map[string]bool
+	pending                *pendingRequest
+	cancellation           *pendingCancellation
+	requestCounter         uint64
+	startPending           bool
+	readOnly               bool
+	readOnlyWorkspace      string
 }
 
 func (p LifecyclePolicy) validate() error {
@@ -145,7 +150,7 @@ func (s *Supervisor) resolveLifecyclePolicy(caller LifecyclePolicy) (resolvedLif
 	}
 
 	s.mu.RLock()
-	complete := s.started && s.initialized && s.state != providersession.StateDisconnected && s.client != nil && s.modelCatalog != nil && s.nativePolicyCatalog != nil && s.capabilityCatalog != nil && s.effectivePolicy != nil && s.nativePoliciesSelected && s.capabilitiesSelected
+	complete := s.ownsLifecycleClientLocked(s.client) && s.modelCatalog != nil && s.nativePolicyCatalog != nil && s.capabilityCatalog != nil && s.effectivePolicy != nil && s.nativePoliciesSelected && s.capabilitiesSelected
 	if !complete {
 		s.mu.RUnlock()
 		return resolvedLifecyclePolicy{}, DisconnectLifecycleRejected
@@ -154,6 +159,7 @@ func (s *Supervisor) resolveLifecyclePolicy(caller LifecyclePolicy) (resolvedLif
 	nativeCatalog := cloneNativePolicyCatalog(*s.nativePolicyCatalog)
 	capabilityCatalog := cloneCapabilityCatalog(*s.capabilityCatalog)
 	effective := cloneEffectivePolicy(*s.effectivePolicy)
+	readOnlyWorkspace := s.lifecycle.readOnlyWorkspace
 	s.mu.RUnlock()
 
 	if err := modelCatalog.Validate(); err != nil || modelCatalogReference(modelCatalog.Options) != modelCatalog.CatalogRef {
@@ -184,6 +190,9 @@ func (s *Supervisor) resolveLifecyclePolicy(caller LifecyclePolicy) (resolvedLif
 	baselineSandbox := sandbox.providerSandbox == providerSandboxWorkspaceWrite && sandbox.providerSandboxType == providerSandboxTypeWorkspaceWrite
 	readOnly := s.initialization.StableWire && sandbox.providerSandbox == providerSandboxReadOnly && sandbox.providerSandboxType == "readOnly" &&
 		approval.PolicyRef == approvalNeverPolicyRef && approval.providerPolicy == providerApprovalPolicyNever && approval.providerReviewer == providerApprovalsReviewerUser && !approval.AuthorityExpanding
+	if readOnly && caller.Workspace != readOnlyWorkspace {
+		return resolvedLifecyclePolicy{}, DisconnectPolicyMismatch
+	}
 	if !readOnly && ((!baselineApproval && !nativeAutoApproval) || !baselineSandbox) {
 		return resolvedLifecyclePolicy{}, DisconnectUnsupportedCapability
 	}
@@ -262,13 +271,36 @@ func (r LifecycleReference) validTurn(session providersession.SessionRef, proces
 func (s *Supervisor) lifecycleReference(turnID string) LifecycleReference {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.lifecycleReferenceLocked(turnID)
+}
+
+func (s *Supervisor) lifecycleReferenceLocked(turnID string) LifecycleReference {
 	return LifecycleReference{Session: s.session, Correlation: providersession.Correlation{ProcessIncarnationID: s.processRef, ConnectionID: s.connectionRef, SessionID: s.session.SessionID, InteractionID: turnID}}
 }
 
 func (s *Supervisor) lifecycleReady() (*protocolClient, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.client, s.started && s.initialized && s.state != providersession.StateDisconnected && s.client != nil
+	return s.client, s.ownsLifecycleClientLocked(s.client)
+}
+
+// ownsLifecycleClientLocked checks the current connection while s.mu is held.
+func (s *Supervisor) ownsLifecycleClientLocked(client *protocolClient) bool {
+	if !s.started || !s.initialized || s.state == providersession.StateDisconnected || client == nil || s.client != client {
+		return false
+	}
+	select {
+	case <-client.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (s *Supervisor) ownsLifecycleClient(client *protocolClient) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ownsLifecycleClientLocked(client)
 }
 
 func (s *Supervisor) rejectLifecycle(reason DisconnectReason) error {
@@ -295,13 +327,18 @@ func (s *Supervisor) StartThread(ctx context.Context, policy LifecyclePolicy) (L
 	started := time.Now()
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
+	defer cancel()
 	resolved, reason := s.resolveLifecyclePolicy(policy)
 	if reason != "" {
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
 	policy = resolved.policy
-	client, ready := s.lifecycleReady()
-	if !ready || s.lifecycle.threadID != "" {
+	s.mu.RLock()
+	client := s.client
+	ready := s.ownsLifecycleClientLocked(client) && s.lifecycle.threadID == ""
+	s.mu.RUnlock()
+	if !ready {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
 	params := policy.params()
@@ -323,6 +360,10 @@ func (s *Supervisor) StartThread(ctx context.Context, policy LifecyclePolicy) (L
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
 	s.mu.Lock()
+	if !s.ownsLifecycleClientLocked(client) {
+		s.mu.Unlock()
+		return LifecycleReference{}, ErrLifecycleUnavailable
+	}
 	s.session = providersession.SessionRef{Provider: s.session.Provider, SessionID: threadID}
 	if s.audit != nil {
 		s.audit.updateSession(s.session)
@@ -339,9 +380,9 @@ func (s *Supervisor) StartThread(ctx context.Context, policy LifecyclePolicy) (L
 	for _, root := range policy.WritableRoots {
 		s.lifecycle.declaredRoots[filepath.Clean(root)] = true
 	}
+	reference := s.lifecycleReferenceLocked("")
 	s.mu.Unlock()
-	reference := s.lifecycleReference("")
-	if !s.auditOperation("lifecycle", "accepted", "ready", "thread_started", reference.Correlation, started) {
+	if !s.auditOperationContext(ctx, "lifecycle", "accepted", "ready", "thread_started", reference.Correlation, started) || !s.ownsLifecycleClient(client) {
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
 	return reference, nil
@@ -363,25 +404,36 @@ func (s *Supervisor) threadOperation(ctx context.Context, method string, referen
 	started := time.Now()
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
+	defer cancel()
 	resolved, reason := s.resolveLifecyclePolicy(policy)
 	if reason != "" {
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
 	policy = resolved.policy
-	client, ready := s.lifecycleReady()
 	s.mu.RLock()
-	current := s.session
-	threadID := s.lifecycle.threadID
+	client := s.client
+	ready := s.ownsLifecycleClientLocked(client)
+	current := s.lifecycleReferenceLocked("")
+	threadID, selectedPolicyKey := s.lifecycle.threadID, s.lifecycle.selectedPolicyKey
 	s.mu.RUnlock()
-	if !ready || threadID == "" || !reference.validThread(current, s.processRef, s.connectionRef) {
+	if !ready || threadID == "" || reference != current {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
-	if s.lifecycle.selectedPolicyKey != resolved.key {
+	if selectedPolicyKey != resolved.key {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
 	}
 	params := policy.params()
 	params["threadId"] = threadID
 	params["includeTurns"] = false
+	if s.initialization.StableWire {
+		if method == "thread/resume" {
+			params = policy.stableThreadParams()
+			params["threadId"] = threadID
+		} else {
+			params = map[string]any{"threadId": threadID, "includeTurns": false}
+		}
+	}
 	result, err := s.lifecycleRequest(ctx, client, method, params)
 	if err != nil {
 		s.fail(client.failureReason())
@@ -394,11 +446,15 @@ func (s *Supervisor) threadOperation(ctx context.Context, method string, referen
 		}
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
-	resultReference := s.lifecycleReference("")
-	if !s.auditOperation("lifecycle", "completed", "ready", "thread_checked", resultReference.Correlation, started) {
+	if s.initialization.StableWire && method == "thread/resume" {
+		if reason := checkStableThreadPolicy(result, policy, threadID, false); reason != "" {
+			return LifecycleReference{}, s.rejectLifecycle(reason)
+		}
+	}
+	if !s.ownsLifecycleClient(client) || !s.auditOperationContext(ctx, "lifecycle", "completed", "ready", "thread_checked", current.Correlation, started) || !s.ownsLifecycleClient(client) {
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
-	return resultReference, nil
+	return current, nil
 }
 
 // StartTurn allows one active turn for the supervisor-owned thread. The input
@@ -426,6 +482,8 @@ func (s *Supervisor) startTurn(ctx context.Context, reference LifecycleReference
 	started := time.Now()
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
+	defer cancel()
 	resolved, reason := s.resolveLifecyclePolicy(policy)
 	if reason != "" {
 		return LifecycleReference{}, s.rejectLifecycle(reason)
@@ -434,17 +492,17 @@ func (s *Supervisor) startTurn(ctx context.Context, reference LifecycleReference
 	if len(input) == 0 {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
-	client, ready := s.lifecycleReady()
-	s.mu.RLock()
-	current, threadID, active := s.session, s.lifecycle.threadID, s.lifecycle.active
-	s.mu.RUnlock()
-	if !ready || threadID == "" || active || !reference.validThread(current, s.processRef, s.connectionRef) {
+	s.mu.Lock()
+	client := s.client
+	threadID := s.lifecycle.threadID
+	if !s.ownsLifecycleClientLocked(client) || threadID == "" || s.lifecycle.active || reference != s.lifecycleReferenceLocked("") {
+		s.mu.Unlock()
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
 	if s.lifecycle.selectedPolicyKey != resolved.key {
+		s.mu.Unlock()
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
 	}
-	s.mu.Lock()
 	s.lifecycle.startPending = true
 	s.completedTurnText = ""
 	s.completedTurnTextReady = false
@@ -460,28 +518,48 @@ func (s *Supervisor) startTurn(ctx context.Context, reference LifecycleReference
 	result, err := s.lifecycleRequestOrdered(ctx, client, "turn/start", params, applied)
 	if err != nil {
 		s.mu.Lock()
-		s.lifecycle.startPending = false
+		if s.ownsLifecycleClientLocked(client) {
+			s.lifecycle.startPending = false
+		}
 		s.mu.Unlock()
 		s.fail(client.failureReason())
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
-	_, turnID, steerable, reason := projectTurn(result)
+	returnedThread, turnID, steerable, reason := projectTurn(result)
 	if reason != "" {
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
+	if returnedThread != "" && returnedThread != threadID {
+		return LifecycleReference{}, s.rejectLifecycle(DisconnectCorrelationMismatch)
+	}
 	s.mu.Lock()
+	if !s.ownsLifecycleClientLocked(client) {
+		s.mu.Unlock()
+		return LifecycleReference{}, ErrLifecycleUnavailable
+	}
 	s.lifecycle.turnID, s.lifecycle.itemID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.startPending = turnID, "", true, steerable, false
 	s.lifecycle.turnNotified, s.lifecycle.warningNotified, s.lifecycle.errorCount, s.lifecycle.tokenTotal = false, false, 0, 0
+	resultReference := s.lifecycleReferenceLocked(turnID)
+	state := s.state
 	s.mu.Unlock()
-	if s.State() == providersession.StateReady {
+	if state == providersession.StateReady {
 		if !s.emit(providersession.StateRunning, "turn_started", "lifecycle", "accepted") {
 			return LifecycleReference{}, ErrLifecycleUnavailable
 		}
-	} else {
-		s.emitProgress("turn_started", s.lifecycleCorrelation(turnID, ""))
+	} else if !s.emitProgress("turn_started", resultReference.Correlation) {
+		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
-	resultReference := s.lifecycleReference(turnID)
-	if !s.auditOperation("lifecycle", "accepted", "running", "turn_started", resultReference.Correlation, started) {
+	if !s.auditOperationContext(ctx, "lifecycle", "accepted", "running", "turn_started", resultReference.Correlation, started) || !s.ownsLifecycleClient(client) {
+		return LifecycleReference{}, ErrLifecycleUnavailable
+	}
+	if reason := s.flushEarlyNotifications(); reason != "" {
+		return LifecycleReference{}, s.rejectLifecycle(reason)
+	}
+	if ctx.Err() != nil {
+		s.fail(DisconnectRequestDeadline)
+		return LifecycleReference{}, ErrLifecycleUnavailable
+	}
+	if !s.ownsLifecycleClient(client) {
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
 	return resultReference, nil
@@ -507,25 +585,29 @@ func (s *Supervisor) steerTurn(ctx context.Context, reference LifecycleReference
 	started := time.Now()
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
+	defer cancel()
 	resolved, reason := s.resolveLifecyclePolicy(policy)
 	if reason != "" {
 		return s.rejectLifecycle(reason)
 	}
 	policy = resolved.policy
-	client, ready := s.lifecycleReady()
 	s.mu.RLock()
-	current, turnID, active, steerable := s.session, s.lifecycle.turnID, s.lifecycle.active, s.lifecycle.steerable
+	client := s.client
+	ready := s.ownsLifecycleClientLocked(client)
+	turnID, active, steerable := s.lifecycle.turnID, s.lifecycle.active, s.lifecycle.steerable
+	current, selectedPolicyKey := s.lifecycleReferenceLocked(turnID), s.lifecycle.selectedPolicyKey
 	s.mu.RUnlock()
-	if !ready || !active || !steerable || !reference.validTurn(current, s.processRef, s.connectionRef, turnID) {
+	if !ready || !active || !steerable || reference != current {
 		return s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
-	if s.lifecycle.selectedPolicyKey != resolved.key {
+	if selectedPolicyKey != resolved.key {
 		return s.rejectLifecycle(DisconnectPolicyMismatch)
 	}
 	params := policy.params()
-	params["threadId"], params["turnId"], params["input"] = current.SessionID, turnID, input
+	params["threadId"], params["turnId"], params["input"] = current.Session.SessionID, turnID, input
 	if s.initialization.StableWire {
-		params = map[string]any{"threadId": current.SessionID, "expectedTurnId": turnID, "input": input}
+		params = map[string]any{"threadId": current.Session.SessionID, "expectedTurnId": turnID, "input": input}
 	}
 	result, err := s.lifecycleRequest(ctx, client, "turn/steer", params)
 	if err != nil {
@@ -534,21 +616,24 @@ func (s *Supervisor) steerTurn(ctx context.Context, reference LifecycleReference
 	}
 	returnedThread, returnedTurn, responseSteerable, reason := projectTurn(result)
 	if s.initialization.StableWire {
+		if reason == DisconnectModelRerouted {
+			return s.rejectLifecycle(reason)
+		}
 		var response struct {
 			TurnID string `json:"turnId"`
 		}
 		if json.Unmarshal(result, &response) != nil || !validID(response.TurnID) {
 			return s.rejectLifecycle(DisconnectCorrelationMismatch)
 		}
-		returnedThread, returnedTurn, responseSteerable, reason = current.SessionID, response.TurnID, true, ""
+		returnedThread, returnedTurn, responseSteerable, reason = current.Session.SessionID, response.TurnID, true, ""
 	}
-	if reason != "" || returnedThread != current.SessionID || returnedTurn != turnID || !responseSteerable {
+	if reason != "" || returnedThread != current.Session.SessionID || returnedTurn != turnID || !responseSteerable {
 		if reason == "" {
 			reason = DisconnectCorrelationMismatch
 		}
 		return s.rejectLifecycle(reason)
 	}
-	if !s.auditOperation("lifecycle", "delivered", "running", "turn_steered", reference.Correlation, started) {
+	if !s.ownsLifecycleClient(client) || !s.auditOperationContext(ctx, "lifecycle", "delivered", "running", "turn_steered", reference.Correlation, started) || !s.ownsLifecycleClient(client) {
 		return ErrLifecycleUnavailable
 	}
 	return nil
@@ -617,29 +702,13 @@ func inProgressTurnStatus(raw json.RawMessage) bool {
 }
 
 func containsModelReroute(raw json.RawMessage) bool {
-	var value any
-	if json.Unmarshal(raw, &value) != nil {
-		return false
+	type rerouteMetadata struct {
+		Rerouted bool `json:"modelRerouted"`
 	}
-	var visit func(any) bool
-	visit = func(current any) bool {
-		switch typed := current.(type) {
-		case map[string]any:
-			for key, child := range typed {
-				if strings.Contains(strings.ToLower(key), "rerout") || visit(child) {
-					return true
-				}
-			}
-		case []any:
-			for _, child := range typed {
-				if visit(child) {
-					return true
-				}
-			}
-		case string:
-			return strings.Contains(strings.ToLower(typed), "model_rerout") || strings.Contains(strings.ToLower(typed), "modelrerout")
-		}
-		return false
+	var metadata struct {
+		rerouteMetadata
+		Thread rerouteMetadata `json:"thread"`
+		Turn   rerouteMetadata `json:"turn"`
 	}
-	return visit(value)
+	return json.Unmarshal(raw, &metadata) == nil && (metadata.Rerouted || metadata.Thread.Rerouted || metadata.Turn.Rerouted)
 }

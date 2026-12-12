@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,6 +27,12 @@ def tool_cache():
     return path
 
 
+def safe_binary(binary):
+    if not binary.is_file() or binary.is_symlink():
+        return False
+    return os.name != "posix" or binary.stat().st_mode & 0o022 == 0
+
+
 def bridge_binary(source, go, environment):
     """Key the bridge by the source tree and selected toolchain."""
     identity = hashlib.sha256()
@@ -46,23 +51,41 @@ def bridge_binary(source, go, environment):
     cache = tool_cache()
     suffix = ".exe" if sys.platform == "win32" else ""
     binary = cache / (identity.hexdigest() + suffix)
-    if not binary.is_file():
+    if not safe_binary(binary):
         with tempfile.TemporaryDirectory(dir=cache) as staging:
             candidate = Path(staging) / binary.name
             subprocess.run(
                 [go, "build", "-trimpath", "-buildvcs=false", "-o", str(candidate), "./cmd/agents-codex"],
                 cwd=source, env=environment, stdout=sys.stderr, check=True, timeout=120,
             )
+            if os.name == "posix":
+                candidate.chmod(0o700)
             os.replace(candidate, binary)
-    if binary.is_symlink() or (os.name == "posix" and binary.stat().st_mode & 0o022):
+    if not safe_binary(binary):
         raise ValueError("the resolver binary must be writable only by its owner")
     return binary
 
 
+def installed_tool(name):
+    """Skip relative search paths and executables supplied by the workspace."""
+    workspace = Path.cwd().resolve()
+    filename = name + ".exe" if os.name == "nt" else name
+    for entry in os.get_exec_path():
+        directory = Path(entry)
+        if not directory.is_absolute():
+            continue
+        candidate = directory / filename
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        if directory.resolve().is_relative_to(workspace) or candidate.resolve().is_relative_to(workspace):
+            continue
+        return str(candidate)
+    raise ValueError(f"No installed {name} executable found outside the workspace.")
+
+
 def main():
-    go = shutil.which("go")
-    if not go:
-        raise ValueError("Go 1.22 or newer was not found on PATH")
+    go = installed_tool("go")
+    codex = installed_tool("codex")
     environment = os.environ.copy()
     for key in ("GOARCH", "GOOS", "GOFLAGS", "GOTOOLDIR"):
         environment.pop(key, None)
@@ -70,6 +93,7 @@ def main():
         GOENV="off", GOWORK="off", GOTOOLCHAIN="local", GO111MODULE="on", CGO_ENABLED="0"
     )
     binary = bridge_binary(Path(__file__).resolve().parent, os.path.abspath(go), environment)
+    os.environ["DOCKPIPE_AGENTS_CODEX_BIN"] = codex
     os.execv(binary, [str(binary)])
 
 

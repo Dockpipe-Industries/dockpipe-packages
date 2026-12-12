@@ -35,17 +35,19 @@ type eventParams struct {
 		Error  json.RawMessage `json:"error"`
 	} `json:"turn"`
 	Item struct {
-		ID     string `json:"id"`
-		Type   string `json:"type"`
-		Status string `json:"status"`
-		Text   string `json:"text"`
+		ID      string            `json:"id"`
+		Type    string            `json:"type"`
+		Status  string            `json:"status"`
+		Text    string            `json:"text"`
+		Changes []json.RawMessage `json:"changes"`
 	} `json:"item"`
-	Warning     json.RawMessage `json:"warning"`
-	Error       json.RawMessage `json:"error"`
-	TokenUsage  tokenUsage      `json:"tokenUsage"`
-	Plan        []planStep      `json:"plan"`
-	Explanation string          `json:"explanation"`
-	Diff        string          `json:"diff"`
+	Warning     json.RawMessage   `json:"warning"`
+	Error       json.RawMessage   `json:"error"`
+	TokenUsage  tokenUsage        `json:"tokenUsage"`
+	Plan        []planStep        `json:"plan"`
+	Explanation string            `json:"explanation"`
+	Diff        string            `json:"diff"`
+	Changes     []json.RawMessage `json:"changes"`
 }
 
 type tokenUsage struct {
@@ -105,10 +107,12 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 	if containsModelReroute(raw) {
 		return DisconnectModelRerouted
 	}
-	if s.discardEarlyProgress(method) {
-		return ""
+	if isEarlyTurnNotification(method) {
+		if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
+			return reason
+		}
 	}
-	if method == "item/started" || method == "item/completed" {
+	if !s.initialization.StableWire && (method == "item/started" || method == "item/completed") {
 		if reason, discarded := s.discardEarlyUserMessage(method, raw); discarded {
 			return reason
 		}
@@ -132,6 +136,11 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 		if status != s.lifecycle.threadStatus && !validThreadTransition(s.lifecycle.threadStatus, status) {
 			return DisconnectEventOrdering
 		}
+		if s.initialization.StableWire && s.lifecycle.active && status == "idle" {
+			s.lifecycle.deferredIdle = true
+			return ""
+		}
+		s.lifecycle.deferredIdle = false
 		s.lifecycle.threadStatus = status
 		return ""
 	}
@@ -170,11 +179,19 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 			}
 			s.lifecycle.threadNotified = true
 		} else if status == s.lifecycle.threadStatus {
+			if status == "active" {
+				s.lifecycle.deferredIdle = false
+			}
 			return ""
 		}
 		if s.lifecycle.threadStatus != "" && !validThreadTransition(s.lifecycle.threadStatus, status) {
 			return DisconnectEventOrdering
 		}
+		if s.initialization.StableWire && s.lifecycle.active && status == "idle" {
+			s.lifecycle.deferredIdle = true
+			return ""
+		}
+		s.lifecycle.deferredIdle = false
 		s.lifecycle.threadStatus = status
 		summary, correlation = threadStatusSummary(status), s.eventCorrelation("", "")
 		if status == "idle" {
@@ -211,6 +228,10 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 		s.lifecycle.turnNotified = true
 		s.lifecycle.itemID = params.Item.ID
 		s.lifecycle.itemType = params.Item.Type
+		s.lifecycle.itemChanges = nil
+		if s.initialization.StableWire && params.Item.Type == "fileChange" && len(raw) <= 2*maxTransientToolBytes {
+			s.lifecycle.itemChanges = projectFileChanges(params.Item.Changes)
+		}
 		s.lifecycle.itemStreamed = false
 		activity.Tool = transientToolLabel(params.Item.Type)
 		summary, correlation = "item_started", s.eventCorrelation(s.lifecycle.turnID, params.Item.ID)
@@ -247,6 +268,7 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 		itemID := s.lifecycle.itemID
 		s.lifecycle.itemID = ""
 		s.lifecycle.itemType = ""
+		s.lifecycle.itemChanges = nil
 		summary, correlation = "item_completed", s.eventCorrelation(s.lifecycle.turnID, itemID)
 	case "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress", "item/plan/delta":
 		if !s.validDelta(params) {
@@ -260,6 +282,15 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 			s.lifecycle.itemStreamed = s.lifecycle.itemStreamed || params.Delta != ""
 		}
 		summary, correlation = "item_progress", s.eventCorrelation(s.lifecycle.turnID, s.lifecycle.itemID)
+	case "item/fileChange/patchUpdated":
+		if !s.initialization.StableWire || !s.validDelta(params) || s.lifecycle.itemType != "fileChange" {
+			return DisconnectUnsupportedEvent
+		}
+		s.lifecycle.itemChanges = nil
+		if len(raw) <= 2*maxTransientToolBytes {
+			s.lifecycle.itemChanges = projectFileChanges(params.Changes)
+		}
+		return ""
 	case "turn/plan/updated", "turn/diff/updated":
 		if !s.initialization.StableWire || !s.validActiveTurn(params) {
 			return DisconnectUnsupportedEvent
@@ -324,29 +355,32 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 			return DisconnectAuditFailure
 		}
 		s.mu.Lock()
-		return ""
+		if !s.lifecycle.deferredIdle || s.state == providersession.StateDisconnected || s.lifecycle.pending != nil {
+			return ""
+		}
+		s.lifecycle.deferredIdle = false
+		s.lifecycle.threadStatus = "idle"
+		persistIdle = true
+		summary, correlation = "thread_idle", s.eventCorrelation("", "")
 	default:
 		return DisconnectUnsupportedEvent
 	}
 	s.sequence++
 	event := providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.sequence, OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventProgress, Correlation: correlation, Summary: summary}
 	s.mu.Unlock()
-	if !s.auditEvent(event, "event", "completed", auditLifecycle(s.State())) {
-		s.mu.Lock()
-		return DisconnectAuditFailure
-	}
-	if persistIdle {
-		if reason := s.persistIdle(event.Sequence); reason != "" {
-			s.mu.Lock()
-			return reason
+	reason := s.publishOrdered(event, "event", "completed", auditLifecycle(s.State()), func() DisconnectReason {
+		if persistIdle {
+			if reason := s.persistIdle(event.Sequence); reason != "" {
+				return reason
+			}
 		}
-	}
-	if s.activitySink != nil && activity.hasValue() {
-		s.activitySink(activity)
-	}
-	s.events <- event
+		if s.activitySink != nil && activity.hasValue() {
+			s.activitySink(activity)
+		}
+		return ""
+	})
 	s.mu.Lock()
-	return ""
+	return reason
 }
 
 func itemClass(kind string) string {
@@ -370,16 +404,53 @@ func itemClass(kind string) string {
 	}
 }
 
-func (s *Supervisor) discardEarlyProgress(method string) bool {
+type earlyNotification struct {
+	method string
+	raw    json.RawMessage
+}
+
+func isEarlyTurnNotification(method string) bool {
 	switch method {
-	case "turn/started", "item/started", "item/updated", "item/completed", "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "thread/tokenUsage/updated", "turn/plan/updated", "turn/diff/updated":
+	case "turn/started", "item/started", "item/updated", "item/completed", "item/agentMessage/delta", "item/reasoning/textDelta",
+		"item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/fileChange/patchUpdated", "thread/tokenUsage/updated",
+		"turn/plan/updated", "turn/diff/updated":
+		return true
 	default:
 		return false
 	}
-	s.mu.RLock()
-	pending := s.lifecycle.startPending && s.lifecycle.turnID == ""
-	s.mu.RUnlock()
-	return pending
+}
+
+func (s *Supervisor) receiveEarlyNotification(method string, raw json.RawMessage) (bool, DisconnectReason) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.lifecycle.startPending || s.lifecycle.turnID != "" {
+		return false, ""
+	}
+	if !s.initialization.StableWire {
+		return true, ""
+	}
+	if len(s.lifecycle.earlyNotifications) >= 32 || len(raw)+s.lifecycle.earlyNotificationBytes > 256*1024 {
+		return false, DisconnectEventOrdering
+	}
+	s.lifecycle.earlyNotifications = append(s.lifecycle.earlyNotifications, earlyNotification{method: method, raw: raw})
+	s.lifecycle.earlyNotificationBytes += len(raw)
+	return true, ""
+}
+
+// flushEarlyNotifications validates bounded pre-acknowledgement frames against
+// the exact accepted turn before releasing the protocol reader.
+func (s *Supervisor) flushEarlyNotifications() DisconnectReason {
+	s.mu.Lock()
+	pending := s.lifecycle.earlyNotifications
+	s.lifecycle.earlyNotifications = nil
+	s.lifecycle.earlyNotificationBytes = 0
+	s.mu.Unlock()
+	for _, notification := range pending {
+		if reason := s.handleNotification(notification.method, notification.raw); reason != "" {
+			return reason
+		}
+	}
+	return ""
 }
 
 func (s *Supervisor) discardEarlyUserMessage(method string, raw json.RawMessage) (DisconnectReason, bool) {
@@ -538,8 +609,16 @@ func notificationFields(method string) []string {
 		return []string{"threadId", "turn"}
 	case "item/started", "item/updated", "item/completed":
 		return []string{"threadId", "turnId", "item", "startedAtMs", "completedAtMs"}
-	case "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress", "item/plan/delta":
+	case "item/agentMessage/delta", "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/plan/delta":
 		return []string{"threadId", "turnId", "itemId", "delta"}
+	case "item/reasoning/textDelta":
+		return []string{"threadId", "turnId", "itemId", "delta", "contentIndex"}
+	case "item/reasoning/summaryTextDelta":
+		return []string{"threadId", "turnId", "itemId", "delta", "summaryIndex"}
+	case "item/mcpToolCall/progress":
+		return []string{"threadId", "turnId", "itemId", "message"}
+	case "item/fileChange/patchUpdated":
+		return []string{"threadId", "turnId", "itemId", "changes"}
 	case "item/reasoning/summaryPartAdded":
 		return []string{"threadId", "turnId", "itemId", "summaryIndex"}
 	case "turn/plan/updated":
@@ -572,12 +651,12 @@ func validTokenUsageShape(raw json.RawMessage) bool {
 		return false
 	}
 	if len(fields["totalTokens"]) != 0 {
-		return len(fields["last"]) == 0 && len(fields["total"]) == 0 && len(fields["modelContextWindow"]) == 0
+		return validSafeCounter(fields["totalTokens"]) && len(fields["last"]) == 0 && len(fields["total"]) == 0 && len(fields["modelContextWindow"]) == 0
 	}
 	if len(fields["last"]) == 0 || len(fields["total"]) == 0 {
 		return false
 	}
-	if len(fields["modelContextWindow"]) != 0 && !validSafeCounter(fields["modelContextWindow"]) {
+	if modelWindow := fields["modelContextWindow"]; len(modelWindow) != 0 && !explicitJSONNull(modelWindow) && !validSafeCounter(modelWindow) {
 		return false
 	}
 	return validTokenUsageBreakdown(fields["last"]) && validTokenUsageBreakdown(fields["total"])
@@ -597,8 +676,8 @@ func validTokenUsageBreakdown(raw json.RawMessage) bool {
 }
 
 func validSafeCounter(raw json.RawMessage) bool {
-	var value uint64
-	return json.Unmarshal(raw, &value) == nil && value <= maxSafeEventCounter
+	var value *uint64
+	return json.Unmarshal(raw, &value) == nil && value != nil && *value <= maxSafeEventCounter
 }
 
 func tokenUsageTotal(usage tokenUsage) (uint64, bool) {

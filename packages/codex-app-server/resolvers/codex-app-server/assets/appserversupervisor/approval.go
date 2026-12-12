@@ -46,6 +46,7 @@ type pendingRequest struct {
 	prompt           *providersession.UserInputPrompt
 	input            *pendingUserInputState
 	decisionInFlight bool
+	expired          bool
 	timer            *time.Timer
 }
 
@@ -71,6 +72,7 @@ type serverRequestParams struct {
 	TurnID                       string            `json:"turnId"`
 	ItemID                       string            `json:"itemId"`
 	Command                      string            `json:"command"`
+	EnvironmentID                string            `json:"environmentId"`
 	Cwd                          string            `json:"cwd"`
 	Patch                        string            `json:"patch"`
 	GrantRoot                    string            `json:"grantRoot"`
@@ -83,10 +85,7 @@ type serverRequestParams struct {
 }
 
 func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw json.RawMessage) DisconnectReason {
-	if len(raw) == 0 || !json.Valid(raw) || containsModelReroute(raw) {
-		if containsModelReroute(raw) {
-			return DisconnectModelRerouted
-		}
+	if len(raw) == 0 || !json.Valid(raw) {
 		return DisconnectMalformedEnvelope
 	}
 	var params serverRequestParams
@@ -196,7 +195,8 @@ func serverRequestShapeAllowed(method string, raw json.RawMessage) bool {
 	var allowed []string
 	switch method {
 	case "item/commandExecution/requestApproval":
-		allowed = []string{"threadId", "turnId", "itemId", "command", "cwd", "reason"}
+		allowed = []string{"threadId", "turnId", "itemId", "command", "cwd", "reason", "startedAtMs", "environmentId", "commandActions",
+			"approvalId", "additionalPermissions", "networkApprovalContext", "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments"}
 	case "item/fileChange/requestApproval":
 		allowed = []string{"threadId", "turnId", "itemId", "patch", "reason", "grantRoot", "startedAtMs"}
 	case "item/permissions/requestApproval":
@@ -235,7 +235,7 @@ func serverRequestShapeAllowed(method string, raw json.RawMessage) bool {
 // timestamp without storing or projecting it. It has no approval semantics.
 func validRequestTimestamp(raw json.RawMessage) bool {
 	var value uint64
-	return json.Unmarshal(raw, &value) == nil
+	return !explicitJSONNull(raw) && json.Unmarshal(raw, &value) == nil
 }
 
 func explicitJSONNull(raw json.RawMessage) bool {
@@ -471,6 +471,10 @@ func (s *Supervisor) RespondUserInput(parent context.Context, response providers
 	s.mu.Lock()
 	pending := s.lifecycle.pending
 	ready := s.started && s.initialized && s.state == providersession.StateWaitingForUserInput && pending != nil && pending.kind == pendingUserInput && pending.prompt != nil && pending.input != nil
+	if pending != nil && pending.expired {
+		s.mu.Unlock()
+		return ErrUserInputResponseUnavailable
+	}
 	if !ready {
 		s.mu.Unlock()
 		return s.rejectUserInputResponse(DisconnectDecisionRejected, ErrUserInputResponseUnavailable)
@@ -572,6 +576,10 @@ func (s *Supervisor) Decide(parent context.Context, decision providersession.App
 		return s.rejectDecision(DisconnectDecisionRejected)
 	}
 	pending := s.lifecycle.pending
+	if pending.expired {
+		s.mu.Unlock()
+		return ErrDecisionRejected
+	}
 	if pending.kind == pendingUserInput || pending.approval == nil {
 		s.mu.Unlock()
 		return s.rejectDecision(DisconnectDecisionRejected)
@@ -624,12 +632,14 @@ func (s *Supervisor) rejectDecision(reason DisconnectReason) error {
 
 func (s *Supervisor) expirePending(correlation providersession.Correlation) {
 	s.mu.Lock()
-	if s.state == providersession.StateDisconnected || s.lifecycle.pending == nil || s.lifecycle.pending.correlation != correlation {
+	if s.state == providersession.StateDisconnected || s.lifecycle.pending == nil ||
+		s.lifecycle.pending.correlation != correlation || s.lifecycle.pending.expired {
 		s.mu.Unlock()
 		return
 	}
 	pending, client := s.lifecycle.pending, s.client
-	s.lifecycle.pending = nil
+	responseUnclaimed := !pending.decisionInFlight
+	pending.expired = true
 	s.mu.Unlock()
 	operation := "approval"
 	if pending.kind == pendingUserInput {
@@ -638,7 +648,7 @@ func (s *Supervisor) expirePending(correlation providersession.Correlation) {
 	if !s.auditOperation(operation, "expired", "waiting", "request_expired", correlation, time.Time{}) {
 		return
 	}
-	if pending.kind != pendingUserInput && client != nil {
+	if responseUnclaimed && pending.kind != pendingUserInput && client != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), s.deadlines.Request)
 		_ = client.respond(ctx, pending.providerID, decisionResult(pending.kind, providersession.DecisionDeny))
 		cancel()
@@ -657,6 +667,10 @@ func (s *Supervisor) handleServerRequestResolved(params eventParams) DisconnectR
 		return DisconnectEventOrdering
 	}
 	pending := s.lifecycle.pending
+	if pending.expired {
+		s.mu.Unlock()
+		return DisconnectRequestDeadline
+	}
 	if pending.providerID != providerID {
 		s.mu.Unlock()
 		return DisconnectCorrelationMismatch
@@ -688,11 +702,11 @@ func (s *Supervisor) handleServerRequestResolved(params eventParams) DisconnectR
 }
 
 func providerRequestID(raw json.RawMessage) (uint64, bool) {
-	var id uint64
-	if len(raw) == 0 || json.Unmarshal(raw, &id) != nil {
+	var id *uint64
+	if len(raw) == 0 || json.Unmarshal(raw, &id) != nil || id == nil {
 		return 0, false
 	}
-	return id, true
+	return *id, true
 }
 
 // ApprovalPresentation returns the bounded exact action and scope eligible for
@@ -719,16 +733,112 @@ func (s *Supervisor) approvalPresentationLocked(kind pendingKind, params serverR
 		if err != nil || canonical != cwd {
 			return ""
 		}
+		if params.EnvironmentID != "" && !validID(params.EnvironmentID) {
+			return ""
+		}
 		for root := range s.lifecycle.declaredRoots {
 			if containedPath(root, cwd) {
-				return "Run this command once in " + cwd + "\n\n" + params.Command
+				title := "Run this command once in " + cwd
+				if params.EnvironmentID != "" {
+					title += " (environment " + params.EnvironmentID + ")"
+				}
+				return title + "\n\n" + params.Command
 			}
 		}
 	case pendingFileChange:
-		if !validToolText(params.Patch, maxTransientToolBytes) || strings.TrimSpace(params.Patch) == "" {
+		if s.lifecycle.itemType != "fileChange" {
 			return ""
 		}
-		return "Apply this workspace patch once\n\n" + params.Patch
+		return presentFileChanges(s.lifecycle.itemChanges, s.lifecycle.declaredRoots)
 	}
 	return ""
+}
+
+type providerFileChange struct {
+	Path string `json:"path"`
+	Diff string `json:"diff"`
+	Kind struct {
+		Type     string `json:"type"`
+		MovePath string `json:"move_path"`
+	} `json:"kind"`
+}
+
+func projectFileChanges(items []json.RawMessage) []providerFileChange {
+	if len(items) == 0 || len(items) > 32 {
+		return nil
+	}
+	changes := make([]providerFileChange, 0, len(items))
+	for _, item := range items {
+		fields, ok := objectFields(item, "path", "diff", "kind")
+		if !ok || !nestedObjectFields(fields["kind"], "type", "move_path") {
+			return nil
+		}
+		var change providerFileChange
+		if json.Unmarshal(item, &change) != nil {
+			return nil
+		}
+		changes = append(changes, change)
+	}
+	return changes
+}
+
+// presentFileChanges renders each complete change from the matching native
+// file item. Unbounded or out-of-workspace changes are eligible only for denial.
+func presentFileChanges(changes []providerFileChange, roots map[string]bool) string {
+	if len(changes) == 0 || len(changes) > 32 {
+		return ""
+	}
+	var presentation strings.Builder
+	presentation.WriteString("Apply these workspace changes once")
+	for _, change := range changes {
+		if !changePathAllowed(change.Path, roots) || !validToolText(change.Diff, maxTransientToolBytes) || change.Diff == "" {
+			return ""
+		}
+		switch change.Kind.Type {
+		case "add", "delete", "update":
+		default:
+			return ""
+		}
+		if change.Kind.MovePath != "" && (change.Kind.Type != "update" || !changePathAllowed(change.Kind.MovePath, roots)) {
+			return ""
+		}
+		presentation.WriteString("\n\n")
+		presentation.WriteString(change.Kind.Type)
+		presentation.WriteString(" ")
+		presentation.WriteString(change.Path)
+		if change.Kind.MovePath != "" {
+			presentation.WriteString(" → ")
+			presentation.WriteString(change.Kind.MovePath)
+		}
+		presentation.WriteByte('\n')
+		presentation.WriteString(change.Diff)
+		if presentation.Len() > maxTransientToolBytes {
+			return ""
+		}
+	}
+	return presentation.String()
+}
+
+func changePathAllowed(path string, roots map[string]bool) bool {
+	if path == "" || !validToolText(path, maxLocalPathBytes) || strings.ContainsAny(path, "\r\n\t") {
+		return false
+	}
+	for root := range roots {
+		candidate := path
+		if !filepath.IsAbs(candidate) {
+			candidate = filepath.Join(root, candidate)
+		}
+		if candidate == root || !containedPath(root, candidate) {
+			continue
+		}
+		if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
+			return containedPath(root, resolved)
+		}
+		parent := filepath.Dir(candidate)
+		canonical, err := filepath.EvalSymlinks(parent)
+		if err == nil && canonical == parent {
+			return true
+		}
+	}
+	return false
 }

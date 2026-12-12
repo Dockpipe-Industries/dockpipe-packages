@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -18,8 +17,9 @@ import (
 )
 
 const (
-	providerName = "codex"
-	idleDeadline = 4 * time.Second
+	providerName           = "codex"
+	idleDeadline           = 4 * time.Second
+	approvalCancelDeadline = 4 * time.Second
 )
 
 type setupResult struct {
@@ -29,21 +29,25 @@ type setupResult struct {
 }
 
 type adapter struct {
-	supervisor *appserversupervisor.Supervisor
-	policy     appserversupervisor.LifecyclePolicy
-	output     *outputStream
-	claim      idleClaim
-	state      string
-	thread     string
-	model      string
-	reasoning  string
+	supervisor  *appserversupervisor.Supervisor
+	policy      appserversupervisor.LifecyclePolicy
+	output      *outputStream
+	claim       idleClaim
+	reservation *idleReservation
+	state       string
+	thread      string
+	model       string
+	reasoning   string
 }
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	output := &outputStream{encoder: json.NewEncoder(os.Stdout)}
+	ctx, stopOutput := context.WithCancel(ctx)
+	defer stopOutput()
+	output := newOutputStream(os.Stdout, stopOutput)
 	output.write(run(ctx, os.Stdin, output))
+	output.close()
 }
 
 func run(ctx context.Context, input io.Reader, output *outputStream) outputMessage {
@@ -52,11 +56,24 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		return terminal("failure", "A start request is required.")
 	}
 	request, err := decodeMessage(scanner.Bytes())
-	if err != nil || request.Version != 1 || request.Operation != "start" || !validText(request.Prompt) ||
-		(request.Model != "" && !identifier.MatchString(request.Model)) ||
-		!slices.Contains([]string{"", "low", "medium", "high", "xhigh"}, request.Reasoning) ||
-		(request.Thread != "" && !identifier.MatchString(request.Thread)) {
-		return terminal("failure", "Invalid Codex start request.")
+	if err != nil || request.Version != 1 {
+		return terminal("failure", "Invalid Codex adapter request.")
+	}
+	switch request.Operation {
+	case "start":
+		if request.Section != "" || !validText(request.Prompt) ||
+			(request.Model != "" && !identifier.MatchString(request.Model)) ||
+			(request.Reasoning != "" && !identifier.MatchString(request.Reasoning)) ||
+			(request.Thread != "" && !identifier.MatchString(request.Thread)) {
+			return terminal("failure", "Invalid Codex start request.")
+		}
+	case "inspect":
+		if !appserversupervisor.InspectionSection(request.Section).Supported() || request.Prompt != "" || request.Model != "" ||
+			request.Reasoning != "" || request.Thread != "" || request.ReadOnly || request.ID != "" || request.Text != "" || request.Allow != nil {
+			return terminal("failure", "Invalid Codex inspection request.")
+		}
+	default:
+		return terminal("failure", "Invalid Codex adapter operation.")
 	}
 
 	workspace, err := os.Getwd()
@@ -67,13 +84,12 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	if err != nil {
 		return terminal("failure", "Could not resolve the current workspace.")
 	}
-	codex, err := exec.LookPath("codex")
+	codex, err := codexExecutable()
 	if err != nil {
-		return terminal("failure", "The Codex CLI was not found on PATH.")
+		return terminal("failure", err.Error())
 	}
-	codex, err = filepath.Abs(codex)
-	if err != nil {
-		return terminal("failure", "Could not resolve the Codex executable.")
+	if request.Operation == "inspect" {
+		return inspect(ctx, scanner, workspace, codex, appserversupervisor.InspectionSection(request.Section), output)
 	}
 	adapter, err := newAdapter(request, workspace, codex, output)
 	if err != nil {
@@ -100,6 +116,24 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	return adapter.run(ctx, childCtx, request.Prompt, controls)
 }
 
+func codexExecutable() (string, error) {
+	if selected := os.Getenv("DOCKPIPE_AGENTS_CODEX_BIN"); selected != "" {
+		if !filepath.IsAbs(selected) {
+			return "", errors.New("The selected Codex executable must have an absolute path.")
+		}
+		return filepath.Clean(selected), nil
+	}
+	executable, err := exec.LookPath("codex")
+	if err != nil {
+		return "", errors.New("The Codex CLI was not found on PATH.")
+	}
+	absolute, err := filepath.Abs(executable)
+	if err != nil {
+		return "", errors.New("Could not resolve the Codex executable.")
+	}
+	return absolute, nil
+}
+
 func newAdapter(request inputMessage, workspace, codex string, output *outputStream) (*adapter, error) {
 	state, err := sessionDirectory(request.StateDir, workspace)
 	if err != nil {
@@ -113,22 +147,21 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	if model == "" {
 		model = appserversupervisor.PinnedModel
 	}
-	claim := idleClaim{Evidence: "evidence-" + process, Model: model, Reasoning: appserversupervisor.PinnedReasoningEffort, ReadOnly: request.ReadOnly}
+	claim := idleClaim{Evidence: "evidence-" + process, Directory: process, Model: model, Reasoning: appserversupervisor.PinnedReasoningEffort, ReadOnly: request.ReadOnly}
+	var reservation *idleReservation
 	session := providersession.SessionRef{Provider: providerName, SessionID: "session-" + process}
 	if request.Thread != "" {
-		claim, err = consumeIdle(claimPath(state, workspace, request.Thread), process)
+		reservation, err = reserveIdle(claimPath(state, workspace, request.Thread), process, request)
 		if err != nil {
 			return nil, errors.New("This thread has no verified idle state for the requested workspace and policy.")
 		}
-		if (request.Model != "" && request.Model != claim.Model) || (request.Reasoning != "" && request.Reasoning != claim.Reasoning) || request.ReadOnly != claim.ReadOnly {
-			_ = publishIdle(claimPath(state, workspace, request.Thread), claim)
-			return nil, errors.New("This thread has no verified idle state for the requested workspace and policy.")
-		}
+		claim = reservation.claim
+		claim.Directory = process
 		session.SessionID = request.Thread
 	}
 	policy, err := appserversupervisor.AgentLifecyclePolicy(workspace, claim.Model, claim.Reasoning, claim.ReadOnly)
 	if err != nil {
-		return nil, errors.New("The requested Codex workspace or model policy is invalid.")
+		return nil, errors.Join(errors.New("The requested Codex workspace or model policy is invalid."), reservation.finish(true))
 	}
 	deadlines := appserversupervisor.Deadlines{Startup: 15 * time.Second, Request: 90 * time.Second, Liveness: 3 * time.Minute, Shutdown: 1500 * time.Millisecond, Kill: 2 * time.Second}
 	initialization := appserversupervisor.InitializationConfig{
@@ -137,13 +170,19 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	}
 	identity := appserversupervisor.DurableIdentity{RecoveryEvidence: claim.Evidence, ProcessIncarnationID: "process-" + process, ConnectionID: "connection-" + process}
 	launcher := appserversupervisor.HostLauncher{Executable: codex, Args: []string{"app-server", "--stdio"}, ReadOnly: claim.ReadOnly, StableWire: true}
-	snapshots := appserversupervisor.FileSnapshotStore{Root: filepath.Join(state, "snapshots")}
-	audit := appserversupervisor.FileAuditStore{Root: filepath.Join(state, "audit")}
+	current := evidenceDirectory(state, claim.Directory)
+	snapshots := stagedStore{current: appserversupervisor.FileSnapshotStore{Root: filepath.Join(current, "snapshots")}}
+	audit := stagedStore{current: appserversupervisor.FileAuditStore{Root: filepath.Join(current, "audit")}}
+	if reservation != nil {
+		prior := evidenceDirectory(state, reservation.claim.Directory)
+		snapshots.prior = appserversupervisor.FileSnapshotStore{Root: filepath.Join(prior, "snapshots")}
+		audit.prior = appserversupervisor.FileAuditStore{Root: filepath.Join(prior, "audit")}
+	}
 	supervisor, err := appserversupervisor.NewWithStoresAndIdentity(session, launcher, deadlines, initialization, snapshots, audit, identity)
 	if err != nil || supervisor.SetActivitySink(output.activity) != nil {
-		return nil, errors.New("Could not construct the Codex supervisor.")
+		return nil, errors.Join(errors.New("Could not construct the Codex supervisor."), reservation.finish(true))
 	}
-	return &adapter{supervisor: supervisor, policy: policy, output: output, claim: claim, state: state, thread: request.Thread, model: request.Model, reasoning: request.Reasoning}, nil
+	return &adapter{supervisor: supervisor, policy: policy, output: output, claim: claim, reservation: reservation, state: state, thread: request.Thread, model: request.Model, reasoning: request.Reasoning}, nil
 }
 
 func (a *adapter) setup(ctx context.Context, prompt string) setupResult {
@@ -196,6 +235,9 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 	var active setupResult
 	var approval *providersession.ApprovalRequest
 	var pending <-chan error
+	var pendingOperation string
+	var pendingDecision string
+	var approvalAnswered bool
 	var completed outputMessage
 	var knownIdle bool
 	var cancelRequested bool
@@ -203,15 +245,30 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 	var deferred *inputMessage
 	var idleTimer *time.Timer
 	var idleExpiry <-chan time.Time
+	var approvalTimer *time.Timer
+	var approvalExpiry <-chan time.Time
 	defer func() {
+		if approvalTimer != nil {
+			approvalTimer.Stop()
+		}
 		if idleTimer != nil {
 			idleTimer.Stop()
 		}
 	}()
 	signals := ctx.Done()
 
-	for completed.Type == "" || setup != nil || (!knownIdle && idleExpiry != nil) {
-		if cancelRequested && !cancelling && setup == nil && pending == nil && completed.Type == "" {
+	for completed.Type == "" || setup != nil || pendingDecision != "" || (!knownIdle && idleExpiry != nil) {
+		if cancelRequested && completed.Type == "" && pendingOperation == "steer" && pending != nil {
+			// An unanswered steer owns the lifecycle lock. Shut down the
+			// transport now and preserve the unconfirmed outcome.
+			completed = terminal("unknown", "Cancellation closed the Codex session while a steering request was pending.")
+			break
+		}
+		if cancelRequested && approvalAnswered && approval != nil && approvalTimer == nil {
+			approvalTimer = time.NewTimer(approvalCancelDeadline)
+			approvalExpiry = approvalTimer.C
+		}
+		if cancelRequested && !cancelling && setup == nil && pending == nil && completed.Type == "" && !approvalAnswered {
 			cancelling = true
 			pending = a.cancel(childCtx, active.turn, approval)
 			approval = nil
@@ -228,8 +285,12 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 			active = result
 			if result.err == nil && deferred != nil && !cancelRequested && completed.Type == "" {
 				pending = a.control(childCtx, result.turn, *deferred, approval)
-				if pending != nil && deferred.Operation == "decision" {
-					approval = nil
+				if pending != nil {
+					pendingOperation = deferred.Operation
+					if deferred.Operation == "decision" {
+						pendingDecision = deferred.ID
+						approvalAnswered = true
+					}
 				}
 			}
 			if result.err != nil && completed.Type == "" {
@@ -256,18 +317,29 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 			if setup != nil && deferred == nil {
 				deferred = &message
 			}
-			if setup == nil && completed.Type == "" && pending == nil && !cancelRequested {
+			if setup == nil && completed.Type == "" && pending == nil && !cancelRequested &&
+				(message.Operation != "decision" || !approvalAnswered) {
 				pending = a.control(childCtx, active.turn, message, approval)
-				if pending != nil && message.Operation == "decision" {
-					approval = nil
+				if pending != nil {
+					pendingOperation = message.Operation
+					if message.Operation == "decision" {
+						pendingDecision = message.ID
+						approvalAnswered = true
+					}
 				}
 			}
-		case <-pending:
+		case err := <-pending:
 			pending = nil
+			pendingOperation = ""
+			if pendingDecision != "" && err == nil {
+				a.output.write(outputMessage{Type: "decision_received", ID: pendingDecision})
+			}
+			pendingDecision = ""
 		case event := <-a.supervisor.Events():
 			switch {
 			case event.Kind == providersession.EventApprovalRequested:
 				approval = event.Approval
+				approvalAnswered = false
 				details := a.supervisor.ApprovalPresentation(approval.Correlation)
 				if details == "" {
 					correlation := approval.Correlation
@@ -281,6 +353,14 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 			case event.Kind == providersession.EventUserInputRequested:
 				stopSetup()
 				completed = terminal("unknown", "Codex requested interactive input outside this adapter's control contract.")
+			case event.Summary == "approval_resolved":
+				approval = nil
+				approvalAnswered = false
+				if approvalTimer != nil {
+					approvalTimer.Stop()
+					approvalTimer = nil
+					approvalExpiry = nil
+				}
 			case event.Summary == "thread_idle":
 				if completed.Type != "" {
 					knownIdle = true
@@ -301,7 +381,7 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 			case event.State == providersession.StateDisconnected:
 				idleExpiry = nil
 				if completed.Type == "" && setup == nil {
-					if event.Summary == string(appserversupervisor.DisconnectApprovalDenied) {
+					if event.Summary == string(appserversupervisor.DisconnectApprovalDenied) && !cancelRequested {
 						completed = terminal("failure", "The requested approval was declined.")
 					} else {
 						completed = terminal("unknown", "Codex disconnected before confirming the turn outcome.")
@@ -310,17 +390,51 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt string, controls <-c
 			}
 		case <-idleExpiry:
 			idleExpiry = nil
+		case <-approvalExpiry:
+			approvalExpiry = nil
+			pendingDecision = ""
+			if completed.Type == "" {
+				completed = terminal("unknown", "Codex did not confirm the approval response before cancellation.")
+			}
 		}
 	}
 
+	return a.finish(active, completed, knownIdle)
+}
+
+func (a *adapter) finish(active setupResult, completed outputMessage, knownIdle bool) outputMessage {
 	shutdownCtx, stopShutdown := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stopShutdown()
-	if err := a.supervisor.Shutdown(shutdownCtx); err == nil && knownIdle {
-		path := claimPath(a.state, a.policy.Workspace, active.turn.Session.SessionID)
-		if err := publishIdle(path, a.claim); err != nil && completed.Text == "" {
-			completed.Text = "The turn completed, but continuation state could not be saved."
+	shutdownErr := a.supervisor.Shutdown(shutdownCtx)
+	reservationErr := a.reservation.finish(!active.attempted)
+	if !active.attempted {
+		discardAttempt(a.state, a.claim.Directory)
+		if reservationErr != nil {
+			return continuationLost(completed)
 		}
+		return completed
 	}
+	if completed.Status == "unknown" || active.turn.Session.SessionID == "" {
+		return completed
+	}
+	if reservationErr != nil || shutdownErr != nil || !knownIdle || a.supervisor.VerifyIdleContinuation(shutdownCtx) != nil {
+		return continuationLost(completed)
+	}
+	path := claimPath(a.state, a.policy.Workspace, active.turn.Session.SessionID)
+	if err := publishIdle(path, a.claim); err != nil {
+		return continuationLost(completed)
+	}
+	if a.reservation != nil {
+		discardAttempt(a.state, a.reservation.claim.Directory)
+	}
+	return completed
+}
+
+func continuationLost(completed outputMessage) outputMessage {
+	if completed.Text != "" {
+		completed.Text += " "
+	}
+	completed.Text += "Codex continuation could not be saved."
 	return completed
 }
 

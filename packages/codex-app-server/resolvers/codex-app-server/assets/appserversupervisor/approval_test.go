@@ -109,7 +109,7 @@ func TestApprovalRelayPermissionIsDeclaredAndDenyOnly(t *testing.T) {
 	}
 	// Consumer mutation cannot widen the supervisor's defensively pinned
 	// deny-only request.
-	event.Approval.AllowedDecisions = append(event.Approval.AllowedDecisions, providersession.DecisionApprove)
+	event.Approval.AllowedDecisions[0] = providersession.DecisionApprove
 	approve := providersession.ApprovalDecision{Correlation: event.Approval.Correlation, Decision: providersession.DecisionApprove}
 	if err := s.Decide(context.Background(), approve); err == nil {
 		t.Fatal("permission approval without a neutral granted subset must fail")
@@ -774,6 +774,45 @@ func TestApprovalRelayFailsClosedOnExpiryTransportChildExitProviderErrorAndRerou
 				t.Fatalf("disconnect event = %+v", disconnected)
 			}
 		})
+	}
+}
+
+func TestApprovalExpiryDoesNotReplyAfterDecisionDelivery(t *testing.T) {
+	s, child, scanner, _, _ := startApprovalTurn(t)
+	event := approvalRequest(t, s, child, 0, "item/commandExecution/requestApproval",
+		`{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1"}`)
+	result := make(chan error, 1)
+	go func() {
+		result <- s.Decide(context.Background(), providersession.ApprovalDecision{
+			Correlation: event.Approval.Correlation, Decision: providersession.DecisionApprove,
+		})
+	}()
+	if !scanner.Scan() || !strings.Contains(scanner.Text(), "accept") {
+		t.Fatal("approval was not delivered")
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	expired := make(chan struct{})
+	go func() {
+		s.expirePending(event.Approval.Correlation)
+		close(expired)
+	}()
+	if scanner.Scan() {
+		t.Fatalf("approval expiry sent a second reply: %s", scanner.Text())
+	}
+	<-expired
+	if disconnected := nextEvent(t, s); disconnected.Summary != string(DisconnectRequestDeadline) {
+		t.Fatalf("disconnect event = %+v", disconnected)
+	}
+}
+
+func TestApprovalResolutionRejectsNullRequestID(t *testing.T) {
+	if _, valid := providerRequestID(json.RawMessage("null")); valid {
+		t.Fatal("null matched the native request ID zero")
+	}
+	if id, valid := providerRequestID(json.RawMessage("0")); !valid || id != 0 {
+		t.Fatal("native request ID zero was rejected")
 	}
 }
 

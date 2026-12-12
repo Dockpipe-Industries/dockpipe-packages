@@ -4,5 +4,6 @@
   "name": "Codex",
   "command": ["python3", "adapter.py"],
   "requires": ["codex", "python3", "go"],
-  "capabilities": ["resume", "cancel", "model", "reasoning", "read_only", "steer", "approval"]
+  "capabilities": ["resume", "cancel", "model", "reasoning", "read_only", "steer", "approval"],
+  "inspect": ["models", "account", "usage", "skills", "mcp", "plugins"]
 }

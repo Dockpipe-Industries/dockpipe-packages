@@ -2,6 +2,7 @@ schema: 1
 kind: resolver
 name: codex-app-server
 version: 0.1.0
+namespace: dockpipeproject
 title: Codex App Server adapter
 platforms: [deb, macos, windows]
 license: Apache-2.0
