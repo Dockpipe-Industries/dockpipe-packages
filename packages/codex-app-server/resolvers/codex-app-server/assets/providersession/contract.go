@@ -14,14 +14,19 @@ import (
 const ContractVersion = "dorkpipe.provider_session.v1"
 
 const (
-	maxOpaqueReferenceBytes   = 128
-	maxCatalogOptions         = 128
-	maxCapabilities           = 64
-	maxPromptSummaryBytes     = 512
-	maxPromptOptions          = 16
-	maxPromptOptionLabelBytes = 128
-	maxUserInputTextBytes     = 4096
+	maxOpaqueReferenceBytes         = 128
+	maxCatalogOptions               = 128
+	maxCapabilities                 = 64
+	maxPromptSummaryBytes           = 512
+	maxPromptHeaderBytes            = 128
+	maxPromptOptions                = 16
+	maxPromptOptionLabelBytes       = 128
+	maxPromptOptionDescriptionBytes = 512
+	maxUserInputTextBytes           = 4096
 )
+
+// MaxUserInputQuestions bounds a single atomic user-input request.
+const MaxUserInputQuestions = 8
 
 func validateOpaqueReference(value, name string) error {
 	if len(value) == 0 || len(value) > maxOpaqueReferenceBytes {
@@ -340,21 +345,25 @@ const (
 )
 
 type UserInputOption struct {
-	OptionRef string `json:"option_ref"`
-	Label     string `json:"label"`
+	OptionRef   string `json:"option_ref"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
 }
 
-// UserInputPrompt is a bounded, renderable Dockpipe record. Summary and option
-// labels must be normalized by the adapter; raw provider question/option objects
-// and provider request identifiers must never populate this type.
+// UserInputPrompt is a bounded, renderable Dockpipe record. The first question
+// carries its request reference. Additional questions carry distinct opaque
+// references, follow native order, and share the request correlation.
 type UserInputPrompt struct {
 	Correlation   Correlation         `json:"correlation"`
 	PromptRef     string              `json:"prompt_ref"`
 	Kind          UserInputPromptKind `json:"kind"`
+	Header        string              `json:"header,omitempty"`
 	Summary       string              `json:"summary"`
 	Options       []UserInputOption   `json:"options,omitempty"`
 	MaxSelections int                 `json:"max_selections,omitempty"`
+	AllowOther    bool                `json:"allow_other,omitempty"`
 	MaxTextBytes  int                 `json:"max_text_bytes,omitempty"`
+	Additional    []UserInputPrompt   `json:"additional,omitempty"`
 }
 
 func (p UserInputPrompt) ValidateFor(request UserInputRequest) error {
@@ -363,6 +372,35 @@ func (p UserInputPrompt) ValidateFor(request UserInputRequest) error {
 	}
 	if p.Correlation != request.Correlation || p.PromptRef != request.PromptRef {
 		return errors.New("user-input prompt must match the exact current correlation")
+	}
+	if len(p.Additional) >= MaxUserInputQuestions {
+		return errors.New("user-input questions exceed their bound")
+	}
+	if err := p.validateQuestion(); err != nil {
+		return err
+	}
+	refs := map[string]bool{p.PromptRef: true}
+	for _, question := range p.Additional {
+		if question.Correlation != p.Correlation || len(question.Additional) != 0 {
+			return errors.New("additional questions must be flat and share the prompt correlation")
+		}
+		if err := validateOpaqueReference(question.PromptRef, "user-input prompt reference"); err != nil {
+			return err
+		}
+		if refs[question.PromptRef] {
+			return errors.New("user-input prompt references must be unique")
+		}
+		refs[question.PromptRef] = true
+		if err := question.validateQuestion(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p UserInputPrompt) validateQuestion() error {
+	if err := validateOptionalPromptDisplayText(p.Header, "user-input header", maxPromptHeaderBytes); err != nil {
+		return err
 	}
 	if err := validateDisplayText(p.Summary, "user-input summary", maxPromptSummaryBytes); err != nil {
 		return err
@@ -378,6 +416,9 @@ func (p UserInputPrompt) ValidateFor(request UserInputRequest) error {
 		if err := validateDisplayText(option.Label, "user-input option label", maxPromptOptionLabelBytes); err != nil {
 			return err
 		}
+		if err := validateOptionalPromptDisplayText(option.Description, "user-input option description", maxPromptOptionDescriptionBytes); err != nil {
+			return err
+		}
 		if _, exists := seen[option.OptionRef]; exists {
 			return errors.New("user-input option references must be unique")
 		}
@@ -385,15 +426,22 @@ func (p UserInputPrompt) ValidateFor(request UserInputRequest) error {
 	}
 	switch p.Kind {
 	case UserInputPromptSelectOne:
-		if len(p.Options) == 0 || p.MaxSelections != 1 || p.MaxTextBytes != 0 {
+		if len(p.Options) == 0 || p.MaxSelections != 1 {
 			return errors.New("single-choice prompt requires options and one selection")
 		}
+		if p.AllowOther {
+			if !validPromptTextLimit(p.MaxTextBytes) {
+				return errors.New("custom choice requires a bounded text answer")
+			}
+		} else if p.MaxTextBytes != 0 {
+			return errors.New("text limit requires a custom choice")
+		}
 	case UserInputPromptSelectMany:
-		if len(p.Options) == 0 || p.MaxSelections < 1 || p.MaxSelections > len(p.Options) || p.MaxTextBytes != 0 {
+		if len(p.Options) == 0 || p.MaxSelections < 1 || p.MaxSelections > len(p.Options) || p.AllowOther || p.MaxTextBytes != 0 {
 			return errors.New("multiple-choice prompt requires bounded options and selections")
 		}
 	case UserInputPromptText:
-		if len(p.Options) != 0 || p.MaxSelections != 0 || p.MaxTextBytes < 1 || p.MaxTextBytes > maxUserInputTextBytes {
+		if len(p.Options) != 0 || p.MaxSelections != 0 || p.AllowOther || !validPromptTextLimit(p.MaxTextBytes) {
 			return errors.New("text prompt requires one bounded text answer")
 		}
 	default:
@@ -402,14 +450,34 @@ func (p UserInputPrompt) ValidateFor(request UserInputRequest) error {
 	return nil
 }
 
+func validPromptTextLimit(maximum int) bool {
+	return maximum > 0 && maximum <= maxUserInputTextBytes
+}
+
+func validateOptionalPromptDisplayText(value, name string, limit int) error {
+	if value == "" {
+		return nil
+	}
+	if err := validateDisplayText(value, name, limit); err != nil {
+		return err
+	}
+	for _, character := range value {
+		if !unicode.IsPrint(character) {
+			return errors.New(name + " must contain printable text")
+		}
+	}
+	return nil
+}
+
 // UserInputResponse is transient operation input. Adapters must consume it at
 // most once for the exact correlation and must not retain answer text in events,
 // snapshots, diagnostics, or audit records.
 type UserInputResponse struct {
-	Correlation        Correlation `json:"correlation"`
-	PromptRef          string      `json:"prompt_ref"`
-	SelectedOptionRefs []string    `json:"selected_option_refs,omitempty"`
-	Text               string      `json:"text,omitempty"`
+	Correlation        Correlation         `json:"correlation"`
+	PromptRef          string              `json:"prompt_ref"`
+	SelectedOptionRefs []string            `json:"selected_option_refs,omitempty"`
+	Text               string              `json:"text,omitempty"`
+	Additional         []UserInputResponse `json:"additional,omitempty"`
 }
 
 func (r UserInputResponse) ValidateFor(prompt UserInputPrompt) error {
@@ -417,15 +485,35 @@ func (r UserInputResponse) ValidateFor(prompt UserInputPrompt) error {
 	if err := prompt.ValidateFor(request); err != nil {
 		return err
 	}
+	if len(r.Additional) != len(prompt.Additional) {
+		return errors.New("a user-input response must answer every question")
+	}
+	if err := r.validateAnswer(prompt); err != nil {
+		return err
+	}
+	for index, answer := range r.Additional {
+		if len(answer.Additional) != 0 {
+			return errors.New("additional answers must be flat")
+		}
+		if err := answer.validateAnswer(prompt.Additional[index]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r UserInputResponse) validateAnswer(prompt UserInputPrompt) error {
 	if r.Correlation != prompt.Correlation || r.PromptRef != prompt.PromptRef {
 		return errors.New("user-input response must match the exact current correlation")
 	}
-	switch prompt.Kind {
-	case UserInputPromptText:
-		if len(r.SelectedOptionRefs) != 0 || strings.TrimSpace(r.Text) == "" || len(r.Text) > prompt.MaxTextBytes || !utf8.ValidString(r.Text) || strings.ContainsRune(r.Text, '\x00') {
+	if prompt.Kind == UserInputPromptText || (prompt.AllowOther && r.Text != "") {
+		if len(r.SelectedOptionRefs) != 0 || strings.TrimSpace(r.Text) == "" || len(r.Text) > prompt.MaxTextBytes ||
+			!utf8.ValidString(r.Text) || strings.ContainsRune(r.Text, '\x00') {
 			return errors.New("bounded text response is required")
 		}
 		return nil
+	}
+	switch prompt.Kind {
 	case UserInputPromptSelectOne, UserInputPromptSelectMany:
 		if r.Text != "" {
 			return errors.New("choice response must not contain text")

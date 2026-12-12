@@ -747,11 +747,11 @@ func TestCAS14ProviderUserInputPromptIsNormalizedExactDefensiveAndLookupOnly(t *
 
 func TestCAS14ProviderUserInputOptionReferencesDoNotDependOnOrder(t *testing.T) {
 	_, _, _, request, _ := startUserInputRequest(t)
-	first, ok := parseProviderUserInputQuestion([]json.RawMessage{json.RawMessage(`{"id":"question-1","header":" header ","question":" choose   one ","options":[{"label":"Private A","description":"private a"},{"label":"Private B","description":"private b"}]}`)})
+	first, ok := parseProviderUserInputQuestions([]json.RawMessage{json.RawMessage(`{"id":"question-1","header":" header ","question":" choose   one ","options":[{"label":"Private A","description":"private a"},{"label":"Private B","description":"private b"}]}`)}, false)
 	if !ok {
 		t.Fatal("first provider question was rejected")
 	}
-	second, ok := parseProviderUserInputQuestion([]json.RawMessage{json.RawMessage(`{"id":"question-1","header":"header","question":"choose one","options":[{"label":"Private B","description":"private b"},{"label":"Private A","description":"private a"}]}`)})
+	second, ok := parseProviderUserInputQuestions([]json.RawMessage{json.RawMessage(`{"id":"question-1","header":"header","question":"choose one","options":[{"label":"Private B","description":"private b"},{"label":"Private A","description":"private a"}]}`)}, false)
 	if !ok {
 		t.Fatal("reordered provider question was rejected")
 	}
@@ -1051,14 +1051,6 @@ func TestCAS14UserInputResponseRejectsOversizedDuplicateExpiredDisconnectedAndRe
 			t.Fatalf("replayed response event = %+v", event)
 		}
 	})
-}
-
-func TestCAS14UserInputRejectsMultiQuestionBatchWithoutPartialAnswer(t *testing.T) {
-	s, child, _, _, _ := startApprovalTurn(t)
-	sendServerRequest(t, child, 52, "item/tool/requestUserInput", `{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1","questions":[{"id":"question-1","header":"first","question":"first prompt","options":null},{"id":"question-2","header":"second","question":"second prompt","options":null}]}`)
-	if event := nextEvent(t, s); event.State != providersession.StateDisconnected || event.Summary != string(DisconnectUnsupportedEvent) {
-		t.Fatalf("multi-question rejection = %+v", event)
-	}
 }
 
 func TestApprovalRelayRejectsDuplicateStaleReorderedAndCrossCorrelatedMessages(t *testing.T) {
