@@ -80,14 +80,16 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		return terminal("cancelled", "")
 	}
 	line := scanner.Bytes()
-	request, err := decodeMessage(line)
-	if err != nil || request.Version != 1 {
+	request, action, err := decodeInitialFrame(line)
+	if err != nil {
 		return terminal("failure", "Invalid Codex adapter request.")
 	}
 	var prompt turnPrompt
 	var inspectionRequest appserversupervisor.InspectionRequest
 	var inspectionCursor string
 	switch request.Operation {
+	case "thread_action":
+		// Validated separately above.
 	case "start":
 		if request.Answers != nil || (request.QuestionForms && request.ReadOnly) ||
 			request.Section != "" || request.Choice != nil || request.Search != nil || request.Cursor != nil || !validText(request.Prompt) ||
@@ -131,6 +133,9 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	codex, err := codexExecutable()
 	if err != nil {
 		return terminal("failure", err.Error())
+	}
+	if request.Operation == "thread_action" {
+		return applyThreadAction(ctx, scanner, workspace, codex, action)
 	}
 	if request.Operation == "inspect" {
 		return inspect(ctx, scanner, workspace, codex, inspectionRequest, inspectionCursor, output)

@@ -25,6 +25,7 @@ type inspectionThread struct {
 	Name      string          `json:"name"`
 	Preview   string          `json:"preview"`
 	UpdatedAt *int64          `json:"updatedAt"`
+	Status    json.RawMessage `json:"status"`
 	Turns     json.RawMessage `json:"turns"`
 }
 
@@ -103,17 +104,20 @@ func projectInspectionThreads(raw json.RawMessage, workspace string, limit int) 
 			return InspectionPage{}, errInspectionResponse
 		}
 		seen[thread.ID] = true
-		title := inspectionThreadTitle(thread.Name, maxInspectionThreadTitle)
-		if title == "" {
-			title = inspectionThreadTitle(thread.Preview, maxInspectionThreadPreview)
-		}
-		if title == "" {
-			title = "Untitled thread"
-		}
 		updated := time.Unix(*thread.UpdatedAt, 0).UTC().Format(time.RFC3339)
-		options = append(options, InspectionOption{ID: thread.ID, Text: title + "\n" + updated})
+		options = append(options, InspectionOption{ID: thread.ID, Text: thread.displayTitle() + "\n" + updated})
 	}
 	return InspectionPage{Options: options, NextCursor: nextCursor}, nil
+}
+
+func (thread inspectionThread) displayTitle() string {
+	if title := inspectionThreadTitle(thread.Name, maxInspectionThreadTitle); title != "" {
+		return title
+	}
+	if title := inspectionThreadTitle(thread.Preview, maxInspectionThreadPreview); title != "" {
+		return title
+	}
+	return "Untitled thread"
 }
 
 func inspectionThreadTitle(text string, maximum int) string {
@@ -152,11 +156,8 @@ func (s *Supervisor) readInspectionThreadHistory(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	if len(thread.Turns) != 0 {
-		var turns []json.RawMessage
-		if json.Unmarshal(thread.Turns, &turns) != nil || turns == nil || len(turns) != 0 {
-			return nil, errInspectionResponse
-		}
+	if !emptyInspectionTurns(thread.Turns) {
+		return nil, errInspectionResponse
 	}
 	history, err := s.lifecycleRequest(ctx, client, "thread/read", map[string]any{"threadId": threadID, "includeTurns": true})
 	if err != nil {
@@ -167,6 +168,14 @@ func (s *Supervisor) readInspectionThreadHistory(ctx context.Context,
 		return nil, err
 	}
 	return thread.Turns, nil
+}
+
+func emptyInspectionTurns(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	var turns []json.RawMessage
+	return json.Unmarshal(raw, &turns) == nil && turns != nil && len(turns) == 0
 }
 
 func scopedInspectionThread(raw json.RawMessage, workspace, threadID string) (inspectionThread, error) {
@@ -185,7 +194,7 @@ func scopedInspectionThread(raw json.RawMessage, workspace, threadID string) (in
 
 func decodeInspectionThread(raw json.RawMessage) (inspectionThread, error) {
 	var thread inspectionThread
-	if !uniqueJSONObjectKeys(raw, "id", "cwd", "name", "preview", "updatedAt", "turns") || json.Unmarshal(raw, &thread) != nil {
+	if !uniqueJSONObjectKeys(raw, "id", "cwd", "name", "preview", "updatedAt", "status", "turns") || json.Unmarshal(raw, &thread) != nil {
 		return inspectionThread{}, errInspectionResponse
 	}
 	return thread, nil

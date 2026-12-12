@@ -141,6 +141,9 @@ func runFakeInspection() error {
 	if strings.HasPrefix(mode, "workspace-files-") {
 		return runFakeWorkspaceFiles(mode)
 	}
+	if strings.HasPrefix(mode, "thread-action-") {
+		return runFakeThreadAction(strings.TrimPrefix(mode, "thread-action-"))
+	}
 	wantMethods := map[string][]string{
 		"models": {"model/list"}, "models-oversized": {"model/list"}, "auth-request": {"model/list"}, "cancel-wait": {"model/list"},
 		"account": {"account/read"}, "usage": {"account/read", "account/rateLimits/read"}, "usage-signed-out": {"account/read"},

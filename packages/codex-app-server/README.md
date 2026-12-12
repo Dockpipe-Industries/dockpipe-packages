@@ -129,6 +129,41 @@ Plan previews use a `Plan update v1` heading and one line per step. An optional
 unversioned updates are displayed literally. The model catalog advertises
 `high` as the adapter's default effort through `agents-provider.json`.
 
+## Provider thread changes
+
+The `thread_actions` capability adds an explicit `thread_action` request
+for one provider metadata change. It starts a separate App Server with the
+inspection launch restrictions. It does not start a model turn, adopt a
+continuation, edit local chats or enable writes through `inspect`.
+
+Use the exact native `thread` ID and the complete displayed `expected` row
+returned by `threads` for `rename` or `archive`, or by `archived_threads`
+for `restore`. Repeat the page's title `search` and input `cursor` if used.
+Only `rename` accepts a new `name`, up to 256 printable UTF-8 bytes, with
+single spaces between words and no leading or trailing spaces.
+
+```json
+{
+  "v": 1,
+  "op": "thread_action",
+  "action": "rename",
+  "thread": "example-thread-id",
+  "expected": "Orchard\n2025-01-01T00:00:00Z",
+  "name": "Orchard review"
+}
+```
+
+The adapter rechecks the reviewed row on that page and reads the thread's
+identity, workspace and status before making a single request. It requires
+an idle or unloaded thread. This check cannot lock out clients using a
+different App Server. Close other sessions using the thread first.
+
+Success requires the native RPC reply and matching notification. The only
+output is a `done` event. On success its `id` is the action and `thread`
+matches the request. A lost acknowledgement, timeout or interruption can
+leave the change unconfirmed. Refresh the provider list before deciding
+what to do next. The bridge does not retry a change.
+
 ## Provider inspection
 
 Agents can explicitly send `{"v":1,"op":"inspect","section":"models"}` in the
