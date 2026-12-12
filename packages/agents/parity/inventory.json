@@ -1445,7 +1445,7 @@
           "symbol": "ProviderThreadsDialog"
         }
       ],
-      "supported_route": "Workspace thread list, archived list, title search and read-only transcript preview. Local conversations support a selection-to-draft fork.",
+      "supported_route": "Workspace thread list, archived list, title and message search and read-only transcript preview. Local conversations support a selection-to-draft fork.",
       "limitation": "The browser is limited to recent indexed threads and text previews. Native fork, rollback and history import are unavailable."
     },
     {
@@ -1467,8 +1467,8 @@
           "symbol": "ProviderThreadsDialog"
         }
       ],
-      "supported_route": "Local titles, current transcript page, workspace message search and provider title search for this workspace",
-      "limitation": "No provider-wide message search, cross-workspace search or fuzzy-file search."
+      "supported_route": "Local titles, current transcript page, workspace message search and paged provider title and message search for this workspace",
+      "limitation": "Provider message search covers indexed threads in the selected workspace, with active and archived scopes searched separately. No cross-workspace search or fuzzy-file search."
     },
     {
       "id": "desktop:archive",
@@ -1764,7 +1764,7 @@
         }
       ],
       "test": "README.md native matrix: transcript-search",
-      "limitation": "Searches loaded local transcript only; no provider-global history search."
+      "limitation": "Find searches the current local page. Provider threads has a separate paged workspace message search."
     },
     {
       "status": "implemented",

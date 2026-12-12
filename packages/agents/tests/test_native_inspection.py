@@ -277,3 +277,70 @@ print(json.dumps({"type": "done", "status": "success", "next_cursor": "next-" + 
         self.assertEqual(second_rows.next_cursor, "next-cursor-B")
         self.assertFalse(self.backend.snapshot()["runs"])
         self.assertFalse(self.backend.inspections)
+
+    def test_search_uses_explicit_sections_and_keeps_results_out_of_history(self):
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("thread_pages", "thread_search"), self.adapter, inspection=SECTIONS,
+        )
+        before = list(self.backend.db.iterdump())
+        for section in ("search_threads", "search_archived_threads", "search_messages"):
+            arguments = {"search": "é" * 128}
+            identifier = "native:thread"
+            if section == "search_messages":
+                arguments["thread"] = identifier
+                identifier = "assistant-12"
+            with self.subTest(section=section):
+                done = {"type": "done", "status": "success", "next_cursor": "private"}
+                self.prepare(section, [], done=done, **arguments)
+                page = self.backend.inspect("fixture", section, **arguments).result(timeout=4)
+                self.assertEqual(page, [])
+                self.assertEqual(page.next_cursor, "private")
+
+                arguments["cursor"] = page.next_cursor
+                row = {"id": identifier, "text": "Private matching text"}
+                self.prepare(section, [{"type": "option", **row}], **arguments)
+                matches = self.backend.inspect("fixture", section, **arguments).result(timeout=4)
+                self.assertEqual(matches, [row])
+                self.assertIsNone(matches.next_cursor)
+        self.assertEqual(list(self.backend.db.iterdump()), before)
+        self.assertFalse(self.backend.inspections)
+
+    def test_search_fails_before_launch_without_capabilities_or_valid_query(self):
+        with patch("backend.Turn") as launch:
+            with self.assertRaises(ValueError):
+                self.backend.inspect("fixture", "search_threads", search="query")
+            for sections in [("threads",), ("thread_messages",), ("archived_threads", "thread_messages")]:
+                self.backend.providers["fixture"] = Provider(
+                    "fixture", "Fixture", ("thread_search",), self.adapter, inspection=sections,
+                )
+                with self.subTest(sections=sections), self.assertRaises(ValueError):
+                    self.backend.inspect("fixture", "search_threads", search="query")
+            self.backend.providers["fixture"] = Provider(
+                "fixture", "Fixture", ("thread_search",), self.adapter, inspection=SECTIONS,
+            )
+            for section in ("search_threads", "search_archived_threads", "search_messages"):
+                arguments = {"thread": "native"} if section == "search_messages" else {}
+                for query in (None, "", "  ", "é" * 129, "a\nb", "a\u2066b", 42):
+                    with self.subTest(section=section, query=query), self.assertRaises(ValueError):
+                        self.backend.inspect("fixture", section, search=query, **arguments)
+                with self.assertRaises(ValueError):
+                    self.backend.inspect("fixture", section, search="valid", cursor="unsupported", **arguments)
+            with self.assertRaises(ValueError):
+                self.backend.inspect("fixture", "search_messages", search="valid")
+            with self.assertRaises(ValueError):
+                self.backend.inspect("fixture", "search_threads", search="valid", thread="wrong")
+            launch.assert_not_called()
+
+    def test_search_limits_threads_and_validates_message_ids(self):
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("thread_search",), self.adapter, inspection=SECTIONS,
+        )
+        rows = [{"type": "option", "id": f"native-{i}", "text": "matching"} for i in range(9)]
+        self.prepare("search_threads", rows[:8], search="matching")
+        self.assertEqual(len(self.backend.inspect("fixture", "search_threads", search="matching").result(timeout=4)), 8)
+        self.prepare("search_threads", rows, search="matching")
+        with self.assertRaises(ValueError):
+            self.backend.inspect("fixture", "search_threads", search="matching").result(timeout=4)
+        self.prepare("search_messages", rows[:1], search="matching", thread="native")
+        with self.assertRaises(ValueError):
+            self.backend.inspect("fixture", "search_messages", search="matching", thread="native").result(timeout=4)

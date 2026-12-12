@@ -238,3 +238,142 @@ class ProviderThreadsTests(unittest.TestCase):
         self.chat.catalog_actions["threads"].trigger()
         self.assertTrue(self.chat._catalog.thread_pages.isHidden())
         self.assertTrue(self.chat._catalog.message_pages.isHidden())
+
+    def message_search_browser(self, *, paged=False):
+        self.provider["capabilities"].append("thread_search")
+        if paged:
+            self.provider["capabilities"].append("thread_pages")
+        self.chat.refresh()
+        browser = self.open_browser()
+        self.assertEqual(browser.search_mode.currentText(), "Titles")
+        browser.search_mode.setCurrentIndex(browser.search_mode.findData("messages"))
+        self.assertEqual(browser.search_mode.currentText(), "Messages")
+        self.assertTrue(self.pending[0].cancelled())
+        self.assertEqual(len(self.pending), 1)
+        return browser
+
+    def test_message_mode_is_explicit_and_previews_matches_or_full_thread(self):
+        before = self.backend.snapshot()
+        browser = self.message_search_browser()
+        browser.search_button.click()
+        self.assertIn("Enter text", browser.status.text())
+        self.assertEqual(len(self.pending), 1)
+        browser.query.setText("release note")
+        QTest.keyClick(browser.query, Qt.Key.Key_Return)
+        self.backend.inspect.assert_called_with("fake", "search_threads", search="release note")
+        self.finish_page(browser, [{
+            "id": "t1", "text": "Title\n2026-01-01T12:00:00Z\n<b>Excerpt</b>\n" + "more " * 75,
+        }])
+        self.assertIn("<b>Excerpt</b>", browser.threads.currentItem().text())
+        self.assertTrue(browser.threads.currentItem().text().endswith("…"))
+        self.assertEqual(len(browser.threads.currentItem().text().splitlines()), 3)
+        self.assertTrue(browser.thread_pages.isHidden())
+        self.assertEqual(len(self.pending), 2)
+        browser.threads.itemActivated.emit(browser.threads.currentItem())
+        self.backend.inspect.assert_called_with("fake", "search_messages", thread="t1", search="release note")
+        self.finish_page(browser, [{"id": "assistant-2", "text": "<b>Matching excerpt</b>"}])
+        self.assertEqual(browser.preview.toPlainText(), "Assistant\n<b>Matching excerpt</b>")
+        self.assertIn("matching messages", browser.status.text())
+        browser.preview_button.click()
+        self.backend.inspect.assert_called_with("fake", "thread_messages", thread="t1")
+        self.finish_page(browser, [{"id": "user-1", "text": "Full original message"}])
+        self.assertEqual(browser.preview.toPlainText(), "You\nFull original message")
+        self.assertTrue(browser.message_pages.isHidden())
+        self.assertEqual(self.backend.snapshot()["conversations"], before["conversations"])
+        self.assertFalse(self.backend.calls)
+
+    def test_message_mode_paginates_empty_thread_and_match_pages(self):
+        browser = self.message_search_browser(paged=True)
+        browser.query.setText("release")
+        browser.archived.click()
+        self.backend.inspect.assert_called_with("fake", "search_archived_threads", search="release")
+        self.finish_page(browser, [], "threads-second")
+        self.assertIn("Try Older threads", browser.status.text())
+        self.assertTrue(browser.thread_pages.older.isEnabled())
+        browser.thread_pages.older.click()
+        self.backend.inspect.assert_called_with(
+            "fake", "search_archived_threads", search="release", cursor="threads-second",
+        )
+        self.finish_page(browser, [{"id": "t1", "text": "Archived match"}])
+        browser.match_button.click()
+        self.backend.inspect.assert_called_with("fake", "search_messages", thread="t1", search="release")
+        self.finish_page(browser, [], "matches-second")
+        self.assertIn("Try Earlier messages", browser.status.text())
+        self.assertTrue(browser.message_pages.older.isEnabled())
+        browser.message_pages.older.click()
+        self.backend.inspect.assert_called_with(
+            "fake", "search_messages", thread="t1", search="release", cursor="matches-second",
+        )
+        self.pending[-1].set_exception(ValueError("private provider diagnostics"))
+        browser.poll_result()
+        self.assertNotIn("private provider diagnostics", browser.status.text())
+        self.assertTrue(browser.message_pages.older.isEnabled())
+        browser.message_pages.older.click()
+        self.finish_page(browser, [{"id": "user-1", "text": "Earlier match"}])
+        self.assertEqual(browser.preview.toPlainText(), "You\nEarlier match")
+        self.assertEqual(browser.message_pages.label.text(), "Page 2")
+        browser.message_pages.newer.click()
+        self.backend.inspect.assert_called_with("fake", "search_messages", thread="t1", search="release")
+
+    def test_final_empty_message_thread_page_is_not_reported_as_empty_workspace(self):
+        browser = self.message_search_browser(paged=True)
+        browser.query.setText("release")
+        browser.search_button.click()
+        self.finish_page(browser, [{"id": "t1", "text": "Page one result"}], "threads-final")
+        browser.thread_pages.older.click()
+        self.finish_page(browser, [])
+        self.assertEqual(browser.status.text(), "No matching provider threads on this page.")
+        self.assertTrue(browser.thread_pages.newer.isEnabled())
+
+    def test_changing_mode_invalidates_late_results_and_capability_removal_closes_lookup(self):
+        browser = self.message_search_browser()
+        browser.query.setText("release")
+        browser.search_button.click()
+        stale = self.pending[-1]
+        stale.set_running_or_notify_cancel()
+        browser.search_mode.setCurrentIndex(0)
+        self.assertFalse(browser.match_button.isVisible())
+        browser.search_button.click()
+        self.backend.inspect.assert_called_with("fake", "threads", search="release")
+        stale.set_result([{"id": "old", "text": "Stale"}])
+        browser.poll_result()
+        self.assertEqual(browser.threads.count(), 0)
+
+        self.provider["capabilities"].remove("thread_search")
+        self.chat.refresh()
+        self.assertTrue(self.pending[-1].cancelled())
+        self.assertIsNone(self.chat._catalog)
+        self.chat.catalog_actions["threads"].trigger()
+        self.assertTrue(self.chat._catalog.search_mode.isHidden())
+
+    def test_archived_only_message_search_uses_archived_scope(self):
+        self.provider["inspect"] = ["archived_threads", "thread_messages"]
+        self.provider["capabilities"].append("thread_search")
+        self.chat.refresh()
+        self.chat.catalog_actions["threads"].trigger()
+        browser = self.chat._catalog
+        self.assertTrue(browser.archived.isHidden())
+        browser.search_mode.setCurrentIndex(browser.search_mode.findData("messages"))
+        browser.query.setText("release")
+        browser.search_button.click()
+        self.backend.inspect.assert_called_with("fake", "search_archived_threads", search="release")
+
+    def test_message_hits_highlight_only_the_body_and_clear_when_switching_preview(self):
+        browser = self.message_search_browser()
+        browser.query.setText("assistant")
+        browser.search_button.click()
+        self.finish_page(browser, [{"id": "t1", "text": "Title"}])
+        browser.match_button.click()
+        body = "🚲 " * 500 + "ASSISTANT"
+        self.finish_page(browser, [
+            {"id": "assistant-1", "text": body},
+            {"id": "user-2", "text": "assistant on call"},
+        ])
+        highlights = browser.preview.extraSelections()
+        self.assertEqual([item.cursor.selectedText() for item in highlights], ["ASSISTANT", "assistant"])
+        self.assertFalse(browser.preview.textCursor().hasSelection())
+        self.assertEqual(browser.preview.textCursor().position(), highlights[0].cursor.selectionStart())
+        browser.preview_button.click()
+        self.assertFalse(browser.preview.extraSelections())
+        self.finish_page(browser, [{"id": "assistant-1", "text": body}])
+        self.assertFalse(browser.preview.extraSelections())

@@ -34,15 +34,15 @@ model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
 resume, cancel, model, reasoning, read_only, steer, approval, question, image,
-images, thread_pages and terminal_output. These capabilities cover part of the inventory.
+images, thread_pages, thread_search and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
 - Provider threads supports read-only browsing of indexed active and archived
-  threads for the current workspace, title search and paged text previews.
+  threads for the current workspace, title and message search and paged text previews.
   Local conversations support rename, archive, message search and retention
   cleanup. A selection can become a draft after review. Provider-native fork,
-  archive changes and global message search remain open.
+  archive changes and cross-workspace search remain open.
 - Model text input and capability-gated reasoning choices are validated by the
   adapter against the provider catalog. The picker lists models and their effort options on demand.
 - Context supports reviewed UTF-8 text and up to four PNG or JPEG images for
@@ -159,7 +159,14 @@ the compiled archives.
    Navigate both directions in the preview and verify the exact boundary
    messages, including the original prompt. Change the search and verify
    that both panes return to the first page.
-7. Switch to a provider without the thread browsing capability. Confirm
+7. For `thread_search`, choose Messages. Use a phrase found only in an
+   assistant reply after the first 4096 bytes. Confirm it is visible in the
+   matching excerpt and in Preview matches. Page through more than eight
+   threads, including a page without matches, and more than 64 matching
+   messages. Verify the ordinary thread preview still shows nonmatches.
+   Check the archived scope separately, and confirm workspace B cannot
+   see A's matches. No search term or excerpt should appear in local history.
+8. Switch to a provider without the thread browsing capability. Confirm
    the browser action disappears and no lookup starts on its own.
 
 The current browser reads the provider index. It does not scan the filesystem

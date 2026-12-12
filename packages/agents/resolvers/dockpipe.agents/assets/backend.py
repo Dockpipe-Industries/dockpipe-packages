@@ -90,6 +90,19 @@ def validate_text(value, limit=MAX_PROMPT):
         raise ValueError(f"Expected text up to {limit} UTF-8 bytes.")
 
 
+THREAD_SEARCH_SECTIONS = {
+    "search_threads": "threads",
+    "search_archived_threads": "archived_threads",
+    "search_messages": "thread_messages",
+}
+THREAD_ROW_LIMITS = {
+    "threads": 32,
+    "archived_threads": 32,
+    "thread_messages": 64,
+    "search_threads": 8,
+    "search_archived_threads": 8,
+    "search_messages": 64,
+}
 THREAD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 MESSAGE_ID = re.compile(r"(?:user|assistant)-[1-9][0-9]*")
 BIDI_CONTROLS = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
@@ -99,7 +112,7 @@ def validate_title_search(search):
     """Reject directional formatting controls while accepting ordinary RTL text."""
     validate_text(search, 256)
     if BIDI_CONTROLS.search(search) or any(unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in search):
-        raise ValueError("Enter a single-line title without control characters or directional marks.")
+        raise ValueError("Enter a single-line query without control characters or directional marks.")
 
 
 def validate_thread_cursor(cursor):
@@ -113,20 +126,23 @@ def validate_thread_cursor(cursor):
 def inspection_request(section, search, thread):
     """Keep provider identifiers and search terms confined to their own operations."""
     request = {"v": 1, "op": "inspect", "section": section}
-    if section in ("threads", "archived_threads"):
-        if thread is not None:
-            raise ValueError("Thread lists do not accept a thread identity.")
-        if search is not None:
-            validate_title_search(search)
-            if search:
-                request["search"] = search
-    elif section == "thread_messages":
-        if search is not None:
-            raise ValueError("Thread messages do not accept a search query.")
+    if section in THREAD_SEARCH_SECTIONS:
+        validate_title_search(search)
+        if not search.strip():
+            raise ValueError("Enter text to search provider messages.")
+        request["search"] = search
+    elif section in ("threads", "archived_threads") and search is not None:
+        validate_title_search(search)
+        if search:
+            request["search"] = search
+    elif search is not None:
+        raise ValueError("This inspection section does not accept a search query.")
+
+    if section in ("thread_messages", "search_messages"):
         if not isinstance(thread, str) or not THREAD_ID.fullmatch(thread):
             raise ValueError("Select a valid native thread identity.")
         request["thread"] = thread
-    elif search is not None or thread is not None:
+    elif thread is not None:
         raise ValueError("This inspection section does not accept thread browsing inputs.")
     return request
 
@@ -135,9 +151,9 @@ def thread_option(section, event, identifiers):
     """Validate one row before it can reach a provider thread preview."""
     identifier = event.get("id")
     text = event.get("text")
-    messages = section == "thread_messages"
+    messages = section in ("thread_messages", "search_messages")
     pattern = MESSAGE_ID if messages else THREAD_ID
-    limit = 64 if messages else 32
+    limit = THREAD_ROW_LIMITS[section]
     if not isinstance(identifier, str) or len(identifier) > 128 or not pattern.fullmatch(identifier):
         raise ValueError("Invalid native inspection row identity.")
     validate_text(text, 4096)
@@ -243,7 +259,7 @@ class Backend(History):
         is opt-in; first-page requests remain unchanged, and each continuation
         must still supply its own section, search and native thread identity.
         """
-        browsing = section in ("threads", "archived_threads", "thread_messages")
+        browsing = section in THREAD_ROW_LIMITS
         future = Future()
         options = []
         identifiers = set()
@@ -307,8 +323,15 @@ class Backend(History):
 
         with self.lock:
             provider = self._provider(provider_id)
-            if section not in provider.inspection:
+            base_section = THREAD_SEARCH_SECTIONS.get(section, section)
+            if base_section not in provider.inspection:
                 raise ValueError("Unsupported provider information.")
+            if section in THREAD_SEARCH_SECTIONS and (
+                "thread_search" not in provider.capabilities
+                or "thread_messages" not in provider.inspection
+                or not {"threads", "archived_threads"}.intersection(provider.inspection)
+            ):
+                raise ValueError("This provider does not support message search.")
             if not self.owner or len(self.inspections) >= 4:
                 raise ValueError("No free inspection slots.")
             request = inspection_request(section, search, thread)

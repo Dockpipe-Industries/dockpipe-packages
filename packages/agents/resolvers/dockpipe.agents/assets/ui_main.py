@@ -560,6 +560,7 @@ class ConversationWindow(AgentsSurface):
                 or (section == "threads" and (
                     self._catalog.sections != frozenset(provider.get("inspect", ()))
                     or self._catalog.paging != ("thread_pages" in provider.get("capabilities", ()))
+                    or self._catalog.message_search != ProviderThreadsDialog.supports_message_search(provider)
                 ))
             ):
                 self._close_catalog()

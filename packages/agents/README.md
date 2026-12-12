@@ -48,10 +48,19 @@ to preview up to 64 user and assistant messages per page. Use **Older threads**
 or **Earlier messages** to go further back. Each pane remembers the last 128
 steps while browsing. **Search** and **Preview selected thread** return to
 the latest results. Repeat Preview if the thread changes while browsing.
-Text can be
-truncated, and oversized histories may be unavailable. These read-only views
+Text can be truncated, and oversized histories may be unavailable. These read-only views
 can contain sensitive text. Agents keeps them out of local history and
 doesn't send them to a model or attach them to your current chat.
+
+To find text inside indexed provider conversations, switch from **Titles**
+to **Messages** and enter a phrase. Codex scans up to eight threads per
+page in the current workspace. Choose **Older threads** even on a page
+with no matches to keep looking. Switch **Archived only** on to search
+archived threads separately. **Preview matches** shows matching messages.
+**Preview full thread** returns to the ordinary paged preview. Matching is
+literal and case-insensitive and happens before text is shortened for display.
+A failed lookup means the page could not be checked. It does not establish
+that there are no matches.
 
 Enter a prompt and choose **Context → Send images** for up to four still
 PNG or JPEG files. Leads that accept only one file show **Send image**.
@@ -194,8 +203,23 @@ at most 128 characters and match `(?:user|assistant)-[1-9][0-9]*` in full
 (e.g. `user-1` and `assistant-2`). Each option allows at most 4096 UTF-8 bytes of
 text. Neither inspection creates a continuation claim.
 
+The optional `thread_search` capability extends the existing `inspect` entries.
+Advertise `thread_messages` and at least one of `threads` or `archived_threads`.
+Do not add the derived section names below to the descriptor. Each requires a
+nonblank, single-line `search` of at most 256 UTF-8 bytes with the same
+character restrictions as a title query.
+
+- `search_threads` and `search_archived_threads` require the corresponding
+  thread list. Inspect up to eight threads and return one row per matching
+  thread with its native ID, title, timestamp and a matching excerpt. Keep
+  the complete match within the first 360 characters of the excerpt.
+- `search_messages` requires a native `thread` ID. Return up to 64 matching
+  user and assistant messages using the ordinary preview format. Recheck the
+  workspace and thread identity before reading messages. Include the match
+  when cropping long text. Each option still has a 4096-byte text limit.
+
 Providers advertising `thread_pages` can include an opaque `next_cursor` on
-a successful `done` for these three sections. Omit it on the last page.
+a successful `done` for thread lists, previews and message searches. Omit it on the last page.
 Repeat the same lookup with `cursor` to read an older page, even after an
 empty page. Use 1–2048 printable ASCII bytes excluding spaces. Do not repeat
 the input cursor. Keep cursors out of chat history, logs and error messages.
