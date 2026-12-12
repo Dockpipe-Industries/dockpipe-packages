@@ -79,8 +79,11 @@ type outputMessage struct {
 }
 
 const (
-	maxOutputQueue      = 64
-	outputWriteDeadline = 2 * time.Second
+	maxOutputQueue       = 64
+	maxOutputLineBytes   = 256 * 1024
+	maxDeltaContentBytes = maxOutputLineBytes - len(`{"type":"delta","text":""}`) - 1
+	maxJSONEscapeBytes   = 6
+	outputWriteDeadline  = 2 * time.Second
 )
 
 type outputStream struct {
@@ -105,15 +108,63 @@ func newOutputStream(writer io.Writer, stop func()) *outputStream {
 
 func (s *outputStream) encode(writer io.Writer) {
 	defer close(s.drained)
-	encoder := json.NewEncoder(writer)
 	for message := range s.queue {
-		timer := time.AfterFunc(outputWriteDeadline, s.fail)
-		err := encoder.Encode(message)
-		if !timer.Stop() || err != nil {
+		if !s.writeMessage(writer, message) {
 			s.fail()
 			return
 		}
 	}
+}
+
+func (s *outputStream) writeMessage(writer io.Writer, message outputMessage) bool {
+	if message.Type != "delta" || len(message.Text) <= maxDeltaContentBytes/maxJSONEscapeBytes {
+		return s.writeFrame(writer, message)
+	}
+
+	remaining := message.Text
+	for remaining != "" {
+		length := deltaPrefixLength(remaining)
+		message.Text = remaining[:length]
+		remaining = remaining[length:]
+		if !s.writeFrame(writer, message) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *outputStream) writeFrame(writer io.Writer, message outputMessage) bool {
+	frame, err := json.Marshal(message)
+	if err != nil || len(frame)+1 > maxOutputLineBytes {
+		return false
+	}
+	frame = append(frame, '\n')
+	timer := time.AfterFunc(outputWriteDeadline, s.fail)
+	written, err := writer.Write(frame)
+	return timer.Stop() && err == nil && written == len(frame)
+}
+
+// deltaPrefixLength counts the default encoding/json escapes and stops at a
+// UTF-8 boundary before the content would exceed the Agents JSONL budget.
+func deltaPrefixLength(text string) int {
+	var encodedBytes int
+	for offset := 0; offset < len(text); {
+		character, width := utf8.DecodeRuneInString(text[offset:])
+		switch {
+		case character == '"' || character == '\\' || strings.ContainsRune("\b\f\n\r\t", character):
+			encodedBytes += 2
+		case character < 0x20 || character == '&' || character == '<' || character == '>' ||
+			character == '\u2028' || character == '\u2029' || (character == utf8.RuneError && width == 1):
+			encodedBytes += maxJSONEscapeBytes
+		default:
+			encodedBytes += width
+		}
+		if encodedBytes > maxDeltaContentBytes {
+			return offset
+		}
+		offset += width
+	}
+	return len(text)
 }
 
 func (s *outputStream) fail() {
