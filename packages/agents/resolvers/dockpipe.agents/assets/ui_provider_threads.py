@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from backend import validate_title_search
 from ui_common import BACKEND_ERRORS, plain_label
 
 
@@ -47,7 +48,11 @@ class ProviderThreadsDialog(QDialog):
         self.query.textChanged.connect(self._invalidate)
         filters.addWidget(self.query, 1)
         self.archived = QCheckBox("Archived only")
-        self.archived.setVisible("archived_threads" in self.sections)
+        self.archived.setChecked("threads" not in self.sections)
+        self.archived.setVisible({"threads", "archived_threads"}.issubset(self.sections))
+        if "threads" not in self.sections:
+            self.query.setPlaceholderText("Search archived titles in this workspace")
+            self.query.setAccessibleName("Search archived provider thread titles")
         self.archived.toggled.connect(self.search)
         filters.addWidget(self.archived)
         self.search_button = QPushButton("Search")
@@ -126,8 +131,10 @@ class ProviderThreadsDialog(QDialog):
             return
         self._invalidate()
         query = self.query.text().strip()
-        if len(query.encode("utf-8")) > 256:
-            self.status.setText("Shorten the search to 256 UTF-8 bytes or fewer.")
+        try:
+            validate_title_search(query)
+        except ValueError:
+            self.status.setText("Use up to 256 UTF-8 bytes of title text without control characters or directional marks.")
             return
         section = "archived_threads" if self.archived.isChecked() else "threads"
         self._load(section, search=query)

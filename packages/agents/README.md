@@ -32,14 +32,17 @@ Opening a page does not start either provider.
 The **Agents** entry uses the existing package surface. Choose **Actions → Open chat**,
 then **New**. Select a lead and optionally enter its model. Use **Chat options**
 for reasoning effort when supported. **Browse models** lists models and their reasoning
-options when the lead advertises discovery. Once a Codex thread is bound, start
+options when the lead advertises discovery. If the picker cannot verify the
+default model’s reasoning options, choose a listed model and a compatible
+effort to replace an explicit selection. Once a Codex thread is bound, start
 a new conversation to change its model or effort. Account, rate limit, skill and
 configured plugin and MCP views are read-only. Each lookup launches the selected
 provider on request and can contact its service. Results are transient.
 
 With a compatible lead, choose **Chat options → Provider catalog → Provider
 threads** to browse its indexed conversations in the current workspace.
-Search by title or switch to archived threads. Codex lists up to 32 recent
+Search by title or switch to archived threads when available. Providers
+with only an archived list open directly in that view. Codex lists up to 32 recent
 matches and may use a prompt excerpt for an untitled thread. Open a result
 to preview up to 64 recent user and assistant messages. Text can be
 truncated, and oversized histories may be unavailable. These read-only views
@@ -96,7 +99,10 @@ dashboard lists by default. Close views before uninstalling.
 
 ## Routing and permissions
 
-A lead receives new prompts. Only one writable turn can run per workspace.
+A lead receives new prompts. If every selected adapter fails or stops before
+launch, Agents restores the unsent prompt text unless you edited the draft.
+An image must be reattached. Partial delivery never restores the message
+automatically. Only one writable turn can run per workspace.
 Switching lead preserves separate native threads.
 
 If a writable provider exits without confirming shutdown, Agents reserves the

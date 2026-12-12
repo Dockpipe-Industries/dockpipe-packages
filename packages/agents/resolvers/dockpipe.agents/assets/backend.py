@@ -44,6 +44,12 @@ class PendingReceipt:
         return f"No adapter receipt arrived for {self.choice} on request {request_id}."
 
 
+@dataclass(frozen=True)
+class PendingDraft:
+    prompt: str
+    run_ids: tuple[str, ...]
+
+
 class WorkerStartError(ValueError):
     """A failed worker attempt was committed without dispatch."""
 
@@ -59,6 +65,14 @@ def validate_text(value, limit=MAX_PROMPT):
 
 THREAD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 MESSAGE_ID = re.compile(r"(?:user|assistant)-[1-9][0-9]*")
+BIDI_CONTROLS = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def validate_title_search(search):
+    """Reject directional formatting controls while accepting ordinary RTL text."""
+    validate_text(search, 256)
+    if BIDI_CONTROLS.search(search) or any(unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in search):
+        raise ValueError("Enter a single-line title without control characters or directional marks.")
 
 
 def inspection_request(section, search, thread):
@@ -68,9 +82,7 @@ def inspection_request(section, search, thread):
         if thread is not None:
             raise ValueError("Thread lists do not accept a thread identity.")
         if search is not None:
-            validate_text(search, 256)
-            if any(unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in search):
-                raise ValueError("Enter a single-line title search.")
+            validate_title_search(search)
             if search:
                 request["search"] = search
     elif section == "thread_messages":
@@ -159,6 +171,7 @@ class Backend(History):
         self.storage_failure = ""
         self.seen_decisions = {}
         self.pending_receipts = {}
+        self._draft_recovery = {}
         self.questions = {}
         self._terminal = TerminalOutput()
 
@@ -324,6 +337,11 @@ class Backend(History):
                     validate_text(value, 200 if field == "title" else MAX_PROMPT)
 
                 self.db.execute(f"UPDATE conversations SET {field}=? WHERE id=?", (value, cid))
+            if "draft" in changes:
+                # Explicit clears count as newer edits too. Invalidate only
+                # after commit, so a failed save leaves recovery available.
+                self.db.commit()
+                self._draft_recovery.pop(cid, None)
 
     def terminal_output(self, cid, selected=None):
         with self.lock:
@@ -454,6 +472,7 @@ class Backend(History):
 
         failed = []
         staged = []
+        recovery = None
         try:
             for rid, turn in scheduled:
                 if not turn.request["read_only"]:
@@ -473,7 +492,13 @@ class Backend(History):
                     staged.append(rid)
             if clear_draft_for and staged:
                 self.db.execute("UPDATE conversations SET draft='' WHERE id=?", (clear_draft_for,))
+                # Run objectives retain the plain reviewed prompt, without
+                # automatic instructions or transient attachment data.
+                prompt = self.run(scheduled[0][0])["objective"]
+                recovery = PendingDraft(prompt, tuple(rid for rid, _ in scheduled))
             self.db.commit()
+            if recovery is not None:
+                self._draft_recovery[clear_draft_for] = recovery
             committed = True
         finally:
             if not committed:
@@ -740,6 +765,28 @@ class Backend(History):
             UPDATE runs SET status='approval',approval_id=?,approval_text=? WHERE id=?
         """, (key, f"Send a separate billable, read-only task to {provider.name}?\n{objective}", run["id"]))
 
+    def _recover_unsent_draft(self, run, source):
+        """Restore only a wholly undispatched send with no subsequent draft edit."""
+        cid = run["conversation"]
+        recovery = self._draft_recovery.get(cid)
+        if recovery is None or run["id"] not in recovery.run_ids:
+            return
+        if source != "unsent_prompt":
+            # Any launched or uncertain route consumes the broadcast draft.
+            self._draft_recovery.pop(cid, None)
+            return
+        runs = [self.run(rid) for rid in recovery.run_ids]
+        if any(row["status"] in LIVE for row in runs):
+            return
+        if all(row["source"] == "unsent_prompt" for row in runs):
+            self.db.execute("""
+                UPDATE conversations SET draft=? WHERE id=? AND draft=''
+            """, (recovery.prompt, cid))
+            # Settle the outcome and recovery together before forgetting this
+            # batch. A nonempty newer draft is also protected at the SQL boundary.
+            self.db.commit()
+        self._draft_recovery.pop(cid, None)
+
     def _record(self, rid, event):
         try:
             self._event(rid, event)
@@ -752,6 +799,9 @@ class Backend(History):
                 self.seen_decisions.pop(rid, None)
                 self.pending_receipts.pop(rid, None)
                 self.proposals.pop(rid, None)
+                for cid, recovery in list(self._draft_recovery.items()):
+                    if rid in recovery.run_ids:
+                        self._draft_recovery.pop(cid, None)
                 self.storage_failure = "Unable to save the outcome. Reopen Agents to reconcile history."
 
     def _event(self, rid, event):
@@ -798,6 +848,7 @@ class Backend(History):
                     self.append(rid, "system", event["text"])
                 if status == "success" and run["status"] == "running":
                     self._propose(run)
+                self._recover_unsent_draft(run, source)
                 self.turns.pop(rid, None)
                 self.questions.pop(rid, None)
                 self.seen_decisions.pop(rid, None)

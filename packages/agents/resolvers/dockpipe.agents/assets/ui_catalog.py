@@ -188,18 +188,13 @@ class ProviderCatalogDialog(QDialog):
         real_model = bool(entry and entry.identifier)
         # The catalog does not identify which model a blank selection
         # resolves to. Never carry a different model's effort over silently.
-        reset_needed = bool(
-            entry and not real_model and self.reasoning_enabled and self.current_model and self.current_effort
-        )
-        self._effort_required = reset_needed or bool(
+        unknown_default = bool(entry and not real_model and self.reasoning_enabled and self.current_model)
+        self._effort_required = unknown_default or bool(
             real_model and self.reasoning_enabled and self.default_effort and self.default_effort not in entry.efforts
         )
         with QSignalBlocker(self.effort):
             self.effort.clear()
-            if reset_needed:
-                self.effort.addItem("Reset to provider default effort", "")
-                self.effort.setCurrentIndex(-1)
-            elif real_model and self.reasoning_enabled:
+            if real_model and self.reasoning_enabled:
                 if not self._effort_required:
                     self.effort.addItem(EFFORT_LABELS[""], "")
                 for value in dict.fromkeys(entry.efforts):
@@ -214,8 +209,8 @@ class ProviderCatalogDialog(QDialog):
 
         self.effort.setVisible(self.effort.count() > 1 or (self._effort_required and self.effort.count() > 0))
         notice = ""
-        if reset_needed:
-            notice = "The default model’s supported efforts are unknown. Reset the saved effort to switch models."
+        if unknown_default:
+            notice = "The default model’s supported efforts are unknown. Choose a listed model and a compatible effort."
         elif self._effort_required:
             if self.effort.count():
                 notice = "This model lacks the provider default effort. Choose an advertised effort."

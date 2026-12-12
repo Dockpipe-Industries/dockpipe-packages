@@ -547,6 +547,8 @@ class ConversationWindow(AgentsSurface):
             return set()
 
         advertised = set(provider.get("inspect", ())).intersection(CATALOG_SECTIONS)
+        if "archived_threads" in provider.get("inspect", ()):
+            advertised.add("threads")
         if conversation.get("archived") or "model" not in provider.get("capabilities", ()):
             advertised.discard("models")
         return advertised

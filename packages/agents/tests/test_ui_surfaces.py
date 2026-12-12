@@ -222,6 +222,31 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.app.processEvents()
         return widget
 
+    def test_composer_recovers_unsent_text_after_adapter_launch_failure(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        workspace = root / "workspace"
+        workspace.mkdir()
+        adapter = Path(__file__).with_name("worker.py").resolve()
+        provider = Provider("fake", "Fake provider", (), adapter)
+        self.backend = Backend(workspace, root / "state", {"fake": provider})
+        self.addCleanup(self.backend.close)
+        cid = self.backend.create()
+        with self.backend.db:
+            previous = self.backend.add_run(cid, "fake", "Already sent")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (previous,))
+
+        chat = self.show_view("chat", cid)
+        chat.composer.setPlainText("Unsent work")
+        with patch("turn.subprocess.Popen", side_effect=OSError("unavailable")):
+            QTest.mouseClick(chat.send, Qt.MouseButton.LeftButton)
+            self._wait_for_status("failure")
+        chat.refresh()
+        self.assertEqual(chat.composer.toPlainText(), "Unsent work")
+        self.assertEqual(self.backend.last_prompt(cid), "Already sent")
+        self.assertTrue(chat.send.isEnabled())
+
     def test_keyboard_send_and_scoped_draft_restore(self):
         chat = self.show_view("chat")
         QTest.keyClick(chat, Qt.Key.Key_N, Qt.KeyboardModifier.ControlModifier)
@@ -640,26 +665,37 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(conversation["models"], {"fake": "medium-model"})
         self.assertEqual(conversation["reasoning"], {"fake": "medium"})
 
-    def test_switch_to_unknown_default_model_requires_explicit_reset(self):
+    def test_switch_to_unknown_default_model_requires_a_listed_pair(self):
         conversation_id = self.backend.create()
         provider = self.backend.state["providers"][0]
         provider["inspect"] = ["models"]
         provider["capabilities"].append("reasoning")
+        provider["default_effort"] = "high"
         self.backend.edit(conversation_id, models={"fake": "saved-model"}, reasoning={"fake": "medium"})
         chat = self.show_view("chat", conversation_id)
         chat.catalog_actions["models"].trigger()
-        self.backend.inspections[-1][2].set_result([{"id": "saved-model", "text": "A model", "efforts": ["medium"]}])
+        self.backend.inspections[-1][2].set_result([
+            {"id": "saved-model", "text": "A model", "efforts": ["medium"]},
+            {"id": "another-model", "text": "Another model", "efforts": ["medium"]},
+        ])
         picker = chat._catalog
         picker.poll_result()
         picker.entries.setCurrentRow(0)
 
         self.assertFalse(picker.apply.isEnabled())
-        self.assertTrue(picker.effort.isVisible())
-        picker.effort.setCurrentIndex(0)
+        self.assertFalse(picker.effort.isVisible())
+        self.assertIn("Choose a listed model", picker.reasoning_notice.text())
         picker.apply.click()
         conversation = self.backend.state["conversations"][0]
-        self.assertEqual(conversation["models"], {})
-        self.assertEqual(conversation["reasoning"], {})
+        self.assertEqual(conversation["models"], {"fake": "saved-model"})
+        self.assertEqual(conversation["reasoning"], {"fake": "medium"})
+
+        picker.entries.setCurrentRow(2)
+        self.assertFalse(picker.apply.isEnabled())
+        picker.effort.setCurrentIndex(picker.effort.findData("medium"))
+        picker.apply.click()
+        self.assertEqual(conversation["models"], {"fake": "another-model"})
+        self.assertEqual(conversation["reasoning"], {"fake": "medium"})
 
     def test_provider_default_model_keeps_reasoning_until_explicit_reset(self):
         conversation_id = self.backend.create()

@@ -82,6 +82,8 @@ else:
             ("threads", {"search": "é" * 129}),
             ("threads", {"search": "bad\0query"}),
             ("threads", {"search": 12}),
+            ("threads", {"search": "a\u200eb"}),
+            ("archived_threads", {"search": "a\u2067b"}),
             ("threads", {"search": "multiple\nlines"}),
             ("threads", {"search": "multiple\u2028lines"}),
             ("threads", {"search": "\ud800"}),

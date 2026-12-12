@@ -104,6 +104,27 @@ class ProviderThreadsTests(unittest.TestCase):
         self.assertFalse(self.chat.catalog_actions["threads"].isVisible())
         self.assertIsNone(self.chat._catalog)
 
+    def test_archived_only_provider_uses_only_its_supported_list(self):
+        self.provider["inspect"] = ["archived_threads"]
+        self.chat.refresh()
+        self.chat.catalog_actions["threads"].trigger()
+        browser = self.chat._catalog
+        self.assertTrue(browser.archived.isHidden())
+        self.backend.inspect.assert_called_once_with("fake", "archived_threads", search="")
+        browser.query.setText("release")
+        browser.search_button.click()
+        self.backend.inspect.assert_called_with("fake", "archived_threads", search="release")
+
+    def test_directional_marks_get_a_query_error_but_rtl_titles_are_searchable(self):
+        browser = self.open_browser()
+        browser.query.setText("Find\u200eme")
+        browser.search_button.click()
+        self.assertIn("directional marks", browser.status.text())
+        self.assertEqual(len(self.pending), 1)
+        browser.query.setText("مرحبا")
+        browser.search_button.click()
+        self.backend.inspect.assert_called_with("fake", "threads", search="مرحبا")
+
     def test_bounded_query_and_redacted_errors(self):
         browser = self.open_browser()
         browser.query.setText("é" * 129)
