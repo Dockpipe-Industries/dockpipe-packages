@@ -649,6 +649,14 @@ func checkUnansweredSteer(t *testing.T, prompt, expectedStatus string) {
 		if message.Status != expectedStatus {
 			t.Fatalf("expected %s while steer was pending: %+v", expectedStatus, message)
 		}
+		if prompt == "hold steer and interrupt" {
+			if _, err := os.Stat(marker + ".eof"); err != nil {
+				t.Fatalf("fixture did not receive stdin EOF: %v", err)
+			}
+			if message.unconfirmedShutdown {
+				t.Fatal("child ignoring EOF was not reaped before Stop returned")
+			}
+		}
 		if _, err := os.Stat(marker + ".interrupt"); err != nil {
 			t.Fatalf("missing exact interrupt before steer reply: %v", err)
 		}
@@ -727,6 +735,13 @@ func runFakeCodex() error {
 		request = fakeRequest{}
 		if err := decoder.Decode(&request); err != nil {
 			if errors.Is(err, io.EOF) {
+				if prompt == "hold steer and interrupt" {
+					marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
+					if err := os.WriteFile(marker+".eof", nil, 0o600); err != nil {
+						return err
+					}
+					time.Sleep(12 * time.Second)
+				}
 				return nil
 			}
 			return err
@@ -781,9 +796,18 @@ func runFakeCodex() error {
 			if !readOnly {
 				sandbox = map[string]any{"type": "workspaceWrite", "writableRoots": []string{params.Cwd}, "networkAccess": false, "excludeSlashTmp": true, "excludeTmpdirEnvVar": true}
 			}
-			thread := map[string]any{"id": threadID, "cwd": params.Cwd, "status": map[string]string{"type": "idle"}}
+			status := map[string]any{"type": "idle"}
+			if resumed && os.Getenv(fixtureResumeActive) != "" {
+				status = map[string]any{"type": "active", "activeFlags": []string{}}
+			}
+			thread := map[string]any{"id": threadID, "cwd": params.Cwd, "status": status}
 			response(map[string]any{"thread": thread, "cwd": params.Cwd, "approvalPolicy": params.Approval, "approvalsReviewer": params.Reviewer, "sandbox": sandbox, "model": params.Model, "modelProvider": params.Provider})
 		case "turn/start":
+			if marker := os.Getenv(fixtureResumePromptMarker); resumed && marker != "" {
+				if err := os.WriteFile(marker, nil, 0o600); err != nil {
+					return err
+				}
+			}
 			var params struct {
 				Input   []fixtureTurnInput `json:"input"`
 				Sandbox struct {
