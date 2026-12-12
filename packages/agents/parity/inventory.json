@@ -621,6 +621,10 @@
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
           "symbol": "review"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/lifecycle.go",
+          "literal": "\"review/start\""
         }
       ],
       "test": "tests/test_ui_review.py test_uncommitted_review_confirms_scope_without_changing_draft",
