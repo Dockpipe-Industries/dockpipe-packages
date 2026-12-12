@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"dockpipe.packages/codex-app-server/appserversupervisor"
+	"dockpipe.packages/codex-app-server/providersession"
 )
 
 const (
@@ -146,11 +147,51 @@ func TestBridgePreservesAnswerReceiptWhenStopping(t *testing.T) {
 			ctx, stop := context.WithTimeout(context.Background(), 8*time.Second)
 			defer stop()
 			controls := make(chan inputMessage)
+			events := make(chan providersession.Event)
+			successorReceived := make(chan struct{})
+			go func() {
+				questions := 0
+				for {
+					var event providersession.Event
+					select {
+					case event = <-bridge.supervisor.Events():
+					case <-ctx.Done():
+						return
+					}
+					select {
+					case events <- event:
+					case <-ctx.Done():
+						return
+					}
+					if event.Kind == providersession.EventUserInputRequested {
+						questions++
+						if questions == 2 {
+							close(successorReceived)
+						}
+					}
+				}
+			}()
+			deliveryFinished := make(chan error, 1)
+			releaseReceipt := make(chan struct{})
+			answer := func(ctx context.Context, response providersession.UserInputResponse) <-chan error {
+				native := bridge.answer(ctx, response)
+				receipt := make(chan error, 1)
+				go func() {
+					err := <-native
+					deliveryFinished <- err
+					select {
+					case <-releaseReceipt:
+						receipt <- err
+					case <-ctx.Done():
+					}
+				}()
+				return receipt
+			}
 			finished := make(chan struct{})
 			go func() {
 				defer close(finished)
 				defer writer.Close()
-				result := bridge.run(ctx, ctx, appserversupervisor.PromptInput{Text: test.prompt}, controls)
+				result := bridge.runTurn(ctx, ctx, appserversupervisor.PromptInput{Text: test.prompt}, controls, events, answer)
 				output.write(result)
 				output.close()
 			}()
@@ -182,14 +223,36 @@ func TestBridgePreservesAnswerReceiptWhenStopping(t *testing.T) {
 			choice := (*question.Options)[0].ID
 			send(inputMessage{Operation: "answer", ID: question.ID, Choice: &choice})
 			send(inputMessage{Operation: "cancel"})
-			// The second unbuffered Stop is received only after the bridge
-			// handles the first. Codex has not received the resolution gate.
+			// The second unbuffered Stop proves the first was handled.
+			// The bridge's local answer result is still held at this point.
 			send(inputMessage{Operation: "cancel"})
+			select {
+			case err := <-deliveryFinished:
+				if err != nil {
+					t.Fatalf("native answer delivery failed: %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("native answer delivery did not finish")
+			}
+			if test.prompt == fixtureAskNextQuestion {
+				if err := os.WriteFile(marker+".release", nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := waitForFixtureMarker(marker + ".next"); err != nil {
+					t.Fatal("native Codex did not send the successor question")
+				}
+				select {
+				case <-successorReceived:
+				case <-ctx.Done():
+					t.Fatal("bridge did not receive the successor question")
+				}
+			}
+			close(releaseReceipt)
 			receipt := read()
 			if receipt.Type != "answer_received" || receipt.ID != question.ID {
 				t.Fatalf("Stop lost the receipt for the submitted answer: %+v", receipt)
 			}
-			if test.releases {
+			if test.releases && test.prompt != fixtureAskNextQuestion {
 				if err := os.WriteFile(marker+".release", nil, 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -199,6 +262,9 @@ func TestBridgePreservesAnswerReceiptWhenStopping(t *testing.T) {
 			checkEvents(t, []outputMessage{thread, question, receipt, completed}, test.status, "thread", "question", "answer_received", "done")
 			if test.prompt == fixtureHoldAnsweredQuestion && !strings.Contains(completed.Text, "did not resolve the submitted answer") {
 				t.Fatalf("bridge did not reach the bounded resolution fallback: %+v", completed)
+			}
+			if test.prompt == fixtureAskNextQuestion && !strings.Contains(completed.Text, "while it was waiting for an answer") {
+				t.Fatalf("bridge did not stop on the unanswered successor question: %+v", completed)
 			}
 			if test.status == "cancelled" {
 				if _, err := os.Stat(marker + ".interrupt"); err != nil {
@@ -211,6 +277,40 @@ func TestBridgePreservesAnswerReceiptWhenStopping(t *testing.T) {
 			}
 			<-finished
 		})
+	}
+}
+
+func TestQuestionExpiryDrainsOnlyPublishedEventsBeforeCompletingHandoff(t *testing.T) {
+	correlation := providersession.Correlation{RequestID: "submitted-question"}
+	events := make(chan providersession.Event, 3)
+	events <- providersession.Event{Summary: "thread_active"}
+	events <- providersession.Event{Summary: "user_input_resolved", Correlation: correlation}
+	events <- providersession.Event{Kind: providersession.EventUserInputRequested, Summary: "user_input_requested"}
+	answer := make(chan error, 1)
+	answer <- nil
+
+	var handled []string
+	var matched bool
+	drainQuestionHandoff(events, func(event providersession.Event) {
+		handled = append(handled, event.Summary)
+		if event.Summary == "thread_active" {
+			events <- providersession.Event{Summary: "newly_published"}
+		}
+		if event.Summary == "user_input_resolved" {
+			matched = event.Correlation == correlation
+		}
+	}, answer, func(err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		handled = append(handled, "answer_received")
+	})
+
+	if !matched || !slices.Equal(handled, []string{"thread_active", "user_input_resolved", "user_input_requested", "answer_received"}) {
+		t.Fatalf("question expiry dropped or reordered published events: %v", handled)
+	}
+	if len(events) != 1 || (<-events).Summary != "newly_published" {
+		t.Fatal("question expiry drained beyond its initial queue snapshot")
 	}
 }
 
