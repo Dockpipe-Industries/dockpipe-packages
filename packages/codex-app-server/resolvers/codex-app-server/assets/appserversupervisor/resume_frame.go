@@ -75,7 +75,8 @@ func (c *protocolClient) frameSplitter() bufio.SplitFunc {
 			return advance, data[:end], nil
 		}
 		checked = len(data)
-		if checked < maxFrameBytes {
+		// The final CR may be half of a split CRLF delimiter.
+		if checked < maxFrameBytes || (checked == maxFrameBytes && data[checked-1] == '\r') {
 			return 0, nil, nil
 		}
 		c.mu.Lock()

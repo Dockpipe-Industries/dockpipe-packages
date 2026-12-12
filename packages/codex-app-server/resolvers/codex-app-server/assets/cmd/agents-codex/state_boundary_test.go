@@ -40,13 +40,16 @@ func TestStateDirectoryRejectsSymlinkedParentBeforeCreatingChild(t *testing.T) {
 
 func TestClaimFinalizationRefusesLateHookAndWaitsForRunningHook(t *testing.T) {
 	var restored bool
-	unused := &dispatchClaim{done: make(chan struct{})}
-	if _, finished := unused.finish(context.Background(), func() error { restored = true; return nil }); !finished || !restored || unused.start() {
+	unused := &dispatchClaim{}
+	_, finished := unused.finish(context.Background(), func() error { restored = true; return nil })
+	_, started := unused.start(true)
+	if !finished || !restored || started {
 		t.Fatal("a timed-out, not-yet-started claim hook could still run")
 	}
 
-	running := &dispatchClaim{done: make(chan struct{})}
-	if !running.start() {
+	running := &dispatchClaim{}
+	complete, started := running.start(true)
+	if !started {
 		t.Fatal("claim hook did not start")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -60,7 +63,11 @@ func TestClaimFinalizationRefusesLateHookAndWaitsForRunningHook(t *testing.T) {
 		t.Fatal("cleanup raced the active hook")
 	default:
 	}
-	close(running.done)
+	committed, pending := running.close()
+	if !committed || !pending {
+		t.Fatal("an irreversible operation in progress was not reported")
+	}
+	complete()
 	select {
 	case <-cleanup:
 	case <-time.After(time.Second):

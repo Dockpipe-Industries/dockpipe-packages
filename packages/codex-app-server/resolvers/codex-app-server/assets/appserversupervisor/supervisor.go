@@ -261,6 +261,7 @@ type Supervisor struct {
 	advanced            chan struct{}
 	publishing          *AuditRecord
 	auditFailed         bool
+	operationAudits     sync.WaitGroup
 	disconnectOnce      sync.Once
 	disconnectPublished chan struct{}
 	shutdownOnce        sync.Once
@@ -376,7 +377,15 @@ func (s *Supervisor) auditOperationContext(parent context.Context, operation, ou
 		s.auditFailure()
 		return false
 	}
+	// Disconnect closes admission under the same lock before waiting for
+	// every admitted operation to finish or invalidate the audit stream.
 	s.mu.RLock()
+	if s.state == providersession.StateDisconnected {
+		s.mu.RUnlock()
+		return false
+	}
+	s.operationAudits.Add(1)
+	defer s.operationAudits.Done()
 	record := AuditRecord{Version: auditSchemaVersion, Operation: operation, Outcome: outcome, Lifecycle: lifecycle, Summary: summary, Session: s.session, Correlation: correlation, Progress: auditProgress(s.sequence), Latency: auditLatency(started)}
 	s.mu.RUnlock()
 	if !s.persistRecord(ctx, record) {
@@ -458,6 +467,19 @@ func (s *Supervisor) deliverOrdered(ctx context.Context, event providersession.E
 			return DisconnectAuditFailure
 		}
 		s.mu.Lock()
+		starting := event.Summary == "initialized" && s.started
+		if starting && (s.client == nil || s.pendingInitialization == nil || s.state == providersession.StateDisconnected) {
+			s.mu.Unlock()
+			s.publication.Unlock()
+			s.failDelivery(DisconnectShutdown)
+			return DisconnectShutdown
+		}
+		if ctx.Err() != nil {
+			s.mu.Unlock()
+			s.publication.Unlock()
+			s.auditFailure()
+			return DisconnectAuditFailure
+		}
 		staleIdle := event.Summary == "thread_idle" && (s.lifecycle.startPending || s.lifecycle.active)
 		// Reserve one slot so a terminal event never evicts sequenced progress.
 		if !staleIdle && len(s.events) < cap(s.events)-1 {
@@ -465,7 +487,7 @@ func (s *Supervisor) deliverOrdered(ctx context.Context, event providersession.E
 			case s.events <- event:
 				// An observer of Ready must see the initialized client, while
 				// no caller can enter the lifecycle before durable publication.
-				if event.Summary == "initialized" && s.pendingInitialization != nil && s.state != providersession.StateDisconnected {
+				if starting {
 					s.initializationInfo = *s.pendingInitialization
 					s.pendingInitialization = nil
 					s.initialized = true
@@ -710,10 +732,17 @@ func (s *Supervisor) startReserved(ctx context.Context, emitReady bool) error {
 		}
 		if emitReady {
 			s.mu.Lock()
+			if s.client != client || s.state == providersession.StateDisconnected {
+				s.mu.Unlock()
+				return errors.New("app server disconnected during initialization")
+			}
 			s.pendingInitialization = &info
 			s.mu.Unlock()
-		}
-		if emitReady && !s.emitContext(startupCtx, providersession.StateReady, "initialized", "initialization", "completed") {
+			if s.emitContext(startupCtx, providersession.StateReady, "initialized", "initialization", "completed") {
+				// Ready was committed under the state lock. Subsequent cancellation
+				// or shutdown belongs to the live session.
+				return nil
+			}
 			if startupCtx.Err() != nil {
 				s.expireStartup()
 				return ErrStartupDeadline
@@ -730,11 +759,9 @@ func (s *Supervisor) startReserved(ctx context.Context, emitReady bool) error {
 			s.mu.Unlock()
 			return errors.New("app server disconnected during initialization")
 		}
-		if !emitReady {
-			// Recovery validates its own snapshot before emitting readiness.
-			s.initializationInfo = info
-			s.initialized = true
-		}
+		// Recovery validates its own snapshot before emitting readiness.
+		s.initializationInfo = info
+		s.initialized = true
 		s.mu.Unlock()
 		return nil
 	case <-startupCtx.Done():
@@ -879,6 +906,7 @@ func (s *Supervisor) disconnect(reason DisconnectReason) {
 		s.startShutdown()
 		go func() {
 			defer close(s.disconnectPublished)
+			s.operationAudits.Wait()
 			s.publish(event, "disconnect", "failed", "disconnected")
 		}()
 	})

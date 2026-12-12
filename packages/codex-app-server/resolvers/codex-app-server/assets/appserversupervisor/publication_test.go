@@ -165,10 +165,15 @@ func TestWaitRecordsExitStatusBeforeSignalling(t *testing.T) {
 
 type stalledJournalStore struct {
 	memoryAuditStore
+	entered chan struct{}
 	release chan struct{}
 }
 
 func (store *stalledJournalStore) Save(ctx context.Context, evidence string, data []byte) error {
+	select {
+	case store.entered <- struct{}{}:
+	default:
+	}
 	<-store.release
 	return store.memoryAuditStore.Save(ctx, evidence, data)
 }
@@ -275,7 +280,7 @@ func TestStartupBoundsHandshakeAndReadyPersistence(t *testing.T) {
 			s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) {
 				return child, nil
 			}}, deadlines)
-			store := &stalledJournalStore{release: make(chan struct{})}
+			store := &stalledJournalStore{entered: make(chan struct{}, 1), release: make(chan struct{})}
 			defer close(store.release)
 			s.audit = newAuditJournal(s.session, s.recoveryEvidence, store)
 			started := time.Now()
@@ -299,6 +304,13 @@ func TestStartupBoundsHandshakeAndReadyPersistence(t *testing.T) {
 			}
 			if !errors.Is(result, ErrStartupDeadline) || time.Since(started) > 500*time.Millisecond || s.Initialization().SchemaVersion != "" {
 				t.Fatalf("startup status = %v, initialization = %+v", result, s.Initialization())
+			}
+			if stage == "ready" {
+				select {
+				case <-store.entered:
+				default:
+					t.Fatal("initialization never reached the ready audit")
+				}
 			}
 			select {
 			case <-child.reaped:
@@ -371,4 +383,80 @@ func TestRejectedPublicationUsesNextAvailableJournalCursor(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("missing disconnect after pre-install rejection")
+}
+
+func TestShutdownWhileReadyAuditIsBlockedNeverDeliversReady(t *testing.T) {
+	child := newFakeChild()
+	s := newTestSupervisor(t, fakeLauncher{start: func(context.Context) (Child, error) {
+		return child, nil
+	}}, testDeadlines())
+	store := &stalledJournalStore{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	s.audit = newAuditJournal(s.session, s.recoveryEvidence, store)
+	go func() {
+		scanner := bufio.NewScanner(child.stdinR)
+		if scanner.Scan() {
+			info := `{"userAgent":"codex/0.144.1","codexHome":"/tmp","platformFamily":"unix","platformOs":"linux"}`
+			_, _ = child.stdoutW.Write([]byte(response(1, info)))
+			scanner.Scan()
+		}
+	}()
+	done := make(chan error, 1)
+	go func() { done <- s.Start(context.Background()) }()
+	select {
+	case <-store.entered:
+	case <-time.After(time.Second):
+		close(store.release)
+		t.Fatal("ready audit never started")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := s.Shutdown(ctx)
+	close(store.release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("reported readiness after shutdown")
+		}
+	case <-ctx.Done():
+		t.Fatal("start did not terminate")
+	}
+	if event := nextEvent(t, s); event.State != providersession.StateDisconnected || event.Sequence != 1 {
+		t.Fatalf("invalid readiness event: %+v", event)
+	}
+}
+
+func TestDisconnectClosesOperationAuditAdmissionAndDrainsExistingWrites(t *testing.T) {
+	s := newTestSupervisor(t, fakeLauncher{}, testDeadlines())
+	store := &stalledJournalStore{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	s.audit = newAuditJournal(s.session, s.recoveryEvidence, store)
+	appendOperation := func() bool {
+		return s.auditOperation("lifecycle", "delivered", "running", "turn_steered", providersession.Correlation{}, time.Now())
+	}
+	done := make(chan bool, 1)
+	go func() { done <- appendOperation() }()
+	select {
+	case <-store.entered:
+	case <-time.After(time.Second):
+		close(store.release)
+		t.Fatal("operation did not reach storage")
+	}
+	s.disconnect(DisconnectShutdown)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	err := s.WaitDisconnect(ctx)
+	close(store.release)
+	if !errors.Is(err, context.DeadlineExceeded) || !<-done {
+		t.Fatalf("disconnect did not drain the admitted operation: %v", err)
+	}
+	wait, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	if err := s.WaitDisconnect(wait); err != nil {
+		t.Fatal(err)
+	}
+	if appendOperation() {
+		t.Fatal("late operation wrote after disconnect")
+	}
 }

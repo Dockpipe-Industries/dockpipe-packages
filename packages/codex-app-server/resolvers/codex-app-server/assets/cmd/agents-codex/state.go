@@ -111,75 +111,149 @@ func claimPath(root, workspace, thread string) string {
 }
 
 type idleReservation struct {
-	path     string
-	held     string
-	claim    idleClaim
-	lock     *os.File
-	consumed bool
+	path          string
+	prepared      string
+	held          string
+	claim         idleClaim
+	lock          *os.File
+	phase         idleClaimPhase
+	syncDirectory func(string) error
 }
 
-// dispatchClaim coordinates a timed-out writer callback with reservation
-// cleanup. Finalization never races the callback's filesystem operations.
+type idleClaimPhase uint8
+
+const (
+	claimPublished idleClaimPhase = iota
+	claimPrepared
+	claimConsumed
+)
+
+// dispatchClaim keeps the thread lock alive until pending filesystem operations
+// finish and prevents a callback from starting after finalization begins.
 type dispatchClaim struct {
-	mutex   sync.Mutex
-	started bool
-	closed  bool
-	done    chan struct{}
+	mutex         sync.Mutex
+	closed        bool
+	commitStarted bool
+	done          <-chan struct{}
 }
 
-func (claim *dispatchClaim) start() bool {
+func (claim *dispatchClaim) start(commit bool) (func(), bool) {
 	claim.mutex.Lock()
 	defer claim.mutex.Unlock()
 	if claim.closed {
-		return false
+		return nil, false
 	}
-	claim.started = true
-	return true
+	done := make(chan struct{})
+	claim.done = done
+	claim.commitStarted = commit
+	return func() { close(done) }, true
 }
 
-func (claim *dispatchClaim) finish(ctx context.Context, restore func() error) (error, bool) {
-	if claim == nil {
-		return restore(), true
-	}
-	claim.mutex.Lock()
-	claim.closed = true
-	started := claim.started
-	claim.mutex.Unlock()
+func (claim *dispatchClaim) prepare(ctx context.Context, reservation *idleReservation) error {
+	complete, started := claim.start(false)
 	if !started {
-		return restore(), true
+		return context.Canceled
+	}
+	result := make(chan error, 1)
+	go func() {
+		err := ctx.Err()
+		if err == nil {
+			err = reservation.prepare()
+		}
+		complete()
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// close prevents a delayed write callback from beginning after the transport
+// has returned. A commit still in progress may have made the claim unavailable.
+func (claim *dispatchClaim) close() (commitStarted, commitRunning bool) {
+	claim.mutex.Lock()
+	defer claim.mutex.Unlock()
+	claim.closed = true
+	if !claim.commitStarted {
+		return false, false
 	}
 	select {
 	case <-claim.done:
-		return restore(), true
+		return true, false
+	default:
+		return true, true
+	}
+}
+
+func (claim *dispatchClaim) finish(ctx context.Context, cleanup func() error) (error, bool) {
+	if claim == nil {
+		return cleanup(), true
+	}
+	claim.close()
+	done := claim.done
+	if done == nil {
+		return cleanup(), true
+	}
+	select {
+	case <-done:
+		return cleanup(), true
 	default:
 	}
 	select {
-	case <-claim.done:
-		return restore(), true
+	case <-done:
+		return cleanup(), true
 	case <-ctx.Done():
-		// Preserve the reservation until the uninterruptible filesystem
-		// operation settles, even if the caller cannot keep waiting.
+		// A prepared claim survives process exit. Until then keep the lock
+		// while a filesystem syscall may still be changing its location.
 		go func() {
-			<-claim.done
-			_ = restore()
+			<-done
+			_ = cleanup()
 		}()
 		return nil, false
 	}
 }
 
-// reserveIdle locks the thread without moving its durable claim. A process
-// that exits during preflight releases the lock and leaves the claim usable.
+// reserveIdle accepts a published claim or a recoverable preparation under the
+// same process lock. Both still require native idle verification before use.
 func reserveIdle(path, privateRef string, request inputMessage) (*idleReservation, error) {
 	lock, err := acquireClaimLock(path + ".lock")
 	if err != nil {
 		return nil, err
 	}
+	prepared := path + ".prepared"
+	phase := claimPublished
 	claim, err := readIdle(path)
+	if errors.Is(err, os.ErrNotExist) {
+		claim, err = readIdle(prepared)
+		phase = claimPrepared
+	} else if err == nil {
+		if _, preparedErr := os.Lstat(prepared); !errors.Is(preparedErr, os.ErrNotExist) {
+			err = errors.Join(errors.New("conflicting continuation preparation"), preparedErr)
+		}
+	}
 	if err != nil || !claim.matches(request) {
 		_ = lock.Close()
 		return nil, errors.Join(errors.New("idle claim policy does not match"), err)
 	}
-	return &idleReservation{path: path, held: path + "." + privateRef, claim: claim, lock: lock}, nil
+	return &idleReservation{
+		path: path, prepared: prepared, held: path + "." + privateRef, claim: claim, lock: lock,
+		phase: phase, syncDirectory: appserversupervisor.SyncDirectory,
+	}, nil
+}
+
+// prepare moves the claim into a recoverable namespace before turn/start is
+// attempted. An aborted or interrupted sync leaves either name recoverable.
+func (reservation *idleReservation) prepare() error {
+	if reservation.phase == claimPublished {
+		if err := os.Rename(reservation.path, reservation.prepared); err != nil {
+			return err
+		}
+		reservation.phase = claimPrepared
+	}
+	return reservation.syncDirectory(filepath.Dir(reservation.path))
 }
 
 // consume runs at the transport's last pre-write boundary. Once the rename is
@@ -189,11 +263,14 @@ func (reservation *idleReservation) consume() error {
 	if reservation == nil {
 		return nil
 	}
-	if err := os.Rename(reservation.path, reservation.held); err != nil {
+	if reservation.phase != claimPrepared {
+		return errors.New("idle claim is not prepared")
+	}
+	if err := os.Rename(reservation.prepared, reservation.held); err != nil {
 		return err
 	}
-	reservation.consumed = true
-	return appserversupervisor.SyncDirectory(filepath.Dir(reservation.path))
+	reservation.phase = claimConsumed
+	return reservation.syncDirectory(filepath.Dir(reservation.path))
 }
 
 func (claim idleClaim) matches(request inputMessage) bool {
@@ -206,13 +283,13 @@ func (reservation *idleReservation) finish(restore bool) error {
 		return nil
 	}
 	var err error
-	if reservation.consumed {
+	if reservation.phase == claimConsumed {
 		if restore {
-			err = os.Rename(reservation.held, reservation.path)
+			err = os.Rename(reservation.held, reservation.prepared)
 		} else {
 			err = os.Remove(reservation.held)
 		}
-		err = errors.Join(err, appserversupervisor.SyncDirectory(filepath.Dir(reservation.path)))
+		err = errors.Join(err, reservation.syncDirectory(filepath.Dir(reservation.path)))
 	}
 	return errors.Join(err, reservation.lock.Close())
 }

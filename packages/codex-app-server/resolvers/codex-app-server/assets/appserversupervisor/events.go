@@ -145,6 +145,7 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			return DisconnectEventOrdering
 		}
 		if s.lifecycle.startPending && status == "idle" {
+			s.lifecycle.deferredIdle = s.lifecycle.deferredIdle || s.lifecycle.lastFinishedTurn != ""
 			return ""
 		}
 		if s.initialization.StableWire && s.lifecycle.active && status == "idle" {
@@ -199,6 +200,7 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			return DisconnectEventOrdering
 		}
 		if s.lifecycle.startPending && status == "idle" {
+			s.lifecycle.deferredIdle = s.lifecycle.deferredIdle || s.lifecycle.lastFinishedTurn != ""
 			return ""
 		}
 		if s.initialization.StableWire && s.lifecycle.active && status == "idle" {
@@ -373,44 +375,75 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			return reason
 		}
 		s.mu.Lock()
-		deferredIdle := s.lifecycle.deferredIdle
-		s.lifecycle.deferredIdle = false
-		if !deferredIdle || s.state == providersession.StateDisconnected ||
-			s.lifecycle.startPending || s.lifecycle.active || s.lifecycle.pending != nil {
+		idleEvent, idleDone := s.reserveDeferredIdleLocked()
+		if idleDone == nil {
 			return ""
 		}
-		s.lifecycle.threadStatus = "idle"
-		persistIdle = true
-		summary, correlation = "thread_idle", s.eventCorrelation("", "")
+		s.mu.Unlock()
+		reason = s.publishIdle(ctx, idleEvent, idleDone)
+		s.mu.Lock()
+		return reason
 	default:
 		return DisconnectUnsupportedEvent
 	}
+	if persistIdle {
+		event, done := s.reserveIdleLocked()
+		s.mu.Unlock()
+		reason := s.publishIdle(ctx, event, done)
+		s.mu.Lock()
+		return reason
+	}
 	s.sequence++
 	event := providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.sequence, OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventProgress, Correlation: correlation, Summary: summary}
-	var idleDone chan struct{}
-	if persistIdle {
-		idleDone = make(chan struct{})
-		s.lifecycle.idlePublishing = idleDone
-	}
 	s.mu.Unlock()
 	reason := s.publishOrderedContext(ctx, event, "event", "completed", auditLifecycle(s.State()), func() DisconnectReason {
-		if persistIdle {
-			if reason := s.persistIdleContext(ctx, event.Sequence); reason != "" {
-				return reason
-			}
-		}
 		if s.activitySink != nil && activity.hasValue() {
 			s.activitySink(activity)
 		}
 		return ""
 	})
 	s.mu.Lock()
-	if idleDone != nil {
-		if s.lifecycle.idlePublishing == idleDone {
-			s.lifecycle.idlePublishing = nil
-		}
-		close(idleDone)
+	return reason
+}
+
+// reserveDeferredIdleLocked retains the prior turn's idle evidence while a
+// new start is pending. A definite no-write result can release that evidence.
+func (s *Supervisor) reserveDeferredIdleLocked() (providersession.Event, chan struct{}) {
+	if !s.lifecycle.deferredIdle || s.state == providersession.StateDisconnected ||
+		s.lifecycle.startPending || s.lifecycle.active || s.lifecycle.pending != nil || s.lifecycle.idlePublishing != nil {
+		return providersession.Event{}, nil
 	}
+	s.lifecycle.deferredIdle = false
+	s.lifecycle.threadStatus = "idle"
+	return s.reserveIdleLocked()
+}
+
+func (s *Supervisor) reserveIdleLocked() (providersession.Event, chan struct{}) {
+	s.sequence++
+	event := providersession.Event{
+		ContractVersion: providersession.ContractVersion,
+		Sequence:        s.sequence,
+		OccurredAt:      nowUTC(),
+		Session:         s.session,
+		Kind:            providersession.EventProgress,
+		Correlation:     s.eventCorrelation("", ""),
+		Summary:         "thread_idle",
+	}
+	done := make(chan struct{})
+	s.lifecycle.idlePublishing = done
+	return event, done
+}
+
+func (s *Supervisor) publishIdle(ctx context.Context, event providersession.Event, done chan struct{}) DisconnectReason {
+	reason := s.publishOrderedContext(ctx, event, "event", "completed", auditLifecycle(s.State()), func() DisconnectReason {
+		return s.persistIdleContext(ctx, event.Sequence)
+	})
+	s.mu.Lock()
+	if s.lifecycle.idlePublishing == done {
+		s.lifecycle.idlePublishing = nil
+	}
+	close(done)
+	s.mu.Unlock()
 	return reason
 }
 

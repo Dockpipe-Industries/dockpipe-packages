@@ -9,7 +9,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -18,9 +17,10 @@ import (
 )
 
 const (
-	providerName           = "codex"
-	idleDeadline           = 4 * time.Second
-	approvalCancelDeadline = 4 * time.Second
+	providerName            = "codex"
+	providerRequestDeadline = 90 * time.Second
+	idleDeadline            = 4 * time.Second
+	approvalCancelDeadline  = 4 * time.Second
 )
 
 type setupResult struct {
@@ -179,7 +179,7 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	if err != nil {
 		return nil, errors.Join(errors.New("The requested Codex workspace or model policy is invalid."), reservation.finish(true))
 	}
-	deadlines := appserversupervisor.Deadlines{Startup: 15 * time.Second, Request: 90 * time.Second, Liveness: 3 * time.Minute, Shutdown: 1500 * time.Millisecond, Kill: 2 * time.Second}
+	deadlines := appserversupervisor.Deadlines{Startup: 15 * time.Second, Request: providerRequestDeadline, Liveness: 3 * time.Minute, Shutdown: 1500 * time.Millisecond, Kill: 2 * time.Second}
 	initialization := appserversupervisor.InitializationConfig{
 		SchemaVersion: "v2", RequiredCapabilities: []string{"stableV2"}, ClientName: "dockpipe-agents", ClientVersion: "0.1.0",
 		Model: appserversupervisor.PinnedModel, ReasoningEffort: appserversupervisor.PinnedReasoningEffort, StableWire: true,
@@ -235,31 +235,36 @@ func (a *adapter) setup(ctx context.Context, prompt string) setupResult {
 	if err := ctx.Err(); err != nil {
 		return setupResult{err: err}
 	}
-	claim := &dispatchClaim{done: make(chan struct{})}
-	var armed atomic.Bool
+	claim := &dispatchClaim{}
+	if a.reservation != nil {
+		prepareCtx, cancel := context.WithTimeout(ctx, providerRequestDeadline)
+		err := claim.prepare(prepareCtx, a.reservation)
+		cancel()
+		if err != nil {
+			claim.close()
+			return setupResult{turn: thread, err: err, claim: claim}
+		}
+	}
 	turn, err := a.supervisor.StartPromptTurnWithClaim(ctx, thread, a.policy, prompt, func() error {
-		if !claim.start() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		complete, started := claim.start(true)
+		if !started {
 			return context.Canceled
 		}
-		defer close(claim.done)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := a.reservation.consume(); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		armed.Store(true)
-		return nil
+		defer complete()
+		return a.reservation.consume()
 	})
+	commitStarted, commitRunning := claim.close()
 	if turn.Session.SessionID == "" {
 		turn.Session = thread.Session
 	}
+	// A timed-out filesystem commit can outlive the request. It may have
+	// moved the claim out of the recoverable namespace before process exit.
+	attempted := commitStarted && (!errors.Is(err, appserversupervisor.ErrClaimRejected) || (a.reservation != nil && commitRunning))
 	return setupResult{
-		turn: turn, attempted: armed.Load() && !errors.Is(err, appserversupervisor.ErrClaimRejected),
-		err: err, claim: claim,
+		turn: turn, attempted: attempted, err: err, claim: claim,
 	}
 }
 
@@ -541,29 +546,31 @@ func (a *adapter) finish(active setupResult, completed outputMessage, knownIdle 
 	canClean := !completed.unconfirmedShutdown &&
 		(errors.Is(shutdownErr, appserversupervisor.ErrNotStarted) || a.supervisor.WaitDisconnect(shutdownCtx) == nil)
 	if !active.attempted {
-		reservationErr, restored := active.claim.finish(shutdownCtx, func() error {
+		reservationErr, _ := active.claim.finish(shutdownCtx, func() error {
 			if canClean {
 				discardAttempt(a.state, a.claim.Directory)
 			}
 			return a.reservation.finish(true)
 		})
-		if reservationErr != nil || !restored {
+		if reservationErr != nil {
 			return continuationLost(completed)
 		}
 		return completed
 	}
-	reservationErr := a.reservation.finish(false)
-	if canClean && a.reservation != nil {
-		discardAttempt(a.state, a.reservation.claim.Directory)
-	}
+	reservationErr, finalized := active.claim.finish(shutdownCtx, func() error {
+		if canClean && a.reservation != nil && a.reservation.phase == claimConsumed {
+			discardAttempt(a.state, a.reservation.claim.Directory)
+		}
+		return a.reservation.finish(false)
+	})
 	if completed.Status == "unknown" || active.turn.Session.SessionID == "" {
-		if canClean {
+		if canClean && finalized {
 			discardAttempt(a.state, a.claim.Directory)
 		}
 		return completed
 	}
-	if reservationErr != nil || shutdownErr != nil || !knownIdle || a.supervisor.VerifyIdleContinuation(shutdownCtx) != nil {
-		if canClean {
+	if !finalized || reservationErr != nil || shutdownErr != nil || !knownIdle || a.supervisor.VerifyIdleContinuation(shutdownCtx) != nil {
+		if canClean && finalized {
 			discardAttempt(a.state, a.claim.Directory)
 		}
 		return continuationLost(completed)

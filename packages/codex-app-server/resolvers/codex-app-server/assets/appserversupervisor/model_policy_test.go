@@ -241,6 +241,37 @@ func TestCAS14SelectionPinsOneExactCombination(t *testing.T) {
 	}
 }
 
+func TestCancelledComposedPolicyCommitDoesNotPinModel(t *testing.T) {
+	s, catalog := discoverModelCatalog(t, modelCatalogFixture)
+	client, ready := s.lifecycleReady()
+	if !ready {
+		t.Fatal("expected initialized supervisor")
+	}
+	pins, reason := prepareAgentPolicy(catalog, PinnedModel, PinnedReasoningEffort, "")
+	if reason != "" {
+		t.Fatalf("prepare rejected advertised selection: %s", reason)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.commitAgentPolicy(ctx, client, pins); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled commit = %v", err)
+	}
+
+	s.mu.RLock()
+	unpinned := s.effectivePolicy == nil && s.nativePolicyCatalog == nil && s.capabilityCatalog == nil
+	s.mu.RUnlock()
+	if !unpinned {
+		t.Fatal("composed selection left partial pins")
+	}
+	policy, err := s.SelectBaselinePolicy(context.Background(), "model-stable-b", "medium")
+	if err != nil || policy.EffectiveModelRef != "model-stable-b" || policy.EffectiveReasoningRef != "medium" {
+		t.Fatalf("retry with another advertised pair = %+v, %v", policy, err)
+	}
+	if _, err := s.SelectBaselinePolicy(context.Background(), PinnedModel, PinnedReasoningEffort); !errors.Is(err, ErrModelPolicyRejected) {
+		t.Fatalf("committed policy accepted a different model: %v", err)
+	}
+}
+
 func TestPolicySelectionStagesRespectQueuedCallerDeadline(t *testing.T) {
 	s, _, _, _ := initializedSelectedLifecycle(t)
 	operations := map[string]func(context.Context) error{

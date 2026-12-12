@@ -477,23 +477,67 @@ func MakeStoreDirectory(directory string) error {
 	return makeStoreDirectory(directory, SyncDirectory)
 }
 
-// Existing directories may be left by a previous failed sync. Recommit the
-// complete ancestor chain on every retry rather than relying on process memory.
+// Failed creation attempts retain only the sync obligations they introduced.
+// The bounded process-local tracker does not make pre-existing unrelated
+// ancestors part of a store's durability or access contract.
+var pendingDirectorySyncs = struct {
+	sync.Mutex
+	paths map[string][]string
+}{paths: map[string][]string{}}
+
+const maxPendingDirectorySyncs = 64
+
 func makeStoreDirectory(directory string, syncDirectory func(string) error) error {
-	if err := os.MkdirAll(directory, 0o700); err != nil {
+	root, err := filepath.Abs(directory)
+	if err != nil {
 		return err
 	}
-	current := filepath.Clean(directory)
+	var createdEntries []string
+	current := root
 	for {
-		if err := syncDirectory(current); err != nil {
+		if _, err := os.Stat(current); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+		createdEntries = append(createdEntries, current)
 		parent := filepath.Dir(current)
 		if parent == current {
-			return nil
+			return errors.New("store directory has no existing ancestor")
 		}
 		current = parent
 	}
+	if len(createdEntries) != 0 {
+		// This existing directory receives the highest new directory entry.
+		createdEntries = append(createdEntries, current)
+	}
+	pendingDirectorySyncs.Lock()
+	paths := append([]string(nil), pendingDirectorySyncs.paths[root]...)
+	for _, path := range createdEntries {
+		if !slices.Contains(paths, path) {
+			paths = append(paths, path)
+		}
+	}
+	if len(paths) != 0 {
+		if _, tracked := pendingDirectorySyncs.paths[root]; !tracked && len(pendingDirectorySyncs.paths) >= maxPendingDirectorySyncs {
+			pendingDirectorySyncs.Unlock()
+			return errors.New("too many unresolved directory sync attempts")
+		}
+		pendingDirectorySyncs.paths[root] = paths
+	}
+	pendingDirectorySyncs.Unlock()
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return err
+	}
+	for _, path := range paths {
+		if err := syncDirectory(path); err != nil {
+			return err
+		}
+	}
+	pendingDirectorySyncs.Lock()
+	delete(pendingDirectorySyncs.paths, root)
+	pendingDirectorySyncs.Unlock()
+	return nil
 }
 
 // SyncDirectory commits package-owned directory entries where directory fsync is supported.

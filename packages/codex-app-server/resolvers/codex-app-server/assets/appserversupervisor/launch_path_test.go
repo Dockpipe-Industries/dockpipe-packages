@@ -27,7 +27,10 @@ func TestHostLaunchFiltersPathAndFreezesExecutableAlias(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX symlink and env-interpreter execution")
 	}
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	workspace, tools := filepath.Join(root, "workspace"), filepath.Join(root, "tools")
 	for _, directory := range []string{workspace, tools} {
 		if err := os.Mkdir(directory, 0o700); err != nil {

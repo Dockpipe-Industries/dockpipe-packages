@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -97,6 +98,11 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 	}
 	if !serverRequestShapeAllowed(method, raw) {
 		return DisconnectUnsupportedEvent
+	}
+	if s.initialization.StableWire && method == "item/commandExecution/requestApproval" && optionalPolicySuggestion(params) {
+		// Ignore only the optional persistent alternative. The exact
+		// command still requires its own single-use approval.
+		params.ProposedExecpolicyAmendment = nil
 	}
 	kind, approvalReason, allowedDecisions, reason := classifyServerRequest(method, params)
 	if reason != "" {
@@ -292,6 +298,39 @@ func classifyServerRequest(method string, params serverRequestParams) (pendingKi
 	default:
 		return 0, "", nil, DisconnectUnsupportedEvent
 	}
+}
+
+// Codex may offer to remember a rule alongside a one-time decision.
+// Only a matching, explicitly optional suggestion can be discarded.
+func optionalPolicySuggestion(params serverRequestParams) bool {
+	var proposal []string
+	var choices []json.RawMessage
+	if !presentJSON(params.ProposedExecpolicyAmendment) ||
+		json.Unmarshal(params.ProposedExecpolicyAmendment, &proposal) != nil || len(proposal) == 0 ||
+		json.Unmarshal(params.AvailableDecisions, &choices) != nil || len(choices) > 8 {
+		return false
+	}
+	oneTime, suggested := false, false
+	for _, choice := range choices {
+		var name string
+		if json.Unmarshal(choice, &name) == nil {
+			if name == "accept" {
+				oneTime = true
+			}
+			continue
+		}
+		fields, ok := objectFields(choice, "acceptWithExecpolicyAmendment")
+		if !ok || suggested {
+			return false
+		}
+		amendment, ok := objectFields(fields["acceptWithExecpolicyAmendment"], "execpolicy_amendment")
+		var offered []string
+		if !ok || json.Unmarshal(amendment["execpolicy_amendment"], &offered) != nil || !slices.Equal(proposal, offered) {
+			return false
+		}
+		suggested = true
+	}
+	return oneTime && suggested
 }
 
 // commandApprovalDecisions allows only one-time approvals. An offered native

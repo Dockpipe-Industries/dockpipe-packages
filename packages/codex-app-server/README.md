@@ -28,11 +28,12 @@ before validating the remaining metadata against the ordinary limit. Larger
 frames fail closed. No experimental resume flags are used.
 
 A turn takes a per-thread operating-system lock before startup. The original
-claim remains available after a preflight failure or process exit. The bridge
-consumes the claim at the prompt write boundary and restores it only when the
-transport confirms no write could have occurred. A metadata operation that
-outlasts cleanup can leave continuation unavailable even after a confirmed
-no-write result. After dispatch, a successor claim
+claim remains available through preflight and preparation. If preparation is
+interrupted, the next invocation can reopen the prepared claim under the same
+lock and must still verify the native idle thread. The bridge consumes the
+claim at the prompt write boundary. If the final commit is still in progress
+when the transport times out, dispatch is uncertain and the bridge cannot
+promise continuation. After dispatch, a successor claim
 requires a terminal event, a correlated idle notification, and a durable clean
 child shutdown. A loss of continuation is reported alongside the confirmed
 turn outcome. Agents supplies a private
@@ -48,7 +49,8 @@ confirm that its native child stopped, even if it reports a confirmed turn resul
 Interactive turns use Codex's workspace-write sandbox with network disabled,
 user-reviewed approvals, and the workspace as the writable root. The approval
 control shows the exact command and working directory or the complete bounded
-patch. Missing scope and permission-profile requests are automatically declined. Read-only
+patch. When Codex also offers to save a matching rule, the bridge discards
+that alternative and can return only a one-time decision. Missing scope and permission-profile requests are automatically declined. Read-only
 turns require Codex CLI 0.144.1. The adapter checks effective configuration and
 native thread policy before dispatch. It requests a read-only sandbox, disables
 network access, denies escalation, and rejects any configured enabled MCP
