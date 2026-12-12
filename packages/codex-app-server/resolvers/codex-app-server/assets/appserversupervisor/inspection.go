@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,6 +14,7 @@ const (
 	maxInspectionRows    = 64
 	maxInspectionEfforts = 16
 	maxInspectionNotices = 16
+	maxInspectionCursor  = 2048
 	inspectionDeadline   = 8 * time.Second
 )
 
@@ -35,6 +35,7 @@ const (
 
 var (
 	errInspectionResponse            = errors.New("codex inspection returned unsupported metadata")
+	ErrInspectionCursor              = errors.New("codex inspection cursor is invalid or stale")
 	ErrInspectionNeedsAccount        = errors.New("codex usage inspection needs an existing ChatGPT account")
 	ErrInspectionShutdownUnconfirmed = errors.New("codex inspection child termination could not be confirmed")
 )
@@ -44,6 +45,15 @@ func (s InspectionSection) Supported() bool {
 	switch s {
 	case InspectModels, InspectAccount, InspectUsage, InspectSkills, InspectMCP, InspectPlugins,
 		InspectThreads, InspectArchivedThreads, InspectThreadMessages:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s InspectionSection) supportsPages() bool {
+	switch s {
+	case InspectThreads, InspectArchivedThreads, InspectThreadMessages:
 		return true
 	default:
 		return false
@@ -84,6 +94,12 @@ type InspectionOption struct {
 	Efforts []string
 }
 
+// InspectionPage contains projected options and an optional continuation cursor.
+type InspectionPage struct {
+	Options    []InspectionOption
+	NextCursor string
+}
+
 // Inspect reads one section from a dedicated App Server child with an in-memory
 // audit. The child receives only initialization and allowlisted read requests.
 func Inspect(parent context.Context, executable, workspace string, section InspectionSection) ([]InspectionOption, error) {
@@ -92,8 +108,31 @@ func Inspect(parent context.Context, executable, workspace string, section Inspe
 
 // InspectWithRequest performs the section's bounded read with optional filters.
 func InspectWithRequest(parent context.Context, executable, workspace string, request InspectionRequest) ([]InspectionOption, error) {
-	if _, valid := boundedLocalPath(workspace); !valid || request.Validate() != nil {
-		return nil, errInspectionResponse
+	page, err := InspectPageWithRequest(parent, executable, workspace, request, "")
+	return page.Options, err
+}
+
+// InspectPageWithRequest reads the first page or a continuation of a browsable
+// section. An empty cursor starts from the most recent results.
+func InspectPageWithRequest(parent context.Context,
+	executable, workspace string,
+	request InspectionRequest,
+	cursor string,
+) (InspectionPage, error) {
+	cleanWorkspace, valid := boundedLocalPath(workspace)
+	if !valid || request.Validate() != nil {
+		return InspectionPage{}, errInspectionResponse
+	}
+	if cursor != "" && (!request.Section.supportsPages() || !validInspectionCursor(cursor)) {
+		return InspectionPage{}, ErrInspectionCursor
+	}
+	var historyCursor inspectionHistoryCursor
+	if request.Section == InspectThreadMessages && cursor != "" {
+		var err error
+		historyCursor, err = decodeInspectionHistoryCursor(cursor, cleanWorkspace, request.Thread)
+		if err != nil {
+			return InspectionPage{}, err
+		}
 	}
 	ctx, cancel := context.WithTimeout(parent, inspectionDeadline)
 	defer cancel()
@@ -106,24 +145,36 @@ func InspectWithRequest(parent context.Context, executable, workspace string, re
 	}
 	supervisor, err := New(providersession.SessionRef{Provider: "codex", SessionID: "inspection"}, launcher, deadlines, initialization)
 	if err != nil {
-		return nil, err
+		return InspectionPage{}, err
 	}
-	var options []InspectionOption
+	var page InspectionPage
 	err = supervisor.Start(ctx)
 	if err == nil {
-		options, err = supervisor.inspect(ctx, filepath.Clean(workspace), request)
+		page, err = supervisor.inspect(ctx, cleanWorkspace, request, cursor, historyCursor)
 	}
 	shutdownCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
 	defer stop()
 	shutdownErr := supervisor.Shutdown(shutdownCtx)
 	record := supervisor.ShutdownRecord()
 	if !errors.Is(shutdownErr, ErrNotStarted) && (shutdownErr != nil || (record.ExitedAt.IsZero() && !record.NoChild)) {
-		return nil, errors.Join(err, shutdownErr, ErrInspectionShutdownUnconfirmed)
+		return InspectionPage{}, errors.Join(err, shutdownErr, ErrInspectionShutdownUnconfirmed)
 	}
 	if err != nil || shutdownErr != nil {
-		return nil, errors.Join(err, shutdownErr)
+		return InspectionPage{}, errors.Join(err, shutdownErr)
 	}
-	return options, nil
+	return page, nil
+}
+
+func validInspectionCursor(cursor string) bool {
+	if len(cursor) == 0 || len(cursor) > maxInspectionCursor {
+		return false
+	}
+	for index := 0; index < len(cursor); index++ {
+		if cursor[index] < 0x21 || cursor[index] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // inspectionNotifications consumes a bounded number of passive notices. The
@@ -147,12 +198,28 @@ func inspectionNotifications() func(string, json.RawMessage) DisconnectReason {
 	}
 }
 
-func (s *Supervisor) inspect(ctx context.Context, workspace string, request InspectionRequest) ([]InspectionOption, error) {
+func (s *Supervisor) inspect(ctx context.Context,
+	workspace string,
+	request InspectionRequest,
+	cursor string,
+	historyCursor inspectionHistoryCursor,
+) (InspectionPage, error) {
 	client, ready := s.lifecycleReady()
 	if !ready {
-		return nil, ErrLifecycleUnavailable
+		return InspectionPage{}, ErrLifecycleUnavailable
 	}
 	switch request.Section {
+	case InspectThreads, InspectArchivedThreads:
+		return s.inspectThreadList(ctx, client, workspace, request, cursor)
+	case InspectThreadMessages:
+		return s.inspectThreadMessages(ctx, client, workspace, request.Thread, historyCursor)
+	}
+	options, err := s.inspectMetadata(ctx, client, workspace, request.Section)
+	return InspectionPage{Options: options}, err
+}
+
+func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient, workspace string, section InspectionSection) ([]InspectionOption, error) {
+	switch section {
 	case InspectModels:
 		result, err := s.lifecycleRequest(ctx, client, "model/list", map[string]any{"limit": maxInspectionRows, "includeHidden": false})
 		if err != nil {
@@ -164,7 +231,7 @@ func (s *Supervisor) inspect(ctx context.Context, workspace string, request Insp
 		if err != nil {
 			return nil, err
 		}
-		if request.Section == InspectAccount {
+		if section == InspectAccount {
 			return []InspectionOption{{ID: "account", Text: account.description()}}, nil
 		}
 		if account.Type != "chatgpt" {
@@ -186,11 +253,7 @@ func (s *Supervisor) inspect(ctx context.Context, workspace string, request Insp
 		if err != nil {
 			return nil, err
 		}
-		return projectInspectionConfig(result, request.Section)
-	case InspectThreads, InspectArchivedThreads:
-		return s.inspectThreadList(ctx, client, workspace, request)
-	case InspectThreadMessages:
-		return s.inspectThreadMessages(ctx, client, workspace, request.Thread)
+		return projectInspectionConfig(result, section)
 	default:
 		return nil, errInspectionResponse
 	}

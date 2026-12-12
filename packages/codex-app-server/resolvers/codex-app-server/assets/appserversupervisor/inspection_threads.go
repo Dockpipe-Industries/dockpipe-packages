@@ -2,6 +2,7 @@ package appserversupervisor
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -26,7 +27,12 @@ type inspectionThread struct {
 	Turns     json.RawMessage `json:"turns"`
 }
 
-func (s *Supervisor) inspectThreadList(ctx context.Context, client *protocolClient, workspace string, request InspectionRequest) ([]InspectionOption, error) {
+func (s *Supervisor) inspectThreadList(ctx context.Context,
+	client *protocolClient,
+	workspace string,
+	request InspectionRequest,
+	cursor string,
+) (InspectionPage, error) {
 	params := map[string]any{
 		"cwd": workspace, "limit": maxInspectionThreads, "useStateDbOnly": true,
 		"sortKey": "updated_at", "sortDirection": "desc", "archived": request.Section == InspectArchivedThreads,
@@ -34,30 +40,45 @@ func (s *Supervisor) inspectThreadList(ctx context.Context, client *protocolClie
 	if request.Search != "" {
 		params["searchTerm"] = request.Search
 	}
+	if cursor != "" {
+		params["cursor"] = cursor
+	}
 	result, err := s.lifecycleRequest(ctx, client, "thread/list", params)
 	if err != nil {
-		return nil, err
+		return InspectionPage{}, err
 	}
-	return projectInspectionThreads(result, workspace)
+	page, err := projectInspectionThreads(result, workspace)
+	if err == nil && cursor != "" && page.NextCursor == cursor {
+		return InspectionPage{}, errInspectionResponse
+	}
+	return page, err
 }
 
-func projectInspectionThreads(raw json.RawMessage, workspace string) ([]InspectionOption, error) {
+func projectInspectionThreads(raw json.RawMessage, workspace string) (InspectionPage, error) {
 	var response struct {
-		Data []json.RawMessage `json:"data"`
+		Data       []json.RawMessage `json:"data"`
+		NextCursor *string           `json:"nextCursor"`
 	}
-	if !utf8.Valid(raw) || !uniqueJSONObjectKeys(raw, "data") || json.Unmarshal(raw, &response) != nil ||
+	if !utf8.Valid(raw) || !uniqueJSONObjectKeys(raw, "data", "nextCursor") || json.Unmarshal(raw, &response) != nil ||
 		response.Data == nil || len(response.Data) > maxInspectionThreads {
-		return nil, errInspectionResponse
+		return InspectionPage{}, errInspectionResponse
+	}
+	var nextCursor string
+	if response.NextCursor != nil {
+		nextCursor = *response.NextCursor
+		if !validInspectionCursor(nextCursor) {
+			return InspectionPage{}, errInspectionResponse
+		}
 	}
 	options := make([]InspectionOption, 0, len(response.Data))
 	seen := make(map[string]bool, len(response.Data))
 	for _, row := range response.Data {
 		thread, err := decodeInspectionThread(row)
 		if err != nil {
-			return nil, errInspectionResponse
+			return InspectionPage{}, errInspectionResponse
 		}
 		if _, valid := boundedLocalPath(thread.Cwd); !valid {
-			return nil, errInspectionResponse
+			return InspectionPage{}, errInspectionResponse
 		}
 		if thread.Cwd != workspace {
 			continue
@@ -66,7 +87,7 @@ func projectInspectionThreads(raw json.RawMessage, workspace string) ([]Inspecti
 		const maxUnixSecond = 253402300799
 		if !validID(thread.ID) || seen[thread.ID] || thread.UpdatedAt == nil ||
 			*thread.UpdatedAt < 0 || *thread.UpdatedAt > maxUnixSecond {
-			return nil, errInspectionResponse
+			return InspectionPage{}, errInspectionResponse
 		}
 		seen[thread.ID] = true
 		title := inspectionThreadTitle(thread.Name, maxInspectionThreadTitle)
@@ -79,7 +100,7 @@ func projectInspectionThreads(raw json.RawMessage, workspace string) ([]Inspecti
 		updated := time.Unix(*thread.UpdatedAt, 0).UTC().Format(time.RFC3339)
 		options = append(options, InspectionOption{ID: thread.ID, Text: title + "\n" + updated})
 	}
-	return options, nil
+	return InspectionPage{Options: options, NextCursor: nextCursor}, nil
 }
 
 func inspectionThreadTitle(text string, maximum int) string {
@@ -93,30 +114,34 @@ func inspectionThreadTitle(text string, maximum int) string {
 	return strings.TrimSpace(inspectionTextPrefix(text, maximum))
 }
 
-func (s *Supervisor) inspectThreadMessages(ctx context.Context, client *protocolClient, workspace, threadID string) ([]InspectionOption, error) {
+func (s *Supervisor) inspectThreadMessages(ctx context.Context,
+	client *protocolClient,
+	workspace, threadID string,
+	cursor inspectionHistoryCursor,
+) (InspectionPage, error) {
 	metadata, err := s.lifecycleRequest(ctx, client, "thread/read", map[string]any{"threadId": threadID, "includeTurns": false})
 	if err != nil {
-		return nil, err
+		return InspectionPage{}, err
 	}
 	thread, err := scopedInspectionThread(metadata, workspace, threadID)
 	if err != nil {
-		return nil, err
+		return InspectionPage{}, err
 	}
 	if len(thread.Turns) != 0 {
 		var turns []json.RawMessage
 		if json.Unmarshal(thread.Turns, &turns) != nil || turns == nil || len(turns) != 0 {
-			return nil, errInspectionResponse
+			return InspectionPage{}, errInspectionResponse
 		}
 	}
 	history, err := s.lifecycleRequest(ctx, client, "thread/read", map[string]any{"threadId": threadID, "includeTurns": true})
 	if err != nil {
-		return nil, err
+		return InspectionPage{}, err
 	}
 	thread, err = scopedInspectionThread(history, workspace, threadID)
 	if err != nil {
-		return nil, err
+		return InspectionPage{}, err
 	}
-	return projectInspectionThreadMessages(thread.Turns)
+	return projectInspectionThreadMessages(thread.Turns, workspace, threadID, cursor)
 }
 
 func scopedInspectionThread(raw json.RawMessage, workspace, threadID string) (inspectionThread, error) {
@@ -146,10 +171,17 @@ type inspectionMessage struct {
 	text string
 }
 
-func projectInspectionThreadMessages(raw json.RawMessage) ([]InspectionOption, error) {
+func projectInspectionThreadMessages(raw json.RawMessage,
+	workspace, threadID string,
+	cursor inspectionHistoryCursor,
+) (InspectionPage, error) {
+	digest := sha256.Sum256(raw)
+	if cursor.end != 0 && cursor.digest != digest {
+		return InspectionPage{}, ErrInspectionCursor
+	}
 	var turns []json.RawMessage
 	if json.Unmarshal(raw, &turns) != nil || turns == nil {
-		return nil, errInspectionResponse
+		return InspectionPage{}, errInspectionResponse
 	}
 	var recent [maxInspectionRows]inspectionMessage
 	count := 0
@@ -158,26 +190,39 @@ func projectInspectionThreadMessages(raw json.RawMessage) ([]InspectionOption, e
 			Items []json.RawMessage `json:"items"`
 		}
 		if !uniqueJSONObjectKeys(entry, "items") || json.Unmarshal(entry, &turn) != nil || turn.Items == nil {
-			return nil, errInspectionResponse
+			return InspectionPage{}, errInspectionResponse
 		}
 		for _, item := range turn.Items {
 			message, err := inspectionThreadMessage(item)
 			if err != nil {
-				return nil, err
+				return InspectionPage{}, err
 			}
 			if message.text != "" {
-				recent[count%len(recent)] = message
+				if cursor.end == 0 || count < cursor.end {
+					recent[count%len(recent)] = message
+				}
 				count++
 			}
 		}
 	}
-	first := max(0, count-len(recent))
-	options := make([]InspectionOption, 0, count-first)
-	for index := first; index < count; index++ {
-		message := recent[index%len(recent)]
-		options = append(options, InspectionOption{ID: fmt.Sprintf("%s-%d", message.role, index-first+1), Text: message.text})
+	end := count
+	if cursor.end != 0 {
+		if cursor.end >= count || (count-cursor.end)%len(recent) != 0 {
+			return InspectionPage{}, ErrInspectionCursor
+		}
+		end = cursor.end
 	}
-	return options, nil
+	first := max(0, end-len(recent))
+	page := InspectionPage{Options: make([]InspectionOption, 0, end-first)}
+	for index := first; index < end; index++ {
+		message := recent[index%len(recent)]
+		position := count - end + index - first + 1
+		page.Options = append(page.Options, InspectionOption{ID: fmt.Sprintf("%s-%d", message.role, position), Text: message.text})
+	}
+	if first > 0 {
+		page.NextCursor = encodeInspectionHistoryCursor(workspace, threadID, digest, first)
+	}
+	return page, nil
 }
 
 func inspectionThreadMessage(raw json.RawMessage) (inspectionMessage, error) {

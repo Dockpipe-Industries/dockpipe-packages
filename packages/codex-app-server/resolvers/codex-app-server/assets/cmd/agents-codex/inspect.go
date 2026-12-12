@@ -8,12 +8,18 @@ import (
 	"dockpipe.packages/codex-app-server/appserversupervisor"
 )
 
-func inspect(parent context.Context, input *bufio.Scanner, workspace, executable string, request appserversupervisor.InspectionRequest, output *outputStream) (result outputMessage) {
+func inspect(parent context.Context,
+	input *bufio.Scanner,
+	workspace, executable string,
+	request appserversupervisor.InspectionRequest,
+	cursor string,
+	output *outputStream,
+) (result outputMessage) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	go readInspectionCancellation(input, cancel)
 
-	options, err := appserversupervisor.InspectWithRequest(ctx, executable, workspace, request)
+	page, err := appserversupervisor.InspectPageWithRequest(ctx, executable, workspace, request, cursor)
 	defer func() {
 		result.unconfirmedShutdown = errors.Is(err, appserversupervisor.ErrInspectionShutdownUnconfirmed)
 	}()
@@ -21,10 +27,14 @@ func inspect(parent context.Context, input *bufio.Scanner, workspace, executable
 	case errors.Is(ctx.Err(), context.Canceled):
 		return terminal("cancelled", "")
 	case err == nil:
-		for _, option := range options {
+		for _, option := range page.Options {
 			output.write(outputMessage{Type: "option", ID: option.ID, Text: option.Text, Efforts: option.Efforts})
 		}
-		return terminal("success", "")
+		result = terminal("success", "")
+		result.NextCursor = page.NextCursor
+		return result
+	case errors.Is(err, appserversupervisor.ErrInspectionCursor):
+		return terminal("failure", "The Codex inspection cursor is invalid or stale.")
 	case errors.Is(err, appserversupervisor.ErrInspectionNeedsAccount):
 		return terminal("failure", "Codex usage is available with an existing ChatGPT sign-in.")
 	default:
@@ -40,7 +50,7 @@ func readInspectionCancellation(input *bufio.Scanner, cancel context.CancelFunc)
 		if err != nil {
 			return
 		}
-		if message.Image != nil || message.TerminalOutput || message.Search != nil || message.Thread != "" {
+		if message.Image != nil || message.TerminalOutput || message.Search != nil || message.Cursor != nil || message.Thread != "" {
 			continue
 		}
 		if message.Operation == "cancel" {
