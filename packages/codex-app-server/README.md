@@ -135,6 +135,9 @@ untouched.
 | `threads` | Up to 32 current threads in the exact workspace, newest update first |
 | `archived_threads` | Up to 32 archived threads in the exact workspace, newest update first |
 | `thread_messages` | Up to 64 recent user and assistant text messages in chronological order |
+| `search_threads` | Up to eight current thread candidates searched for matching user or assistant text |
+| `search_archived_threads` | The same bounded content search over archived thread candidates |
+| `search_messages` | Up to 64 matching user and assistant messages in one verified native thread |
 
 Inspection initializes a dedicated App Server and sends only the reads needed
 for the selected section. The bridge bounds response size, row count, and
@@ -163,6 +166,31 @@ spaces. Thread-list cursors come from Codex. History cursors are bound to the
 thread ID, workspace and exact returned turns. Each history continuation
 returns the preceding page in chronological order. A changed thread history
 requires starting again without a cursor.
+
+The `thread_search` capability enables these three content-search sections.
+They are intentionally absent from the legacy `inspect` list, preserving
+compatibility with clients that recognize only the earlier sections. Each
+search requires a nonblank, single-line `search` of up to 256 UTF-8 bytes.
+Control characters and directional formatting marks are rejected. Matching is
+literal and Unicode case-insensitive, and happens before displayed text is
+truncated. Search reads provider history on request and never adopts a thread,
+resumes a turn, or writes an Agents continuation claim.
+
+`search_threads` and `search_archived_threads` first list up to eight native
+candidates in the exact workspace with the corresponding archive flag and no
+native title filter. Every eligible candidate then passes the same scoped
+metadata and history reads as `thread_messages`. Each matching thread yields
+one option containing its native ID, title, UTC update time, and an excerpt
+from its newest matching user or assistant message. Reasoning, commands, and attachment paths
+are excluded. Each page searches only its returned candidates. A failure reading
+any candidate stops that page.
+The native continuation cursor remains available even when a page has no matches.
+
+For `search_messages`, also supply `thread`. Matching messages are returned in
+chronological order, with up to 64 per page. Its history cursor binds the exact
+query bytes as well as the thread, workspace, and returned history. Changing
+the query or history requires a new first page. Search results can contain
+private prompt or response text. They remain transient in the inspection client.
 
 ## Validation
 

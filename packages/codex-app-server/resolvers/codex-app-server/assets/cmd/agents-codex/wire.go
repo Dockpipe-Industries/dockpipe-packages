@@ -85,8 +85,8 @@ func (message inputMessage) inspectionRequest() (appserversupervisor.InspectionR
 		Thread:  message.Thread,
 	}
 	if message.Search != nil {
-		if request.Section != appserversupervisor.InspectThreads && request.Section != appserversupervisor.InspectArchivedThreads {
-			return request, "", errors.New("search requires a thread list section")
+		if !request.Section.SupportsSearch() {
+			return request, "", errors.New("search is unavailable for this section")
 		}
 		var search *string
 		if json.Unmarshal(message.Search, &search) != nil || search == nil {

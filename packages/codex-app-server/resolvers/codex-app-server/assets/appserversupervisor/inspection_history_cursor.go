@@ -21,7 +21,7 @@ type inspectionHistoryCursor struct {
 	end    int
 }
 
-func decodeInspectionHistoryCursor(value, workspace, threadID string) (inspectionHistoryCursor, error) {
+func decodeInspectionHistoryCursor(value, workspace, threadID, search string) (inspectionHistoryCursor, error) {
 	if len(value) != base64.RawURLEncoding.EncodedLen(inspectionHistoryCursorBytes) {
 		return inspectionHistoryCursor{}, ErrInspectionCursor
 	}
@@ -29,7 +29,7 @@ func decodeInspectionHistoryCursor(value, workspace, threadID string) (inspectio
 	if err != nil || len(data) != inspectionHistoryCursorBytes || data[0] != inspectionHistoryCursorVersion {
 		return inspectionHistoryCursor{}, ErrInspectionCursor
 	}
-	scope := inspectionHistoryScope(workspace, threadID)
+	scope := inspectionHistoryScope(workspace, threadID, search)
 	end := binary.BigEndian.Uint32(data[inspectionHistoryDigestEnd:])
 	if !bytes.Equal(data[1:inspectionHistoryScopeEnd], scope[:]) || end == 0 || end > maxFrameBytes {
 		return inspectionHistoryCursor{}, ErrInspectionCursor
@@ -39,16 +39,20 @@ func decodeInspectionHistoryCursor(value, workspace, threadID string) (inspectio
 	return cursor, nil
 }
 
-func encodeInspectionHistoryCursor(workspace, threadID string, digest [sha256.Size]byte, end int) string {
+func encodeInspectionHistoryCursor(workspace, threadID, search string, digest [sha256.Size]byte, end int) string {
 	var data [inspectionHistoryCursorBytes]byte
 	data[0] = inspectionHistoryCursorVersion
-	scope := inspectionHistoryScope(workspace, threadID)
+	scope := inspectionHistoryScope(workspace, threadID, search)
 	copy(data[1:inspectionHistoryScopeEnd], scope[:])
 	copy(data[inspectionHistoryScopeEnd:inspectionHistoryDigestEnd], digest[:])
 	binary.BigEndian.PutUint32(data[inspectionHistoryDigestEnd:], uint32(end))
 	return base64.RawURLEncoding.EncodeToString(data[:])
 }
 
-func inspectionHistoryScope(workspace, threadID string) [sha256.Size]byte {
-	return sha256.Sum256([]byte(workspace + "\x00" + threadID))
+func inspectionHistoryScope(workspace, threadID, search string) [sha256.Size]byte {
+	scope := workspace + "\x00" + threadID
+	if search != "" {
+		scope += "\x00" + search
+	}
+	return sha256.Sum256([]byte(scope))
 }
