@@ -529,7 +529,7 @@ func TestBridgeInterruptsAfterInFlightSteerReplies(t *testing.T) {
 	}
 	text := "Clarify the pending step."
 	sendControl(inputMessage{Operation: "steer", Text: &text})
-	if err := waitForSteerFixture(marker); err != nil {
+	if err := waitForFixtureMarker(marker); err != nil {
 		t.Fatal("fixture did not receive the steer")
 	}
 	sendControl(inputMessage{Operation: "cancel"})
@@ -574,7 +574,7 @@ func TestBridgeCancelsWithoutWaitingForSteerReply(t *testing.T) {
 	if err := encoder.Encode(inputMessage{Operation: "steer", Text: &text}); err != nil {
 		t.Fatal(err)
 	}
-	if err := waitForSteerFixture(marker); err != nil {
+	if err := waitForFixtureMarker(marker); err != nil {
 		t.Fatal("fixture did not reach the steering request")
 	}
 	if err := encoder.Encode(inputMessage{Operation: "cancel"}); err != nil {
@@ -590,7 +590,7 @@ func TestBridgeCancelsWithoutWaitingForSteerReply(t *testing.T) {
 	}
 }
 
-func waitForSteerFixture(path string) error {
+func waitForFixtureMarker(path string) error {
 	deadline := time.NewTimer(3 * time.Second)
 	defer deadline.Stop()
 	ticker := time.NewTicker(10 * time.Millisecond)
@@ -602,7 +602,7 @@ func waitForSteerFixture(path string) error {
 		select {
 		case <-ticker.C:
 		case <-deadline.C:
-			return errors.New("fixture steer marker was not created")
+			return errors.New("fixture marker was not created")
 		}
 	}
 }
@@ -781,7 +781,8 @@ func runFakeCodex() error {
 				}
 				terminalNotice("completed")
 				continue
-			case "request user input", "request user input then stop", "request secret input", "drop answer transport", "unrelated question":
+			case "request user input", "request user input then stop", "request secret input", "drop answer transport", "unrelated question",
+				fixtureResolveAnsweredQuestion, fixtureHoldAnsweredQuestion, fixtureAskNextQuestion:
 				if prompt == "unrelated question" {
 					itemNotice("item/started", "agentMessage", "", "")
 				}
@@ -867,7 +868,7 @@ func runFakeCodex() error {
 					return err
 				}
 				if prompt == fixtureSteerStopPrompt {
-					if err := waitForSteerFixture(marker + ".release"); err != nil {
+					if err := waitForFixtureMarker(marker + ".release"); err != nil {
 						return err
 					}
 					response(map[string]string{"turnId": turnID})
@@ -879,7 +880,7 @@ func runFakeCodex() error {
 			noticeUsage(notice, threadID, turnID)
 			terminalNotice("completed")
 		case "turn/interrupt":
-			if prompt == fixtureSteerStopPrompt {
+			if prompt == fixtureSteerStopPrompt || prompt == fixtureResolveAnsweredQuestion {
 				var params struct {
 					ThreadID string `json:"threadId"`
 					TurnID   string `json:"turnId"`
@@ -888,6 +889,9 @@ func runFakeCodex() error {
 					return errors.New("incorrect interrupt correlation")
 				}
 				marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
+				if prompt == fixtureResolveAnsweredQuestion {
+					marker = os.Getenv(fixtureQuestionMarker)
+				}
 				if err := os.WriteFile(marker+".interrupt", nil, 0o600); err != nil {
 					return err
 				}
@@ -896,13 +900,30 @@ func runFakeCodex() error {
 			terminalNotice("interrupted")
 		case "":
 			if questionReplyID != 0 {
-				if prompt != "request user input" {
+				if prompt != "request user input" && questionReplyID == 81 {
+					return errors.New("received an unwanted answer")
+				}
+				switch prompt {
+				case "request user input", fixtureResolveAnsweredQuestion, fixtureHoldAnsweredQuestion, fixtureAskNextQuestion:
+				default:
 					return errors.New("received an unwanted answer")
 				}
 				if err := verifyFakeAnswer(request.ID, request.Result, questionReplyID); err != nil {
 					return err
 				}
+				if prompt == fixtureHoldAnsweredQuestion {
+					continue
+				}
+				if prompt == fixtureResolveAnsweredQuestion || prompt == fixtureAskNextQuestion {
+					if err := waitForFixtureMarker(os.Getenv(fixtureQuestionMarker) + ".release"); err != nil {
+						return err
+					}
+				}
 				notice("serverRequest/resolved", map[string]any{"threadId": threadID, "requestId": questionReplyID})
+				if prompt == fixtureResolveAnsweredQuestion {
+					questionReplyID = 0
+					continue
+				}
 				if questionReplyID == 80 {
 					questionReplyID++
 					if err := sendFakeQuestion(encoder, threadID, turnID, questionReplyID, false); err != nil {

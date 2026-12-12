@@ -313,6 +313,8 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 	var approvalExpiry <-chan time.Time
 	var steerTimer *time.Timer
 	var steerExpiry <-chan time.Time
+	var questionTimer *time.Timer
+	var questionExpiry <-chan time.Time
 	defer func() {
 		if approvalTimer != nil {
 			approvalTimer.Stop()
@@ -322,6 +324,9 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 		}
 		if steerTimer != nil {
 			steerTimer.Stop()
+		}
+		if questionTimer != nil {
+			questionTimer.Stop()
 		}
 	}()
 	signals := ctx.Done()
@@ -342,11 +347,35 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 			approvalAnswered = true
 		}
 	}
+	answerHandoffPending := func() bool {
+		return answer != nil || (currentQuestion != nil && currentQuestion.answered)
+	}
+	finishAnswerDelivery := func(err error) {
+		answer = nil
+		if err == nil {
+			a.output.write(outputMessage{Type: "answer_received", ID: pendingAnswerID})
+		} else if completed.Type == "" {
+			stopSetup()
+			completed = terminal("unknown", "The Codex answer could not be confirmed.")
+		}
+		if currentQuestion != nil && currentQuestion.id != pendingAnswerID && completed.Type == "" && !cancelRequested {
+			currentQuestion.show(a.output)
+		}
+		pendingAnswerID = ""
+	}
 
 	for completed.Type == "" || setup != nil || pendingDecision != "" || answer != nil || (!knownIdle && idleExpiry != nil) {
-		if cancelRequested && completed.Type == "" && setup == nil && a.supervisor.State() == providersession.StateWaitingForUserInput {
-			completed = terminal("unknown", "Cancellation closed the Codex session while it was waiting for an answer.")
-			break
+		waitingForAnswerHandoff := answerHandoffPending()
+		if cancelRequested && completed.Type == "" {
+			if waitingForAnswerHandoff {
+				if questionTimer == nil {
+					questionTimer = time.NewTimer(answerDeliveryDeadline)
+					questionExpiry = questionTimer.C
+				}
+			} else if setup == nil && a.supervisor.State() == providersession.StateWaitingForUserInput {
+				completed = terminal("unknown", "Cancellation closed the Codex session while it was waiting for an answer.")
+				break
+			}
 		}
 		if automaticDenial != nil && decision == nil && completed.Type == "" {
 			correlation := automaticDenial.Correlation
@@ -362,7 +391,7 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 			queuedDecision = nil
 			submitDecision(message)
 		}
-		if cancelRequested && completed.Type == "" && pendingOperation == "steer" && pending != nil && steerTimer == nil {
+		if cancelRequested && !waitingForAnswerHandoff && completed.Type == "" && pendingOperation == "steer" && pending != nil && steerTimer == nil {
 			// The steer can still own the lifecycle lane. Keep receiving
 			// events and controls while it has time to release the lane.
 			steerTimer = time.NewTimer(steerCancelGrace)
@@ -372,7 +401,7 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 			approvalTimer = time.NewTimer(approvalCancelDeadline)
 			approvalExpiry = approvalTimer.C
 		}
-		if cancelRequested && !cancelling && !awaitingCancelApproval && setup == nil && pending == nil && decision == nil &&
+		if cancelRequested && !waitingForAnswerHandoff && !cancelling && !awaitingCancelApproval && setup == nil && pending == nil && decision == nil &&
 			completed.Type == "" && !approvalAnswered {
 			cancelling = true
 			pending = a.cancel(childCtx, active.turn, approval)
@@ -383,7 +412,7 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 		case <-signals:
 			signals = nil
 			cancelRequested = true
-			if setup != nil {
+			if setup != nil && !waitingForAnswerHandoff {
 				stopSetup()
 			}
 		case result := <-setup:
@@ -416,7 +445,7 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 			}
 			if !open || message.Operation == "cancel" {
 				cancelRequested = true
-				if setup != nil {
+				if setup != nil && !waitingForAnswerHandoff {
 					stopSetup()
 				}
 				continue
@@ -466,17 +495,7 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 			}
 			pendingDecision = ""
 		case err := <-answer:
-			answer = nil
-			if err == nil {
-				a.output.write(outputMessage{Type: "answer_received", ID: pendingAnswerID})
-			} else if completed.Type == "" {
-				stopSetup()
-				completed = terminal("unknown", "The Codex answer could not be confirmed.")
-			}
-			if currentQuestion != nil && currentQuestion.id != pendingAnswerID && completed.Type == "" && !cancelRequested {
-				currentQuestion.show(a.output)
-			}
-			pendingAnswerID = ""
+			finishAnswerDelivery(err)
 		case event := <-a.supervisor.Events():
 			switch {
 			case event.Kind == providersession.EventApprovalRequested:
@@ -543,6 +562,19 @@ func (a *adapter) run(ctx, childCtx context.Context, prompt appserversupervisor.
 			}
 		case <-idleExpiry:
 			idleExpiry = nil
+		case <-questionExpiry:
+			questionExpiry = nil
+			select {
+			case err := <-answer:
+				finishAnswerDelivery(err)
+			default:
+			}
+			if answerHandoffPending() && completed.Type == "" {
+				stopSetup()
+				completed = terminal("unknown", "Codex did not resolve the submitted answer before cancellation.")
+			}
+			answer = nil
+			pendingAnswerID = ""
 		case <-steerExpiry:
 			steerExpiry = nil
 			if completed.Type == "" {
