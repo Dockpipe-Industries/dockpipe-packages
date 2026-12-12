@@ -91,8 +91,8 @@ The selected Dockpipe workspace determines the working directory and history.
 | --- | --- |
 | `agents.chat` | Stream messages, inspect tools, review approvals, steer and stop tasks |
 | `agents.active` | See live turns and delegated work with token counts when reported |
-| `agents.attention` | Review pending decisions, failed runs and unknown outcomes |
-| `agents.recent` | Return to recent conversations |
+| `agents.attention` | See all pending decisions and the latest 100 failed or unknown runs across unarchived chats |
+| `agents.recent` | Return to the 20 most recent unarchived conversations |
 
 To add an activity view on Linux/X11, choose **Agents → Actions → Active agents**
 and leave the window running. In **Dashboard → Add widget**, select **Active agents**
@@ -212,9 +212,12 @@ Missing confirmation leaves the outcome unknown.
 Controls use `op` values `cancel`, `steer` with `text`, or `decision` with
 `id` and boolean `allow`. Each event carries a `type`. Both `delta` and `tool`
 require a nonempty `text` string. An `approval` requires nonempty `text` and an
-`id` of 1–512 characters. An optional `decision_received` receipt with the
-same `id` confirms that the adapter sent the decision. The provider can still
-reject the action. A single terminal `done` must carry a `status` of
+`id` of 1–512 characters. Allow at most one pending request per turn at a
+time, whether it is an approval or a question. Use a unique ID for every
+request across both kinds for the entire turn, even after an answer or denial.
+An optional `decision_received` receipt with the same `id` confirms that the
+adapter sent the decision. The provider can still reject the action.
+A single terminal `done` must carry a `status` of
 `success`, `failure`, `cancelled` or `unknown`. The client limits output
 to 256 KiB per line, 8 MiB and 50,000 events per turn. Timeout is 30 minutes
 with five seconds for graceful cancellation and six seconds overall for

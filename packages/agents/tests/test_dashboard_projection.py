@@ -61,3 +61,40 @@ class DashboardProjectionTests(unittest.TestCase):
         self.assertNotIn(archived, {row["id"] for row in rows})
         self.assertNotIn(self.cid, {row["id"] for row in rows})
         self.assertTrue(all("title" in row and "draft" not in row for row in rows))
+
+    def test_attention_caps_only_visible_failures_and_unknowns(self):
+        archived = self.backend.create()
+        self.backend.edit(archived, archived=True)
+        with self.backend.db as db:
+            insert = """
+                INSERT INTO runs (id, conversation, provider, status, parent, objective)
+                VALUES (?, ?, 'fake', ?, '', '')
+            """
+            db.execute(insert, ("old", self.cid, "failure"))
+            db.execute(insert, ("still-visible", self.cid, "unknown"))
+            db.executemany(insert, [
+                (f"failure-{index}", self.cid, "failure") for index in range(99)
+            ])
+            db.executemany(insert, [
+                (f"archived-{index}", archived, "failure") for index in range(100)
+            ])
+            db.executemany(insert, [
+                (f"success-{index}", self.cid, "success") for index in range(100)
+            ])
+            db.executemany(insert, [
+                (f"question-{index}", self.cid, "question") for index in range(101)
+            ])
+
+        dashboard = self.backend.dashboard_snapshot(recent=False, show_titles=False)
+        alerts = [run["id"] for run in dashboard["runs"]]
+        self.assertEqual(len(alerts), 202)
+        self.assertEqual(alerts[:101], [f"question-{index}" for index in reversed(range(101))])
+        self.assertEqual(alerts[101], "r")
+        self.assertEqual(alerts[102], "failure-98")
+        self.assertEqual(alerts[-1], "still-visible")
+        self.assertNotIn("old", alerts)
+
+        chat = self.backend.snapshot()
+        terminal = [run["id"] for run in chat["runs"] if run["status"] == "success"]
+        self.assertEqual(terminal, [f"success-{index}" for index in reversed(range(100))])
+        self.assertEqual(len(chat["runs"]), 202)

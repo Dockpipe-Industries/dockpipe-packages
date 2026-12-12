@@ -349,7 +349,17 @@ class History:
             item["both"] = bool(item["both"])
             item["archived"] = bool(item["archived"])
             conversations.append(item)
-        return conversations, self._snapshot_runs()
+        runs = self.db.execute("""
+            SELECT * FROM runs
+            WHERE status IN ('running','approval','question','cancelling')
+               OR rowid IN (
+                    SELECT rowid FROM runs
+                    WHERE status NOT IN ('running','approval','question','cancelling')
+                    ORDER BY rowid DESC LIMIT 100
+               )
+            ORDER BY status IN ('running','approval','question','cancelling') DESC, rowid DESC
+        """)
+        return conversations, [dict(row) for row in runs]
 
     def dashboard_rows(self, *, recent, show_titles):
         """Do not load composer, routing, approval or objective text for widgets."""
@@ -362,20 +372,21 @@ class History:
         conversations = [dict(row) for row in self.db.execute(query)]
         if recent:
             return conversations, []
-        return conversations, self._snapshot_runs(metadata_only=True)
-
-    def _snapshot_runs(self, *, metadata_only=False):
-        fields = "*"
-        if metadata_only:
-            fields = "id, conversation, provider, parent, status, input, output"
-        runs = self.db.execute(f"""
-            SELECT {fields} FROM runs
-            WHERE status IN ('running','approval','question','cancelling')
-               OR rowid IN (
-                    SELECT rowid FROM runs
-                    WHERE status NOT IN ('running','approval','question','cancelling')
-                    ORDER BY rowid DESC LIMIT 100
-               )
-            ORDER BY status IN ('running','approval','question','cancelling') DESC, rowid DESC
+        # All live tasks are visible. Only eligible terminal alerts share
+        # the dashboard limit, independently of the chat activity history.
+        runs = self.db.execute("""
+            SELECT r.id, r.conversation, r.provider, r.parent, r.status, r.input, r.output
+            FROM runs AS r
+            JOIN conversations AS c ON c.id=r.conversation
+            WHERE c.archived=0 AND (
+                r.status IN ('running','approval','question','cancelling')
+                OR r.rowid IN (
+                    SELECT alert.rowid FROM runs AS alert
+                    JOIN conversations AS chat ON chat.id=alert.conversation
+                    WHERE chat.archived=0 AND alert.status IN ('failure','unknown')
+                    ORDER BY alert.rowid DESC LIMIT 100
+                )
+            )
+            ORDER BY r.status IN ('running','approval','question','cancelling') DESC, r.rowid DESC
         """)
-        return [dict(row) for row in runs]
+        return conversations, [dict(row) for row in runs]

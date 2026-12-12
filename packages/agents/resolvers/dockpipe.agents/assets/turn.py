@@ -163,7 +163,9 @@ class Turn:
         self.writer_wakeup.set()
         self.writer = threading.Thread(target=self._write, daemon=True)
         self.start_gate = None
-        self.worker = threading.Thread(target=self._run, daemon=True)
+        # Desktop shutdown can stop waiting before Popen returns. Keep an
+        # inspection owner alive through interpreter shutdown to reap it.
+        self.worker = threading.Thread(target=self._run, daemon=not self.inspection)
 
     def _stop_writer(self):
         """Wake an idle writer without needing space in the control queue."""
