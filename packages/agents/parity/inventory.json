@@ -260,7 +260,7 @@
           "literal": "class ProviderCatalogDialog"
         },
         {
-          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection_projection.go",
           "literal": "\"account/read\""
         },
         {
