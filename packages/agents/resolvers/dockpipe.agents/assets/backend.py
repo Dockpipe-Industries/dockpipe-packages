@@ -414,8 +414,11 @@ class Backend(History):
         question = self.questions.get(run["id"])
         if self.owner and run["status"] == "question" and question:
             run["question_id"] = question["id"]
-            run["question_text"] = question["text"]
-            run["question_options"] = deepcopy(question["options"])
+            if "fields" in question:
+                run["question_fields"] = deepcopy(question["fields"])
+            else:
+                run["question_text"] = question["text"]
+                run["question_options"] = deepcopy(question["options"])
 
     def selected_run(self, cid, run_id):
         with self.lock:
@@ -617,6 +620,8 @@ class Backend(History):
         }
         if "terminal_output" in provider.capabilities:
             request["terminal_output"] = True
+        if not read_only and {"question", "question_forms"}.issubset(provider.capabilities):
+            request["question_forms"] = True
         if model:
             request["model"] = model
         reasoning = json.loads(chat["reasoning"]).get(provider.id)
@@ -1204,8 +1209,10 @@ class Backend(History):
                     provider = self.providers[run["provider"]]
                     if self.turns[rid].request["read_only"] or "question" not in provider.capabilities:
                         raise ValueError("Questions require an interactive writable provider.")
+                    if "fields" in event and not self.turns[rid].request.get("question_forms"):
+                        raise ValueError("Question forms require an opted-in writable provider.")
                     self.db.execute("UPDATE runs SET status='question' WHERE id=?", (rid,))
-                    self.questions[rid] = event
+                    self.questions[rid] = deepcopy(event)
                     return
                 if self.turns[rid].request["read_only"]:
                     self.turns[rid].control({"op": "decision", "id": event["id"], "allow": False})
@@ -1227,7 +1234,30 @@ class Backend(History):
         if run_id in self._rejected_controls:
             self._save_control_rejection(run_id, self._rejected_controls[run_id])
 
-    def answer(self, run_id, question_id, *, choice="", text=""):
+    @staticmethod
+    def _form_answers(fields, answers):
+        """Copy and validate all field answers against their original order."""
+        if not isinstance(answers, list) or len(answers) != len(fields):
+            raise ValueError("Answer every question in the original order.")
+        command_answers = []
+        for field, answer in zip(fields, answers):
+            if not isinstance(answer, dict) or answer.get("id") != field["id"]:
+                raise ValueError("Answer every question in the original order.")
+            keys = set(answer)
+            if field["options"] and keys == {"id", "choice"}:
+                if not any(option["id"] == answer["choice"] for option in field["options"]):
+                    raise ValueError("Select one of the offered choices for each question.")
+                command_answers.append({"id": field["id"], "choice": answer["choice"]})
+            elif keys == {"id", "text"} and (not field["options"] or field.get("allow_other", False)):
+                validate_text(answer["text"], 4096)
+                if not answer["text"].strip():
+                    raise ValueError("Enter a nonblank answer for each text question.")
+                command_answers.append({"id": field["id"], "text": answer["text"]})
+            else:
+                raise ValueError("Answer each field with one permitted choice or text value.")
+        return command_answers
+
+    def answer(self, run_id, question_id, *, choice="", text="", answers=None):
         with self.lock, self.db:
             question = self.questions.get(run_id)
             turn = self.turns.get(run_id)
@@ -1238,7 +1268,13 @@ class Backend(History):
                 raise ValueError("This question has expired.")
 
             command = {"op": "answer", "id": question_id}
-            if question["options"]:
+            if "fields" in question:
+                if choice != "" or text != "":
+                    raise ValueError("Answer every form field using the answers list.")
+                command["answers"] = self._form_answers(question["fields"], answers)
+            elif answers is not None:
+                raise ValueError("This question accepts a single answer.")
+            elif question["options"]:
                 if text != "" or not any(option["id"] == choice for option in question["options"]):
                     raise ValueError("Select one of the offered choices.")
                 command["choice"] = choice

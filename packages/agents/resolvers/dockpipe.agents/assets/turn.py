@@ -32,7 +32,7 @@ def display_field(value, limit):
     )
 
 
-def validate_question(event):
+def validate_question_content(event):
     options = event.get("options")
     if not display_field(event.get("text"), 512) or not isinstance(options, list) or len(options) > 16:
         raise ValueError("Invalid provider question.")
@@ -41,6 +41,8 @@ def validate_question(event):
     for option in options:
         if not isinstance(option, dict) or not display_field(option.get("id"), 512):
             raise ValueError("Expected a question option identity.")
+        if "allow_other" in option:
+            raise ValueError("Other answers are declared only on form fields.")
         label = option.get("label")
         description = option.get("description", "")
         if not display_field(label, 128) or (description != "" and not display_field(description, 512)):
@@ -49,6 +51,41 @@ def validate_question(event):
             raise ValueError("Ambiguous question options.")
         identifiers.add(option["id"])
         labels.add(label.strip().casefold())
+
+
+def validate_question(event):
+    """Validate legacy questions and bounded forms with optional Other text."""
+    if "allow_other" in event:
+        raise ValueError("Other answers are declared only on form fields.")
+    if "fields" not in event:
+        validate_question_content(event)
+        return
+    fields = event["fields"]
+    if (
+        set(event) != {"type", "id", "fields"}
+        or not isinstance(fields, list)
+        or not 1 <= len(fields) <= 8
+    ):
+        raise ValueError("Invalid provider question form.")
+    identifiers = set()
+    for field in fields:
+        if not isinstance(field, dict) or set(field) - {"id", "header", "text", "options", "allow_other"}:
+            raise ValueError("Invalid question form field.")
+        identifier = field.get("id")
+        if not display_field(identifier, 512) or identifier in identifiers:
+            raise ValueError("Ambiguous question form field identity.")
+        header = field.get("header", "")
+        if header != "" and not display_field(header, 128):
+            raise ValueError("Invalid question field header.")
+        validate_question_content(field)
+        if "allow_other" in field and (type(field["allow_other"]) is not bool or not field["options"]):
+            raise ValueError("Other answers require a choice field and a boolean flag.")
+        for option in field["options"]:
+            if set(option) - {"id", "label", "description"}:
+                raise ValueError("Invalid question form option.")
+        identifiers.add(identifier)
+    if len(fields) == 1 and not fields[0].get("allow_other", False):
+        raise ValueError("A one-field form must allow an Other text answer.")
 
 
 def decode(line, inspection=False):

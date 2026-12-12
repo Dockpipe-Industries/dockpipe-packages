@@ -1,84 +1,83 @@
-"""Temporary review and confirmation for a single provider question."""
+"""Temporary review and confirmation for a provider's questions."""
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QPlainTextEdit, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QDialogButtonBox, QPlainTextEdit, QScrollArea, QStackedWidget, QVBoxLayout, QWidget
 
 from ui_common import plain_label
-
-
-MAX_ANSWER_BYTES = 4096
+from ui_question_field import QuestionField
 
 
 class QuestionDialog(QDialog):
-    """Collect a non-secret answer and send it only after an explicit review."""
+    """Review all required, non-secret answers before a single submission."""
 
     answer = Signal(str, str)
+    answers = Signal(object)
 
     def __init__(self, name, conversation, run, parent):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle("Answer agent question")
-        self.resize(560, 440)
+        questions = run.get("question_fields") or ()
+        self._form_response = bool(questions)
+        self._multiple = len(questions) > 1
+        self.setWindowTitle("Answer agent questions" if self._multiple else "Answer agent question")
+        if self._multiple:
+            # Fit two expanded answers on a desktop while retaining the
+            # scroll area on smaller displays and for longer forms.
+            available = self.screen().availableGeometry()
+            self.resize(min(620, available.width() - 40), min(680, available.height() - 80))
+        else:
+            self.resize(560, 440)
         self._expired = False
         self._reviewed = None
         self._submitting = False
         self._submission_failed = False
+        self.fields = []
 
         layout = QVBoxLayout(self)
         heading = plain_label(f"{name} · {conversation}", "threadTitle")
         heading.setWordWrap(True)
         layout.addWidget(heading)
-        layout.addWidget(plain_label("Question"))
-        prompt = QPlainTextEdit(run["question_text"])
-        prompt.setReadOnly(True)
-        prompt.setAccessibleName("Agent question")
-        layout.addWidget(prompt, 1)
-
-        layout.addWidget(plain_label("Your answer"))
+        origin = plain_label(f"Run {run.get('id', '')}", "muted")
+        origin.setWordWrap(True)
+        layout.addWidget(origin)
         self.pages = QStackedWidget()
-        self.entry = QWidget()
-        entry_layout = QVBoxLayout(self.entry)
-        entry_layout.setContentsMargins(0, 0, 0, 0)
-        options = run["question_options"]
-        self.choices = None
-        self.editor = None
-        if options:
-            self.choices = QComboBox()
-            self.choices.setAccessibleName("Choose one answer")
-            self.choices.setPlaceholderText("Choose one answer")
-            for option in options:
-                self.choices.addItem(option["label"], option["id"])
-            self.choices.setCurrentIndex(-1)
-            self.options = options
-            entry_layout.addWidget(self.choices)
-            self.description = plain_label("", "muted")
-            self.description.setWordWrap(True)
-            entry_layout.addWidget(self.description)
-            self.choices.currentIndexChanged.connect(self._update_choice)
-        else:
-            self.editor = QPlainTextEdit()
-            self.editor.setAccessibleName("Answer text")
-            self.editor.setPlaceholderText("Answer the question without including secrets")
-            self.editor.textChanged.connect(self._update_controls)
-            entry_layout.addWidget(self.editor)
-        self.pages.addWidget(self.entry)
 
+        if self._form_response:
+            layout.addWidget(plain_label("Provider questions" if self._multiple else "Provider question"))
+            self.entry = self._form(questions)
+        else:
+            layout.addWidget(plain_label("Question"))
+            prompt = QPlainTextEdit(run["question_text"])
+            prompt.setReadOnly(True)
+            prompt.setAccessibleName("Agent question")
+            layout.addWidget(prompt, 1)
+            layout.addWidget(plain_label("Your answer"))
+            question = {"id": "", "text": run["question_text"], "options": run["question_options"]}
+            self.entry = self._input(question, "Answer")
+
+        primary = self.fields[0]
+        self.choices = primary.choices if not self._form_response else None
+        self.editor = primary.editor if not self._form_response else None
+        self.description = primary.description if not self._form_response else None
+        self.pages.addWidget(self.entry)
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
-        self.preview.setAccessibleName("Review the answer before sending")
+        preview_label = "Review the answers before sending" if self._multiple else "Review the answer before sending"
+        self.preview.setAccessibleName(preview_label)
         self.pages.addWidget(self.preview)
         layout.addWidget(self.pages, 1)
 
         self.status = plain_label("", "muted")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-
         buttons = QDialogButtonBox()
-        self.review_button = buttons.addButton("Review answer…", QDialogButtonBox.ButtonRole.ActionRole)
+        review_label = "Review answers…" if self._multiple else "Review answer…"
+        self.review_button = buttons.addButton(review_label, QDialogButtonBox.ButtonRole.ActionRole)
         self.review_button.clicked.connect(self._review)
         self.back_button = buttons.addButton("Back", QDialogButtonBox.ButtonRole.ActionRole)
         self.back_button.clicked.connect(self._edit)
-        self.send_button = buttons.addButton("Send answer", QDialogButtonBox.ButtonRole.AcceptRole)
+        send_label = "Send answers" if self._multiple else "Send answer"
+        self.send_button = buttons.addButton(send_label, QDialogButtonBox.ButtonRole.AcceptRole)
         self.send_button.clicked.connect(self._submit)
         later = buttons.addButton("Review later", QDialogButtonBox.ButtonRole.RejectRole)
         later.clicked.connect(self.reject)
@@ -86,21 +85,46 @@ class QuestionDialog(QDialog):
             button.setAutoDefault(False)
         later.setDefault(True)
         layout.addWidget(buttons)
+        self.finished.connect(self.expire)
         self._update_controls()
-        (self.choices if options else self.editor).setFocus()
+        primary.focus_input()
 
-    def expire(self):
-        """Disable submission and erase the local answer if the question changes."""
+    def _input(self, question, label):
+        field = QuestionField(question, label, count_bytes=self._form_response)
+        field.changed.connect(self._update_controls)
+        self.fields.append(field)
+        return field
+
+    def _form(self, questions):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setAccessibleName("Provider question form")
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        for index, question in enumerate(questions, start=1):
+            label = question.get("header") or f"Question {index}"
+            title = plain_label(label, "threadTitle")
+            title.setWordWrap(True)
+            layout.addWidget(title)
+            prompt = plain_label(question["text"])
+            prompt.setWordWrap(True)
+            layout.addWidget(prompt)
+            layout.addWidget(self._input(question, label))
+        layout.addStretch()
+        scroll.setWidget(widget)
+        return scroll
+
+    def expire(self, *_):
+        """Disable submission and erase all reviewed and entered answers."""
         if self._expired:
             return
 
         self._expired = True
         self._reviewed = None
         self.preview.clear()
-        if self.editor is not None:
-            self.editor.clear()
-        if self.choices is not None:
-            self.choices.setCurrentIndex(-1)
+        for field in self.fields:
+            field.clear_answer()
         self.entry.setEnabled(False)
         self._update_controls()
 
@@ -113,25 +137,16 @@ class QuestionDialog(QDialog):
         self._submission_failed = True
         self._update_controls()
 
-    def _update_choice(self, index):
-        description = self.options[index].get("description") if index >= 0 else ""
-        self.description.setText(description or "")
-        self._update_controls()
+    def _selections(self):
+        return tuple(field.selection() for field in self.fields)
 
-    def _selection(self):
-        if self.choices is not None:
-            return self.choices.currentData() or "", ""
-        return "", self.editor.toPlainText()
-
-    def _valid_answer(self, choice, text):
-        if self.choices is not None:
-            return bool(choice)
-        return bool(text.strip()) and "\0" not in text and len(text.encode("utf-8")) <= MAX_ANSWER_BYTES
+    def _answer_count(self, selections):
+        return sum(field.valid(*selection) for field, selection in zip(self.fields, selections))
 
     def _update_controls(self):
         reviewing = self.pages.currentWidget() is self.preview
-        choice, text = self._selection()
-        valid = not self._expired and self._valid_answer(choice, text)
+        answered = self._answer_count(self._selections())
+        valid = not self._expired and answered == len(self.fields)
         self.review_button.setVisible(not reviewing)
         self.review_button.setEnabled(valid)
         self.back_button.setVisible(reviewing)
@@ -143,21 +158,32 @@ class QuestionDialog(QDialog):
         if self._expired:
             message = "This question is no longer active."
         elif self._submission_failed:
-            message = "The answer could not be submitted. Try sending it again."
+            message = "The answers could not be submitted. Try sending them again." if self._multiple else (
+                "The answer could not be submitted. Try sending it again."
+            )
         elif reviewing:
-            message = "The reviewed answer will be sent to the provider."
+            message = "The reviewed answers will be sent together." if self._multiple else (
+                "The reviewed answer will be sent to the provider."
+            )
+        elif self._multiple:
+            message = f"{answered} of {len(self.fields)} questions answered"
         elif self.editor is not None:
-            count = len(text.encode("utf-8"))
-            message = f"{count:,} / {MAX_ANSWER_BYTES:,} UTF-8 bytes"
+            message = self.fields[0].byte_count_text()
         self.status.setText(message)
 
     def _review(self):
-        choice, text = self._selection()
-        if self._expired or not self._valid_answer(choice, text):
+        selections = self._selections()
+        if self._expired or self._answer_count(selections) != len(self.fields):
             return
 
-        self._reviewed = (choice, text)
-        self.preview.setPlainText(self.choices.currentText() if choice else text)
+        self._reviewed = selections
+        entries = []
+        for field, selection in zip(self.fields, selections):
+            answer = field.visible_answer(*selection)
+            if self._form_response:
+                answer = f"{field.label}\n{field.prompt}\n\n{answer}"
+            entries.append(answer)
+        self.preview.setPlainText("\n\n".join(entries))
         self.pages.setCurrentWidget(self.preview)
         self._update_controls()
         self.send_button.setFocus()
@@ -168,17 +194,28 @@ class QuestionDialog(QDialog):
         self.preview.clear()
         self.pages.setCurrentWidget(self.entry)
         self._update_controls()
-        (self.choices if self.choices is not None else self.editor).setFocus()
+        self.fields[0].focus_input()
 
     def _submit(self):
-        choice, text = self._selection()
         if self._expired or self._submitting or self.pages.currentWidget() is not self.preview:
             return
-        if self._reviewed != (choice, text) or not self._valid_answer(choice, text):
+        selections = self._selections()
+        if self._reviewed != selections or self._answer_count(selections) != len(self.fields):
             self._edit()
             return
 
         self._submitting = True
         self._submission_failed = False
         self._update_controls()
-        self.answer.emit(choice, text)
+        if self._form_response:
+            answers = []
+            for field, (choice, text) in zip(self.fields, selections):
+                answer = {"id": field.field_id}
+                if choice:
+                    answer["choice"] = choice
+                else:
+                    answer["text"] = text
+                answers.append(answer)
+            self.answers.emit(answers)
+        else:
+            self.answer.emit(*selections[0])

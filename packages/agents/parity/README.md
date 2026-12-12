@@ -33,7 +33,7 @@ The supervisor negotiates initialize/initialized and validates provider-backed
 model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
-resume, cancel, model, reasoning, read_only, steer, approval, question, image,
+resume, cancel, model, reasoning, read_only, steer, approval, question, question_forms, image,
 images, thread_pages, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
@@ -52,7 +52,9 @@ The largest current differences are:
   cached input and reasoning output when available. Cost reporting is absent.
   Rate limits are available for supported accounts.
 - Approval decisions have a source route, but complete action/scope rendering,
-  richer permission requests, multi-question forms and MCP elicitation need work.
+  richer permission requests and MCP elicitation need work. A writable turn
+  can present up to eight non-secret questions in one reviewed submission.
+  Choice fields can explicitly allow custom answers. Secret prompts remain unsupported.
 - Package-owned readonly workers are separate provider calls; they do not establish
   provider-native subagent parity.
 - Account switching, skills configuration, plugin installation, MCP management, automation scheduling, remote work and

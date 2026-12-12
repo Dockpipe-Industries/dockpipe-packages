@@ -30,6 +30,7 @@ class RunPanel(QWidget):
 
     execute = Signal(str, object)
     answer = Signal(str, str, str, str)
+    answer_fields = Signal(str, str, object)
     delegate = Signal()
 
     def __init__(self):
@@ -155,6 +156,8 @@ class RunPanel(QWidget):
         capabilities = provider.get("capabilities", [])
         self.review.setVisible(bool(run.get("approval_id")) and status == "approval")
         self.answer_button.setVisible(bool(run.get("question_id")) and status == "question")
+        question_fields = run.get("question_fields") or ()
+        self.answer_button.setText("Answer questions…" if len(question_fields) > 1 else "Answer question…")
         self.steer.setVisible("steer" in capabilities and status == "running")
         self.stop.setVisible(status in STOPPABLE_STATUSES)
         if status == "approval":
@@ -211,15 +214,20 @@ class RunPanel(QWidget):
     def _answer_question(self):
         run = self._selected_run()
         question_id = run.get("question_id")
-        if run.get("status") != "question" or not question_id or not run.get("question_text"):
+        if run.get("status") != "question" or not question_id:
             return
-        if not isinstance(run.get("question_options"), list):
+        fields = run.get("question_fields")
+        if fields is None:
+            if not run.get("question_text") or not isinstance(run.get("question_options"), list):
+                return
+        elif not self._valid_question_fields(fields):
             return
 
         run_id = run["id"]
         name = provider_name(self._providers, run.get("provider"))
         dialog = QuestionDialog(name, self._title, run, self)
         dialog.answer.connect(lambda choice, text: self.answer.emit(run_id, question_id, choice, text))
+        dialog.answers.connect(lambda answers: self.answer_fields.emit(run_id, question_id, answers))
         self._question_dialog = dialog
         self._question_key = ("question", run_id, question_id)
         try:
@@ -227,6 +235,27 @@ class RunPanel(QWidget):
         finally:
             self._question_dialog = None
             self._question_key = None
+
+    @staticmethod
+    def _valid_question_fields(fields):
+        if not isinstance(fields, list) or not 1 <= len(fields) <= 8:
+            return False
+        identifiers = set()
+        for field in fields:
+            if not isinstance(field, dict):
+                return False
+            identifier = field.get("id")
+            if not isinstance(identifier, str) or not identifier or identifier in identifiers:
+                return False
+            if not isinstance(field.get("text"), str) or not field["text"]:
+                return False
+            if not isinstance(field.get("options"), list):
+                return False
+            allow_other = field.get("allow_other", False)
+            if not isinstance(allow_other, bool) or (allow_other and not field["options"]):
+                return False
+            identifiers.add(identifier)
+        return len(fields) > 1 or fields[0].get("allow_other") is True
 
     def finish_answer(self, run_id, question_id, *, submitted=False, pending=False):
         """Update only the dialog that holds the answer to this question."""

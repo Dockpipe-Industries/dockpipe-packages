@@ -299,8 +299,7 @@ integer token counts `input` and `output` and may
 include `cached_input` and `reasoning_output` as additional details of the
 reported input and output counts. Agents does not add these to the totals.
 
-A writable provider advertising `question` can ask one non-secret question at
-a time. Codex CLI 0.144.1 lists `default_mode_request_user_input` as under
+A writable provider advertising `question` can ask a non-secret question. Codex CLI 0.144.1 lists `default_mode_request_user_input` as under
 development and disabled by default. Agents respects the native configuration.
 When a question arrives, choose **Answer question…**, review your answer, then choose **Send
 answer**. Leave private credentials out. Agents keeps the prompt and answer
@@ -319,6 +318,32 @@ request ID and either a `choice` ID or, for an empty list, nonblank `text`
 up to 4096 UTF-8 bytes. The `answer_received` receipt confirms dispatch and must include the
 same question `id` as the answer.
 An expired question cannot be answered or replayed.
+
+For providers advertising both `question` and `question_forms`, Agents
+requests `question_forms: true` on writable turns. Use **Answer questions…**
+to fill in every field, review the answers together and submit them once.
+A form uses one request ID, one decision and one receipt. The provider
+receives no partial answers. Secret questions are unsupported.
+
+For two to eight questions the event replaces `text` and `options` with
+an ordered `fields` list. Each field has a distinct `id`, optional printable
+`header` of up to 128 UTF-8 bytes, `text` and `options` as above. The
+`answer` control carries the request ID and an ordered `answers` list.
+Each entry has the matching field ID and either a choice ID or text.
+When a choice field has `allow_other: true`, you can enter a custom text
+answer instead of picking a listed option. Such questions use the form
+even when there is only one field. The same 4096-byte text limit applies.
+
+```json
+{
+  "op": "answer",
+  "id": "request-1",
+  "answers": [
+    {"id": "format", "choice": "brief"},
+    {"id": "source", "text": "notes.txt"}
+  ]
+}
+```
 
 ## Verification
 

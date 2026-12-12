@@ -911,13 +911,21 @@
       "schema_file": "ServerRequest.json",
       "operation": "item/tool/requestUserInput",
       "status": "version-gated",
-      "limitation": "Codex 0.144.1 disables default_mode_request_user_input by default. One non-secret text or single-choice question per request on writable turns. Multiple, custom Other and secret questions remain unsupported.",
-      "ui": "Activity > Answer question > Review answer > Send answer",
-      "test": "tests/test_sessions.py test_question_answer_is_transient_and_single_use",
+      "limitation": "Codex 0.144.1 disables default_mode_request_user_input by default. Up to eight non-secret text or single-choice questions per request on writable turns with question_forms. Custom answers require allow_other. Secret questions remain unsupported.",
+      "ui": "Activity > Answer question or Answer questions > Review > Send",
+      "test": "tests/test_question_forms.py test_answers_commit_once_are_copied_and_remain_transient",
       "anchors": [
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_question.py",
           "symbol": "QuestionDialog"
+        },
+        {
+          "path": "packages/agents/tests/test_ui_question_form.py",
+          "symbol": "test_mixed_fields_send_one_ordered_response_and_preserve_nonbreaking_space"
+        },
+        {
+          "path": "packages/agents/tests/test_sessions.py",
+          "symbol": "test_question_answer_is_transient_and_single_use"
         },
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
@@ -1591,7 +1599,7 @@
         }
       ],
       "supported_route": "item/commandExecution/requestApproval + item/fileChange/requestApproval",
-      "limitation": "Basic correlated decisions wired; richer action/scope rendering, permissions requests and multi-question input remain gaps."
+      "limitation": "Basic correlated decisions wired; richer action/scope rendering, permissions requests and secret questions remain gaps."
     },
     {
       "id": "desktop:skills",

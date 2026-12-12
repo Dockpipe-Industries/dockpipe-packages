@@ -196,6 +196,7 @@ class ConversationWindow(AgentsSurface):
         self.run_panel = RunPanel()
         self.run_panel.execute.connect(self._run_action)
         self.run_panel.answer.connect(self._answer_question)
+        self.run_panel.answer_fields.connect(self._answer_questions)
         self.run_panel.delegate.connect(self._delegate)
         self.run_panel.hide()
         self.show_activity.toggled.connect(self.run_panel.setVisible)
@@ -1516,8 +1517,14 @@ class ConversationWindow(AgentsSurface):
         self._perform(actions[operation], *args)
 
     def _answer_question(self, run_id, question_id, choice, text):
+        self._submit_answer(run_id, question_id, choice=choice, text=text)
+
+    def _answer_questions(self, run_id, question_id, answers):
+        self._submit_answer(run_id, question_id, answers=answers)
+
+    def _submit_answer(self, run_id, question_id, **response):
         try:
-            self.backend.answer(run_id, question_id, choice=choice, text=text)
+            self.backend.answer(run_id, question_id, **response)
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             pending = self._answer_is_pending(run_id, question_id)
