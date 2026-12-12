@@ -25,7 +25,31 @@ class ActivityPreviewTests(unittest.TestCase):
             {"role": "tool", "provider": "codex", "text": "Diff update\n+Supported"},
         ]
         previews = activity_previews(messages, {})
-        self.assertEqual([(preview.kind, preview.body) for preview in previews], [("diff", "+Supported")])
+        self.assertEqual(
+            [(preview.kind, preview.body) for preview in previews],
+            [("diff", "+Supported"), ("plan", "Unstructured tool text")],
+        )
+
+    def test_versioned_plans_keep_explanation_separate_from_steps(self):
+        explanation = "Earlier work:\n- [completed] Build\nExplanation\n- [inProgress] Another example"
+        messages = [
+            {"role": "tool", "provider": "codex", "text": f"Plan update\n{explanation}\n- [pending] Test"},
+            {"role": "tool", "provider": "codex", "text": f"Plan update v1\n- [pending] Test\nExplanation\n{explanation}"},
+            {"role": "tool", "provider": "codex", "text": "Plan update v1\n- [completed] Done"},
+            {"role": "tool", "provider": "codex", "text": "Plan update v1\n- [pending] Test\nUnexpected step continuation"},
+        ]
+
+        providers = {"codex": {"name": "Codex"}}
+        malformed, no_explanation, versioned, legacy = activity_previews(messages, providers)
+        self.assertEqual(malformed.body, "- [pending] Test\nUnexpected step continuation")
+        self.assertEqual(malformed.steps, ())
+        self.assertEqual(no_explanation.body, "")
+        self.assertEqual(no_explanation.steps, (("Completed", "Done"),))
+        self.assertEqual(versioned.title, "Plan update 2 · Codex")
+        self.assertEqual(versioned.body, explanation)
+        self.assertEqual(versioned.steps, (("Pending", "Test"),))
+        self.assertEqual(legacy.body, f"{explanation}\n- [pending] Test")
+        self.assertEqual(legacy.steps, ())
 
     def test_chat_menu_opens_keyboard_accessible_read_only_previews(self):
         backend = FakeBackend()
@@ -38,7 +62,14 @@ class ActivityPreviewTests(unittest.TestCase):
 
         patch = "--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-old\n+<img src='file:///secret'>"
         backend.history[conversation_id] = [
-            {"role": "tool", "provider": "codex", "text": "Plan update\n<Keep literal>\n- [inProgress] Check <input>\n- [pending] Verify"},
+            {
+                "role": "tool",
+                "provider": "codex",
+                "text": (
+                    "Plan update v1\n- [inProgress] Check <input>\n- [pending] Verify"
+                    "\nExplanation\n<Keep literal>\n- [completed] Build"
+                ),
+            },
             {"role": "tool", "provider": "codex", "text": f"Diff update\n{patch}"},
         ]
         chat.refresh()
@@ -72,8 +103,10 @@ class ActivityPreviewTests(unittest.TestCase):
         self.assertTrue(results["plan_read_only"])
         self.assertFalse(results["links"])
         self.assertIn("<Keep literal>", results["plan"])
+        self.assertIn("- [completed] Build", results["plan"])
         self.assertIn("Step 1 · In progress\nCheck <input>", results["plan"])
         self.assertIn("Step 2 · Pending\nVerify", results["plan"])
+        self.assertNotIn("Step 3", results["plan"])
         self.assertEqual(chat.composer.toPlainText(), "")
         self.assertEqual(backend.calls, [])
         self.assertEqual(backend.inspections, [])

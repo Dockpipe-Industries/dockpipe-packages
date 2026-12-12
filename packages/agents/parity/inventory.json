@@ -1409,16 +1409,20 @@
     {
       "id": "desktop:search",
       "operation": "thread/list + fuzzyFileSearch",
-      "ui": "Search chats; Chat options > Find in transcript",
+      "ui": "Search chats, Find in transcript and Search workspace messages",
       "test": "README.md native matrix: search",
       "anchors": [
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_threads.py",
           "symbol": "_refresh"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/history.py",
+          "symbol": "search_messages"
         }
       ],
-      "supported_route": "Local titles and transcript search",
-      "limitation": "Local title/provider filtering and current-transcript search exist. Upstream/global history and fuzzy-file search remain missing."
+      "supported_route": "Local titles, current transcript page and workspace message search",
+      "limitation": "Workspace search scans bounded local history. Provider-wide history and fuzzy-file search remain missing."
     },
     {
       "id": "desktop:archive",

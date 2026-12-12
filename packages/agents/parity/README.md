@@ -38,10 +38,9 @@ does not equate those eight declarations with the entire App Server or Codex UI.
 
 The largest current differences are:
 
-- Chat navigation, archive, rename and search operate on local conversation
-  metadata. Current-transcript find, reviewed selection-to-draft fork and archived
-  chat retention cleanup are also local features; they do not implement native
-  provider fork, thread listing, archive or global search.
+- Navigation, archive, rename, message search and retention cleanup operate
+  on local conversations. A selection can become a draft after review.
+  Provider-native fork, thread listing, archive and global search remain open.
 - Model text input and capability-gated reasoning choices are validated by the
   adapter against the provider catalog. The picker lists models and their effort options on demand.
 - Context and file attachment copy reviewed UTF-8 text; images and audio are absent.

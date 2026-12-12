@@ -1,20 +1,53 @@
 """Workspace history. Only the chat owner may reconcile interrupted runs."""
 
-import sqlite3
+from contextlib import closing
+from dataclasses import dataclass
 from itertools import groupby
+import re
+import sqlite3
 import threading
 import time
 import uuid
 
 
 LIVE = ("running", "approval", "question", "cancelling")
+SEARCH_LIMIT = 50
+SEARCH_ROWS = 40_000
+SEARCH_CHARACTERS = 16_000_000
+SEARCH_SECONDS = 2
+
+
+@dataclass(frozen=True)
+class MessageSearchHit:
+    conversation: str
+    title: str
+    archived: bool
+    run: str
+    sequence: int
+    trailing_characters: int
+    match: str
+    excerpt: str
+
+
+@dataclass(frozen=True)
+class MessageSearchResult:
+    hits: tuple[MessageSearchHit, ...]
+    limited: bool
+
+
+def _match_excerpt(text, start, end):
+    first = max(0, start - 55)
+    last = min(len(text), end + 55)
+    excerpt = " ".join(text[first:last].split())
+    return ("…" if first else "") + excerpt + ("…" if last < len(text) else "")
 
 
 class History:
     def __init__(self, state, owner):
         self.lock = threading.RLock()
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.db = sqlite3.connect(state / "history.sqlite3", check_same_thread=False)
+        self._history_path = state / "history.sqlite3"
+        self.db = sqlite3.connect(self._history_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA foreign_keys = ON;
@@ -148,19 +181,111 @@ class History:
             (rid, role, text),
         )
 
-    def messages(self, cid):
+    def search_messages(self, query, cancelled=None):
+        """Find literal text in local messages, newest first, using a bounded read-only connection.
+
+        The optional event lets a caller abandon the query. Results cover archived and
+        open chats. Assistant fragments are joined for matching only when they would
+        be contiguous in that conversation's transcript.
+        """
+        if not isinstance(query, str) or not query.strip() or len(query) > 200 or "\0" in query:
+            raise ValueError("Enter up to 200 characters of text to find.")
+
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
+        deadline = time.monotonic() + SEARCH_SECONDS
+        hits = []
+        scanned = 0
+        continuations = {}
+
+        def cancelled_or_expired():
+            return (cancelled is not None and cancelled.is_set()) or time.monotonic() >= deadline
+
+        uri = self._history_path.resolve().as_uri() + "?mode=ro"
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as search:
+                search.set_progress_handler(cancelled_or_expired, 1000)
+                search.row_factory = sqlite3.Row
+                rows = search.execute("""
+                    SELECT sequence, run, role, text, conversation, title, archived
+                    FROM messages
+                    JOIN runs ON runs.id=messages.run
+                    JOIN conversations ON conversations.id=runs.conversation
+                    ORDER BY sequence DESC LIMIT ?
+                """, (SEARCH_ROWS + 1,))
+                for index, row in enumerate(rows):
+                    scanned += len(row["text"])
+                    if index == SEARCH_ROWS or scanned > SEARCH_CHARACTERS or cancelled_or_expired():
+                        return MessageSearchResult(tuple(hits), limited=True)
+
+                    cid = row["conversation"]
+                    if row["role"] == "assistant":
+                        previous_run, prefix, found = continuations.get(cid, ("", (), False))
+                        if previous_run != row["run"]:
+                            prefix, found = (), False
+                        if found:
+                            continue
+                    else:
+                        prefix = ()
+                        continuations.pop(cid, None)
+
+                    fragment = row["text"]
+                    candidate = fragment + "".join(part[1] for part in prefix)
+                    match = pattern.search(candidate)
+                    found = match is not None and match.start() < len(fragment)
+                    if found:
+                        if len(hits) == SEARCH_LIMIT:
+                            return MessageSearchResult(tuple(hits), limited=True)
+
+                        end = match.end()
+                        for sequence, part, full_length in ((row["sequence"], fragment, len(fragment)), *prefix):
+                            if end <= len(part):
+                                hits.append(MessageSearchHit(
+                                    cid, row["title"], bool(row["archived"]), row["run"],
+                                    sequence, full_length - end, match.group(),
+                                    _match_excerpt(candidate, match.start(), match.end()),
+                                ))
+                                break
+                            end -= len(part)
+
+                    if row["role"] == "assistant":
+                        remaining = len(query) - 1
+                        next_prefix = []
+                        if not found:
+                            for sequence, part, full_length in ((row["sequence"], fragment, len(fragment)), *prefix):
+                                if remaining <= 0:
+                                    break
+                                if part:
+                                    next_prefix.append((sequence, part[:remaining], full_length))
+                                    remaining -= len(part)
+                        continuations[cid] = row["run"], tuple(next_prefix), found
+        except sqlite3.OperationalError:
+            if not cancelled_or_expired():
+                raise
+            return MessageSearchResult(tuple(hits), limited=True)
+        return MessageSearchResult(tuple(hits), limited=False)
+
+    def messages(self, cid, before=None):
+        """Return one bounded chronological page, with a cursor for older text."""
         with self.lock:
             rows = self.db.execute("""
-                SELECT role, provider, text, run, parent, source FROM messages JOIN runs ON runs.id=messages.run
-                WHERE conversation=? ORDER BY sequence DESC LIMIT 4000
-            """, (cid,))
+                SELECT sequence, role, provider, text, run, parent, source
+                FROM messages JOIN runs ON runs.id=messages.run
+                WHERE conversation=? AND (? IS NULL OR sequence < ?)
+                ORDER BY sequence DESC LIMIT 4001
+            """, (cid, before, before))
             result = []
             size = 0
             for row in rows:
                 size += len(row["text"])
-                if size > 2_000_000:
+                if len(result) == 4000 or size > 2_000_000:
+                    if not result:
+                        raise ValueError("A stored message exceeds the transcript display limit.")
+                    result[-1]["has_earlier"] = True
                     break
-                result.append(dict(row))
+                message = dict(row)
+                message["first_sequence"] = message.pop("sequence")
+                message["last_sequence"] = message["first_sequence"]
+                result.append(message)
             result.reverse()
             grouped = []
             for (_, role), parts in groupby(result, key=lambda row: (row["run"], row["role"])):
@@ -168,7 +293,10 @@ class History:
                     grouped.extend(parts)
                     continue
                 first = next(parts)
-                first["text"] = "".join([first["text"], *(part["text"] for part in parts)])
+                parts = list(parts)
+                if parts:
+                    first["last_sequence"] = parts[-1]["last_sequence"]
+                    first["text"] = "".join([first["text"], *(part["text"] for part in parts)])
                 grouped.append(first)
             return grouped
 

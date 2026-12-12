@@ -5,12 +5,16 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 PACKAGES = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PACKAGES / "agents/resolvers/dockpipe.agents/assets"))
+import providers
 CLI = os.environ.get("DOCKPIPE_BIN")
 RESOLVERS = ("codex-app-server", "claude-cli")
 VIEWS = {"agents.chat", "agents.active", "agents.attention", "agents.recent"}
@@ -146,3 +150,88 @@ class CatalogTests(unittest.TestCase):
             check=True,
         )
         self.assertFalse(archive.exists())
+
+
+class ProviderDescriptorTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def provider_assets(self, directory="assets", **overrides):
+        assets = self.root / directory
+        assets.mkdir()
+        (assets / "adapter.py").write_text("# Offline provider fixture.\n", encoding="utf-8")
+        document = {
+            "v": 1, "id": "claude", "name": "Claude",
+            "command": ["python3", "adapter.py"],
+            "requires": ["python3", "claude"],
+            "capabilities": ["resume", "reasoning"],
+            **overrides,
+        }
+        (assets / "agents-provider.json").write_text(json.dumps(document), encoding="utf-8")
+        return assets
+
+    def test_invalid_utf8_display_name_is_rejected(self):
+        # JSON escaping can encode a surrogate even though UTF-8 display cannot.
+        assets = self.provider_assets(name="invalid\ud800name")
+        with self.assertRaisesRegex(ValueError, "Invalid provider name"):
+            providers.load_provider(assets)
+
+    def test_claude_override_leaves_executable_validation_to_the_adapter(self):
+        assets = self.provider_assets()
+        with patch.object(providers.shutil, "which", return_value=None):
+            with patch.dict(os.environ, {"CLAUDE_CLI_BIN": str(self.root / "installed-outside-path")}):
+                self.assertEqual(providers.load_provider(assets).error, "")
+            with patch.dict(os.environ, {"CLAUDE_CLI_BIN": ""}):
+                self.assertIn("claude", providers.load_provider(assets).error)
+
+    def test_default_effort_is_optional_validated_and_described_as_text(self):
+        for default in (None, "high"):
+            with self.subTest(default=default):
+                overrides = {} if default is None else {"default_effort": default}
+                assets = self.provider_assets(directory="default-" + str(default), **overrides)
+                with patch.object(providers.shutil, "which", return_value="/installed/claude"):
+                    provider = providers.load_provider(assets)
+                expected = "" if default is None else default
+                self.assertEqual(provider.default_effort, expected)
+                self.assertEqual(provider.describe()["default_effort"], expected)
+        for index, invalid in enumerate((None, 1, [], "unsupported")):
+            assets = self.provider_assets(directory=f"invalid-{index}", default_effort=invalid)
+            with self.assertRaisesRegex(ValueError, "Invalid default reasoning effort"):
+                providers.load_provider(assets)
+
+    def catalog_source(self, resolvers, locations):
+        def invoke(*arguments):
+            if arguments[0] == "catalog":
+                return json.dumps({"resolver_details": [
+                    {"name": name, "capability": "agents.chat"} for name in resolvers
+                ]})
+            name = arguments[2]
+            if name not in locations:
+                raise FileNotFoundError("offline missing resolver")
+            return str(locations[name])
+        return invoke
+
+    def test_invalid_resolver_diagnostic_cannot_collide_with_valid_provider_identity(self):
+        assets = self.provider_assets()
+        source = self.catalog_source(("claude", "claude-cli"), {"claude-cli": assets})
+        with patch.object(providers, "dockpipe", side_effect=source):
+            with patch.object(providers.shutil, "which", return_value="/installed/claude"):
+                discovered = providers.discover()
+        self.assertEqual(discovered["claude"].adapter, assets / "adapter.py")
+        self.assertEqual(discovered["claude"].error, "")
+        diagnostics = [item for item in discovered.values() if item.id != "claude"]
+        self.assertEqual(len(diagnostics), 1)
+        self.assertTrue(diagnostics[0].id.startswith("diagnostic:resolver:"))
+        with self.assertRaises(ValueError):
+            diagnostics[0].command()
+
+    def test_duplicate_valid_provider_id_remains_an_ambiguous_route(self):
+        first = self.provider_assets(directory="first")
+        second = self.provider_assets(directory="second")
+        source = self.catalog_source(("first", "second"), {"first": first, "second": second})
+        with patch.object(providers, "dockpipe", side_effect=source):
+            with patch.object(providers.shutil, "which", return_value="/installed/claude"):
+                with self.assertRaisesRegex(ValueError, "Conflicting providers for claude"):
+                    providers.discover()

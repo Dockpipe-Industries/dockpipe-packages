@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 
+from turn import EFFORTS
+
 
 def dockpipe(*arguments):
     executable = Path(os.environ["DOCKPIPE_BIN"])
@@ -43,6 +45,7 @@ class Provider:
     adapter: Path
     error: str = ""
     inspection: tuple[str, ...] = ()
+    default_effort: str = ""
 
     def describe(self):
         return {
@@ -51,6 +54,7 @@ class Provider:
             "capabilities": list(self.capabilities),
             "error": self.error,
             "inspect": list(self.inspection),
+            "default_effort": self.default_effort,
         }
 
     def command(self):
@@ -79,10 +83,14 @@ def load_provider(assets):
 
     identifier = document["id"]
     name = document["name"]
-    if not re.fullmatch(r"[a-z][a-z0-9.-]{0,62}", identifier):
+    if not isinstance(identifier, str) or not re.fullmatch(r"[a-z][a-z0-9.-]{0,62}", identifier):
         raise ValueError("Invalid provider identity.")
     if not isinstance(name, str) or not 0 < len(name) <= 100:
         raise ValueError("Invalid provider name.")
+    try:
+        name.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise ValueError("Invalid provider name.") from None
 
     for field in ("requires", "capabilities"):
         if not isinstance(document[field], list) or not all(
@@ -96,18 +104,31 @@ def load_provider(assets):
     if not isinstance(sections, list) or any(section not in allowed for section in sections):
         raise ValueError("Invalid inspection capabilities.")
 
-    missing = [
-        tool for tool in document["requires"]
-        if tool != "python3" and not shutil.which(tool)
-    ]
+    default_effort = document.get("default_effort", "")
+    if not isinstance(default_effort, str) or default_effort and default_effort not in EFFORTS:
+        raise ValueError("Invalid default reasoning effort.")
+
+    missing = []
+    for tool in document["requires"]:
+        if tool == "python3":
+            continue
+        if identifier == "claude" and tool == "claude" and os.environ.get("CLAUDE_CLI_BIN"):
+            # The adapter owns absolute-path, version and permission validation.
+            continue
+        if not shutil.which(tool):
+            missing.append(tool)
     error = "Missing tools: " + ", ".join(missing) if missing else ""
-    return Provider(identifier, name, tuple(document["capabilities"]), adapter, error, tuple(sections))
+    return Provider(
+        identifier, name, tuple(document["capabilities"]), adapter, error,
+        inspection=tuple(sections), default_effort=default_effort,
+    )
 
 
 def discover():
     catalog = json.loads(dockpipe("catalog", "list", "--format", "json"))
     providers = {}
-    for resolver in catalog.get("resolver_details", []):
+    diagnostics = {}
+    for index, resolver in enumerate(catalog.get("resolver_details", [])):
         if resolver.get("capability") != "agents.chat":
             continue
 
@@ -116,10 +137,17 @@ def discover():
             assets = Path(dockpipe("scope", "resolver", name, "assets-dir"))
             provider = load_provider(assets)
         except (KeyError, ValueError, TypeError, OSError, RecursionError, subprocess.SubprocessError):
-            provider = Provider(name, name, (), Path(), "Invalid or unavailable provider package.")
+            # A broken resolver has no validated provider identity. The colon
+            # namespace cannot collide with descriptor IDs or become a route.
+            identifier = f"diagnostic:resolver:{index}"
+            label = str(name).encode("utf-8", errors="replace").decode("utf-8")
+            diagnostics[identifier] = Provider(
+                identifier, label, (), Path(), "Invalid or unavailable provider package.",
+            )
+            continue
 
         if provider.id in providers:
             raise ValueError(f"Conflicting providers for {provider.id}.")
         providers[provider.id] = provider
 
-    return providers
+    return {**providers, **diagnostics}

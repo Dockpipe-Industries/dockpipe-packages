@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (
 from ui_common import plain_label, provider_name
 
 
-PLAN_STEP = re.compile(r"- \[(pending|inProgress|completed)\] (.+)")
+PLAN_HEADING = "Plan update v1"
+PLAN_STEP = re.compile(r"- \[(pending|inProgress|completed)\] ([^\r\n\u2028\u2029]+)")
 STEP_STATUS = {"pending": "Pending", "inProgress": "In progress", "completed": "Completed"}
 
 
@@ -32,7 +33,7 @@ class ActivityPreview:
 
 
 def activity_previews(messages, providers):
-    """Recognize the headings and trailing step format emitted by Codex tool updates."""
+    """Recognize Codex plan and diff tool updates."""
     previews = []
     counts = {"plan": 0, "diff": 0}
     for message in messages:
@@ -41,11 +42,11 @@ def activity_previews(messages, providers):
 
         heading, _, body = message.get("text", "").partition("\n")
         steps = ()
-        if heading == "Plan update":
+        if heading in ("Plan update", PLAN_HEADING) and body:
             kind = "plan"
-            body, steps = _plan_details(body)
-            if not steps:
-                continue
+            if heading == PLAN_HEADING:
+                body, steps = _plan_details(body)
+            heading = "Plan update"
         elif heading == "Diff update" and body:
             kind = "diff"
         else:
@@ -60,19 +61,23 @@ def activity_previews(messages, providers):
 
 
 def _plan_details(body):
-    lines = body.split("\n")
+    plan, _, explanation = body.partition("\nExplanation\n")
+    lines = plan.split("\n")
+    if len(lines) > 30:
+        return body, ()
+
     steps = []
-    while lines:
-        match = PLAN_STEP.fullmatch(lines[-1])
+    for line in lines:
+        match = PLAN_STEP.fullmatch(line)
         if match is None:
-            break
+            return body, ()
 
         status, step = match.groups()
+        if not step.strip():
+            return body, ()
         steps.append((STEP_STATUS[status], step))
-        lines.pop()
 
-    steps.reverse()
-    return "\n".join(lines), tuple(steps)
+    return explanation, tuple(steps)
 
 
 class DiffHighlighter(QSyntaxHighlighter):

@@ -51,6 +51,7 @@ class TranscriptSearch(QWidget):
         self.show()
         self.query.setFocus()
         self.query.selectAll()
+        self.refresh_matches()
 
     def refresh_matches(self):
         """Recheck a visible query after streaming without leaving a valid match."""

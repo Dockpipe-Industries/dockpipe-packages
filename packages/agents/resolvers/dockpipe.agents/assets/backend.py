@@ -17,6 +17,8 @@ from turn import EFFORTS, Turn
 MAX_WORKERS = 4
 MAX_PROMPT = 100_000
 MAX_CHILDREN = 8
+# Includes JSON escaping of an 8 KiB objective and its envelope.
+MAX_PROPOSAL_BYTES = 64 * 1024
 
 
 class WorkerStartError(ValueError):
@@ -166,6 +168,9 @@ class Backend(History):
             return {
                 "workspace": str(self.workspace),
                 "uncertain_writer": self._uncertain_writer(),
+                "active_writer": next(
+                    (rid for rid, turn in self.turns.items() if not turn.request["read_only"]), ""
+                ),
                 "writer_details": json.loads(self.preference("writer_details") or "{}"),
                 "default_lead": self._default(),
                 "providers": [p.describe() for p in self.providers.values()],
@@ -340,7 +345,11 @@ class Backend(History):
                     turn.worker.start()
                 except RuntimeError:
                     self._release_writer(rid)
-                    self.db.execute("UPDATE runs SET status='failure' WHERE id=?", (rid,))
+                    self.db.execute("""
+                        UPDATE runs SET status='failure',
+                            source=CASE WHEN source='summary' THEN 'unsent_summary' ELSE source END
+                        WHERE id=?
+                    """, (rid,))
                     self.append(rid, "system", "Worker could not start.")
                     failed.append(self.run(rid)["provider"])
                 else:
@@ -414,6 +423,7 @@ class Backend(History):
     def _parent(self, chat):
         row = self.db.execute("""
             SELECT * FROM runs WHERE conversation=? AND provider=? AND parent=''
+            AND source != 'unsent_summary'
             ORDER BY rowid DESC LIMIT 1
         """, (chat["id"], chat["lead"])).fetchone()
         if not row or row["status"] not in ("running", "success", "approval"):
@@ -511,20 +521,39 @@ class Backend(History):
             parent = self.run(self._parent(self.conversation(cid)))
             self.send(cid, expected_prompt, preserve_draft=True, read_only=bool(parent["read_only"]))
 
+    def _final_answer_line(self, run_id):
+        rows = self.db.execute("""
+            SELECT text FROM messages WHERE run=? AND role='assistant' ORDER BY sequence DESC
+        """, (run_id,))
+        fragments = []
+        remaining = MAX_PROPOSAL_BYTES
+        for row in rows:
+            text = row[0]
+            if not fragments:
+                text = text.rstrip()
+                if not text:
+                    continue
+            boundary = max(text.rfind("\n"), text.rfind("\r"))
+            suffix = text[boundary + 1:]
+            remaining -= len(suffix.encode("utf-8"))
+            if remaining < 0:
+                return ""
+            fragments.append(suffix)
+            if boundary >= 0:
+                break
+        return "".join(reversed(fragments)).strip()
+
     def _propose(self, run):
         if run["parent"] or not self.owner:
             return
         chat = self.conversation(run["conversation"])
         if run["provider"] != chat["lead"] or self.turns[run["id"]].request["read_only"]:
             return
-        rows = self.db.execute("""
-            SELECT text FROM messages WHERE run=? AND role='assistant' ORDER BY sequence DESC LIMIT 64
-        """, (run["id"],)).fetchall()
-        answer = "".join(row[0] for row in reversed(rows)).strip()
+        answer = self._final_answer_line(run["id"])
         if not answer:
             return
         try:
-            proposal = json.loads(answer.splitlines()[-1])
+            proposal = json.loads(answer)
             if not isinstance(proposal, dict) or set(proposal) != {"delegate", "objective"}:
                 return
             provider = self._provider(proposal["delegate"])

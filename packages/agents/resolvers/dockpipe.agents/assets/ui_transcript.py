@@ -1,9 +1,9 @@
 """Read-only conversation transcript with incremental streaming updates."""
 
 from PySide6.QtGui import QFont, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import QTextBrowser
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QTextBrowser, QVBoxLayout
 
-from ui_common import provider_name
+from ui_common import BACKEND_ERRORS, plain_label, provider_name
 
 
 class Transcript(QTextBrowser):
@@ -20,6 +20,25 @@ class Transcript(QTextBrowser):
         self._names = ()
         self._workers = set()
         self._last_text_start = 0
+        self._loader = None
+        self.earlier_button = QPushButton("Transcript starts partway through history · View earlier text…", self)
+        self.earlier_button.hide()
+        self.earlier_button.clicked.connect(self._earlier)
+
+    def set_history_loader(self, loader):
+        self._loader = loader
+
+    def _earlier(self):
+        if not self._loader or not self._messages or not self._messages[0].get("has_earlier"):
+            return
+        dialog = EarlierMessages(
+            self, self._loader, self._conversation, self._messages[0]["first_sequence"],
+            self._provider_details,
+        )
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def update_messages(self, conversation, messages, providers, workers):
         """Apply streaming updates and report whether the content changed."""
@@ -32,6 +51,8 @@ class Transcript(QTextBrowser):
             return False
 
         self._conversation = conversation
+        self._provider_details = providers
+        self.earlier_button.setVisible(bool(self._loader and messages and messages[0].get("has_earlier")))
         scroll = self.verticalScrollBar()
         position = scroll.value()
         follow = position >= scroll.maximum() - 12
@@ -76,6 +97,8 @@ class Transcript(QTextBrowser):
         for message in messages:
             role = message.get("role", "system")
             sender = self._sender(message, providers)
+            if message.get("has_earlier") and role == "assistant":
+                sender += " · Earlier text may be on the preceding page"
             title = QTextCharFormat()
             title.setFontWeight(QFont.Weight.DemiBold)
             title.setForeground(self.palette().color(QPalette.ColorRole.Text))
@@ -137,3 +160,90 @@ class Transcript(QTextBrowser):
         body = QTextCharFormat()
         body.setForeground(self.palette().color(QPalette.ColorRole.Text))
         return body
+
+    def select_last_message_match(self, hit):
+        """Select a verified search hit in the last message on this page."""
+        if not self._messages:
+            return False
+        message = self._messages[-1]
+        if message.get("last_sequence") != hit.sequence or message.get("run") != hit.run:
+            return False
+
+        text = message["text"]
+        end = len(text) - hit.trailing_characters
+        start = end - len(hit.match)
+        if start < 0 or text[start:end] != hit.match:
+            return False
+
+        # QTextCursor offsets count UTF-16 units and Qt normalizes CRLF to one block break.
+        prefix = text[:start].replace("\r\n", "\n")
+        position = self._last_text_start + len(prefix.encode("utf-16-le")) // 2
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(position)
+        cursor.setPosition(position + len(hit.match.encode("utf-16-le")) // 2, QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
+        self.setFocus()
+        return True
+
+
+class EarlierMessages(QDialog):
+    """Browse earlier local history without growing the live transcript."""
+
+    def __init__(self, parent, loader, conversation, before, providers, match=None):
+        super().__init__(parent)
+        self.setWindowTitle("Message match" if match else "Earlier messages")
+        self.resize(720, 540)
+        self.loader = loader
+        self.conversation = conversation
+        self.providers = providers
+        self.cursors = []
+        self.next_cursor = None
+        layout = QVBoxLayout(self)
+        self.status = plain_label("", "muted")
+        layout.addWidget(self.status)
+        self.page = Transcript()
+        layout.addWidget(self.page, 1)
+        controls = QHBoxLayout()
+        self.older = QPushButton("Earlier")
+        self.newer = QPushButton("Newer")
+        close = QPushButton("Return to chat")
+        self.older.clicked.connect(self._older)
+        self.newer.clicked.connect(self._newer)
+        close.clicked.connect(self.accept)
+        controls.addWidget(self.older)
+        controls.addWidget(self.newer)
+        controls.addStretch()
+        controls.addWidget(close)
+        layout.addLayout(controls)
+        self.older.setEnabled(False)
+        self.newer.setEnabled(False)
+        self._show_page([before])
+        if match and not self.page.select_last_message_match(match):
+            self.status.setText("The matched message is no longer available.")
+
+    def _older(self):
+        if self.next_cursor is not None:
+            self._show_page([*self.cursors, self.next_cursor])
+
+    def _newer(self):
+        if len(self.cursors) > 1:
+            self._show_page(self.cursors[:-1])
+
+    def _show_page(self, cursors):
+        try:
+            messages = self.loader(self.conversation, before=cursors[-1])
+        except BACKEND_ERRORS as error:
+            self.status.setText(str(error))
+            return
+        if not messages:
+            self.status.setText("Earlier messages are no longer available.")
+            return
+        self.cursors = cursors
+        self.next_cursor = None
+        if messages[0].get("has_earlier"):
+            self.next_cursor = messages[0]["first_sequence"]
+        self.page.update_messages(self.conversation, messages, self.providers, set())
+        self.older.setEnabled(self.next_cursor is not None)
+        self.newer.setEnabled(len(self.cursors) > 1)
+        self.status.setText("Replies can continue across page boundaries.")

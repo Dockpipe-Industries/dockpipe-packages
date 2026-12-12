@@ -365,6 +365,24 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(self.backend.read_only_calls, [conversation_id])
         self.assertEqual(chat.composer.toPlainText(), "")
 
+    def test_active_writer_in_another_chat_enables_read_only_send(self):
+        writer_chat = self.backend.create()
+        read_chat = self.backend.create()
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        writer = self.backend.add_run(writer_chat)
+        self.backend.state["active_writer"] = writer["id"]
+        chat = self.show_view("chat", read_chat)
+        chat.composer.setPlainText("Inspect without writes")
+
+        self.assertFalse(chat.send.isEnabled())
+        self.assertTrue(chat.send_read_only.isEnabled())
+        self.assertIn("Workspace writes are in use", chat.setup.text())
+        self.assertFalse(chat.confirm_writer.isEnabled())
+
+        with patch("ui_main.confirm_text", return_value=True):
+            chat.send_read_only.click()
+        self.assertEqual(self.backend.read_only_calls, [read_chat])
+
     def test_fully_rejected_broadcast_preserves_unsent_draft(self):
         conversation_id = self.backend.create()
         self.backend.edit(conversation_id, both=True)
@@ -562,6 +580,104 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(current["reasoning"], {"peer": "low", "fake": "high"})
         self.assertEqual(chat.model.text(), "new-model")
         self.assertIsNone(chat._catalog)
+
+    def test_model_picker_requires_an_explicit_effort_when_provider_default_is_unavailable(self):
+        conversation_id = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["inspect"] = ["models"]
+        provider["capabilities"].append("reasoning")
+        provider["default_effort"] = "high"
+        chat = self.show_view("chat", conversation_id)
+        chat.catalog_actions["models"].trigger()
+        self.backend.inspections[-1][2].set_result([{"id": "medium-model", "text": "A model", "efforts": ["medium"]}])
+        picker = chat._catalog
+        picker.poll_result()
+        picker.entries.setCurrentRow(1)
+
+        self.assertTrue(picker.effort.isVisible())
+        self.assertEqual(picker.effort.count(), 1)
+        self.assertEqual(picker.effort.itemData(0), "medium")
+        self.assertEqual(picker.effort.currentIndex(), -1)
+        self.assertFalse(picker.apply.isEnabled())
+        picker.effort.setCurrentIndex(0)
+        picker.apply.click()
+
+        conversation = self.backend.state["conversations"][0]
+        self.assertEqual(conversation["models"], {"fake": "medium-model"})
+        self.assertEqual(conversation["reasoning"], {"fake": "medium"})
+
+    def test_provider_default_model_keeps_reasoning_until_explicit_reset(self):
+        conversation_id = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["inspect"] = ["models"]
+        provider["capabilities"].append("reasoning")
+        self.backend.edit(conversation_id, models={"fake": "saved-model"}, reasoning={"fake": "medium"})
+        chat = self.show_view("chat", conversation_id)
+        chat.catalog_actions["models"].trigger()
+        self.backend.inspections[-1][2].set_result([{"id": "saved-model", "text": "A model", "efforts": ["medium"]}])
+        picker = chat._catalog
+        picker.poll_result()
+        picker.entries.setCurrentRow(0)
+
+        self.assertFalse(picker.effort.isVisible())
+        self.assertIn("will be kept", picker.reasoning_notice.text())
+        picker.apply.click()
+        conversation = self.backend.state["conversations"][0]
+        self.assertEqual(conversation["models"], {})
+        self.assertEqual(conversation["reasoning"], {"fake": "medium"})
+        chat.reasoning_actions[""].trigger()
+        self.assertEqual(conversation["reasoning"], {})
+
+    def test_model_picker_does_not_replace_reasoning_changed_while_open(self):
+        conversation_id = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["inspect"] = ["models"]
+        provider["capabilities"].append("reasoning")
+        self.backend.edit(conversation_id, reasoning={"fake": "low"})
+        chat = self.show_view("chat", conversation_id)
+        chat.catalog_actions["models"].trigger()
+        self.backend.inspections[-1][2].set_result([
+            {"id": "new-model", "text": "A model", "efforts": ["medium", "high"]},
+        ])
+        picker = chat._catalog
+        picker.poll_result()
+        picker.entries.setCurrentRow(1)
+        picker.effort.setCurrentIndex(picker.effort.findData("high"))
+        chat.reasoning_actions["medium"].trigger()
+
+        picker.apply.click()
+        conversation = self.backend.state["conversations"][0]
+        self.assertEqual(conversation["models"], {})
+        self.assertEqual(conversation["reasoning"], {"fake": "medium"})
+        self.assertIn("Reasoning changed", picker.status.text())
+        self.assertIs(chat._catalog, picker)
+
+    def test_live_run_disables_model_settings_without_blocking_navigation(self):
+        conversation_id = self.backend.create()
+        other = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["inspect"] = ["models", "account"]
+        provider["capabilities"].append("reasoning")
+        self.backend.edit(conversation_id, models={"fake": "saved-model"})
+        chat = self.show_view("chat", conversation_id)
+        chat.catalog_actions["models"].trigger()
+        inspection = self.backend.inspections[-1][2]
+        chat.model.setText("unsaved-model")
+        chat._mark_model_dirty("unsaved-model")
+        self.backend.add_run(conversation_id, status="question")
+
+        with patch.object(self.backend, "edit", wraps=self.backend.edit) as edit:
+            chat.refresh()
+            self.assertEqual(chat.model.text(), "saved-model")
+            self.assertFalse(chat.model.isEnabled())
+            self.assertFalse(chat.reasoning_menu.menuAction().isEnabled())
+            self.assertFalse(chat.browse_models.isEnabled())
+            self.assertTrue(chat.catalog_actions["account"].isEnabled())
+            self.assertTrue(inspection.cancelled())
+            chat._open_thread(other)
+        edit.assert_not_called()
+        self.assertEqual(chat.conversation_id, other)
+        self.assertTrue(chat.model.isEnabled())
 
     def test_catalog_close_and_switch_cancel_pending_work_and_ignore_late_results(self):
         first = self.backend.create()
@@ -1035,6 +1151,35 @@ class AgentsSurfaceTests(unittest.TestCase):
         history[-1]["text"] += " now"
         chat.refresh()
         self.assertEqual(chat.transcript.textCursor().selectionStart(), selection_start)
+
+    def test_reopening_find_searches_updates_that_arrived_while_hidden(self):
+        conversation_id = self.backend.create()
+        history = [{"role": "assistant", "text": "First part"}]
+        self.backend.history[conversation_id] = history
+        chat = self.show_view("chat", conversation_id)
+        chat._focus_transcript_search()
+        search = chat.transcript_search
+        search.query.setText("finding")
+        self.assertEqual(search.status.text(), "No matches")
+        search.hide()
+
+        history[-1]["text"] += " and another finding"
+        chat.refresh()
+        chat._focus_transcript_search()
+        self.assertEqual(search.status.text(), "")
+        self.assertEqual(chat.transcript.textCursor().selectedText(), "finding")
+
+    def test_confirm_releases_message_box_after_reading_choice(self):
+        conversation_id = self.backend.create()
+        chat = self.show_view("chat", conversation_id)
+        confirm = object()
+        with patch("ui_main.QMessageBox") as factory:
+            dialog = factory.return_value
+            dialog.addButton.side_effect = [confirm, object()]
+            dialog.clickedButton.return_value = confirm
+            self.assertTrue(chat._confirm("Title", "Confirm?", "Confirm"))
+        dialog.clickedButton.assert_called_once()
+        dialog.deleteLater.assert_called_once()
 
     def test_retry_restores_user_prompt_after_worker_objective(self):
         conversation_id = self.backend.create()

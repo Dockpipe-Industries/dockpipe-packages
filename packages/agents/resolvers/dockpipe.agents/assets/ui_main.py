@@ -35,8 +35,9 @@ from ui_common import (
 from ui_composer import Composer, confirm_text
 from ui_find import TranscriptSearch
 from ui_run_panel import RunPanel
+from ui_search import WorkspaceSearch
 from ui_threads import ThreadSidebar
-from ui_transcript import Transcript
+from ui_transcript import EarlierMessages, Transcript
 
 
 class ConversationWindow(AgentsSurface):
@@ -110,6 +111,8 @@ class ConversationWindow(AgentsSurface):
 
         self.workspace_options = QPushButton("Workspace settings")
         settings = QMenu(self.workspace_options)
+        settings.addAction("Search workspace messages…", self._open_workspace_search)
+        settings.addSeparator()
         self.default_action = settings.addAction("Set default lead…", self._set_default_lead)
         self.confirm_writer = settings.addAction("Confirm previous writer stopped…", self._confirm_writer_stopped)
         settings.addAction("Review archived chat cleanup…", self._review_retention)
@@ -172,10 +175,12 @@ class ConversationWindow(AgentsSurface):
         layout.addWidget(self.setup)
 
         self.transcript = Transcript()
+        self.transcript.set_history_loader(self.backend.messages)
         self.transcript.setMinimumHeight(90)
         self.transcript.selectionChanged.connect(self._refresh_fork_action)
         self.transcript_search = TranscriptSearch(self.transcript)
         layout.addWidget(self.transcript_search)
+        layout.addWidget(self.transcript.earlier_button)
         layout.addWidget(self.transcript, 1)
 
         self.run_panel = RunPanel()
@@ -245,6 +250,7 @@ class ConversationWindow(AgentsSurface):
         shortcuts = (
             (QKeySequence.StandardKey.New, self._create_thread),
             (QKeySequence("Ctrl+Shift+F"), self._focus_search),
+            (QKeySequence("Ctrl+Shift+H"), self._open_workspace_search),
             (QKeySequence("Ctrl+Return"), self._send),
             (QKeySequence("Ctrl+Enter"), self._send),
         )
@@ -417,8 +423,12 @@ class ConversationWindow(AgentsSurface):
         elif self._model_bound(conversation):
             message = self._bound_model_guidance(conversation)
 
+        notice = ""
         if self._snapshot.get("uncertain_writer"):
             notice = "Workspace writes are paused. Use Workspace settings after verifying the previous writer stopped."
+        elif self._snapshot.get("active_writer") and not self._conversation_has_live_runs(conversation):
+            notice = "Workspace writes are in use by another turn."
+        if notice:
             message = f"{message}\n{notice}" if message else notice
         self.setup.setText(message)
         self.setup.setVisible(bool(message))
@@ -443,20 +453,16 @@ class ConversationWindow(AgentsSurface):
             self.lead.setCurrentIndex(index)
 
         self.lead.setToolTip(provider_name(self._providers, lead))
+        live = self._conversation_has_live_runs(conversation)
         self.lead.setEnabled(
-            bool(conversation and not conversation.get("archived") and self._ready_providers())
-            and not any(run["status"] in LIVE_STATUSES for run in self._snapshot.get("runs", [])
-                        if run["conversation"] == self.conversation_id)
+            bool(conversation and not conversation.get("archived") and self._ready_providers()) and not live
         )
         show_model = bool(provider and "model" in provider.get("capabilities", []))
         self.model.setVisible(show_model)
         model_bound = self._model_bound(conversation)
-        settings_editable = not conversation.get("archived") and not model_bound
+        settings_editable = self._model_settings_editable(conversation)
         self.model.setEnabled(settings_editable)
-        model_tooltip = (
-            self._bound_model_guidance(conversation) if model_bound
-            else "Each provider keeps its own model choice for this conversation."
-        )
+        model_tooltip = self._model_settings_tooltip(conversation)
         self.model.setToolTip(model_tooltip)
         reasoning_available = bool(
             provider and not provider.get("error") and "reasoning" in provider.get("capabilities", [])
@@ -468,7 +474,7 @@ class ConversationWindow(AgentsSurface):
             action.setChecked(value == selected_effort)
         effort_label = CATALOG_EFFORT_LABELS.get(selected_effort, EFFORT_LABELS[""])
         self.reasoning_menu.setTitle(f"Reasoning effort · {effort_label}")
-        if lead != self._lead_shown or not self._model_dirty or model_bound:
+        if lead != self._lead_shown or not self._model_dirty or model_bound or live:
             model = conversation.get("models", {}).get(lead) or ""
             if self.model.text() != model:
                 self.model.setText(model)
@@ -478,6 +484,26 @@ class ConversationWindow(AgentsSurface):
     @staticmethod
     def _model_bound(conversation):
         return conversation.get("lead") in conversation.get("bound_models", ())
+
+    def _conversation_has_live_runs(self, conversation, snapshot=None):
+        source = self._snapshot if snapshot is None else snapshot
+        identity = conversation.get("id")
+        return bool(identity) and any(
+            run["conversation"] == identity and run["status"] in LIVE_STATUSES for run in source.get("runs", ())
+        )
+
+    def _model_settings_editable(self, conversation, snapshot=None):
+        return (
+            bool(conversation) and not conversation.get("archived") and not self._model_bound(conversation)
+            and not self._conversation_has_live_runs(conversation, snapshot)
+        )
+
+    def _model_settings_tooltip(self, conversation):
+        if self._model_bound(conversation):
+            return self._bound_model_guidance(conversation)
+        if self._conversation_has_live_runs(conversation):
+            return "Model and reasoning changes become available after this conversation's tasks finish."
+        return "Each provider keeps its own model choice for this conversation."
 
     def _bound_model_guidance(self, conversation):
         lead = provider_name(self._providers, conversation.get("lead"))
@@ -489,15 +515,15 @@ class ConversationWindow(AgentsSurface):
         for section, action in self.catalog_actions.items():
             action.setVisible(section in advertised)
         self.browse_models.setVisible("models" in advertised)
-        model_bound = self._model_bound(conversation)
-        self.browse_models.setEnabled(not model_bound)
-        self.catalog_actions["models"].setEnabled(not model_bound)
-        self.browse_models.setToolTip(self._bound_model_guidance(conversation) if model_bound else "")
+        settings_editable = self._model_settings_editable(conversation)
+        self.browse_models.setEnabled(settings_editable)
+        self.catalog_actions["models"].setEnabled(settings_editable)
+        self.browse_models.setToolTip(self._model_settings_tooltip(conversation) if not settings_editable else "")
         if self._catalog_target is not None:
             identity, lead, section = self._catalog_target
             if (
                 identity != conversation.get("id") or lead != conversation.get("lead")
-                or section not in advertised or (section == "models" and model_bound)
+                or section not in advertised or (section == "models" and not settings_editable)
             ):
                 self._close_catalog()
 
@@ -517,7 +543,7 @@ class ConversationWindow(AgentsSurface):
         provider = self._providers.get(lead, {})
         if section not in self._catalog_sections(conversation, provider):
             return
-        if section == "models" and self._model_bound(conversation):
+        if section == "models" and not self._model_settings_editable(conversation):
             return
 
         self._close_catalog()
@@ -534,6 +560,7 @@ class ConversationWindow(AgentsSurface):
             conversation.get("models", {}).get(lead, ""),
             conversation.get("reasoning", {}).get(lead, ""),
             "reasoning" in provider.get("capabilities", ()),
+            provider.get("default_effort") or "",
             self,
         )
         self._catalog = dialog
@@ -561,8 +588,8 @@ class ConversationWindow(AgentsSurface):
         if (
             self._catalog_target != (self.conversation_id, lead, "models")
             or "models" not in self._catalog_sections(conversation, provider)
-            or self._model_bound(conversation)
-            or (effort and "reasoning" not in provider.get("capabilities", []))
+            or not self._model_settings_editable(conversation, snapshot)
+            or (effort is not None and "reasoning" not in provider.get("capabilities", []))
         ):
             self._close_catalog()
             return
@@ -573,13 +600,21 @@ class ConversationWindow(AgentsSurface):
             models[lead] = model
         else:
             models.pop(lead, None)
-        if effort:
-            reasoning[lead] = effort
-        else:
-            reasoning.pop(lead, None)
+        if effort is not None:
+            current_effort = reasoning.get(lead, "")
+            if current_effort != dialog.current_effort and current_effort != effort:
+                dialog.show_error("Reasoning changed while browsing. Reopen the model picker to review the current effort.")
+                return
+            if effort:
+                reasoning[lead] = effort
+            else:
+                reasoning.pop(lead, None)
 
         try:
-            self.backend.edit(self.conversation_id, models=models, reasoning=reasoning)
+            changes = {"models": models}
+            if effort is not None:
+                changes["reasoning"] = reasoning
+            self.backend.edit(self.conversation_id, **changes)
         except BACKEND_ERRORS:
             dialog.show_error("The provider settings could not be saved.")
             return
@@ -689,6 +724,30 @@ class ConversationWindow(AgentsSurface):
         self.sidebar.search.setFocus()
         self.sidebar.search.selectAll()
 
+    def _open_workspace_search(self):
+        dialog = WorkspaceSearch(self, self.backend.search_messages, self._open_message_match)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def _open_message_match(self, hit):
+        self.refresh()
+        if hit.conversation not in self._conversations:
+            return "This conversation was deleted."
+        if not self._select(hit.conversation):
+            return "The chat could not be opened. Your current draft and settings are still available."
+        self.refresh()
+
+        dialog = EarlierMessages(
+            self, self.backend.messages, hit.conversation, hit.sequence + 1, self._providers, match=hit,
+        )
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+        return ""
+
     def _load_draft(self, draft):
         if draft == self.composer.toPlainText():
             return
@@ -731,7 +790,7 @@ class ConversationWindow(AgentsSurface):
         provider = self._providers.get(lead, {})
         if not self._model_dirty or "model" not in provider.get("capabilities", []):
             return True
-        if self._model_bound(conversation):
+        if not self._model_settings_editable(conversation):
             return True
 
         choices = conversation.get("models", {}).copy()
@@ -763,7 +822,7 @@ class ConversationWindow(AgentsSurface):
             and not lead.get("error")
             and not live
         )
-        writes_paused = bool(self._snapshot.get("uncertain_writer"))
+        writes_paused = bool(self._snapshot.get("uncertain_writer") or self._snapshot.get("active_writer"))
         self.send.setEnabled(ready and not writes_paused)
         read_only_available = (
             self.composer.isEnabled() and writes_paused and not lead.get("error")
@@ -934,7 +993,7 @@ class ConversationWindow(AgentsSurface):
 
     def _select_reasoning(self, action):
         conversation = self._conversation()
-        if self._model_bound(conversation):
+        if not self._model_settings_editable(conversation):
             return
 
         lead = conversation.get("lead")
@@ -1181,8 +1240,11 @@ class ConversationWindow(AgentsSurface):
         confirm = dialog.addButton(action, QMessageBox.ButtonRole.AcceptRole)
         cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
         dialog.setDefaultButton(cancel)
-        dialog.exec()
-        return dialog.clickedButton() == confirm
+        try:
+            dialog.exec()
+            return dialog.clickedButton() == confirm
+        finally:
+            dialog.deleteLater()
 
 
 def create_window(backend, view, conversation_id=None):

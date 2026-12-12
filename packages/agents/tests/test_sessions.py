@@ -216,6 +216,52 @@ class ConversationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "budget"):
             self.backend.delegate(self.cid, "first", "ninth worker")
 
+    def test_unsent_summary_can_be_reviewed_again_without_replaying_unknown_runs(self):
+        self.backend.send(self.cid, "lead")
+        self.wait("success")
+        self.release_fixture_writer()
+        self.backend.delegate(self.cid, "first", "report")
+        self.wait("success", 2)
+        preview = self.backend.preview_summary(self.cid)
+        with patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
+            with self.assertRaises(ValueError):
+                self.backend.summarize(self.cid, preview)
+        failed = self.wait("failure")[0]
+        self.assertEqual(failed["source"], "unsent_summary")
+        self.assertTrue(self.backend.can_summarize(self.cid))
+        self.assertEqual(self.backend.preview_summary(self.cid), preview)
+        with self.backend.db:
+            self.backend.db.execute(
+                "UPDATE runs SET source='summary', status='unknown' WHERE id=?", (failed["id"],)
+            )
+        self.assertFalse(self.backend.can_summarize(self.cid))
+
+    def test_final_proposal_line_is_independent_of_delta_size(self):
+        objective = "Inspect the configuration and report any differences. " + "é" * 100
+        proposal = json.dumps({"delegate": "second", "objective": objective})
+        with self.backend.db:
+            rid = self.backend.add_run(self.cid, "first", "request")
+            self.backend.append(rid, "assistant", "First line\n")
+            for character in proposal + "\n  ":
+                self.backend.append(rid, "assistant", character)
+            self.assertEqual(self.backend._final_answer_line(rid), proposal)
+            self.backend.append(rid, "assistant", "x" * 70000)
+            self.assertEqual(self.backend._final_answer_line(rid), "")
+
+    def test_transcript_pages_can_reassemble_fragmented_reply(self):
+        with self.backend.db:
+            rid = self.backend.add_run(self.cid, "first", "original prompt")
+            self.backend.append(rid, "assistant", "start")
+            for _ in range(4000):
+                self.backend.append(rid, "assistant", "x")
+        page = self.backend.messages(self.cid)
+        self.assertEqual(len(page), 1)
+        self.assertTrue(page[0]["has_earlier"])
+        previous = self.backend.messages(self.cid, before=page[0]["first_sequence"])
+        self.assertEqual(previous[0]["text"], "original prompt")
+        self.assertFalse(previous[0].get("has_earlier"))
+        self.assertEqual(previous[1]["text"] + page[0]["text"], "start" + "x" * 4000)
+
     def test_delegate_requires_confirmation_and_guards_summary(self):
         self.backend.edit(self.cid, both=True)
         self.backend.send(self.cid, "split")

@@ -42,7 +42,13 @@ previews already received from Codex. The viewer is read-only. A preview may
 be truncated and does not establish which changes reached disk.
 
 Send with Ctrl+Enter, search the current
-transcript with Ctrl+F and search thread names with Ctrl+Shift+F. Reviewing a
+transcript page with Ctrl+F and search thread names with Ctrl+Shift+F.
+Use **Workspace settings → Search workspace messages** (Ctrl+Shift+H)
+to search local text in open and archived chats.
+It returns up to 50 matches, newest first, and stops after 40,000 fragments,
+16 million characters or two seconds. Search terms stay on this device.
+The live view shows up to 4,000 stored fragments or two million characters. Use
+**View earlier text** to page through older local messages. Reviewing a
 text attachment or a selected passage lets you put it into an unsent draft.
 The selected Dockpipe workspace determines the working directory and history.
 
@@ -116,6 +122,10 @@ Dockpipe catalog discovery filters `agents.chat` resolvers. Each exports
 `name`, `requires`, `capabilities` and `command: ["python3", "adapter.py"]`.
 Agents resolves the assets through Dockpipe and runs the fixed adapter with the
 current Python interpreter. No shell command is accepted from the descriptor.
+
+The optional `default_effort` names the reasoning effort used when an adapter
+receives no explicit choice. For a model that excludes this effort, select an
+advertised setting before applying it.
 
 An optional `inspect` list advertises one or more of `models`, `account`, `usage`,
 `skills`, `mcp` and `plugins`. A separate process receives a single

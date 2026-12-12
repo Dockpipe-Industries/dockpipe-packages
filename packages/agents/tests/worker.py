@@ -53,10 +53,21 @@ if prompt == "mismatch":
 emit("thread", thread=thread)
 if prompt in ("done then delayed eof", "done then delayed exit", "done with quick cleanup"):
     emit("done", status="success")
+    release = root / "release-done-cleanup"
+    if prompt == "done then delayed exit":
+        sys.stdout.flush()
+        os.close(sys.stdout.fileno())
+    if prompt != "done with quick cleanup":
+        barrier_deadline = time.monotonic() + 5
+        while not release.exists():
+            if time.monotonic() >= barrier_deadline:
+                os._exit(2)
+            time.sleep(0.005)
     if prompt == "done then delayed eof":
         time.sleep(0.45)
-    sys.stdout.flush()
-    os.close(sys.stdout.fileno())
+    if prompt != "done then delayed exit":
+        sys.stdout.flush()
+        os.close(sys.stdout.fileno())
     time.sleep(0.45 if prompt != "done with quick cleanup" else 0.02)
     os._exit(0)
 

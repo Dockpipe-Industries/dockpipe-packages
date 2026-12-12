@@ -133,27 +133,80 @@ class TurnProcessTests(unittest.TestCase):
                 self.assertFalse(turn.writer_stopped)
 
     def test_done_does_not_disable_deadline_during_eof_or_exit_wait(self):
+        real_timer = threading.Timer
+
+        class ManualDeadline:
+            def __init__(self, callback):
+                self.callback = callback
+                self.daemon = True
+
+            def start(self):
+                pass
+
+            def cancel(self):
+                pass
+
+            def fire(self):
+                self.callback()
+
         for prompt in ("done then delayed eof", "done then delayed exit"):
             with self.subTest(prompt=prompt):
                 events = []
+                deadlines = []
+                phase_entered = threading.Event()
+                release = self.workspace / "release-done-cleanup"
+                release.unlink(missing_ok=True)
                 request = {"v": 1, "op": "start", "state_dir": str(self.workspace), "prompt": prompt}
                 turn = Turn(self.workspace, self.provider, request, events.append)
-                self.addCleanup(turn.kill)
-                started = time.monotonic()
-                with patch("turn.MAX_SECONDS", 0.15), patch("turn.CANCEL_CONFIRM_SECONDS", 0.2):
-                    turn.worker.start()
-                    until = time.monotonic() + 1
-                    while not turn.completion_received and time.monotonic() < until:
-                        time.sleep(0.005)
-                    self.assertTrue(turn.completion_received, "fixture did not deliver done")
-                    with self.assertRaisesRegex(ValueError, "no longer accepting input"):
-                        turn.control({"op": "steer", "text": "too late"})
-                    turn.worker.join(timeout=2)
-                self.assertFalse(turn.worker.is_alive())
+                original_line = turn._line
+                original_finish = turn._finish_process
+
+                def timer(seconds, callback):
+                    if seconds == 100:
+                        deadline = ManualDeadline(callback)
+                        deadlines.append(deadline)
+                        return deadline
+                    return real_timer(seconds, callback)
+
+                def line(final=False):
+                    if final and prompt == "done then delayed eof":
+                        phase_entered.set()
+                    return original_line(final)
+
+                def finish_process():
+                    if prompt == "done then delayed exit":
+                        phase_entered.set()
+                    return original_finish()
+
+                with patch("turn.MAX_SECONDS", 100), patch("turn.CANCEL_CONFIRM_SECONDS", 0.2):
+                    with patch("turn.threading.Timer", side_effect=timer):
+                        with patch.object(turn, "_line", side_effect=line), patch.object(
+                            turn, "_finish_process", side_effect=finish_process
+                        ):
+                            try:
+                                turn.worker.start()
+                                self.assertTrue(phase_entered.wait(timeout=3), "fixture did not reach completion cleanup")
+                                self.assertTrue(turn.completion_received)
+                                self.assertIsNone(turn.cancelled_at, "deadline fired before done was observed")
+                                with self.assertRaisesRegex(ValueError, "no longer accepting input"):
+                                    turn.control({"op": "steer", "text": "too late"})
+                                self.assertEqual(len(deadlines), 1)
+                                triggered = time.monotonic()
+                                with turn.lock:
+                                    turn.deadline_at = triggered
+                                deadlines[0].fire()
+                                release.touch()
+                                turn.worker.join(timeout=2)
+                                self.assertFalse(turn.worker.is_alive())
+                                self.assertLess(time.monotonic() - triggered, 1.5)
+                            finally:
+                                release.touch()
+                                if turn.worker.is_alive():
+                                    turn.kill()
+                                    turn.worker.join(timeout=2)
                 self.assertEqual(events[-1]["status"], "unknown")
                 self.assertIsNotNone(turn.cancelled_at)
                 self.assertTrue(turn.forced_kill)
-                self.assertLess(time.monotonic() - started, 1.5)
 
     def test_done_with_timely_eof_and_exit_preserves_success(self):
         request = {"v": 1, "op": "start", "state_dir": str(self.workspace), "prompt": "done with quick cleanup"}
