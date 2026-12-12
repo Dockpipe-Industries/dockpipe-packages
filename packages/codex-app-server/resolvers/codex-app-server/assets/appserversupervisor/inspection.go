@@ -165,13 +165,7 @@ func InspectPageWithRequest(parent context.Context,
 	ctx, cancel := context.WithTimeout(parent, inspectionDeadline)
 	defer cancel()
 
-	launcher := HostLauncher{Executable: executable, Args: []string{"app-server", "--stdio"}, StableWire: true, inspectionOnly: true}
-	deadlines := Deadlines{Startup: 3 * time.Second, Request: 4 * time.Second, Liveness: inspectionDeadline, Shutdown: time.Second, Kill: time.Second}
-	initialization := InitializationConfig{
-		SchemaVersion: "v2", RequiredCapabilities: []string{"stableV2"}, ClientName: "dockpipe-agents", ClientVersion: "0.1.0",
-		Model: PinnedModel, ReasoningEffort: PinnedReasoningEffort, StableWire: true, inspectionOnly: true,
-	}
-	supervisor, err := New(providersession.SessionRef{Provider: "codex", SessionID: "inspection"}, launcher, deadlines, initialization)
+	supervisor, err := newInspectionSupervisor(inspectionLauncher(executable), nil)
 	if err != nil {
 		return InspectionPage{}, err
 	}
@@ -183,17 +177,34 @@ func InspectPageWithRequest(parent context.Context,
 	if err == nil {
 		err = ctx.Err()
 	}
-	shutdownCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
-	defer stop()
-	shutdownErr := supervisor.Shutdown(shutdownCtx)
-	record := supervisor.ShutdownRecord()
-	if !errors.Is(shutdownErr, ErrNotStarted) && (shutdownErr != nil || (record.ExitedAt.IsZero() && !record.NoChild)) {
-		return InspectionPage{}, errors.Join(err, shutdownErr, ErrInspectionShutdownUnconfirmed)
-	}
-	if err != nil || shutdownErr != nil {
-		return InspectionPage{}, errors.Join(err, shutdownErr)
+	if err = errors.Join(err, supervisor.shutdownInspection()); err != nil {
+		return InspectionPage{}, err
 	}
 	return page, nil
+}
+
+func inspectionLauncher(executable string) HostLauncher {
+	return HostLauncher{Executable: executable, Args: []string{"app-server", "--stdio"}, StableWire: true, inspectionOnly: true}
+}
+
+func newInspectionSupervisor(launcher Launcher, action *threadActionObservation) (*Supervisor, error) {
+	deadlines := Deadlines{Startup: 3 * time.Second, Request: 4 * time.Second, Liveness: inspectionDeadline, Shutdown: time.Second, Kill: time.Second}
+	initialization := InitializationConfig{
+		SchemaVersion: "v2", RequiredCapabilities: []string{"stableV2"}, ClientName: "dockpipe-agents", ClientVersion: "0.1.0",
+		Model: PinnedModel, ReasoningEffort: PinnedReasoningEffort, StableWire: true, inspectionOnly: true, threadAction: action,
+	}
+	return New(providersession.SessionRef{Provider: "codex", SessionID: "inspection"}, launcher, deadlines, initialization)
+}
+
+func (s *Supervisor) shutdownInspection() error {
+	shutdownCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	err := s.Shutdown(shutdownCtx)
+	record := s.ShutdownRecord()
+	if !errors.Is(err, ErrNotStarted) && (err != nil || (record.ExitedAt.IsZero() && !record.NoChild)) {
+		return errors.Join(err, ErrInspectionShutdownUnconfirmed)
+	}
+	return err
 }
 
 func validInspectionCursor(cursor string) bool {
@@ -217,15 +228,19 @@ func inspectionNotifications() func(string, json.RawMessage) DisconnectReason {
 		if notices > maxInspectionNotices {
 			return DisconnectUnsupportedEvent
 		}
-		switch method {
-		case "configWarning", "account/updated", "account/rateLimits/updated", "skills/changed":
-			if json.Valid(raw) {
-				return ""
-			}
-			return DisconnectMalformedEnvelope
-		default:
-			return DisconnectUnsupportedEvent
+		return inspectionPassiveNotice(method, raw)
+	}
+}
+
+func inspectionPassiveNotice(method string, raw json.RawMessage) DisconnectReason {
+	switch method {
+	case "configWarning", "account/updated", "account/rateLimits/updated", "skills/changed":
+		if json.Valid(raw) {
+			return ""
 		}
+		return DisconnectMalformedEnvelope
+	default:
+		return DisconnectUnsupportedEvent
 	}
 }
 

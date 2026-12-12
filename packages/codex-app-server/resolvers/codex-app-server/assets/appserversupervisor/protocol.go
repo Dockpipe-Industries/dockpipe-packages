@@ -43,6 +43,7 @@ type InitializationConfig struct {
 	ReasoningEffort      string
 	StableWire           bool
 	inspectionOnly       bool
+	threadAction         *threadActionObservation
 }
 
 func (c InitializationConfig) validate() error {

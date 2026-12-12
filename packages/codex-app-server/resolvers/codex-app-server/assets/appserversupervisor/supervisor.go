@@ -734,6 +734,9 @@ func (s *Supervisor) startReserved(ctx context.Context, emitReady bool) error {
 		if s.initialization.inspectionOnly {
 			notificationHandler = inspectionNotifications()
 			requestHandler = nil
+			if s.initialization.threadAction != nil {
+				notificationHandler = s.initialization.threadAction.handleNotification
+			}
 		}
 		client := newProtocolClientWithHandlers(stdin, stdout, s.deadlines.Liveness, func(reason DisconnectReason) {
 			if reason == DisconnectRequestDeadline && errors.Is(startupCtx.Err(), context.DeadlineExceeded) {
