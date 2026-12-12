@@ -88,7 +88,9 @@ class History:
                 approval_id TEXT DEFAULT '',
                 approval_text TEXT DEFAULT '',
                 input INTEGER,
-                output INTEGER
+                output INTEGER,
+                cached_input INTEGER,
+                reasoning_output INTEGER
             );
             CREATE INDEX IF NOT EXISTS conversation_runs ON runs(conversation);
             CREATE TABLE IF NOT EXISTS messages (
@@ -108,6 +110,11 @@ class History:
                 self.db.execute("UPDATE runs SET source='worker' WHERE parent!=''")
             if "read_only" not in columns:
                 self.db.execute("ALTER TABLE runs ADD COLUMN read_only INTEGER DEFAULT 1")
+            for field in ("cached_input", "reasoning_output"):
+                if field not in columns:
+                    # NULL preserves unknown usage in history created before
+                    # providers supplied these included token subsets.
+                    self.db.execute(f"ALTER TABLE runs ADD COLUMN {field} INTEGER")
 
         if owner:
             with self.db:

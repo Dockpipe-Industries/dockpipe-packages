@@ -37,6 +37,22 @@ a new conversation to change its model or effort. Account, rate limit, skill and
 configured plugin and MCP views are read-only. Each lookup launches the selected
 provider on request and can contact its service. Results are transient.
 
+For a lead that supports images, enter a prompt and choose **Context → Send image**.
+Select one still PNG or JPEG up to 512 KiB and 4096 × 4096 pixels. Agents
+re-encodes the pixels, then previews the actual attachment and destination
+before sending. The selected model must accept images. Only the lead receives
+the attachment. Local history retains the text prompt and an attachment
+notice. Restoring the prompt restores text alone. The provider may retain
+the image as part of its native thread.
+
+**Chat options → Command output** shows read-only output by run for providers
+that offer it. Output can include sensitive information. Agents holds previews
+in memory for up to 16 recently active runs across chats, with at most 64 KiB
+of text per run plus a truncation notice. Clear the current chat's output in
+the viewer or exit Agents to clear all previews. Later output can still appear.
+The viewer sends no commands. A provider can independently include command
+results in its transcript or assistant messages.
+
 **Chat options → Review plans and diffs** opens the plan steps and patch
 previews already received from Codex. The viewer is read-only. A preview may
 be truncated and does not establish which changes reached disk.
@@ -144,6 +160,14 @@ decision. The provider can still reject the action. The terminal status
 is `success`, `failure`, `cancelled` or `unknown`. The client limits output
 to 256 KiB per line, 8 MiB and 50,000 events per turn. Timeout is 30 minutes
 with a five-second cancellation grace period. Providers may impose lower limits.
+
+A provider advertising `image` accepts an optional `image` field on start
+with a canonical base64 PNG or JPEG data URL. The complete request including
+the attachment must fit in 1 MiB. Agents requests `terminal_output: true` on
+start only from providers advertising `terminal_output`. Only those runs
+can emit `terminal` events with a nonempty `text` field. A `usage` event may
+include `cached_input` and `reasoning_output` as additional details of the
+reported input and output counts. Agents does not add these to the totals.
 
 A writable provider advertising `question` can ask one non-secret question at
 a time. Codex CLI 0.144.1 lists `default_mode_request_user_input` as under

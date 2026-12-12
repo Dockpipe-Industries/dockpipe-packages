@@ -33,8 +33,8 @@ The supervisor negotiates initialize/initialized and validates provider-backed
 model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
-resume, cancel, model, reasoning, read_only, steer, approval and question. The inventory deliberately
-does not equate those eight declarations with the entire App Server or Codex UI.
+resume, cancel, model, reasoning, read_only, steer, approval, question, image
+and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
@@ -43,10 +43,12 @@ The largest current differences are:
   Provider-native fork, thread listing, archive and global search remain open.
 - Model text input and capability-gated reasoning choices are validated by the
   adapter against the provider catalog. The picker lists models and their effort options on demand.
-- Context and file attachment copy reviewed UTF-8 text; images and audio are absent.
-- Tool labels, bounded plan/diff text previews and token summaries omit terminal
-  output, interactive diff/plan actions, review flows, cache accounting, costs
-  and detailed usage. Rate limits are available for supported accounts.
+- Context supports reviewed UTF-8 text and one PNG or JPEG for a capable
+  lead. Multiple images and audio are absent.
+- Command output is read-only and transient. Interactive terminal, diff and
+  plan actions and review flows remain open. Reported token details include
+  cached input and reasoning output when available. Cost reporting is absent.
+  Rate limits are available for supported accounts.
 - Approval decisions have a source route, but complete action/scope rendering,
   richer permission requests, multi-question forms and MCP elicitation need work.
 - Package-owned readonly workers are separate provider calls; they do not establish

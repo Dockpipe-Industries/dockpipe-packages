@@ -1000,7 +1000,16 @@
     {
       "id": "ServerNotification:item/commandExecution/outputDelta",
       "schema_file": "ServerNotification.json",
-      "operation": "item/commandExecution/outputDelta"
+      "operation": "item/commandExecution/outputDelta",
+      "status": "implemented",
+      "ui": "Chat options > Command output",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"item/commandExecution/outputDelta\""
+        }
+      ],
+      "limitation": "Opt-in read-only command output, bounded and omitted from saved messages."
     },
     {
       "id": "ServerNotification:item/commandExecution/terminalInteraction",
@@ -1441,16 +1450,16 @@
     {
       "id": "desktop:multimodal",
       "operation": "turn/start image input",
-      "ui": "Attach a text file",
+      "ui": "Context > Send image",
       "test": "README.md native matrix: multimodal",
       "anchors": [
         {
-          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_composer.py",
-          "symbol": "attach_file"
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_send_image"
         }
       ],
-      "supported_route": "UTF-8 text attachment",
-      "limitation": "UTF-8 text up to 32 KiB only; images, audio and rich attachment transport missing."
+      "supported_route": "One reviewed PNG or JPEG with a text prompt to the selected lead",
+      "limitation": "Single image up to 512 KiB and 4096 × 4096. No audio, multi-image or image steering controls."
     },
     {
       "id": "desktop:context",
@@ -1484,16 +1493,16 @@
     {
       "id": "desktop:tools-terminal",
       "operation": "item/commandExecution/outputDelta + command/exec",
-      "ui": "Activity tool labels",
+      "ui": "Chat options > Command output",
       "test": "README.md native matrix: tools-terminal",
       "anchors": [
         {
-          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_run_panel.py",
-          "symbol": "RunPanel"
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_terminal.py",
+          "symbol": "TerminalDialog"
         }
       ],
-      "supported_route": "Tool activity labels",
-      "limitation": "Tool names are shown; no full output stream, terminal session, resize or stdin controls."
+      "supported_route": "Command output deltas and completed command summaries in a transient read-only viewer",
+      "limitation": "Output is bounded. No independent terminal session, resize or stdin controls."
     },
     {
       "id": "desktop:files-diffs",
@@ -1596,7 +1605,7 @@
         }
       ],
       "supported_route": "thread/tokenUsage/updated and on-demand account rate limits",
-      "limitation": "Input/output token summary exists; cache/cost/account quota and detailed usage missing."
+      "limitation": "Input, output, cached input and reasoning token counts when reported. No calculated cost or complete billing history."
     },
     {
       "id": "desktop:settings",

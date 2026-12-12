@@ -2,6 +2,8 @@
 
 from concurrent.futures import Future
 from copy import deepcopy
+import base64
+import binascii
 import json
 import re
 import sqlite3
@@ -11,12 +13,15 @@ import time
 import uuid
 
 from history import History, LIVE
+from terminal_output import TerminalOutput
 from turn import EFFORTS, Turn
 
 
 UNSENT_SOURCES = {"prompt": "unsent_prompt", "summary": "unsent_summary"}
 MAX_WORKERS = 4
 MAX_PROMPT = 100_000
+MAX_IMAGE_BYTES = 512 * 1024
+MAX_IMAGE_REQUEST_BYTES = 1024 * 1024
 MAX_CHILDREN = 8
 # Includes JSON escaping of an 8 KiB objective and its envelope.
 MAX_PROPOSAL_BYTES = 64 * 1024
@@ -33,6 +38,31 @@ class PartialStartError(ValueError):
 def validate_text(value, limit=MAX_PROMPT):
     if not isinstance(value, str) or "\0" in value or len(value.encode("utf-8")) > limit:
         raise ValueError(f"Expected text up to {limit} UTF-8 bytes.")
+
+
+def validate_image(image):
+    """Accept one canonical inline PNG/JPEG envelope; never read a file path.
+
+    The provider owns image decoding. This boundary validates the MIME envelope,
+    strict standard base64, canonical padding and a 512 KiB decoded budget.
+    """
+    if not isinstance(image, str):
+        raise ValueError("Expected an inline PNG or JPEG image.")
+    prefixes = ("data:image/png;base64,", "data:image/jpeg;base64,")
+    prefix = next((value for value in prefixes if image.startswith(value)), None)
+    if prefix is None:
+        raise ValueError("Expected an inline PNG or JPEG image.")
+    encoded = image[len(prefix):]
+    if not encoded or len(encoded) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
+        raise ValueError("Image must contain at most 512 KiB.")
+    try:
+        decoded = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise ValueError("Image must use canonical base64.") from error
+    if len(decoded) > MAX_IMAGE_BYTES:
+        raise ValueError("Image must contain at most 512 KiB.")
+    if base64.b64encode(decoded).decode("ascii") != encoded:
+        raise ValueError("Image must use canonical base64.")
 
 
 def validate_model(provider_id, model):
@@ -70,6 +100,7 @@ class Backend(History):
         self.seen_decisions = {}
         self.pending_receipts = {}
         self.questions = {}
+        self._terminal = TerminalOutput()
 
     def _provider(self, name):
         provider = self.providers.get(name)
@@ -225,11 +256,23 @@ class Backend(History):
 
                 self.db.execute(f"UPDATE conversations SET {field}=? WHERE id=?", (value, cid))
 
+    def terminal_output(self, cid, selected=None):
+        with self.lock:
+            if not self.owner:
+                raise ValueError("Command output is available only in the active chat window.")
+            self.conversation(cid)
+            return self._terminal.read(cid, selected)
+
+    def clear_terminal_output(self, cid):
+        with self.lock:
+            self._terminal.discard({cid})
+
     def delete(self, cid):
         with self.lock, self.db:
             if self.live(cid):
                 raise ValueError("Stop all tasks before deleting the conversation.")
             self.db.execute("DELETE FROM conversations WHERE id=?", (cid,))
+            self.clear_terminal_output(cid)
 
     def preview_retention(self, days):
         if type(days) is not int or not 1 <= days <= 36500:
@@ -248,6 +291,7 @@ class Backend(History):
             if preview != expected:
                 raise ValueError("The archive changed. Review the selection again.")
             self.db.executemany("DELETE FROM conversations WHERE id=?", [(row["id"],) for row in preview])
+            self._terminal.discard({row["id"] for row in preview})
 
     def _targets(self, chat, require_both=False):
         targets = [self._provider(chat["lead"])]
@@ -285,6 +329,8 @@ class Backend(History):
             "read_only": read_only,
             "state_dir": str(directory),
         }
+        if "terminal_output" in provider.capabilities:
+            request["terminal_output"] = True
         if model:
             request["model"] = model
         reasoning = json.loads(chat["reasoning"]).get(provider.id)
@@ -370,9 +416,36 @@ class Backend(History):
                 raise PartialStartError(f"Could not start {missing}. Check activity before sending again.")
             raise WorkerStartError("No tasks could start. Your draft was retained.")
 
-    def send(self, cid, prompt, model="", broadcast=False, preserve_draft=False, read_only=False):
+    def send(self,
+        cid,
+        prompt,
+        model="",
+        broadcast=False,
+        preserve_draft=False,
+        read_only=False,
+        image=None,
+        expected_image_route=None):
+        """Dispatch text and optionally one transient image to the single lead.
+
+        Images are never written to history or restored with a prompt. An optional
+        reviewed (lead, model, reasoning) tuple must still match saved settings.
+        """
         with self.lock, self.db:
             chat = self.conversation(cid)
+            if image is not None:
+                validate_image(image)
+                if broadcast or preserve_draft:
+                    raise ValueError("Images require a single lead send, outside worker summaries.")
+                if "image" not in self._provider(chat["lead"]).capabilities:
+                    raise ValueError("This provider cannot receive images.")
+                if expected_image_route is not None:
+                    saved_model = json.loads(chat["models"]).get(chat["lead"], "")
+                    saved_reasoning = json.loads(chat["reasoning"]).get(chat["lead"], "")
+                    route = (chat["lead"], saved_model, saved_reasoning)
+                    if expected_image_route != route or (model and model != saved_model):
+                        raise ValueError("The image route changed. Review the attachment again.")
+            elif expected_image_route is not None:
+                raise ValueError("The reviewed image is no longer attached.")
             if self.live(cid):
                 raise ValueError("A turn is already active. Steer it or wait for completion.")
             targets = self._targets(chat, require_both=broadcast)
@@ -411,8 +484,18 @@ class Backend(History):
                             "The user must approve before dispatch. Available IDs: "
                             + ", ".join(workers)
                         )
+                if image is not None:
+                    request["image"] = image
+                    # Count the final envelope, including automatic context and
+                    # capability fields, exactly as Turn serializes its stdin line.
+                    size = len(json.dumps(request, ensure_ascii=False).encode("utf-8")) + 1
+                    if size > MAX_IMAGE_REQUEST_BYTES:
+                        raise ValueError("The complete image request exceeds 1 MiB.")
                 source = "summary" if preserve_draft else "prompt"
-                scheduled.append(self._schedule(cid, provider, prompt, request, source=source))
+                rid, turn = self._schedule(cid, provider, prompt, request, source=source)
+                if image is not None:
+                    self.append(rid, "system", "Image attachment included in this send attempt. Image data is not saved or restored.")
+                scheduled.append((rid, turn))
 
             if chat["title"] == "New conversation":
                 title = "Chat " + cid[:6]
@@ -654,11 +737,19 @@ class Backend(History):
                     raise ValueError("Unexpected provider thread.")
             elif kind == "delta":
                 self.append(rid, "assistant", event["text"])
+            elif kind == "terminal":
+                if not self.turns[rid].request.get("terminal_output"):
+                    raise ValueError("Unexpected terminal output.")
+                if self.owner:
+                    self._terminal.append(run, event["text"])
             elif kind == "tool":
                 self.append(rid, "tool", event["text"])
             elif kind == "usage":
-                self.db.execute("UPDATE runs SET input=?,output=? WHERE id=?",
-                                (event["input"], event["output"], rid))
+                # Usage replaces the latest reported call; omitted optional
+                # subsets become unknown instead of retaining an earlier value.
+                self.db.execute("""
+                    UPDATE runs SET input=?,output=?,cached_input=?,reasoning_output=? WHERE id=?
+                """, (event["input"], event["output"], event.get("cached_input"), event.get("reasoning_output"), rid))
             elif kind in ("decision_received", "answer_received"):
                 receipts = self.pending_receipts.get(rid, {})
                 choice = receipts.get(event["id"])
@@ -823,6 +914,7 @@ class Backend(History):
     def close(self):
         with self.lock:
             self.owner = False
+            self._terminal = TerminalOutput()
             inspections = list(self.inspections.items())
             for future, _ in inspections:
                 future.cancel()

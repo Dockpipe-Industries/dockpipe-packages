@@ -55,6 +55,28 @@ def usage_label(run):
     return f"{input_count} in · {output_count} out"
 
 
+def usage_subset_label(run):
+    """Label known subsets without adding them to the main token counters."""
+    parts = []
+    cached = run.get("cached_input")
+    reasoning = run.get("reasoning_output")
+    if type(cached) is int and cached >= 0:
+        parts.append(f"{cached:,} cached included in input")
+    if type(reasoning) is int and reasoning >= 0:
+        parts.append(f"{reasoning:,} reasoning included in output")
+    return " · ".join(parts)
+
+
+def usage_tooltip(run):
+    """Explain the scope of the latest reported usage without estimating cost."""
+    parts = [usage_label(run)]
+    subsets = usage_subset_label(run)
+    if subsets:
+        parts.append(subsets)
+    parts.append("Latest provider-reported counters. Included subsets are not additional tokens.")
+    return "\n".join(parts)
+
+
 def text_color(palette, first, second, ratio):
     """Blend two application palette roles with the given foreground weight."""
     primary = palette.color(first)

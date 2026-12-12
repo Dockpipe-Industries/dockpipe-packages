@@ -13,7 +13,15 @@ from PySide6.QtWidgets import (
 )
 
 from ui_activity import ActivityList, ITEM_DATA
-from ui_common import STOPPABLE_STATUSES, plain_label, provider_name, status_label, usage_label
+from ui_common import (
+    STOPPABLE_STATUSES,
+    plain_label,
+    provider_name,
+    status_label,
+    usage_label,
+    usage_subset_label,
+    usage_tooltip,
+)
 from ui_question import QuestionDialog
 
 
@@ -58,6 +66,10 @@ class RunPanel(QWidget):
 
         self.details = plain_label("", "muted")
         layout.addWidget(self.details)
+        self.token_details = plain_label("", "muted")
+        self.token_details.setWordWrap(True)
+        self.token_details.setAccessibleName("Included token usage")
+        layout.addWidget(self.token_details)
 
         actions = QHBoxLayout()
         self.review = QPushButton("Review decision…")
@@ -97,6 +109,10 @@ class RunPanel(QWidget):
             )
             rows.append((run["id"], values))
         self.runs.replace_rows(rows)
+        for index in range(self.runs.topLevelItemCount()):
+            item = self.runs.topLevelItem(index)
+            run = self._runs.get(item.data(0, ITEM_DATA), {})
+            item.setToolTip(2, usage_tooltip(run))
         self.delegate_button.setEnabled(can_delegate and bool(worker_options) and not budget_reached)
         self.worker_status.setVisible(budget_reached)
         self._update_actions()
@@ -152,6 +168,10 @@ class RunPanel(QWidget):
             details = ""
         self.details.setText(details)
         self.details.setVisible(bool(details))
+        subsets = usage_subset_label(run)
+        self.token_details.setText(subsets)
+        self.token_details.setToolTip(usage_tooltip(run))
+        self.token_details.setVisible(bool(subsets))
 
     def _review(self):
         run = self._selected_run()

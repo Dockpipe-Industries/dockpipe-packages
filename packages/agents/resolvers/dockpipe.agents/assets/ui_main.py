@@ -7,6 +7,7 @@ from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
     QHBoxLayout,
     QInputDialog,
     QLineEdit,
@@ -34,9 +35,11 @@ from ui_common import (
 )
 from ui_composer import Composer, confirm_text
 from ui_find import TranscriptSearch
+from ui_image import ImageSendTarget, confirm_image, load_image
 from ui_run_panel import RunPanel
 from ui_search import WorkspaceSearch
 from ui_threads import ThreadSidebar
+from ui_terminal import TerminalDialog
 from ui_transcript import EarlierMessages, Transcript
 
 
@@ -140,6 +143,7 @@ class ConversationWindow(AgentsSurface):
         self.find_transcript = menu.addAction("Find in transcript", self._focus_transcript_search)
         self.find_transcript.setShortcut(QKeySequence.StandardKey.Find)
         self.fork = menu.addAction("Fork selected text into new draft…", self._fork_selection)
+        self.view_terminal = menu.addAction("Command output…", self._open_terminal)
         self.review_updates = menu.addAction("Review plans and diffs…", self._open_activity_previews)
         menu.addSeparator()
         self.rename = menu.addAction("Rename…", self._rename_thread)
@@ -222,6 +226,7 @@ class ConversationWindow(AgentsSurface):
         context_menu = QMenu(self.context)
         context_menu.addAction("Add text…", self.composer.add_context)
         context_menu.addAction("Attach text file…", self.composer.attach_file)
+        self.send_image = context_menu.addAction("Send image…", self._send_image)
         self.context.setMenu(context_menu)
         composer_toolbar.addWidget(self.context)
         composer_toolbar.addStretch(1)
@@ -655,6 +660,10 @@ class ConversationWindow(AgentsSurface):
         self.stop.setVisible(any(self._can_cancel(run) for run in self._runs))
         self.thread_options.setEnabled(bool(conversation))
         self.find_transcript.setEnabled(bool(conversation))
+        self.view_terminal.setVisible(any(
+            "terminal_output" in provider.get("capabilities", ()) for provider in self._providers.values()
+        ))
+        self.view_terminal.setEnabled(bool(conversation))
         self.review_updates.setEnabled(bool(self._activity_previews))
         if not conversation:
             self.transcript_search.hide()
@@ -718,6 +727,14 @@ class ConversationWindow(AgentsSurface):
 
         self._open_thread(identity)
         self.composer.setFocus()
+
+    def _open_terminal(self):
+        conversation = self._conversation()
+        if not conversation:
+            return
+        dialog = TerminalDialog(self, self.backend, conversation, self._providers)
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.show()
 
     def _open_activity_previews(self):
         if self._activity_previews:
@@ -844,6 +861,9 @@ class ConversationWindow(AgentsSurface):
         )
         self.send_read_only.setVisible(read_only_available)
         self.send_read_only.setEnabled(ready and read_only_available)
+        supports_image = "image" in lead.get("capabilities", ())
+        self.send_image.setVisible(supports_image)
+        self.send_image.setEnabled(ready and supports_image and (not writes_paused or read_only_available))
         both = self._broadcast_providers()
         self.broadcast.setEnabled(ready and bool(both))
         self.broadcast.setToolTip(
@@ -882,6 +902,64 @@ class ConversationWindow(AgentsSurface):
 
         self._submit(outbound, False, read_only=True)
 
+    def _image_target(self, snapshot, read_only=None):
+        conversation = next(
+            (chat for chat in snapshot.get("conversations", ()) if chat["id"] == self.conversation_id),
+            {},
+        )
+        lead_id = conversation.get("lead")
+        provider = next((item for item in snapshot.get("providers", ()) if item["id"] == lead_id), {})
+        capabilities = provider.get("capabilities", ())
+        draft = self.composer.toPlainText()
+        writes_paused = bool(snapshot.get("active_writer") or snapshot.get("uncertain_writer"))
+        if read_only is None:
+            read_only = writes_paused
+        if (
+            not conversation
+            or conversation.get("archived")
+            or not draft.strip()
+            or not provider
+            or provider.get("error")
+            or "image" not in capabilities
+            or (read_only and "read_only" not in capabilities)
+            or (writes_paused and not read_only)
+            or self._conversation_has_live_runs(conversation, snapshot)
+        ):
+            return None, provider
+        return ImageSendTarget(
+            conversation["id"], lead_id, draft, conversation.get("models", {}).get(lead_id, ""),
+            conversation.get("reasoning", {}).get(lead_id, ""), read_only,
+        ), provider
+
+    def _send_image(self):
+        if not self.send_image.isEnabled() or not self._save_model() or self._model_dirty:
+            return
+        try:
+            target, provider = self._image_target(self.backend.snapshot())
+            if target is None:
+                raise ValueError("The current lead cannot send an image in this chat.")
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Choose one image", "", "PNG and JPEG images (*.png *.jpg *.jpeg)",
+            )
+            if not path:
+                return
+            attachment = load_image(path)
+            name = provider.get("name") or target.lead
+            if not confirm_image(self, attachment, target, name):
+                return
+            current, _ = self._image_target(self.backend.snapshot(), read_only=target.read_only)
+            if current != target or self._model_dirty:
+                raise ValueError("The draft or provider settings changed. Review the image and message again.")
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        outbound = target.conversation, target.lead, target.draft.strip(), target.model
+        self._submit(
+            outbound, False, read_only=target.read_only, image=attachment.data_url,
+            expected_image_route=target.expected_route,
+        )
+
     def _broadcast_providers(self):
         providers = self._ready_providers()
         if len(providers) != 2 or any("read_only" not in item.get("capabilities", []) for item in providers):
@@ -905,13 +983,17 @@ class ConversationWindow(AgentsSurface):
 
         self._submit(outbound, True)
 
-    def _submit(self, outbound, broadcast, read_only=False):
+    def _submit(self, outbound, broadcast, read_only=False, *, image=None, expected_image_route=None):
         conversation_id, _, prompt, model = outbound
         if not self._save_model():
             return
 
         try:
-            self.backend.send(conversation_id, prompt, model=model, broadcast=broadcast, read_only=read_only)
+            image_options = {}
+            if image is not None:
+                image_options.update(image=image, expected_image_route=expected_image_route)
+            self.backend.send(conversation_id, prompt, model=model, broadcast=broadcast, read_only=read_only,
+                              **image_options)
         except PartialStartError as error:
             self._clear_dispatched_draft()
             self._show_error(str(error))

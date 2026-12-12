@@ -60,7 +60,7 @@ def decode(line, inspection=False):
         raise ValueError("Expected a provider event.")
 
     kind = event.get("type")
-    allowed = ("thread", "delta", "tool", "approval", "decision_received", "question", "answer_received", "usage", "done")
+    allowed = ("thread", "delta", "tool", "terminal", "approval", "decision_received", "question", "answer_received", "usage", "done")
     if inspection:
         allowed = ("option", "done")
     if not isinstance(kind, str) or kind not in allowed:
@@ -88,12 +88,14 @@ def decode(line, inspection=False):
         raise ValueError("Expected a thread identity.")
     if kind in ("approval", "decision_received") and not 0 < len(event.get("id", "")) <= 512:
         raise ValueError("Expected an approval identity.")
-    if kind in ("approval", "tool", "delta") and not event.get("text"):
+    if kind in ("approval", "tool", "delta", "terminal") and not event.get("text"):
         raise ValueError("Empty provider message.")
     if kind == "done" and (not isinstance(event.get("status"), str) or event["status"] not in TERMINAL):
         raise ValueError("Invalid terminal status.")
     if kind == "usage":
-        for field in ("input", "output"):
+        for field in ("input", "output", "cached_input", "reasoning_output"):
+            if field not in event and field in ("cached_input", "reasoning_output"):
+                continue
             count = event.get(field)
             if type(count) is not int or not 0 <= count < 2**63:
                 raise ValueError("Invalid token usage.")
