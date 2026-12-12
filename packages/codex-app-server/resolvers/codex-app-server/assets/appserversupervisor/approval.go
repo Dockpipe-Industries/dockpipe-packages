@@ -49,7 +49,7 @@ type pendingRequest struct {
 	prompt           *providersession.UserInputPrompt
 	input            *pendingUserInputState
 	decisionInFlight bool
-	decision         string
+	denialDone       chan struct{}
 	expired          bool
 	expiresAt        time.Time
 	cancelResponse   context.CancelFunc
@@ -761,8 +761,12 @@ func (s *Supervisor) Decide(parent context.Context, decision providersession.App
 	client := s.client
 	ctx, cancel := pending.beginResponse(parent, decision.Decision)
 	providerID, result := pending.providerID, pending.decisionResult(decision.Decision)
+	denialDone := pending.denialDone
 	s.mu.Unlock()
 	defer cancel()
+	if denialDone != nil {
+		defer close(denialDone)
+	}
 	if result == nil {
 		s.fail(DisconnectApprovalDenied)
 		return ErrDecisionUnavailable
@@ -787,7 +791,9 @@ func (s *Supervisor) Decide(parent context.Context, decision providersession.App
 func (pending *pendingRequest) beginResponse(parent context.Context, decision string) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithDeadline(parent, pending.expiresAt)
 	pending.decisionInFlight = true
-	pending.decision = decision
+	if decision == providersession.DecisionDeny {
+		pending.denialDone = make(chan struct{})
+	}
 	pending.cancelResponse = cancel
 	return ctx, cancel
 }
@@ -825,7 +831,7 @@ func (s *Supervisor) rejectDecision(reason DisconnectReason) error {
 func (s *Supervisor) expirePending(correlation providersession.Correlation) {
 	s.mu.Lock()
 	if s.state == providersession.StateDisconnected || s.lifecycle.pending == nil ||
-		s.lifecycle.pending.correlation != correlation || s.lifecycle.pending.expired {
+		s.lifecycle.pending.correlation != correlation || s.lifecycle.pending.expired || s.lifecycle.pending.timer == nil {
 		s.mu.Unlock()
 		return
 	}
@@ -882,10 +888,22 @@ func (s *Supervisor) handleServerRequestResolved(params eventParams) DisconnectR
 	}
 	if pending.timer != nil {
 		pending.timer.Stop()
+		pending.timer = nil
 	}
-	if pending.decision == providersession.DecisionDeny {
+	if pending.denialDone != nil {
+		// Keep the reader here until Decide finishes auditing delivery.
+		// Disconnecting on the acknowledgement would close audit admission,
+		// and continuing to read could incorrectly advance the denied turn.
+		done, transportClosed := pending.denialDone, s.client.done
 		s.mu.Unlock()
-		return DisconnectApprovalDenied
+		select {
+		case <-done:
+			return DisconnectApprovalDenied
+		case <-transportClosed:
+			return ""
+		case <-s.shutdownDone:
+			return ""
+		}
 	}
 	s.lifecycle.pending = nil
 	s.state = providersession.StateRunning

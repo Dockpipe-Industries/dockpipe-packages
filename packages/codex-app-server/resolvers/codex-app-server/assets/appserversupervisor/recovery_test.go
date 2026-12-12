@@ -947,7 +947,15 @@ func TestRecoveryPolicyCancellationDisconnectsInitializedChild(t *testing.T) {
 	scanner := bufio.NewScanner(child.stdinR)
 	_ = awaitRecoveryRPC(t, child, scanner, started, "initialize", 1)
 	_, _ = child.stdoutW.Write([]byte(response(1, `{"userAgent":"codex/0.144.1","codexHome":"C:/codex","platformFamily":"windows","platformOs":"windows"}`)))
-	_ = awaitRecoveryFrame(t, child, scanner, started)
+	// Start may complete as soon as the pipe transfers the notification,
+	// before the fixture scanner forwards it. Check that result separately.
+	data := awaitRecoveryFrame[error](t, child, scanner, nil)
+	var notification struct {
+		Method string `json:"method"`
+	}
+	if err := json.Unmarshal(data, &notification); err != nil || notification.Method != "initialized" {
+		t.Fatalf("expected initialized notification, got %s (%v)", data, err)
+	}
 	if err := awaitRecoveryResult(t, child, started); err != nil {
 		t.Fatal(err)
 	}
