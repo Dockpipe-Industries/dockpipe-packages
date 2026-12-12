@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"dockpipe.packages/codex-app-server/providersession"
@@ -174,6 +175,7 @@ func (s *Supervisor) loadModelCatalog(ctx context.Context) (providersession.Mode
 	if reason != "" {
 		return providersession.ModelReasoningCatalog{}, s.rejectModelPolicy(reason)
 	}
+	defaultModel, imageModels := advertisedModelMetadata(result)
 
 	s.mu.Lock()
 	if !s.policySelectionReadyLocked(client) {
@@ -182,7 +184,8 @@ func (s *Supervisor) loadModelCatalog(ctx context.Context) (providersession.Mode
 	}
 	stored := cloneModelReasoningCatalog(catalog)
 	s.modelCatalog = &stored
-	s.defaultModel = advertisedDefaultModel(result)
+	s.defaultModel = defaultModel
+	s.imageModels = imageModels
 	s.mu.Unlock()
 	return cloneModelReasoningCatalog(catalog), nil
 }
@@ -739,6 +742,7 @@ type modelCatalogEntry struct {
 	ID                        string            `json:"id"`
 	IsDefault                 bool              `json:"isDefault"`
 	SupportedReasoningEfforts []json.RawMessage `json:"supportedReasoningEfforts"`
+	InputModalities           json.RawMessage   `json:"inputModalities"`
 }
 
 // PreferredModelReasoning selects a provider-advertised default for a fresh
@@ -777,19 +781,32 @@ func (s *Supervisor) PreferredModelReasoning(ctx context.Context, requested, eff
 	return model, effort, nil
 }
 
-func advertisedDefaultModel(result json.RawMessage) string {
+// advertisedModelMetadata is called only after the reasoning catalog validates.
+// Missing modalities or ambiguous model IDs have no image capability.
+func advertisedModelMetadata(result json.RawMessage) (string, map[string]bool) {
 	var response modelCatalogResponse
 	if json.Unmarshal(result, &response) != nil {
-		return ""
+		return "", nil
 	}
 	var defaultModel string
+	models := make(map[string]bool, len(response.Data))
 	for _, raw := range response.Data {
 		var model modelCatalogEntry
-		if json.Unmarshal(raw, &model) == nil && model.IsDefault && (defaultModel == "" || model.ID < defaultModel) {
+		if json.Unmarshal(raw, &model) != nil {
+			continue
+		}
+		if model.IsDefault && (defaultModel == "" || model.ID < defaultModel) {
 			defaultModel = model.ID
 		}
+		if _, duplicate := models[model.ID]; duplicate {
+			models[model.ID] = false
+			continue
+		}
+		var modalities []string
+		models[model.ID] = json.Unmarshal(model.InputModalities, &modalities) == nil &&
+			len(modalities) == 2 && slices.Contains(modalities, "text") && slices.Contains(modalities, "image")
 	}
-	return defaultModel
+	return defaultModel, models
 }
 
 type modelCatalogEffort struct {

@@ -24,19 +24,21 @@ const (
 var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
 type inputMessage struct {
-	Version   int     `json:"v"`
-	Operation string  `json:"op"`
-	Section   string  `json:"section"`
-	Prompt    string  `json:"prompt"`
-	Model     string  `json:"model"`
-	Reasoning string  `json:"reasoning"`
-	Thread    string  `json:"thread"`
-	ReadOnly  bool    `json:"read_only"`
-	StateDir  string  `json:"state_dir"`
-	ID        string  `json:"id"`
-	Text      *string `json:"text,omitempty"`
-	Choice    *string `json:"choice,omitempty"`
-	Allow     *bool   `json:"allow"`
+	Version        int             `json:"v"`
+	Operation      string          `json:"op"`
+	Section        string          `json:"section"`
+	Prompt         string          `json:"prompt"`
+	Image          json.RawMessage `json:"image,omitempty"`
+	Model          string          `json:"model"`
+	Reasoning      string          `json:"reasoning"`
+	Thread         string          `json:"thread"`
+	ReadOnly       bool            `json:"read_only"`
+	TerminalOutput bool            `json:"terminal_output,omitempty"`
+	StateDir       string          `json:"state_dir"`
+	ID             string          `json:"id"`
+	Text           *string         `json:"text,omitempty"`
+	Choice         *string         `json:"choice,omitempty"`
+	Allow          *bool           `json:"allow"`
 }
 
 func decodeMessage(line []byte) (inputMessage, error) {
@@ -53,6 +55,17 @@ func decodeMessage(line []byte) (inputMessage, error) {
 		return message, errors.New("invalid input frame")
 	}
 	return message, nil
+}
+
+func (message inputMessage) inlineImage() (appserversupervisor.InlineImage, error) {
+	if message.Image == nil {
+		return appserversupervisor.InlineImage{}, nil
+	}
+	var dataURL string
+	if err := json.Unmarshal(message.Image, &dataURL); err != nil {
+		return appserversupervisor.InlineImage{}, appserversupervisor.ErrInvalidInlineImage
+	}
+	return appserversupervisor.ParseInlineImage(dataURL)
 }
 
 func validText(value string) bool {
@@ -72,6 +85,8 @@ type outputMessage struct {
 	ID                  string            `json:"id,omitempty"`
 	Input               *uint64           `json:"input,omitempty"`
 	Output              *uint64           `json:"output,omitempty"`
+	CachedInput         *uint64           `json:"cached_input,omitempty"`
+	ReasoningOutput     *uint64           `json:"reasoning_output,omitempty"`
 	Status              string            `json:"status,omitempty"`
 	Efforts             []string          `json:"efforts,omitempty"`
 	Options             *[]questionOption `json:"options,omitempty"`
@@ -87,14 +102,15 @@ const (
 )
 
 type outputStream struct {
-	mutex    sync.Mutex
-	queue    chan outputMessage
-	drained  chan struct{}
-	stalled  chan struct{}
-	stop     func()
-	streamed bool
-	closed   bool
-	failed   atomic.Bool
+	mutex         sync.Mutex
+	queue         chan outputMessage
+	drained       chan struct{}
+	stalled       chan struct{}
+	stop          func()
+	streamed      bool
+	terminalBytes int
+	closed        bool
+	failed        atomic.Bool
 }
 
 func newOutputStream(writer io.Writer, stop func()) *outputStream {
@@ -212,6 +228,28 @@ func (s *outputStream) enqueueLocked(message outputMessage) {
 	}
 }
 
+// The bridge owns one turn. Keep a separate terminal budget so noisy
+// commands cannot consume the entire response budget.
+func (s *outputStream) terminal(text string) {
+	const budget = 64 * 1024
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	remaining := budget - s.terminalBytes
+	if remaining < 0 || text == "" {
+		return
+	}
+	if len(text) > remaining {
+		for remaining > 0 && !utf8.RuneStart(text[remaining]) {
+			remaining--
+		}
+		text = text[:remaining] + "\n[Output truncated]\n"
+		s.terminalBytes = budget + 1
+	} else {
+		s.terminalBytes += len(text)
+	}
+	s.enqueueLocked(outputMessage{Type: "terminal", Text: text})
+}
+
 func (s *outputStream) activity(activity appserversupervisor.TransientActivity) {
 	switch {
 	case activity.Delta != "":
@@ -219,7 +257,10 @@ func (s *outputStream) activity(activity appserversupervisor.TransientActivity) 
 	case activity.Tool != "":
 		s.write(outputMessage{Type: "tool", Text: activity.Tool})
 	case activity.InputTokens != nil && activity.OutputTokens != nil:
-		s.write(outputMessage{Type: "usage", Input: activity.InputTokens, Output: activity.OutputTokens})
+		s.write(outputMessage{
+			Type: "usage", Input: activity.InputTokens, Output: activity.OutputTokens,
+			CachedInput: activity.CachedInputTokens, ReasoningOutput: activity.ReasoningOutputTokens,
+		})
 	}
 }
 
