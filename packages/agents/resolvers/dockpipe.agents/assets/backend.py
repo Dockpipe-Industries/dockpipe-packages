@@ -17,6 +17,10 @@ MAX_PROMPT = 100_000
 MAX_CHILDREN = 8
 
 
+class PartialStartError(ValueError):
+    """At least one worker started and the draft is already consumed."""
+
+
 def validate_text(value, limit=MAX_PROMPT):
     if not isinstance(value, str) or "\0" in value or len(value.encode("utf-8")) > limit:
         raise ValueError(f"Expected text up to {limit} UTF-8 bytes.")
@@ -26,6 +30,8 @@ def validate_model(provider_id, model):
     validate_text(model, 256)
     if provider_id == "codex" and model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", model):
         raise ValueError("Invalid Codex model identifier.")
+    if provider_id == "claude" and model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}", model):
+        raise ValueError("Invalid Claude model identifier.")
 
 
 def report_excerpt(text):
@@ -296,12 +302,15 @@ class Backend(History):
                     self.set_preference("workspace_writer", "")
                 self.db.execute("UPDATE runs SET status='failure' WHERE id=?", (rid,))
                 self.append(rid, "system", "Worker could not start.")
-                failed.append(rid)
+                failed.append(self.run(rid)["provider"])
         if clear_draft_for and len(failed) < len(scheduled):
             self.db.execute("UPDATE conversations SET draft='' WHERE id=?", (clear_draft_for,))
         if failed:
             self.db.commit()
-            raise ValueError("Some tasks could not start. Check activity before retrying.")
+            if len(failed) < len(scheduled):
+                missing = ", ".join(failed)
+                raise PartialStartError(f"Could not start {missing}. Check activity before sending again.")
+            raise ValueError("No tasks could start. Your draft was retained.")
 
     def send(self, cid, prompt, model="", broadcast=False, preserve_draft=False, read_only=False):
         with self.lock, self.db:
@@ -320,8 +329,14 @@ class Backend(History):
             models = json.loads(chat["models"])
             if model and chat["lead"] == "codex" and model != models.get("codex", ""):
                 models["codex"] = model
-                self.edit(cid, models=models)
-                chat = self.conversation(cid)
+                if len(models) > 32:
+                    raise ValueError("Invalid model selection.")
+                if self.db.execute(
+                    "SELECT 1 FROM threads WHERE conversation=? AND provider='codex'", (cid,)
+                ).fetchone():
+                    raise ValueError("Start a new chat to change the bound Codex model.")
+                # Keep the override in the send transaction until every route validates.
+                self.db.execute("UPDATE conversations SET models=? WHERE id=?", (json.dumps(models), cid))
             scheduled = []
             for provider in targets:
                 chosen = models.get(provider.id, "")
@@ -442,6 +457,8 @@ class Backend(History):
                 return
             objective = proposal["objective"]
             validate_text(objective, 8000)
+            if not objective.strip():
+                return
         except (TypeError, ValueError, RecursionError):
             return
         key = uuid.uuid4().hex
@@ -536,6 +553,8 @@ class Backend(History):
             if type(allow) is not bool:
                 raise ValueError("Expected a decision.")
             proposal = self.proposals.get(run_id)
+            if self.storage_failure or not self.owner or (not proposal and run_id not in self.turns):
+                raise ValueError("This decision has expired.")
             if proposal:
                 status = "success"
             else:
@@ -570,8 +589,18 @@ class Backend(History):
             run = self.run(run_id)
             if run["status"] != "running" or "steer" not in self._provider(run["provider"]).capabilities:
                 raise ValueError("Cannot steer this run.")
-            self.turns[run_id].control({"op": "steer", "text": text})
+            turn = self.turns.get(run_id)
+            if not turn or self.storage_failure:
+                raise ValueError("Cannot steer this run.")
             self.append(run_id, "user", text)
+            self.append(run_id, "system", "Steering requested. Delivery unconfirmed.")
+            self.db.commit()
+            try:
+                turn.control({"op": "steer", "text": text})
+            except ValueError:
+                self.append(run_id, "system", "Steering could not be queued.")
+                self.db.commit()
+                raise
 
     def cancel(self, run_id):
         with self.lock, self.db:

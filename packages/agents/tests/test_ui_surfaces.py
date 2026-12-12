@@ -23,7 +23,7 @@ except ModuleNotFoundError as error:
         raise
     raise unittest.SkipTest("PySide6 is required for Qt surface tests.") from error
 
-from backend import Backend
+from backend import Backend, PartialStartError
 from providers import Provider
 from ui_activity import ITEM_DATA
 from ui_main import create_window
@@ -34,6 +34,7 @@ class FakeBackend:
         self.focused = None
         self.calls = []
         self.inspections = []
+        self.read_only_calls = []
         self.state = {
             "workspace": "/workspaces/sample",
             "providers": [
@@ -100,8 +101,10 @@ class FakeBackend:
         conversation = next(item for item in self.state["conversations"] if item["id"] == conversation_id)
         conversation.update(kwargs)
 
-    def send(self, conversation_id, prompt, model="", broadcast=False):
+    def send(self, conversation_id, prompt, model="", broadcast=False, read_only=False):
         self.calls.append((conversation_id, prompt, model, broadcast))
+        if read_only:
+            self.read_only_calls.append(conversation_id)
         self.history.setdefault(conversation_id, []).append({"role": "user", "text": prompt})
         self.edit(conversation_id, draft="")
 
@@ -272,6 +275,91 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(self.backend.calls, [("confirm writer stopped", "previous-run-id")])
         self.assertFalse(chat.confirm_writer.isEnabled())
         self.assertTrue(chat.send.isEnabled())
+
+    def test_failed_model_save_blocks_thread_switch_and_lead_handoff(self):
+        original = self.backend.create()
+        other = self.backend.create()
+        chat = self.show_view("chat", original)
+        chat.model.setText("unsaved-model")
+        chat._mark_model_dirty("unsaved-model")
+        next_lead = chat.lead.findData("peer")
+
+        with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("database is busy")):
+            chat._open_thread(other)
+            self.assertEqual(chat.conversation_id, original)
+            self.assertEqual(chat.model.text(), "unsaved-model")
+            with patch.object(chat, "_confirm", return_value=True):
+                chat._change_lead(next_lead)
+            self.assertEqual(chat.lead.currentData(), "fake")
+            self.assertEqual(chat.model.text(), "unsaved-model")
+            self.assertIn("Model could not be saved", chat.flash.text())
+
+        with patch.object(chat, "_confirm", return_value=True):
+            chat._change_lead(next_lead)
+        self.assertEqual(chat.lead.currentData(), "peer")
+        self.assertEqual(self.backend.state["conversations"][0]["models"], {"fake": "unsaved-model"})
+
+    def test_single_ready_lead_can_send_read_only_while_writes_are_paused(self):
+        conversation_id = self.backend.create()
+        self.backend.state["providers"] = self.backend.state["providers"][:1]
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        self.backend.state["uncertain_writer"] = "previous-run-id"
+        chat = self.show_view("chat", conversation_id)
+        chat.composer.setPlainText("Review the workspace")
+
+        self.assertFalse(chat.send.isEnabled())
+        self.assertFalse(chat.broadcast.isEnabled())
+        self.assertTrue(chat.send_read_only.isEnabled())
+        with patch("ui_main.confirm_text", return_value=False):
+            chat.send_read_only.click()
+        self.assertEqual(self.backend.calls, [])
+
+        with patch("ui_main.confirm_text", return_value=True) as confirm:
+            chat.send_read_only.click()
+        self.assertEqual(confirm.call_args.args[3], "Review the workspace")
+        self.assertEqual(self.backend.read_only_calls, [conversation_id])
+        self.assertEqual(chat.composer.toPlainText(), "")
+
+    def test_fully_rejected_broadcast_preserves_unsent_draft(self):
+        conversation_id = self.backend.create()
+        self.backend.edit(conversation_id, both=True)
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        chat = self.show_view("chat", conversation_id)
+        chat.composer.setPlainText("Unsent prompt")
+
+        with patch.object(self.backend, "send", side_effect=ValueError("Neither provider started.")):
+            with patch("ui_main.confirm_text", return_value=True):
+                chat._broadcast()
+
+        self.assertEqual(chat.composer.toPlainText(), "Unsent prompt")
+        self.assertTrue(chat._draft_pending)
+        self.assertIn("Neither provider started", chat.flash.text())
+        self.assertTrue(chat._save_draft())
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Unsent prompt")
+
+    def test_partial_broadcast_clears_dispatched_draft_and_shows_activity(self):
+        conversation_id = self.backend.create()
+        self.backend.edit(conversation_id, both=True)
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        chat = self.show_view("chat", conversation_id)
+        chat.composer.setPlainText("Shared prompt pending draft save")
+
+        def partial_start(identity, *_args, **_kwargs):
+            self.backend.edit(identity, draft="")
+            self.backend.add_run(identity)
+            raise PartialStartError("Fake provider started. Peer provider did not start.")
+
+        with patch.object(self.backend, "send", side_effect=partial_start):
+            with patch("ui_main.confirm_text", return_value=True):
+                chat._broadcast()
+
+        self.assertEqual(chat.composer.toPlainText(), "")
+        self.assertFalse(chat._draft_timer.isActive())
+        self.assertFalse(chat._draft_pending)
+        self.assertTrue(chat.show_activity.isChecked())
+        self.assertIn("Peer provider did not start", chat.flash.text())
+        self.assertTrue(chat._save_draft())
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "")
 
     def test_stream_updates_preserve_scrolled_position(self):
         conversation_id = self.backend.create()

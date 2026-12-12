@@ -855,8 +855,9 @@
       "id": "ServerRequest:item/tool/requestUserInput",
       "schema_file": "ServerRequest.json",
       "operation": "item/tool/requestUserInput",
-      "status": "version-gated",
-      "limitation": "Experimental or legacy schema surface; disabled by default or unsupported in the narrow adapter. Requires explicit reviewed negotiation."
+      "status": "missing",
+      "limitation": "The supervisor recognizes the request. The bridge terminates with an unknown outcome because the control protocol lacks question replies.",
+      "ui": "No question dialog"
     },
     {
       "id": "ServerRequest:mcpServer/elicitation/request",
@@ -1099,7 +1100,20 @@
     {
       "id": "ServerNotification:serverRequest/resolved",
       "schema_file": "ServerNotification.json",
-      "operation": "serverRequest/resolved"
+      "operation": "serverRequest/resolved",
+      "status": "implemented",
+      "ui": "Review agent request > matching resolution clears the pending approval",
+      "limitation": "Correlated approval resolution only. Native proof pending.",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"serverRequest/resolved\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/main.go",
+          "literal": "\"approval_resolved\""
+        }
+      ]
     },
     {
       "id": "ServerNotification:skills/changed",
@@ -1331,7 +1345,7 @@
       "operation": "account/read + account/login/start + account/logout",
       "ui": "Account status (read only)",
       "test": "README.md native matrix: accounts",
-      "supported_route": "account/read + account/login/start + account/logout",
+      "supported_route": "account/read",
       "limitation": "Provider-owned terminal login required; no account switcher or UI auth refresh."
     },
     {
@@ -1346,7 +1360,7 @@
         }
       ],
       "supported_route": "model/list + turn/start effort",
-      "limitation": "Only the advertised models and supported reasoning values are selectable. Live-provider evidence pending.",
+      "limitation": "The catalog filters effort by model. Manual entry and the separate reasoning menu are checked together by the adapter before provider dispatch. Native evidence pending.",
       "status": "implemented"
     },
     {
@@ -1374,7 +1388,7 @@
           "symbol": "set_threads"
         }
       ],
-      "supported_route": "thread/list + thread/read + thread/fork",
+      "supported_route": "Local conversations and selection-to-draft fork",
       "limitation": "Local transcript-selection fork creates a reviewed unsent draft, not a provider-native thread/fork. No upstream thread browser, rollback or provider history import."
     },
     {
@@ -1388,7 +1402,7 @@
           "symbol": "_refresh"
         }
       ],
-      "supported_route": "thread/list + fuzzyFileSearch",
+      "supported_route": "Local titles and transcript search",
       "limitation": "Local title/provider filtering and current-transcript search exist. Upstream/global history and fuzzy-file search remain missing."
     },
     {
@@ -1402,7 +1416,7 @@
           "symbol": "_toggle_archive"
         }
       ],
-      "supported_route": "thread/archive + thread/unarchive",
+      "supported_route": "Local archive and retention",
       "limitation": "Archive and reviewed retention cleanup affect local metadata/history only; no provider archive/unarchive invocation."
     },
     {
@@ -1416,7 +1430,7 @@
           "symbol": "attach_file"
         }
       ],
-      "supported_route": "turn/start image input",
+      "supported_route": "UTF-8 text attachment",
       "limitation": "UTF-8 text up to 32 KiB only; images, audio and rich attachment transport missing."
     },
     {
@@ -1438,7 +1452,7 @@
       "operation": "turn/plan/updated + item/plan/delta",
       "ui": "Transcript plan update text preview",
       "test": "README.md native matrix: plans",
-      "supported_route": "turn/plan/updated + item/plan/delta",
+      "supported_route": "turn/plan/updated",
       "limitation": "Bounded plan updates now appear as tool text. Interactive plan actions, rich structure and native end-to-end proof remain missing."
     },
     {
@@ -1446,7 +1460,6 @@
       "operation": "review/start",
       "ui": "No review action",
       "test": "README.md native matrix: review",
-      "supported_route": "review/start",
       "limitation": "Need review scope selection, result display and native verification."
     },
     {
@@ -1460,7 +1473,7 @@
           "symbol": "RunPanel"
         }
       ],
-      "supported_route": "item/commandExecution/outputDelta + command/exec",
+      "supported_route": "Tool activity labels",
       "limitation": "Tool names are shown; no full output stream, terminal session, resize or stdin controls."
     },
     {
@@ -1468,7 +1481,7 @@
       "operation": "turn/diff/updated + fs/readFile",
       "ui": "Transcript diff update text preview",
       "test": "README.md native matrix: files-diffs",
-      "supported_route": "turn/diff/updated + fs/readFile",
+      "supported_route": "turn/diff/updated",
       "limitation": "Bounded diff preview text is routed through tool activity. Full file viewer, reviewed apply/revert and native proof remain missing."
     },
     {
@@ -1490,7 +1503,7 @@
       "operation": "skills/list + skills/config/write",
       "ui": "Skills list",
       "test": "README.md native matrix: skills",
-      "supported_route": "skills/list + skills/config/write",
+      "supported_route": "skills/list",
       "limitation": "Configuration and selection remain unavailable."
     },
     {
@@ -1498,16 +1511,16 @@
       "operation": "plugin/list + plugin/install + marketplace/add",
       "ui": "Configured names and status only",
       "test": "README.md native matrix: plugins",
-      "supported_route": "plugin/list + plugin/install + marketplace/add",
-      "limitation": "No plugin/marketplace lifecycle or status surface."
+      "supported_route": "Configured plugin names and status",
+      "limitation": "No install, marketplace or removal actions."
     },
     {
       "id": "desktop:mcp",
       "operation": "mcpServerStatus/list + mcpServer/oauth/login",
       "ui": "Configured names and status only",
       "test": "README.md native matrix: mcp",
-      "supported_route": "mcpServerStatus/list + mcpServer/oauth/login",
-      "limitation": "Tool labels do not supply MCP server status, authentication or elicitation support."
+      "supported_route": "Configured MCP names and status",
+      "limitation": "No authentication or elicitation controls."
     },
     {
       "id": "desktop:automations",
@@ -1515,7 +1528,6 @@
       "status": "unavailable-upstream",
       "ui": "No automation control",
       "test": "README.md native matrix: automations",
-      "supported_route": "Future scheduler integration or separately reviewed upstream capability",
       "limitation": "Unavailable through captured stable protocol; use a separately authorized scheduler integration. This is not a claim that Codex Desktop lacks automations."
     },
     {
@@ -1523,7 +1535,6 @@
       "operation": "remoteControl/status/changed",
       "ui": "No remote control",
       "test": "README.md native matrix: remote",
-      "supported_route": "remoteControl/status/changed",
       "limitation": "No native remote endpoint/session workflow; CLI --remote remains outside Agents."
     },
     {
@@ -1537,7 +1548,7 @@
           "symbol": "_delegate"
         }
       ],
-      "supported_route": "turn/start + provider-native collaboration items",
+      "supported_route": "Package-managed read-only worker requests",
       "limitation": "Package-owned readonly workers are separate provider calls, not provider-native subagent parity."
     },
     {
@@ -1551,7 +1562,7 @@
           "symbol": "DashboardWidget"
         }
       ],
-      "supported_route": "turn/completed + account/rateLimits/updated",
+      "supported_route": "Needs attention dashboard view",
       "limitation": "Local attention views exist; desktop system notifications and upstream rate-limit notifications not qualified."
     },
     {
@@ -1565,7 +1576,7 @@
           "symbol": "RunPanel"
         }
       ],
-      "supported_route": "thread/tokenUsage/updated + account/usage/read",
+      "supported_route": "thread/tokenUsage/updated and on-demand account rate limits",
       "limitation": "Input/output token summary exists; cache/cost/account quota and detailed usage missing."
     },
     {
@@ -1579,7 +1590,6 @@
           "symbol": "_set_default_lead"
         }
       ],
-      "supported_route": "config/read + config/value/write + configRequirements/read",
       "limitation": "Local lead/model/reasoning choices and archived-chat retention review exist; no full provider config or managed-requirement editor."
     },
     {
@@ -1594,7 +1604,6 @@
           "symbol": "_send"
         }
       ],
-      "supported_route": "codex resume / thread/resume",
       "limitation": "Verified idle-state resume only; no arbitrary native picker/import."
     },
     {
@@ -1603,7 +1612,6 @@
       "operation": "codex exec + codex review",
       "ui": "Chat text transport only",
       "test": "README.md native matrix: exec-review",
-      "supported_route": "codex exec + codex review",
       "limitation": "No CLI command facade or review workflow; preserve structured operation boundaries."
     },
     {
@@ -1612,7 +1620,6 @@
       "operation": "codex login/logout/doctor",
       "ui": "Provider terminal",
       "test": "README.md native matrix: auth-doctor",
-      "supported_route": "codex login/logout/doctor",
       "limitation": "User-owned CLI supplies these commands; Agents lacks guided auth/health interaction."
     },
     {
@@ -1621,7 +1628,6 @@
       "operation": "codex apply",
       "ui": "No apply control",
       "test": "README.md native matrix: diff-apply",
-      "supported_route": "codex apply",
       "limitation": "No reviewed patch selection/application; arbitrary shell execution is not a parity route."
     },
     {
@@ -1631,7 +1637,6 @@
       "status": "version-gated",
       "ui": "No remote entry point",
       "test": "README.md native matrix: cloud-remote",
-      "supported_route": "codex cloud + codex remote-control + --remote",
       "limitation": "CLI help labels cloud/remote-control experimental; requires gated upstream contract and native qualification."
     },
     {
@@ -1640,7 +1645,6 @@
       "operation": "codex mcp + codex plugin + codex features",
       "ui": "No extension entry point",
       "test": "README.md native matrix: extensions",
-      "supported_route": "codex mcp + codex plugin + codex features",
       "limitation": "External CLI management remains available separately; no Agents controls."
     },
     {
@@ -1649,7 +1653,6 @@
       "operation": "codex sandbox + --config + --enable/--disable",
       "ui": "Restricted bridge policy",
       "test": "README.md native matrix: policy",
-      "supported_route": "codex sandbox + --config + --enable/--disable",
       "limitation": "Generic CLI overrides are intentionally not passed through; expose only reviewed supported policy choices."
     },
     {
@@ -1714,7 +1717,7 @@
       "status": "implemented",
       "operation": "turn/plan/updated",
       "ui": "Chat options > Review plans and diffs",
-      "test": "packages/agents/tests/test_ui_activity_preview.py",
+      "test": "README.md native matrix: plan-preview",
       "limitation": "Bounded readonly preview only, not full interactive workflow parity. Native evidence pending.",
       "anchors": [
         {
@@ -1725,7 +1728,8 @@
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_activity_preview.py",
           "literal": "def activity_previews("
         }
-      ]
+      ],
+      "portable_test": "packages/agents/tests/test_ui_activity_preview.py"
     },
     {
       "id": "desktop:diff-preview",
@@ -1733,7 +1737,7 @@
       "status": "implemented",
       "operation": "turn/diff/updated",
       "ui": "Chat options > Review plans and diffs",
-      "test": "packages/agents/tests/test_ui_activity_preview.py",
+      "test": "README.md native matrix: diff-preview",
       "limitation": "Bounded readonly preview only, not full interactive workflow parity. Native evidence pending.",
       "anchors": [
         {
@@ -1744,7 +1748,8 @@
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_activity_preview.py",
           "literal": "def activity_previews("
         }
-      ]
+      ],
+      "portable_test": "packages/agents/tests/test_ui_activity_preview.py"
     }
   ],
   "defaults": {

@@ -57,6 +57,51 @@ class TurnProcessTests(unittest.TestCase):
         self.assertEqual(events[-1]["status"], "success")
         self.assertTrue(turn.writer_stopped)
 
+    @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "WNOWAIT"), "Linux process state")
+    def test_forced_stop_reaches_native_claude_and_inherited_child(self):
+        fixture = PACKAGE.parent / "claude-cli/tests/launch_fixture.py"
+        provider = Provider("claude", "Claude", (), fixture)
+        pid_file = self.workspace / "native"
+        child_file = self.workspace / "native.child"
+        events = []
+        turn = Turn(self.workspace, provider, {"v": 1, "op": "start", "prompt": "hang"}, events.append)
+        self.addCleanup(turn.kill)
+        environment = {"FAKE_CLAUDE_PID": str(pid_file), "FAKE_CLAUDE_SCENARIO": "hang"}
+        with patch.dict(os.environ, environment):
+            turn.worker.start()
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if child_file.exists() and child_file.read_text().strip():
+                    break
+                time.sleep(0.02)
+            self.assertTrue(child_file.exists())
+            pids = [int(path.read_text()) for path in (pid_file, child_file)]
+            self.assertTrue(all(os.getpgid(pid) == turn.process.pid for pid in pids))
+            turn.kill()
+            turn.worker.join(timeout=8)
+        self.assertFalse(turn.worker.is_alive())
+        self.assertFalse(turn.writer_stopped)
+        self.assertEqual(events[-1]["status"], "unknown")
+        for pid in pids:
+            status = Path(f"/proc/{pid}/stat")
+            try:
+                state = status.read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                continue
+            self.assertEqual(state, "Z", "native process survived forced teardown")
+
+    def test_cancel_before_launch_has_no_outstanding_writer(self):
+        events = []
+        request = {"v": 1, "op": "start", "state_dir": str(self.workspace)}
+        turn = Turn(self.workspace, self.provider, request, events.append)
+        turn.cancel()
+        turn.worker.start()
+        turn.worker.join(timeout=2)
+        self.assertFalse(turn.worker.is_alive())
+        self.assertIsNone(turn.process)
+        self.assertEqual(events, [{"type": "done", "status": "cancelled"}])
+        self.assertTrue(turn.writer_stopped)
+
     @unittest.skipUnless(os.name == "posix", "POSIX process group fixture")
     def test_only_an_open_stdout_invalidates_identical_success_events(self):
         request = {"v": 1, "op": "start", "state_dir": str(self.workspace), "thread": "fixture-thread"}
@@ -70,6 +115,7 @@ class TurnProcessTests(unittest.TestCase):
         self.assertTrue(clean.writer_stopped)
         self.assertFalse(leaking.writer_stopped)
         self.assertTrue(leaking.forced_kill)
+        self.assertFalse(leaking.reader.is_alive())
 
 
 _SCOPE_FIXTURE = '''#!/usr/bin/env python3

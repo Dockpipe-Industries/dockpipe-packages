@@ -13,7 +13,7 @@ from unittest.mock import patch
 ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
 sys.path.insert(0, str(ASSETS))
 
-from backend import Backend
+from backend import Backend, PartialStartError, validate_model
 from providers import Provider, load_provider
 from turn import decode
 from windows import register, snapshot
@@ -255,6 +255,70 @@ class ConversationTests(unittest.TestCase):
             self.backend._event(run["id"], {"type": "delta", "text": "final output"})
         self.wait("cancelled")
         self.assertTrue(any(row["text"] == "final output" for row in self.backend.messages(self.cid)))
+
+    def test_rejected_prompt_does_not_change_codex_model(self):
+        self.providers["codex"] = Provider(
+            "codex", "Codex", ("model",), Path(__file__).with_name("worker.py"),
+        )
+        self.backend.edit(self.cid, lead="codex", models={"codex": "old"})
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, " ", model="new")
+        self.assertEqual(self.backend.snapshot()["conversations"][0]["models"], {"codex": "old"})
+
+    def test_claude_model_validation_matches_local_adapter(self):
+        validate_model("claude", "provider/model:1.0")
+        for model in ("not a model", "--option", "x" * 257):
+            with self.assertRaises(ValueError):
+                validate_model("claude", model)
+
+    def test_blank_proposal_never_asks_for_approval(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "blank delegation")
+        self.wait("success")
+        self.assertFalse(self.backend.proposals)
+
+    def test_orphan_decision_is_rejected_before_history_changes(self):
+        with self.backend.db:
+            rid = self.backend.add_run(self.cid, "first", "approval")
+            self.backend.db.execute(
+                "UPDATE runs SET status='approval', approval_id='orphan' WHERE id=?", (rid,)
+            )
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.backend.decide(rid, "orphan", True)
+        self.assertEqual(self.backend.run(rid)["status"], "approval")
+
+    def test_steering_is_not_sent_when_storage_rejects_history(self):
+        self.backend.send(self.cid, "hold")
+        run = self.wait("running")[0]
+        with self.backend.lock:
+            turn = self.backend.turns[run["id"]]
+            with patch.object(turn, "control") as dispatch:
+                with patch.object(self.backend, "append", side_effect=sqlite3.OperationalError("busy")):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        self.backend.steer(run["id"], "instruction")
+                dispatch.assert_not_called()
+        self.backend.cancel(run["id"])
+        self.wait("cancelled")
+
+    def test_partial_broadcast_reports_unstarted_provider_and_consumes_draft(self):
+        from turn import Turn
+        self.backend.edit(self.cid, both=True, draft="compare")
+
+        def unavailable():
+            raise RuntimeError("worker unavailable")
+
+        def create_turn(workspace, provider, request, callback):
+            turn = Turn(workspace, provider, request, callback)
+            if provider.id == "second":
+                turn.worker.start = unavailable
+            return turn
+
+        with patch("backend.Turn", side_effect=create_turn):
+            with self.assertRaisesRegex(PartialStartError, "second"):
+                self.backend.send(self.cid, "compare", broadcast=True)
+        self.wait("success")
+        self.wait("failure")
+        self.assertFalse(self.backend.conversation(self.cid)["draft"])
 
     def test_recovery_does_not_replay(self):
         with self.backend.db:

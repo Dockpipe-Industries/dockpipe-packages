@@ -49,7 +49,7 @@ if prompt in ("leak", "clean eof"):
     if prompt == "leak":
         import subprocess
         subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(4)"],
+            [sys.executable, "-c", "import time; time.sleep(20)"],
             stdin=subprocess.DEVNULL,
         )
     emit("done", status="success")
@@ -70,6 +70,8 @@ elif prompt == "approve":
         emit("done", status="failure")
         sys.exit()
     emit("decision_received", id="a")
+elif prompt == "blank delegation":
+    emit("delta", text=json.dumps({"delegate": "second", "objective": "   "}))
 elif prompt == "split":
     emit("delta", text=json.dumps({"delegate": "second", "objective": "Inspect only this."}))
 else:

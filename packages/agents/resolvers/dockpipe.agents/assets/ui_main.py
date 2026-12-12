@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from backend import PartialStartError
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
 from ui_activity_preview import ActivityPreviewDialog, activity_previews
 from ui_catalog import CATALOG_EFFORT_LABELS, CATALOG_SECTIONS, EFFORT_LABELS, ProviderCatalogDialog
@@ -218,6 +219,10 @@ class ConversationWindow(AgentsSurface):
         self.broadcast = QPushButton("Send to both…")
         self.broadcast.clicked.connect(self._broadcast)
         composer_toolbar.addWidget(self.broadcast)
+
+        self.send_read_only = QPushButton("Send read-only…")
+        self.send_read_only.clicked.connect(self._send_read_only)
+        composer_toolbar.addWidget(self.send_read_only)
 
         self.send = QPushButton("Send")
         self.send.setObjectName("primary")
@@ -628,11 +633,10 @@ class ConversationWindow(AgentsSurface):
     def _select(self, identity):
         if self.conversation_id == identity:
             return True
-        if not self._save_draft():
+        if not self._save_draft() or not self._save_model():
             return False
 
         self._close_catalog()
-        self._save_model()
         self.conversation_id = identity
         self._linked_run = None
         self._model_dirty = False
@@ -643,7 +647,7 @@ class ConversationWindow(AgentsSurface):
         self.refresh()
 
     def _create_thread(self):
-        if not self._save_draft():
+        if not self._save_draft() or not self._save_model():
             return
 
         try:
@@ -741,7 +745,14 @@ class ConversationWindow(AgentsSurface):
             and not lead.get("error")
             and not live
         )
-        self.send.setEnabled(ready and not self._snapshot.get("uncertain_writer"))
+        writes_paused = bool(self._snapshot.get("uncertain_writer"))
+        self.send.setEnabled(ready and not writes_paused)
+        read_only_available = (
+            self.composer.isEnabled() and writes_paused and not lead.get("error")
+            and "read_only" in lead.get("capabilities", ())
+        )
+        self.send_read_only.setVisible(read_only_available)
+        self.send_read_only.setEnabled(ready and read_only_available)
         both = self._broadcast_providers()
         self.broadcast.setEnabled(ready and bool(both))
         self.broadcast.setToolTip(
@@ -756,6 +767,22 @@ class ConversationWindow(AgentsSurface):
     def _send(self):
         if self.send.isEnabled():
             self._submit(self._outbound(), False)
+
+    def _send_read_only(self):
+        if not self.send_read_only.isEnabled():
+            return
+
+        outbound = self._outbound()
+        provider = provider_name(self._providers, outbound[1])
+        description = f"{provider} will receive the text below in read-only mode. This starts a provider call."
+        if not confirm_text(self, "Send to lead in read-only mode", description, outbound[2], "Send read-only"):
+            return
+
+        if outbound != self._outbound() or not self.send_read_only.isEnabled():
+            self._show_error("The draft or provider selection changed. Review the message again.")
+            return
+
+        self._submit(outbound, False, read_only=True)
 
     def _broadcast_providers(self):
         providers = self._ready_providers()
@@ -780,22 +807,31 @@ class ConversationWindow(AgentsSurface):
 
         self._submit(outbound, True)
 
-    def _submit(self, outbound, broadcast):
+    def _submit(self, outbound, broadcast, read_only=False):
         conversation_id, _, prompt, model = outbound
         if not self._save_model():
             return
 
         try:
-            self.backend.send(conversation_id, prompt, model=model, broadcast=broadcast)
+            self.backend.send(conversation_id, prompt, model=model, broadcast=broadcast, read_only=read_only)
+        except PartialStartError as error:
+            self._clear_dispatched_draft()
+            self._show_error(str(error))
+            self.show_activity.setChecked(True)
+            self.refresh()
+            return
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
 
+        self._clear_dispatched_draft()
+        self.flash.hide()
+        self.refresh()
+
+    def _clear_dispatched_draft(self):
         self._draft_timer.stop()
         self._draft_pending = False
         self._load_draft("")
-        self.flash.hide()
-        self.refresh()
 
     def _show_error(self, message):
         self.flash.setText(message)
@@ -827,7 +863,7 @@ class ConversationWindow(AgentsSurface):
         if not confirm_text(self, "Review context for new draft", description, selection, "Create draft"):
             return
 
-        if not self._save_draft():
+        if not self._save_draft() or not self._save_model():
             return
 
         identity = None
@@ -934,8 +970,8 @@ class ConversationWindow(AgentsSurface):
         if self._conversation().get("lead") != previous:
             self._show_error("The lead changed. Choose the new lead again.")
             return
-        self._save_model()
-        self._edit_thread(lead=candidate)
+        if self._save_model():
+            self._edit_thread(lead=candidate)
 
     def _rename_thread(self):
         title, accepted = QInputDialog.getText(

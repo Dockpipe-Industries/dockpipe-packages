@@ -73,6 +73,13 @@ workspace across restarts. Read-only work remains available. Check the provider
 session and its processes. Once you know the previous writer has stopped, use
 **Workspace settings → Confirm previous writer stopped** for the displayed run.
 Confirming releases the reservation and never resends the prompt.
+
+On POSIX hosts with non-reaping exit observation, Agents owns a private process
+group for the adapter and its inherited commands. Stop requests cancellation
+first, then terminates the group if necessary. Commands that independently
+detach into another session are outside this guarantee. On Windows and hosts
+without non-reaping observation, check the native session before releasing a
+writable provider reservation. Read-only comparisons remain available.
 **Enable multiple providers** permits a worker from the other provider. **Send
 to both** starts two billable read-only turns after a preview. Each provider
 has a separate read-only thread so it cannot inherit a writable conversation.

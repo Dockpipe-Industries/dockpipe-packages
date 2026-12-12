@@ -70,6 +70,8 @@ class Turn:
     def __init__(self, workspace: Path, provider, request, callback):
         self.workspace = workspace
         self.command = provider.command()
+        self.native_provider = provider.id in ("claude", "codex")
+        self.owns_group = os.name == "posix" and hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
         self.request = request
         self.received_thread = False
         self.inspection = request.get("op") == "inspect"
@@ -146,6 +148,37 @@ class Turn:
             return os.waitid(os.P_PID, process.pid, flags) is not None
         except ChildProcessError:
             return True
+
+    def _environment(self):
+        environment = os.environ.copy()
+        environment.pop("DOCKPIPE_AGENTS_GROUP_OWNER", None)
+        if self.owns_group:
+            environment["DOCKPIPE_AGENTS_GROUP_OWNER"] = str(os.getpid())
+        return environment
+
+    def _finish_process(self):
+        # The leader remains unreaped while we terminate residual members of
+        # its private group. A delayed timer can never target a recycled ID.
+        if self.owns_group:
+            deadline = time.monotonic() + 5
+            while True:
+                observed = os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if observed is not None:
+                    break
+                if time.monotonic() >= deadline:
+                    raise ValueError("Provider did not exit after EOF.")
+                time.sleep(0.01)
+
+        with self.reap_lock:
+            if self.owns_group and self.process.returncode is None:
+                try:
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            code = self.process.wait(timeout=5)
+            contained = self.owns_group or not self.native_provider or self.inspection
+            self.writer_stopped = contained and code == 0 and not self.forced_kill
+            return code
 
     def kill(self):
         # Keep the POSIX group leader unreaped until EOF or forced teardown.
@@ -232,6 +265,7 @@ class Turn:
                 self.process = subprocess.Popen(
                     self.command,
                     cwd=self.workspace,
+                    env=self._environment(),
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
@@ -246,9 +280,7 @@ class Turn:
             self.commands.put(None, timeout=1)
             if self._line(final=True):
                 raise ValueError("Unexpected data after completion.")
-            with self.reap_lock:
-                code = self.process.wait(timeout=5)
-                self.writer_stopped = code == 0 and not self.forced_kill
+            code = self._finish_process()
             if code == 0 or result["status"] != "success":
                 terminal = result
         except (ValueError, OSError, subprocess.SubprocessError, RecursionError, queue.Full):

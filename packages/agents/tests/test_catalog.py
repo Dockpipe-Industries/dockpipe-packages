@@ -29,6 +29,9 @@ class CatalogTests(unittest.TestCase):
         self.environment = dict(
             os.environ,
             HOME=str(root / "home"),
+            USERPROFILE=str(root / "home"),
+            LOCALAPPDATA=str(root / "local"),
+            APPDATA=str(root / "roaming"),
             DOCKPIPE_PACKAGES_ROOT=str(self.store),
             DOCKPIPE_GLOBAL_ROOT=str(root / "global"),
             XDG_STATE_HOME=str(root / "state"),
