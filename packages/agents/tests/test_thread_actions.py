@@ -308,6 +308,8 @@ else:
                 self.wait_file(self.cancelled)
                 self.assertEqual(self.backend.preference("native_thread_action"), raw_reservation)
                 self.wait_cleanup(turn)
+                self.assertEqual(self.backend.snapshot()["uncertain_action"], reservation)
+                self.backend.confirm_action_stopped(reservation["id"])
                 self.assertFalse(self.backend.preference("native_thread_action"))
                 self.assertEqual(self.backend.snapshot()["uncertain_action"], {})
 
@@ -363,6 +365,21 @@ else:
         self.assertEqual(self.backend.snapshot()["uncertain_action"], {})
         self.assertFalse(self.backend.snapshot()["runs"])
 
+    def verify_pause_after_restart(self):
+        reservation = self.backend.snapshot()["uncertain_action"]
+        self.assertEqual(reservation["thread"], "native")
+        with self.assertRaisesRegex(ValueError, "previous native thread change"):
+            self.backend.send(self.cid, "blocked", read_only=True)
+        self.backend.close()
+        self.backend.wait_closed()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.addCleanup(self.backend.close)
+        self.assertEqual(self.backend.snapshot()["uncertain_action"], reservation)
+        with self.assertRaisesRegex(ValueError, "previous native thread change"):
+            self.backend.thread_action("fixture", "restore", "other", EXPECTED)
+        self.backend.confirm_action_stopped(reservation["id"])
+        self.assertFalse(self.backend.snapshot()["uncertain_action"])
+
     def test_success_must_match_identity_and_other_events_cannot_confirm_action(self):
         for events in (
             [{"type": "done", "status": "success", "thread": "other", "id": "archive"}],
@@ -377,9 +394,19 @@ else:
                 with self.assertRaisesRegex(ValueError, "Refresh"):
                     result.result(timeout=4)
                 self.assertIsNone(self.backend._active_thread_action)
+                self.verify_pause_after_restart()
         self.configure(events=[{"type": "done", "status": "failure"}])
         with self.assertRaisesRegex(ValueError, "before dispatch"):
             self.backend.thread_action("fixture", "archive", "native", EXPECTED, include_descendants=True).result(timeout=4)
+
+        self.assertFalse(self.backend.snapshot()["uncertain_action"])
+
+    def test_failed_receipt_with_nonzero_exit_keeps_shutdown_unconfirmed(self):
+        self.configure(mode="nonzero", events=[{"type": "done", "status": "failure"}])
+        result = self.backend.thread_action("fixture", "archive", "native", EXPECTED, include_descendants=True)
+        with self.assertRaisesRegex(ValueError, "shutdown was not confirmed"):
+            result.result(timeout=4)
+        self.verify_pause_after_restart()
 
     def test_cancel_keeps_exclusivity_until_cleanup_and_read_only_inspect_remains_available(self):
         self.configure(mode="cancel")
@@ -398,6 +425,7 @@ else:
         }), encoding="utf-8")
         self.assertEqual(self.backend.inspect("fixture", "models").result(timeout=4), [])
         self.wait_cleanup(turn)
+        self.verify_pause_after_restart()
 
     def test_timeout_requires_refresh_without_releasing_cleanup_ownership(self):
         callbacks = []
@@ -432,6 +460,7 @@ else:
                 self.backend.thread_action("fixture", "archive", "native", EXPECTED, include_descendants=True)
             self.wait_file(self.cancelled)
             self.wait_cleanup(turn)
+        self.verify_pause_after_restart()
 
     def test_close_cancels_metadata_action_and_retains_owner_until_cleanup(self):
         self.configure(mode="cancel")
@@ -536,6 +565,7 @@ else:
         with self.assertRaisesRegex(ConfirmedThreadActionShutdownError, "change was confirmed.*shutdown.*Refresh"):
             result.result(timeout=4)
         self.assertIsNone(self.backend._active_thread_action)
+        self.verify_pause_after_restart()
 
     def test_nonzero_exit_requires_exact_receipt_and_no_extra_events_for_confirmation(self):
         for events in (
@@ -552,3 +582,4 @@ else:
                 with self.assertRaises(ValueError) as error:
                     result.result(timeout=4)
                 self.assertNotIsInstance(error.exception, ConfirmedThreadActionShutdownError)
+                self.verify_pause_after_restart()

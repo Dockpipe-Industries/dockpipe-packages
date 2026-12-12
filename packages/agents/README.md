@@ -207,9 +207,11 @@ also retains workspace ownership until its worker exits.
 Before launching a rename, archive or restore, Agents saves its operation ID,
 provider, thread ID, action, descendant scope and start time in local history.
 The reviewed title, proposed name and search text stay out of this record.
-If Agents exits unexpectedly or cannot save cleanup, the next owner blocks
-new turns and native changes. Check that the provider has stopped and refresh
-the active and archived lists, including affected descendants. Confirm the
+New turns and native changes remain paused across restarts after an
+unexpected exit, a failed cleanup save or an unconfirmed outcome or shutdown.
+Cancelling after dispatch can also leave the change unconfirmed.
+Check that the provider has stopped and refresh the active and archived
+lists, including affected descendants. Confirm the
 specific change using **Workspace settings → Confirm interrupted provider
 action stopped…** only after verifying its outcome. This clears the
 reservation without repeating or undoing the action.
@@ -346,7 +348,8 @@ printable title of up to 256 UTF-8 bytes with normalized spacing.
 Archive additionally requires the `archive_descendants` capability and
 explicit `"include_descendants": true` consent. Omit this field otherwise.
 Revalidate the identity, workspace, list entry and inactive status
-before writing. Return only `done`. Success must include the exact
+before writing. Return only `done`. Reserve `failure` for rejection before
+native dispatch. Success must include the exact
 `thread` ID and the requested action as `id`. Use `unknown` if the
 provider might have changed the thread without confirming the result.
 An exact success receipt followed by EOF and a nonzero exit means the

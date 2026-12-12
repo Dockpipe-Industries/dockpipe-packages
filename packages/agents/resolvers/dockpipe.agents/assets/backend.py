@@ -524,12 +524,14 @@ class Backend(History):
                 raise ValueError("The previous native thread change is still active or has changed.")
             self.db.execute("DELETE FROM preferences WHERE key='native_thread_action'")
 
-    def _finish_thread_action(self, future, reservation):
-        """Called under the host lock after cleanup or a definite failure to launch."""
+    def _finish_thread_action(self, future, reservation, *, settled):
+        """Retire the adapter, preserving uncertain native ownership across restart."""
         self.inspections.pop(future, None)
         if self._active_thread_action is not future:
             return
         self._active_thread_action = None
+        if not settled:
+            return
         try:
             with self.event_transaction(True):
                 self.db.execute("""
@@ -603,28 +605,40 @@ class Backend(History):
         def receive(event):
             if event["type"] != "done":
                 raise ValueError("Unexpected native thread action response.")
+            confirmed = (
+                turn.dispatch_started
+                and event["status"] == "success"
+                and event.get("thread") == thread
+                and event.get("id") == action
+            )
+            # Failure denotes a provider rejection before native dispatch.
+            # Cancellation or adapter exit alone cannot establish that a
+            # native mutation has settled.
+            rejected = event["status"] == "failure"
+            settled = not turn.dispatch_started or (
+                turn.writer_stopped and (confirmed or rejected)
+            )
             with self.lock:
-                self._finish_thread_action(future, reservation)
+                self._finish_thread_action(future, reservation, settled=settled)
             timer.cancel()
             if time.monotonic() >= deadline:
                 expire()
                 return
             if not claim_completion():
                 return
-            if turn.confirmed_action_shutdown:
+            if turn.dispatch_started and turn.confirmed_action_shutdown:
                 future.set_exception(ConfirmedThreadActionShutdownError(
                     "Thread change was confirmed, but provider shutdown is unconfirmed. Refresh before making another change."
                 ))
                 return
-            if event["status"] == "success":
-                if event.get("thread") == thread and event.get("id") == action:
-                    future.set_result(None)
-                else:
-                    future.set_exception(ValueError("Thread change was not confirmed. Refresh before making another change."))
-            elif event["status"] == "failure":
+            if confirmed and settled:
+                future.set_result(None)
+            elif rejected and settled:
                 future.set_exception(ValueError("Provider rejected the thread change before dispatch."))
             else:
-                future.set_exception(ValueError("Thread change was not confirmed. Refresh before making another change."))
+                future.set_exception(ValueError(
+                    "Thread change or shutdown was not confirmed. Refresh and verify the provider in Workspace settings."
+                ))
 
         with self.lock:
             provider = self._provider(provider_id)
@@ -699,7 +713,7 @@ class Backend(History):
                 timer.cancel()
                 turn.cancel()
                 if turn.worker.ident is None:
-                    self._finish_thread_action(future, reservation)
+                    self._finish_thread_action(future, reservation, settled=True)
                     raise ValueError("Could not start the native thread change.") from error
                 if claim_completion():
                     future.set_exception(ValueError("Thread change startup was not confirmed. Refresh before making another change."))
