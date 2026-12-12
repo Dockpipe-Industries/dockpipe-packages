@@ -53,13 +53,16 @@ truncated, and oversized histories may be unavailable. These read-only views
 can contain sensitive text. Agents keeps them out of local history and
 doesn't send them to a model or attach them to your current chat.
 
-For a lead that supports images, enter a prompt and choose **Context → Send image**.
-Select one still PNG or JPEG up to 512 KiB and 4096 × 4096 pixels. Agents
-re-encodes the pixels, then previews the actual attachment and destination
-before sending. The selected model must accept images. Only the lead receives
-the attachment. Local history retains the text prompt and an attachment
-notice. Restoring the prompt restores text alone. The provider may retain
-the image as part of its native thread.
+Enter a prompt and choose **Context → Send images** for up to four still
+PNG or JPEG files. Leads that accept only one file show **Send image**.
+Each image can be up to 4096 × 4096 pixels. All images together must fit
+within 16,777,216 pixels and 512 KiB, both before and after preparation.
+Agents re-encodes the pixels and shows the prepared images in send order.
+Select each numbered tab to review its image. Verify the message and
+destination before sending. The selected model must accept images. Only
+the lead receives the attachments. Local history retains the text prompt and
+an attachment notice. Restoring the prompt restores text alone. The provider
+may retain the images as part of its native thread.
 
 **Chat options → Command output** shows read-only output by run for providers
 that offer it. Output can include sensitive information. Agents holds previews
@@ -206,8 +209,10 @@ to 256 KiB per line, 8 MiB and 50,000 events per turn. Timeout is 30 minutes
 with a five-second cancellation grace period. Providers may impose lower limits.
 
 A provider advertising `image` accepts an optional `image` field on start
-with a canonical base64 PNG or JPEG data URL. The complete request including
-the attachment must fit in 1 MiB. Agents requests `terminal_output: true` on
+with a canonical base64 PNG or JPEG data URL. A provider advertising both
+`image` and `images` also accepts an ordered `images` array of two to four
+such URLs in place of `image`. Never send both fields. The complete request
+including attachments must fit in 1 MiB. Agents requests `terminal_output: true` on
 start only from providers advertising `terminal_output`. Only those runs
 can emit `terminal` events with a nonempty `text` field. A `usage` event may
 include `cached_input` and `reasoning_output` as additional details of the

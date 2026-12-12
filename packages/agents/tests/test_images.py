@@ -1,6 +1,7 @@
 """Bound transient image envelopes without saving or replaying their content."""
 
 import base64
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
@@ -127,3 +128,79 @@ class ImageSendTests(unittest.TestCase):
         self.assertEqual(self.requests[-1]["model"], "selected")
         self.assertEqual(self.requests[-1]["reasoning"], "high")
         self.assertTrue(self.requests[-1]["read_only"])
+
+    def enable_multiple_images(self):
+        provider = self.providers["first"]
+        self.providers["first"] = replace(provider, capabilities=provider.capabilities + ("images",))
+
+    def test_multiple_images_are_copied_transient_and_never_restored(self):
+        self.enable_multiple_images()
+        for count in (2, 3, 4):
+            with self.subTest(count=count):
+                images = [image_url(f"private attachment {index}".encode()) for index in range(count)]
+                expected = list(images)
+                self.backend.send(self.cid, "Compare these attachments", images=images)
+                request = self.requests[-1]
+                self.assertEqual(request["images"], expected)
+                self.assertIsNot(request["images"], images)
+                self.assertNotIn("image", request)
+                self.assertEqual(request["prompt"], "Compare these attachments")
+                images.clear()
+                self.assertEqual(request["images"], expected)
+                stored = "\n".join(self.backend.db.iterdump())
+                self.assertIn(f"{count} image attachments included in this send attempt.", stored)
+                for data_url in expected:
+                    self.assertNotIn(data_url, stored)
+                    self.assertNotIn(data_url.split(",", 1)[1], stored)
+                self.backend.send(self.cid, self.backend.last_prompt(self.cid))
+                self.assertNotIn("image", self.requests[-1])
+                self.assertNotIn("images", self.requests[-1])
+
+    def test_multiple_images_require_both_capabilities(self):
+        provider = self.providers["first"]
+        for capabilities in (("image",), ("images",), ()):
+            self.providers["first"] = replace(provider, capabilities=capabilities)
+            with self.subTest(capabilities=capabilities), self.assertRaises(ValueError):
+                self.backend.send(self.cid, "Compare", images=[image_url(), image_url(mime="jpeg")])
+        self.dispatch.assert_not_called()
+        self.backend.send(self.cid, "Text-only fallback")
+        self.assertNotIn("images", self.requests[-1])
+
+    def test_multiple_images_validate_count_members_and_exclusive_wire_fields(self):
+        self.enable_multiple_images()
+        data_url = image_url()
+        invalid = (
+            [], [data_url], [data_url] * 5, (data_url, data_url), data_url, {}, 1,
+            [data_url, None], [data_url, "data:image/png;base64,Zh=="],
+        )
+        for images in invalid:
+            with self.subTest(images=images), self.assertRaises(ValueError):
+                self.backend.send(self.cid, "Compare", images=images)
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "Compare", image=data_url, images=[data_url, data_url])
+        self.dispatch.assert_not_called()
+        self.assertFalse(self.backend.snapshot()["runs"])
+
+    def test_multiple_images_share_decoded_budget_and_final_request_limit(self):
+        self.enable_multiple_images()
+        images = [image_url(b"\0" * (MAX_IMAGE_BYTES // 4))] * 4
+        self.backend.send(self.cid, "Compare", images=images)
+        wire = json.dumps(self.requests[-1], ensure_ascii=False).encode("utf-8") + b"\n"
+        self.assertLessEqual(len(wire), MAX_IMAGE_REQUEST_BYTES)
+        with self.assertRaisesRegex(ValueError, "together.*512 KiB"):
+            self.backend.send(self.cid, "Compare", images=[images[0], image_url(b"\0" * (3 * MAX_IMAGE_BYTES // 4 + 1))])
+        with self.assertRaisesRegex(ValueError, "complete image request"):
+            self.backend.send(self.cid, "\x01" * 100_000, images=images)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_multiple_images_keep_summary_broadcast_and_review_restrictions(self):
+        self.enable_multiple_images()
+        images = [image_url(), image_url(mime="jpeg")]
+        self.backend.edit(self.cid, both=True)
+        for arguments in ({"broadcast": True}, {"preserve_draft": True}, {"expected_image_route": ("second", "", "")}):
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                self.backend.send(self.cid, "Compare", images=images, **arguments)
+        self.dispatch.assert_not_called()
+        self.backend.send(self.cid, "Compare", images=images, read_only=True, expected_image_route=("first", "", ""))
+        self.assertTrue(self.requests[-1]["read_only"])
+        self.assertEqual(self.requests[-1]["prompt"], "Compare")

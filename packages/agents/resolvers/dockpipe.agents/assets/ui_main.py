@@ -36,7 +36,7 @@ from ui_common import (
 )
 from ui_composer import Composer, confirm_text
 from ui_find import TranscriptSearch
-from ui_image import ImageSendTarget, confirm_image, load_image
+from ui_image import ImageSendTarget, confirm_image, confirm_images, load_image, load_images
 from ui_run_panel import RunPanel
 from ui_search import WorkspaceSearch
 from ui_threads import ThreadSidebar
@@ -885,9 +885,13 @@ class ConversationWindow(AgentsSurface):
         )
         self.send_read_only.setVisible(read_only_available)
         self.send_read_only.setEnabled(ready and read_only_available)
-        supports_image = "image" in lead.get("capabilities", ())
+        capabilities = lead.get("capabilities", ())
+        supports_image = "image" in capabilities
+        supports_images = supports_image and "images" in capabilities
+        can_send_image = ready and (not writes_paused or read_only_available)
+        self.send_image.setText("Send images…" if supports_images else "Send image…")
         self.send_image.setVisible(supports_image)
-        self.send_image.setEnabled(ready and supports_image and (not writes_paused or read_only_available))
+        self.send_image.setEnabled(can_send_image and supports_image)
         both = self._broadcast_providers()
         self.broadcast.setEnabled(ready and bool(both))
         self.broadcast.setToolTip(
@@ -926,7 +930,7 @@ class ConversationWindow(AgentsSurface):
 
         self._submit(outbound, False, read_only=True)
 
-    def _image_target(self, snapshot, read_only=None):
+    def _image_target(self, snapshot, read_only=None, *, require_multiple=False):
         conversation = next(
             (chat for chat in snapshot.get("conversations", ()) if chat["id"] == self.conversation_id),
             {},
@@ -945,6 +949,7 @@ class ConversationWindow(AgentsSurface):
             or not provider
             or provider.get("error")
             or "image" not in capabilities
+            or (require_multiple and "images" not in capabilities)
             or (read_only and "read_only" not in capabilities)
             or (writes_paused and not read_only)
             or self._conversation_has_live_runs(conversation, snapshot)
@@ -956,22 +961,41 @@ class ConversationWindow(AgentsSurface):
         ), provider
 
     def _send_image(self):
-        if not self.send_image.isEnabled() or not self._save_model() or self._model_dirty:
+        if self.send_image.isEnabled():
+            provider = self._providers.get(self._conversation().get("lead"), {})
+            self._send_image_selection(multiple="images" in provider.get("capabilities", ()))
+
+    def _send_image_selection(self, *, multiple):
+        if not self._save_model() or self._model_dirty:
             return
         try:
-            target, provider = self._image_target(self.backend.snapshot())
+            target, provider = self._image_target(self.backend.snapshot(), require_multiple=multiple)
             if target is None:
-                raise ValueError("The current lead cannot send an image in this chat.")
-            path, _ = QFileDialog.getOpenFileName(
-                self, "Choose one image", "", "PNG and JPEG images (*.png *.jpg *.jpeg)",
-            )
-            if not path:
-                return
-            attachment = load_image(path)
+                raise ValueError("The current lead cannot send the requested images in this chat.")
+
+            file_filter = "PNG and JPEG images (*.png *.jpg *.jpeg)"
+            if multiple:
+                paths, _ = QFileDialog.getOpenFileNames(self, "Choose one to four images", "", file_filter)
+                if not paths:
+                    return
+                attachments = load_images(paths)
+            else:
+                path, _ = QFileDialog.getOpenFileName(self, "Choose one image", "", file_filter)
+                if not path:
+                    return
+                attachments = (load_image(path),)
+
             name = provider.get("name") or target.lead
-            if not confirm_image(self, attachment, target, name):
+            if len(attachments) == 1:
+                approved = confirm_image(self, attachments[0], target, name)
+            else:
+                approved = confirm_images(self, attachments, target, name)
+            if not approved:
                 return
-            current, _ = self._image_target(self.backend.snapshot(), read_only=target.read_only)
+
+            current, _ = self._image_target(
+                self.backend.snapshot(), read_only=target.read_only, require_multiple=multiple,
+            )
             if current != target or self._model_dirty:
                 raise ValueError("The draft or provider settings changed. Review the image and message again.")
         except BACKEND_ERRORS as error:
@@ -979,9 +1003,12 @@ class ConversationWindow(AgentsSurface):
             return
 
         outbound = target.conversation, target.lead, target.draft.strip(), target.model
+        if len(attachments) == 1:
+            media = {"image": attachments[0].data_url}
+        else:
+            media = {"images": [attachment.data_url for attachment in attachments]}
         self._submit(
-            outbound, False, read_only=target.read_only, image=attachment.data_url,
-            expected_image_route=target.expected_route,
+            outbound, False, read_only=target.read_only, expected_image_route=target.expected_route, **media,
         )
 
     def _broadcast_providers(self):
@@ -1007,7 +1034,7 @@ class ConversationWindow(AgentsSurface):
 
         self._submit(outbound, True)
 
-    def _submit(self, outbound, broadcast, read_only=False, *, image=None, expected_image_route=None):
+    def _submit(self, outbound, broadcast, read_only=False, *, image=None, images=None, expected_image_route=None):
         conversation_id, _, prompt, model = outbound
         if not self._save_model():
             return
@@ -1016,6 +1043,8 @@ class ConversationWindow(AgentsSurface):
             image_options = {}
             if image is not None:
                 image_options.update(image=image, expected_image_route=expected_image_route)
+            if images is not None:
+                image_options.update(images=images, expected_image_route=expected_image_route)
             self.backend.send(conversation_id, prompt, model=model, broadcast=broadcast, read_only=read_only,
                               **image_options)
         except PartialStartError as error:

@@ -33,8 +33,8 @@ The supervisor negotiates initialize/initialized and validates provider-backed
 model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
-resume, cancel, model, reasoning, read_only, steer, approval, question, image
-and terminal_output. These capabilities cover part of the inventory.
+resume, cancel, model, reasoning, read_only, steer, approval, question, image,
+images, thread_pages and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
@@ -45,8 +45,8 @@ The largest current differences are:
   archive changes and global message search remain open.
 - Model text input and capability-gated reasoning choices are validated by the
   adapter against the provider catalog. The picker lists models and their effort options on demand.
-- Context supports reviewed UTF-8 text and one PNG or JPEG for a capable
-  lead. Multiple images and audio are absent.
+- Context supports reviewed UTF-8 text and up to four PNG or JPEG images for
+  a capable lead. Audio and image steering remain open.
 - Command output is read-only and transient. Interactive terminal, diff and
   plan actions and review flows remain open. Reported token details include
   cached input and reasoning output when available. Cost reporting is absent.
@@ -165,3 +165,14 @@ the compiled archives.
 The current browser reads the provider index. It does not scan the filesystem
 to repair missing records or resume a thread. A history response of 1 MiB or
 more fails the normal frame limit. Use the provider to inspect such threads.
+
+### Multiple image acceptance
+
+Use four visually distinct synthetic PNG and JPEG files with harmless metadata
+in an isolated workspace. Install both packages from compiled archives. Select
+the files with a text prompt. Check the order and destination in the review.
+Cancel and verify that the draft is intact with no new run or provider call.
+Repeat and accept. Compare the prepared image bytes and order with the four
+image inputs received by the test endpoint. Confirm that no local file path
+or data URL entered Agents history. Repeat with a single image on an older
+provider and check that only the singular wire field is used.

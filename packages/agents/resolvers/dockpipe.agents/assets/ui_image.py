@@ -1,4 +1,4 @@
-"""Read, sanitize, and review a single local image for the lead agent."""
+"""Read, sanitize, and review local images for the lead agent."""
 
 import base64
 from dataclasses import dataclass
@@ -7,13 +7,24 @@ import stat
 
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt
 from PySide6.QtGui import QImage, QImageReader, QPixmap
-from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QLabel, QPlainTextEdit, QScrollArea, QVBoxLayout
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QLabel,
+    QPlainTextEdit,
+    QScrollArea,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
+from backend import MAX_IMAGE_BYTES, MAX_IMAGES
 from ui_common import plain_label
 
 
-MAX_IMAGE_BYTES = 512 * 1024
 MAX_IMAGE_DIMENSION = 4096
+MAX_IMAGE_PIXELS = 16_777_216
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
@@ -21,6 +32,7 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 class ReviewedImage:
     data: bytes
     media_subtype: str
+    pixel_count: int
 
     @property
     def data_url(self):
@@ -44,6 +56,29 @@ class ImageSendTarget:
 
 def load_image(path):
     """Read one stable regular file and return a metadata-free PNG or JPEG."""
+    return load_images((path,))[0]
+
+
+def load_images(paths):
+    """Prepare up to four images within a shared encoded and decoded budget."""
+    if not 1 <= len(paths) <= MAX_IMAGES:
+        raise ValueError("Choose one to four PNG or JPEG images.")
+
+    input_remaining = MAX_IMAGE_BYTES
+    output_remaining = MAX_IMAGE_BYTES
+    pixels_remaining = MAX_IMAGE_PIXELS
+    attachments = []
+    for path in paths:
+        encoded = _read_image(path, input_remaining)
+        attachment = _sanitize(encoded, output_remaining, pixels_remaining)
+        attachments.append(attachment)
+        input_remaining -= len(encoded)
+        output_remaining -= len(attachment.data)
+        pixels_remaining -= attachment.pixel_count
+    return tuple(attachments)
+
+
+def _read_image(path, bytes_available):
     try:
         selected = os.stat(path, follow_symlinks=False)
         if not stat.S_ISREG(selected.st_mode):
@@ -56,11 +91,11 @@ def load_image(path):
             opened = os.fstat(descriptor)
             if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(selected, opened):
                 raise ValueError("The selected file changed. Select it again.")
-            if opened.st_size > MAX_IMAGE_BYTES:
-                raise ValueError("Choose an image no larger than 512 KiB.")
+            if opened.st_size > bytes_available:
+                raise ValueError("Selected image files must total 512 KiB or less.")
             # Read from the checked descriptor. The selected path is never reopened.
             with os.fdopen(descriptor, "rb", closefd=False) as stream:
-                encoded = stream.read(MAX_IMAGE_BYTES + 1)
+                encoded = stream.read(bytes_available + 1)
             after = os.fstat(descriptor)
             if (opened.st_size, opened.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                 raise ValueError("The selected file changed. Select it again.")
@@ -69,9 +104,9 @@ def load_image(path):
     except OSError as error:
         raise ValueError("The selected image could not be read.") from error
 
-    if len(encoded) > MAX_IMAGE_BYTES:
-        raise ValueError("Choose an image no larger than 512 KiB.")
-    return _sanitize(encoded)
+    if len(encoded) > bytes_available:
+        raise ValueError("Selected image files must total 512 KiB or less.")
+    return encoded
 
 
 def _png_pixels(encoded):
@@ -95,7 +130,7 @@ def _png_pixels(encoded):
     raise ValueError("The selected PNG could not be decoded.")
 
 
-def _sanitize(encoded):
+def _sanitize(encoded, bytes_available, pixels_available):
     if encoded.startswith(PNG_SIGNATURE):
         image_format = b"png"
         encoded = _png_pixels(encoded)
@@ -114,10 +149,12 @@ def _sanitize(encoded):
         raise ValueError("The selected image could not be decoded.")
     if not _supported_size(dimensions.width(), dimensions.height()):
         raise ValueError("Choose an image with dimensions no larger than 4096 × 4096.")
+    _check_pixels(dimensions.width(), dimensions.height(), pixels_available)
 
     decoded = reader.read()
     if decoded.isNull() or not _supported_size(decoded.width(), decoded.height()):
         raise ValueError("The selected image could not be decoded.")
+    pixel_count = _check_pixels(decoded.width(), decoded.height(), pixels_available)
 
     # Create a view of only the pixel buffer so the encoder sees no source metadata.
     pixels = decoded.convertToFormat(QImage.Format.Format_RGBA8888)
@@ -126,44 +163,51 @@ def _sanitize(encoded):
     result.open(QIODevice.OpenModeFlag.WriteOnly)
     if not clean.save(result, image_format.decode("ascii"), 85 if image_format == b"jpeg" else -1):
         raise ValueError("The selected image could not be prepared.")
-    if result.size() > MAX_IMAGE_BYTES:
-        raise ValueError("The prepared image exceeds 512 KiB. Choose a smaller image.")
-    return ReviewedImage(bytes(result.data()), image_format.decode("ascii"))
+    if result.size() > bytes_available:
+        raise ValueError("Prepared images exceed 512 KiB total. Choose smaller images.")
+    return ReviewedImage(bytes(result.data()), image_format.decode("ascii"), pixel_count)
 
 
 def _supported_size(width, height):
     return 1 <= width <= MAX_IMAGE_DIMENSION and 1 <= height <= MAX_IMAGE_DIMENSION
 
 
+def _check_pixels(width, height, available):
+    count = width * height
+    if count > available:
+        raise ValueError("Selected images must total 16,777,216 pixels or less.")
+    return count
+
+
 def confirm_image(parent, attachment, target, provider):
     """Preview the exact transmitted image and message. Cancel is the default."""
+    return confirm_images(parent, (attachment,), target, provider)
+
+
+def confirm_images(parent, attachments, target, provider):
+    """Review the exact images in delivery order and confirm a single provider call."""
     dialog = QDialog(parent)
-    dialog.setWindowTitle("Review image and message")
+    multiple = len(attachments) > 1
+    dialog.setWindowTitle("Review images and message" if multiple else "Review image and message")
     dialog.resize(660, 620)
     try:
         layout = QVBoxLayout(dialog)
         mode = "in read-only mode" if target.read_only else "with workspace write access"
-        description = plain_label(f"{provider} will receive this image and message {mode}. This starts a provider call.")
+        media = f"these {len(attachments)} images and message" if multiple else "this image and message"
+        description = plain_label(f"{provider} will receive {media} {mode}. This starts a provider call.")
         description.setWordWrap(True)
         layout.addWidget(description)
 
-        image = QPixmap()
-        if not image.loadFromData(attachment.data):
-            raise ValueError("The prepared image could not be previewed.")
-        size = plain_label(f"{attachment.media_subtype.upper()} · {image.width()} × {image.height()}", "muted")
-        layout.addWidget(size)
-        preview = QLabel()
-        preview.setAccessibleName("Image to send")
-        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        fit = image.scaled(540, 300, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        preview.setPixmap(fit)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(preview)
-        layout.addWidget(scroll, 1)
-        actual_size = QCheckBox("Show at actual size")
-        actual_size.toggled.connect(lambda enabled: preview.setPixmap(image if enabled else fit))
-        layout.addWidget(actual_size)
+        if multiple:
+            layout.addWidget(plain_label("Images are sent in the order shown.", "muted"))
+            tabs = QTabWidget()
+            tabs.setAccessibleName("Images in send order")
+            for index, attachment in enumerate(attachments, start=1):
+                label = f"Image {index}"
+                tabs.addTab(_image_preview(attachment, f"{label} to send"), label)
+            layout.addWidget(tabs, 1)
+        else:
+            layout.addWidget(_image_preview(attachments[0], "Image to send"), 1)
 
         model = target.model or "Provider default model"
         if target.reasoning:
@@ -179,7 +223,10 @@ def confirm_image(parent, attachment, target, provider):
         layout.addWidget(prompt)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        send = buttons.addButton("Send image and message", QDialogButtonBox.ButtonRole.AcceptRole)
+        send = buttons.addButton(
+            "Send images and message" if multiple else "Send image and message",
+            QDialogButtonBox.ButtonRole.AcceptRole,
+        )
         cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
         send.setAutoDefault(False)
         cancel.setDefault(True)
@@ -190,3 +237,57 @@ def confirm_image(parent, attachment, target, provider):
         return dialog.exec() == QDialog.DialogCode.Accepted
     finally:
         dialog.deleteLater()
+
+
+class ImagePreview(QScrollArea):
+    """Fit the full image into the visible pane unless actual size is selected."""
+
+    def __init__(self, image, accessible_name):
+        super().__init__()
+        self._image = image
+        self._actual_size = False
+        preview = QLabel()
+        preview.setAccessibleName(accessible_name)
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setWidget(preview)
+        self._display()
+
+    def set_actual_size(self, enabled):
+        self._actual_size = enabled
+        self._display()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not self._actual_size:
+            self._display()
+
+    def _display(self):
+        available = self.viewport().size()
+        if available.isEmpty():
+            return
+        pixmap = self._image
+        if not self._actual_size:
+            pixmap = self._image.scaled(
+                available, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation,
+            )
+        self.widget().setPixmap(pixmap)
+        self.widget().resize(pixmap.size())
+
+
+def _image_preview(attachment, accessible_name):
+    image = QPixmap()
+    if not image.loadFromData(attachment.data):
+        raise ValueError("A prepared image could not be previewed.")
+
+    page = QWidget()
+    layout = QVBoxLayout(page)
+    layout.setContentsMargins(0, 0, 0, 0)
+    size = plain_label(f"{attachment.media_subtype.upper()} · {image.width()} × {image.height()}", "muted")
+    layout.addWidget(size)
+    preview = ImagePreview(image, accessible_name)
+    layout.addWidget(preview, 1)
+    actual_size = QCheckBox("Show at actual size")
+    actual_size.toggled.connect(preview.set_actual_size)
+    layout.addWidget(actual_size)
+    return page

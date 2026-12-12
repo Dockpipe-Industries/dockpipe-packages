@@ -1491,7 +1491,7 @@
     {
       "id": "desktop:multimodal",
       "operation": "turn/start image input",
-      "ui": "Context > Send image",
+      "ui": "Context > Send images (Send image for single-image providers)",
       "test": "README.md native matrix: multimodal",
       "anchors": [
         {
@@ -1499,8 +1499,8 @@
           "symbol": "_send_image"
         }
       ],
-      "supported_route": "One reviewed PNG or JPEG with a text prompt to the selected lead",
-      "limitation": "Single image up to 512 KiB and 4096 × 4096. No audio, multi-image or image steering controls."
+      "supported_route": "Up to four reviewed PNG or JPEG images in order with a text prompt to the selected lead",
+      "limitation": "Up to 512 KiB and 16,777,216 pixels in total, 4096 × 4096 per image. No audio or image steering controls."
     },
     {
       "id": "desktop:context",

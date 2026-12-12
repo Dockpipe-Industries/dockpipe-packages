@@ -14,15 +14,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "resolvers" / "dock
 
 try:
     from PySide6.QtCore import QTimer
-    from PySide6.QtGui import QColor, QImage
-    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLabel, QPlainTextEdit
+    from PySide6.QtGui import QColor, QImage, QPixmap
+    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLabel, QPlainTextEdit, QTabWidget
 except ModuleNotFoundError as error:
     if error.name != "PySide6":
         raise
     raise unittest.SkipTest("PySide6 is required for Qt surface tests.") from error
 
 from test_ui_surfaces import FakeBackend
-from ui_image import ImageSendTarget, MAX_IMAGE_BYTES, PNG_SIGNATURE, confirm_image, load_image
+from ui_image import ImagePreview, ImageSendTarget, MAX_IMAGE_BYTES, PNG_SIGNATURE, confirm_image, confirm_images, load_image, load_images
 from ui_main import ConversationWindow
 
 
@@ -119,11 +119,13 @@ class ImageInputTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "file changed"):
                 load_image(self.path)
 
-    def make_chat(self, *, image=True):
+    def make_chat(self, *, image=True, multiple=False):
         self.save_image(self.path, "PNG")
         backend = FakeBackend()
         if image:
             backend.state["providers"][0]["capabilities"].extend(("image", "read_only"))
+        if multiple:
+            backend.state["providers"][0]["capabilities"].append("images")
         cid = backend.create()
         backend.edit(cid, models={"fake": "review-model"}, reasoning={"fake": "medium"})
         chat = ConversationWindow(backend, cid)
@@ -214,3 +216,145 @@ class ImageInputTests(unittest.TestCase):
         send.assert_called_once()
         self.assertEqual(send.call_args.args[0], cid)
         self.assertTrue(send.call_args.kwargs["read_only"])
+
+    def test_batch_count_input_bytes_and_decoded_pixels_are_bounded(self):
+        self.save_image(self.path, "PNG")
+        with self.assertRaisesRegex(ValueError, "one to four"):
+            load_images([self.path] * 5)
+
+        data = self.path.read_bytes()
+        self.path.write_bytes(data + b"\0" * (MAX_IMAGE_BYTES // 2))
+        with self.assertRaisesRegex(ValueError, "files must total 512 KiB"):
+            load_images([self.path, self.path])
+
+        self.path.write_bytes(data)
+        with patch("ui_image.MAX_IMAGE_PIXELS", 431):
+            with self.assertRaisesRegex(ValueError, "must total 16,777,216 pixels"):
+                load_images([self.path, self.path])
+
+    def test_batch_prepared_bytes_share_the_same_limit(self):
+        source = QImage(128, 128, QImage.Format.Format_RGB888)
+        for row in range(source.height()):
+            for column in range(source.width()):
+                level = (row * column) % 256
+                source.setPixelColor(column, row, QColor(level, level, level))
+        self.assertTrue(source.save(str(self.path), "JPEG", 1))
+        prepared_limit = 2 * len(load_image(self.path).data) - 1
+        self.assertLess(2 * self.path.stat().st_size, prepared_limit)
+        with patch("ui_image.MAX_IMAGE_BYTES", prepared_limit):
+            with self.assertRaisesRegex(ValueError, "Prepared images exceed"):
+                load_images([self.path, self.path])
+
+    def test_fitted_preview_never_requires_scrolling_after_resize_or_actual_size(self):
+        image = QPixmap(720, 1080)
+        image.fill(QColor("teal"))
+        preview = ImagePreview(image, "Fixture")
+        self.addCleanup(preview.close)
+        preview.resize(300, 220)
+        preview.show()
+        self.app.processEvents()
+        preview.set_actual_size(True)
+        self.app.processEvents()
+        self.assertEqual(preview.widget().pixmap().size(), image.size())
+        self.assertGreater(preview.verticalScrollBar().maximum(), 0)
+        preview.set_actual_size(False)
+        for width, height in ((300, 220), (200, 500), (480, 175)):
+            preview.resize(width, height)
+            self.app.processEvents()
+            fitted = preview.widget().pixmap()
+            self.assertFalse(fitted.isNull())
+            self.assertLessEqual(fitted.width(), preview.viewport().width())
+            self.assertLessEqual(fitted.height(), preview.viewport().height())
+            self.assertEqual(preview.verticalScrollBar().maximum(), 0)
+            self.assertEqual(preview.horizontalScrollBar().maximum(), 0)
+
+    def test_multi_review_displays_every_image_in_send_order(self):
+        self.save_image(self.path, "PNG")
+        jpeg_path = self.path.with_suffix(".jpg")
+        self.save_image(jpeg_path, "JPEG")
+        attachments = load_images([jpeg_path, self.path])
+        target = ImageSendTarget("chat", "fake", "Compare the images", "", "", False)
+        reviewed = []
+
+        def inspect_dialog():
+            dialog = self.app.activeModalWidget()
+            try:
+                tabs = dialog.findChild(QTabWidget)
+                for index in range(tabs.count()):
+                    contents = [label.text() for label in tabs.widget(index).findChildren(QLabel) if label.text()]
+                    reviewed.append((tabs.tabText(index), contents))
+            finally:
+                dialog.reject()
+
+        QTimer.singleShot(0, inspect_dialog)
+        self.assertFalse(confirm_images(None, attachments, target, "Fake provider"))
+        self.assertEqual(reviewed, [("Image 1", ["JPEG · 18 × 12"]), ("Image 2", ["PNG · 18 × 12"])])
+
+    def test_multi_action_requires_both_capabilities(self):
+        unsupported, _, _ = self.make_chat(image=False, multiple=True)
+        self.assertFalse(unsupported.send_image.isVisible())
+        single, _, _ = self.make_chat()
+        self.assertEqual(single.send_image.text(), "Send image…")
+        multiple, _, _ = self.make_chat(multiple=True)
+        multiple.composer.setPlainText("Describe these images")
+        self.assertEqual(multiple.send_image.text(), "Send images…")
+        self.assertTrue(multiple.send_image.isVisible())
+        self.assertTrue(multiple.send_image.isEnabled())
+
+    def test_multi_picker_sends_ordered_batch_and_uses_single_api_for_one_file(self):
+        chat, backend, cid = self.make_chat(multiple=True)
+        chat.composer.setPlainText("Describe these images")
+        jpeg_path = self.path.with_suffix(".jpg")
+        self.save_image(jpeg_path, "JPEG")
+        files = [str(jpeg_path), str(self.path)]
+        reviewed = []
+
+        def review(parent, attachments, target, provider):
+            reviewed.extend(attachment.data_url for attachment in attachments)
+            return True
+
+        with (
+            patch("ui_main.QFileDialog.getOpenFileNames", return_value=(files, "")),
+            patch("ui_main.confirm_images", side_effect=review),
+            patch.object(backend, "send") as send,
+        ):
+            chat.send_image.trigger()
+        self.assertTrue(reviewed[0].startswith("data:image/jpeg;"))
+        self.assertTrue(reviewed[1].startswith("data:image/png;"))
+        send.assert_called_once_with(
+            cid, "Describe these images", model="review-model", broadcast=False, read_only=False,
+            images=reviewed, expected_image_route=("fake", "review-model", "medium"),
+        )
+
+        chat.composer.setPlainText("Describe this image")
+        with (
+            patch("ui_main.QFileDialog.getOpenFileNames", return_value=(files[:1], "")),
+            patch("ui_main.confirm_image", return_value=True),
+            patch.object(backend, "send") as send,
+        ):
+            chat.send_image.trigger()
+        send.assert_called_once_with(
+            cid, "Describe this image", model="review-model", broadcast=False, read_only=False,
+            image=reviewed[0], expected_image_route=("fake", "review-model", "medium"),
+        )
+
+    def test_multi_review_cancels_and_rechecks_capability_without_clearing_draft(self):
+        chat, backend, _ = self.make_chat(multiple=True)
+        chat.composer.setPlainText("Keep this draft")
+        files = [str(self.path), str(self.path)]
+
+        def lose_capability(*_):
+            backend.state["providers"][0]["capabilities"].remove("images")
+            return True
+
+        with (
+            patch("ui_main.QFileDialog.getOpenFileNames", return_value=(files, "")),
+            patch.object(backend, "send") as send,
+        ):
+            with patch("ui_main.confirm_images", return_value=False):
+                chat.send_image.trigger()
+            with patch("ui_main.confirm_images", side_effect=lose_capability):
+                chat.send_image.trigger()
+        send.assert_not_called()
+        self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
+        self.assertIn("settings changed", chat.flash.text())

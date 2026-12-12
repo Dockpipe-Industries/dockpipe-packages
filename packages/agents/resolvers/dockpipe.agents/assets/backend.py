@@ -23,6 +23,7 @@ UNSENT_SOURCES = {"prompt": "unsent_prompt", "summary": "unsent_summary"}
 MAX_WORKERS = 4
 MAX_PROMPT = 100_000
 MAX_IMAGE_BYTES = 512 * 1024
+MAX_IMAGES = 4
 MAX_IMAGE_REQUEST_BYTES = 1024 * 1024
 MAX_CHILDREN = 8
 # Includes JSON escaping of an 8 KiB objective and its envelope.
@@ -133,6 +134,7 @@ def validate_image(image):
 
     The provider owns image decoding. This boundary validates the MIME envelope,
     strict standard base64, canonical padding and a 512 KiB decoded budget.
+    Return the decoded byte count so multi-image sends share the same budget.
     """
     if not isinstance(image, str):
         raise ValueError("Expected an inline PNG or JPEG image.")
@@ -151,6 +153,22 @@ def validate_image(image):
         raise ValueError("Image must contain at most 512 KiB.")
     if base64.b64encode(decoded).decode("ascii") != encoded:
         raise ValueError("Image must use canonical base64.")
+    return len(decoded)
+
+
+def validated_images(images):
+    """Take a bounded copy of the reviewed list before validating the shared budget."""
+    if not isinstance(images, list):
+        raise ValueError("Expected a list of two to four images.")
+    selected = images[:MAX_IMAGES + 1]
+    if not 2 <= len(selected) <= MAX_IMAGES:
+        raise ValueError("Expected a list of two to four images.")
+    remaining = MAX_IMAGE_BYTES
+    for item in selected:
+        remaining -= validate_image(item)
+        if remaining < 0:
+            raise ValueError("Images together must contain at most 512 KiB.")
+    return selected
 
 
 def validate_model(provider_id, model):
@@ -561,20 +579,32 @@ class Backend(History):
         preserve_draft=False,
         read_only=False,
         image=None,
-        expected_image_route=None):
-        """Dispatch text and optionally one transient image to the single lead.
+        expected_image_route=None,
+        images=None):
+        """Dispatch text with one image or a copied list of two to four images.
 
         Images are never written to history or restored with a prompt. An optional
         reviewed (lead, model, reasoning) tuple must still match saved settings.
+        Multiple images require both image capabilities and share a 512 KiB
+        decoded budget; providers and the UI own decoded pixel limits.
         """
         with self.lock, self.db:
             chat = self.conversation(cid)
-            if image is not None:
-                validate_image(image)
+            if image is not None and images is not None:
+                raise ValueError("Use either one image or the multiple-image field.")
+            has_images = image is not None or images is not None
+            if has_images:
+                if images is None:
+                    validate_image(image)
+                else:
+                    images = validated_images(images)
                 if broadcast or preserve_draft:
                     raise ValueError("Images require a single lead send, outside worker summaries.")
-                if "image" not in self._provider(chat["lead"]).capabilities:
+                capabilities = self._provider(chat["lead"]).capabilities
+                if "image" not in capabilities:
                     raise ValueError("This provider cannot receive images.")
+                if images is not None and "images" not in capabilities:
+                    raise ValueError("This provider cannot receive multiple images.")
                 if expected_image_route is not None:
                     saved_model = json.loads(chat["models"]).get(chat["lead"], "")
                     saved_reasoning = json.loads(chat["reasoning"]).get(chat["lead"], "")
@@ -613,7 +643,7 @@ class Backend(History):
                 if provider.id == chat["lead"] and model:
                     chosen = model
                 request = self._request(chat, provider, prompt, chosen, read_only=broadcast or read_only)
-                if image is None and not request["read_only"] and not preserve_draft:
+                if not has_images and not request["read_only"] and not preserve_draft:
                     workers = self.worker_options(cid)
                     if workers:
                         request["prompt"] += (
@@ -623,8 +653,11 @@ class Backend(History):
                             "The user must approve before dispatch. Available IDs: "
                             + ", ".join(workers)
                         )
-                if image is not None:
-                    request["image"] = image
+                if has_images:
+                    if images is not None:
+                        request["images"] = images
+                    else:
+                        request["image"] = image
                     # Count the final envelope, including automatic context and
                     # capability fields, exactly as Turn serializes its stdin line.
                     size = len(json.dumps(request, ensure_ascii=False).encode("utf-8")) + 1
@@ -632,8 +665,11 @@ class Backend(History):
                         raise ValueError("The complete image request exceeds 1 MiB.")
                 source = "summary" if preserve_draft else "prompt"
                 rid, turn = self._schedule(cid, provider, prompt, request, source=source)
-                if image is not None:
-                    self.append(rid, "system", "Image attachment included in this send attempt. Image data is not saved or restored.")
+                if has_images:
+                    marker = "Image attachment included in this send attempt."
+                    if images is not None:
+                        marker = f"{len(images)} image attachments included in this send attempt."
+                    self.append(rid, "system", marker + " Image data is not saved or restored.")
                 scheduled.append((rid, turn))
 
             if chat["title"] == "New conversation":
