@@ -21,7 +21,7 @@ const (
 	providerRequestDeadline = 90 * time.Second
 	idleDeadline            = 4 * time.Second
 	approvalCancelDeadline  = 4 * time.Second
-	steerCancelGrace        = 500 * time.Millisecond
+	dispatchStopDeadline    = 3 * time.Second
 )
 
 type setupResult struct {
@@ -254,7 +254,7 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) setupResult {
 		if _, err := a.supervisor.SelectAgentPolicy(ctx, a.policy); err != nil {
 			return setupResult{err: err}
 		}
-		thread, err = a.supervisor.StartThread(ctx, a.policy)
+		thread, err = a.supervisor.StartThreadForAttachments(ctx, a.policy, prompt.images)
 	} else {
 		request := providersession.RecoveryRequest{
 			Session: providersession.SessionRef{Provider: providerName, SessionID: a.thread}, RecoveryEvidence: a.claim.Evidence,
@@ -489,10 +489,13 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			queuedDecision = nil
 			submitDecision(message)
 		}
-		if cancelRequested && !waitingForAnswerHandoff && completed.Type == "" && pendingOperation == "steer" && pending != nil && steerTimer == nil {
-			// The steer can still own the lifecycle lane. Keep receiving
-			// events and controls while it has time to release the lane.
-			steerTimer = time.NewTimer(steerCancelGrace)
+		if cancelRequested && !waitingForAnswerHandoff && completed.Type == "" && pendingOperation == "steer" {
+			// The supervisor orders the interrupt after the steer write.
+			// dispatch buffers the steer result, so a missing steer reply
+			// cannot hold up the native interrupt or block its sender.
+			pending = nil
+			pendingOperation = ""
+			steerTimer = time.NewTimer(dispatchStopDeadline)
 			steerExpiry = steerTimer.C
 		}
 		if cancelRequested && (awaitingCancelApproval || (approvalAnswered && approval != nil)) && approvalTimer == nil {
@@ -511,7 +514,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			signals = nil
 			cancelRequested = true
 			if setup != nil && !waitingForAnswerHandoff {
-				a.start.requestStop(stopSetup, a.supervisor.TurnStartPending)
+				a.start.requestStop(stopSetup)
 			}
 		case result := <-setup:
 			a.start.finish()
@@ -545,7 +548,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			if !open || message.Operation == "cancel" {
 				cancelRequested = true
 				if setup != nil && !waitingForAnswerHandoff {
-					a.start.requestStop(stopSetup, a.supervisor.TurnStartPending)
+					a.start.requestStop(stopSetup)
 				}
 				continue
 			}
@@ -577,11 +580,6 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				}
 			}
 		case err := <-pending:
-			if pendingOperation == "steer" && steerTimer != nil {
-				steerTimer.Stop()
-				steerTimer = nil
-				steerExpiry = nil
-			}
 			if pendingOperation == "cancel" && errors.Is(err, appserversupervisor.ErrCancellationApprovalPending) {
 				cancelling = false
 				awaitingCancelApproval = approval == nil && automaticDenial == nil
@@ -616,12 +614,8 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 		case <-steerExpiry:
 			steerExpiry = nil
 			if completed.Type == "" {
-				if !consumeCompletedSteer(pending) {
-					completed = terminal("unknown", "Cancellation closed the Codex session while a steering request was pending.")
-					return a.finish(active, completed, knownIdle)
-				}
-				pending = nil
-				pendingOperation = ""
+				completed = terminal("unknown", "Codex did not confirm interruption after steering.")
+				return a.finish(active, completed, knownIdle)
 			}
 		case <-approvalExpiry:
 			approvalExpiry = nil
@@ -719,17 +713,6 @@ func continuationLost(completed outputMessage) outputMessage {
 	}
 	completed.Text += "Codex continuation could not be saved."
 	return completed
-}
-
-// Stop can win the input select even when a previous steer has returned.
-// Either result frees the lifecycle lock and permits a native interrupt.
-func consumeCompletedSteer(result <-chan error) bool {
-	select {
-	case <-result:
-		return true
-	default:
-		return false
-	}
 }
 
 func (a *adapter) control(ctx context.Context, turn appserversupervisor.LifecycleReference, message inputMessage, approval *providersession.ApprovalRequest) <-chan error {

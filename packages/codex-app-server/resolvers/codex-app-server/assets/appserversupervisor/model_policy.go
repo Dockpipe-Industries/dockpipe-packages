@@ -781,6 +781,11 @@ func (s *Supervisor) PreferredModelReasoning(ctx context.Context, requested, eff
 	return model, effort, nil
 }
 
+// supportsImageModelLocked reads the pinned model catalog. The caller must hold s.mu.
+func (s *Supervisor) supportsImageModelLocked(model string) bool {
+	return s.initialization.StableWire && s.imageModels[model]
+}
+
 // advertisedModelMetadata is called only after the reasoning catalog validates.
 // Missing modalities or ambiguous model IDs have no image capability.
 func advertisedModelMetadata(result json.RawMessage) (string, map[string]bool) {

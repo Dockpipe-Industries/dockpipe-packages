@@ -165,6 +165,14 @@ func (c *protocolClient) request(ctx context.Context, method string, params map[
 // requestOrdered lets the lifecycle caller install correlation from the reply
 // before the protocol reader validates the next notification.
 func (c *protocolClient) requestOrdered(ctx context.Context, method string, params map[string]any, applied <-chan struct{}, beforeWrite ...func() error) (json.RawMessage, error) {
+	return c.requestWithWriteReceipt(ctx, method, params, applied, nil, beforeWrite...)
+}
+
+// written runs synchronously after the full frame reaches the child pipe,
+// before waiting for a correlated reply. It is never called on write failure.
+func (c *protocolClient) requestWithWriteReceipt(ctx context.Context, method string, params map[string]any,
+	applied <-chan struct{}, written func(), beforeWrite ...func() error,
+) (json.RawMessage, error) {
 	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
@@ -178,6 +186,9 @@ func (c *protocolClient) requestOrdered(ctx context.Context, method string, para
 	}()
 	if err := c.write(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}, beforeWrite...); err != nil {
 		return nil, err
+	}
+	if written != nil {
+		written()
 	}
 	select {
 	case result := <-response:

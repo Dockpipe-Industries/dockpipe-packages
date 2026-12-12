@@ -12,7 +12,6 @@ type promptDispatch struct {
 	mu         sync.Mutex
 	committed  bool
 	stopping   bool
-	replyTimer *time.Timer
 	setupTimer *time.Timer
 }
 
@@ -26,7 +25,7 @@ func (d *promptDispatch) commit() error {
 	return nil
 }
 
-func (d *promptDispatch) requestStop(cancelSetup context.CancelFunc, awaitingReply func() bool) {
+func (d *promptDispatch) requestStop(cancelSetup context.CancelFunc) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.stopping {
@@ -37,24 +36,16 @@ func (d *promptDispatch) requestStop(cancelSetup context.CancelFunc, awaitingRep
 		cancelSetup()
 		return
 	}
-	// The write may already have reached Codex. Give turn/start a bounded
-	// chance to supply the exact ID needed for turn/interrupt.
-	d.replyTimer = time.AfterFunc(time.Second, func() {
-		if awaitingReply() {
-			cancelSetup()
-		}
-	})
-	// Once the supervisor has recorded the turn ID, only the overall
-	// startup budget applies. Leave room for audit and early event replay
-	// before the host enforces its five-second cancellation limit.
-	d.setupTimer = time.AfterFunc(3*time.Second, cancelSetup)
+	// The host allows five seconds from Stop to forced teardown. Use
+	// the full setup allowance for the correlated turn ID and audit,
+	// reserving the last two seconds for interrupt and child cleanup.
+	d.setupTimer = time.AfterFunc(dispatchStopDeadline, cancelSetup)
 }
 
 func (d *promptDispatch) finish() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.replyTimer != nil {
-		d.replyTimer.Stop()
+	if d.setupTimer != nil {
 		d.setupTimer.Stop()
 	}
 }

@@ -570,6 +570,9 @@ func checkStopDuringDispatch(t *testing.T, prompt string, release bool) {
 		}
 		return
 	}
+	// Hold the native response beyond both former short grace periods.
+	// An exact interruption must still follow the committed operation.
+	time.Sleep(1250 * time.Millisecond)
 	if err := os.WriteFile(marker+".release", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -588,6 +591,15 @@ func checkStopDuringDispatch(t *testing.T, prompt string, release bool) {
 }
 
 func TestBridgeCancelsWithoutWaitingForSteerReply(t *testing.T) {
+	checkUnansweredSteer(t, "hold steer", "cancelled")
+}
+
+func TestBridgeDoesNotInferCancellationWithoutInterruptConfirmation(t *testing.T) {
+	checkUnansweredSteer(t, "hold steer and interrupt", "unknown")
+}
+
+func checkUnansweredSteer(t *testing.T, prompt, expectedStatus string) {
+	t.Helper()
 	_, state := fakeEnvironment(t)
 	marker := filepath.Join(t.TempDir(), "steer-started")
 	t.Setenv("AGENTS_CODEX_FIXTURE_STEER_MARKER", marker)
@@ -601,7 +613,7 @@ func TestBridgeCancelsWithoutWaitingForSteerReply(t *testing.T) {
 		result <- run(context.Background(), input, output)
 	}()
 	encoder := json.NewEncoder(writer)
-	if err := encoder.Encode(inputMessage{Version: 1, Operation: "start", Prompt: "hold steer", StateDir: state}); err != nil {
+	if err := encoder.Encode(inputMessage{Version: 1, Operation: "start", Prompt: prompt, StateDir: state}); err != nil {
 		t.Fatal(err)
 	}
 	text := "Wait for confirmation."
@@ -616,11 +628,14 @@ func TestBridgeCancelsWithoutWaitingForSteerReply(t *testing.T) {
 	}
 	select {
 	case message := <-result:
-		if message.Status != "unknown" {
-			t.Fatalf("steer cancellation guessed a terminal outcome: %+v", message)
+		if message.Status != expectedStatus {
+			t.Fatalf("expected %s while steer was pending: %+v", expectedStatus, message)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("cancellation waited for the unanswered steering request")
+		if _, err := os.Stat(marker + ".interrupt"); err != nil {
+			t.Fatalf("missing exact interrupt before steer reply: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancellation exceeded the host Stop deadline")
 	}
 }
 
@@ -720,6 +735,11 @@ func runFakeCodex() error {
 			response(map[string]any{"data": []any{model}})
 		case "thread/start", "thread/resume":
 			resumed = request.Method == "thread/resume"
+			if marker := os.Getenv(fixtureImageThreadMarker); !resumed && marker != "" {
+				if err := os.WriteFile(marker, nil, 0o600); err != nil {
+					return err
+				}
+			}
 			if resumed && os.Getenv("AGENTS_CODEX_FIXTURE_FAIL_RESUME") != "" {
 				return errors.New("simulated pre-dispatch resume failure")
 			}
@@ -908,7 +928,7 @@ func runFakeCodex() error {
 				_ = encoder.Encode(fakeEnvelope{ID: &approvalID, Method: "item/commandExecution/requestApproval", Params: params})
 				continue
 			}
-			if prompt == "hold steer" || prompt == fixtureSteerStopPrompt {
+			if prompt == "hold steer" || prompt == "hold steer and interrupt" || prompt == fixtureSteerStopPrompt {
 				marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
 				if err := os.WriteFile(marker, nil, 0o600); err != nil {
 					return err
@@ -926,7 +946,8 @@ func runFakeCodex() error {
 			noticeUsage(notice, threadID, turnID)
 			terminalNotice("completed")
 		case "turn/interrupt":
-			if prompt == fixtureStartStopPrompt || prompt == fixtureSteerStopPrompt || prompt == fixtureResolveAnsweredQuestion {
+			switch prompt {
+			case fixtureStartStopPrompt, fixtureSteerStopPrompt, fixtureResolveAnsweredQuestion, "hold steer", "hold steer and interrupt":
 				var params struct {
 					ThreadID string `json:"threadId"`
 					TurnID   string `json:"turnId"`
@@ -941,6 +962,9 @@ func runFakeCodex() error {
 				if err := os.WriteFile(marker+".interrupt", nil, 0o600); err != nil {
 					return err
 				}
+			}
+			if prompt == "hold steer and interrupt" {
+				continue
 			}
 			response(struct{}{})
 			terminalNotice("interrupted")
@@ -1024,17 +1048,4 @@ func noticeUsage(notice func(string, any), threadID, turnID string) {
 	notice("thread/tokenUsage/updated", map[string]any{
 		"threadId": threadID, "turnId": turnID, "tokenUsage": map[string]any{"last": usage, "total": usage, "modelContextWindow": 128000},
 	})
-}
-
-func TestStopConsumesCompletedSteerWithoutWaiting(t *testing.T) {
-	for _, err := range []error{nil, errors.New("steer rejected")} {
-		pending := make(chan error, 1)
-		if consumeCompletedSteer(pending) {
-			t.Fatal("unfinished steer treated as completed")
-		}
-		pending <- err
-		if !consumeCompletedSteer(pending) || len(pending) != 0 {
-			t.Fatalf("completed steer not consumed: %v", err)
-		}
-	}
 }

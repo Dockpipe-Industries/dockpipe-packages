@@ -34,10 +34,10 @@ func (s *Supervisor) Cancel(parent context.Context, intent providersession.Cance
 	started := time.Now()
 	parent, cancel := context.WithTimeout(parent, s.deadlines.Request)
 	defer cancel()
-	if !s.lifecycleMu.LockContext(parent) {
+	if !s.lifecycleMu.interrupt.LockContext(parent) {
 		return parent.Err()
 	}
-	defer s.lifecycleMu.Unlock()
+	defer s.lifecycleMu.interrupt.Unlock()
 	if err := intent.Validate(); err != nil {
 		return s.rejectCancellation(DisconnectCancellationRejected)
 	}
