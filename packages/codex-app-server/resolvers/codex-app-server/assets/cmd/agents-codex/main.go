@@ -737,7 +737,13 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				}
 			}
 		case err := <-pending:
-			if pendingOperation == "steer_images" && err != nil && !cancelRequested {
+			if errors.Is(err, appserversupervisor.ErrSteerRejected) && !cancelRequested {
+				notice := "Codex rejected the steering instruction."
+				if pendingOperation == "steer_images" {
+					notice = "Image steering rejected. Codex declined the instruction."
+				}
+				a.output.write(outputMessage{Type: "tool", Text: notice})
+			} else if pendingOperation == "steer_images" && err != nil && !cancelRequested {
 				notice := "Image steering delivery could not be confirmed."
 				if errors.Is(err, appserversupervisor.ErrImageModelUnsupported) {
 					notice = "Image steering rejected. The selected model does not advertise image input."

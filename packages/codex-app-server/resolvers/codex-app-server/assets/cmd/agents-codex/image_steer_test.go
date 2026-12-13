@@ -94,3 +94,41 @@ func TestBridgeCancelsWithoutWaitingForImageSteerReply(t *testing.T) {
 		"op": "steer_images", "text": "Inspect this", "images": []string{fixturePNGURL(t, 30, 30)},
 	})
 }
+
+func TestRefusedImageSteerPreservesActiveTurnAndContinuation(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	t.Setenv(fixtureImageMarker, filepath.Join(t.TempDir(), "steered"))
+	t.Setenv(fixtureImageModalities, "text,image")
+	url := fixturePNGURL(t, 160, 112)
+	t.Setenv(fixtureImageDigest, fmt.Sprintf("%x", sha256.Sum256([]byte(url))))
+	images, err := json.Marshal([]string{url})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := inputMessage{
+		Version: 1, Operation: "start", Prompt: "reject image steer",
+		StateDir: state, ReadOnly: true, Reasoning: "low",
+	}
+	first := scriptedTurn(t, start, func(message outputMessage) (*inputMessage, bool) {
+		switch message.Type {
+		case "delta":
+			text := fixtureImagePrompt
+			return &inputMessage{Operation: "steer_images", Text: &text, Images: images}, false
+		case "tool":
+			text := "continue original"
+			return &inputMessage{Operation: "steer", Text: &text}, false
+		}
+		return nil, false
+	})
+	checkEvents(t, first, "success", "thread", "delta", "tool", "usage", "done")
+	if first[2].Text != "Image steering rejected. Codex declined the instruction." {
+		t.Fatal("expected a sanitized refusal")
+	}
+	start.Thread = first[0].Thread
+	start.Prompt = "resume with no deltas"
+	resumed := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) {
+		return nil, false
+	})
+	checkEvents(t, resumed, "success", "thread", "delta", "usage", "done")
+	assertNoImageInState(t, state)
+}

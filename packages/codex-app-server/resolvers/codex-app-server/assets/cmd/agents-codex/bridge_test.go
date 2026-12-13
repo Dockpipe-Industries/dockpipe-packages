@@ -1052,6 +1052,22 @@ func runFakeCodex() error {
 			if json.Unmarshal(request.Params, &params) != nil || params.ExpectedTurnID != turnID || params.ThreadID != threadID {
 				return errors.New("incorrect steering correlation")
 			}
+			if prompt == "reject image steer" && len(params.Input) > 1 {
+				if err := verifyFixtureImageInput(params.Input); err != nil {
+					return err
+				}
+				refusal := map[string]any{
+					"id":    request.ID,
+					"error": map[string]any{"code": -32602, "message": "private input details"},
+				}
+				if err := encoder.Encode(refusal); err != nil {
+					return err
+				}
+				continue
+			}
+			if prompt == "reject image steer" && (len(params.Input) != 1 || params.Input[0].Text != "continue original") {
+				return errors.New("unexpected fallback after refused image steering")
+			}
 			if prompt == "image steer" {
 				if err := verifyFixtureImageInput(params.Input); err != nil {
 					return err

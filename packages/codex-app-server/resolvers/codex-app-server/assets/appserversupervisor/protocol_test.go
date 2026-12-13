@@ -552,3 +552,44 @@ func TestCatalogDefaultMatchesOmittedReasoningSelection(t *testing.T) {
 		t.Fatalf("catalog default %q differs from the adapter default", descriptor.DefaultEffort)
 	}
 }
+
+func TestStableSteerRefusalRequiresDefinitiveCorrelatedReply(t *testing.T) {
+	const invalidParams = `{"id":1,"error":{"code":-32602,"message":"invalid input"}}`
+	for _, test := range []struct {
+		name        string
+		method      string
+		frame       string
+		recoverable bool
+	}{
+		{"invalid parameters", "turn/steer", invalidParams, true},
+		{"unsupported method", "turn/steer", `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unsupported","data":null}}`, true},
+		{"different operation", "turn/start", invalidParams, false},
+		{"unknown id", "turn/steer", `{"id":2,"error":{"code":-32602,"message":"unexpected"}}`, false},
+		{"duplicate id", "turn/steer", `{"id":2,"id":1,"error":{"code":-32602,"message":"unexpected"}}`, false},
+		{"internal failure", "turn/steer", `{"id":1,"error":{"code":-32603,"message":"internal"}}`, false},
+		{"extra policy data", "turn/steer", `{"id":1,"error":{"code":-32602,"message":"invalid","data":{"model":"other"}}}`, false},
+		{"duplicate code", "turn/steer", `{"id":1,"error":{"code":-32603,"code":-32602,"message":"invalid"}}`, false},
+		{"missing message", "turn/steer", `{"id":1,"error":{"code":-32602}}`, false},
+		{"null error", "turn/steer", `{"id":1,"error":null}`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reply := make(chan json.RawMessage, 1)
+			client := &protocolClient{
+				stableWire: true,
+				pending:    map[uint64]pendingRPC{1: {method: test.method, response: reply}},
+				done:       make(chan struct{}),
+				failFunc:   func(DisconnectReason) {},
+			}
+			if client.handle([]byte(test.frame)) != test.recoverable {
+				t.Fatal("unexpected reply disposition")
+			}
+			if test.recoverable {
+				if len(reply) != 1 || <-reply != nil || client.reason != "" {
+					t.Fatal("expected a local refusal without disconnect")
+				}
+			} else if len(reply) != 0 || client.reason == "" {
+				t.Fatal("unexpected reply did not disconnect")
+			}
+		})
+	}
+}

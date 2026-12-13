@@ -939,6 +939,9 @@ func (s *Supervisor) steerTurn(ctx context.Context, reference LifecycleReference
 	}
 	result, err := client.requestWithWriteReceipt(ctx, "turn/steer", params, nil, releaseInterrupt)
 	if err != nil {
+		if errors.Is(err, ErrSteerRejected) {
+			return err
+		}
 		if errors.Is(err, ErrClaimRejected) {
 			return errors.Join(ErrLifecycleUnavailable, err)
 		}
