@@ -58,7 +58,10 @@ completed successfully. Enter the first follow-up and review the workspace,
 source thread, access mode, model, reasoning and prompt. **Fork and send** starts
 a provider call. The provider copies its own thread history. Agents opens a new
 chat containing the new exchange and leaves the original draft and history intact.
-The two chats still share the same workspace files.
+The two chats still share the same workspace files. If the provider creates a
+copy but the connection fails before the first prompt, an unlinked copy can
+remain in provider history. Agents cannot verify or remove that copy. Check
+provider history before trying again.
 
 Continue with the same access mode. **Send read-only** resumes a read-only
 fork. Image and skill follow-ups also use the read-only fork when its provider
@@ -70,7 +73,8 @@ text to a new draft remains available without a native fork.
 If an interruption prevented the host from recording the fork, reopen Agents
 and choose **Chat options → Recover provider fork…** in the affected chat.
 A compatible resolver checks its local receipt for this attempt. If the saved
-child still matches, Agents reconnects without sending a message. The local
+child still matches, Agents restores the local link without sending a message.
+It cannot detect a thread archived or removed outside Agents. The local
 transcript may be incomplete. A workspace writer pause stays in place until
 you verify the previous writer stopped. Missing or mismatched receipts leave
 the chat blocked. Recovery is unavailable for forks made before receipt support.

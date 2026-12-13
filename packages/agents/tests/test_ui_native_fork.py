@@ -114,6 +114,7 @@ class NativeForkTests(unittest.TestCase):
         self.assertEqual(action, "Fork and send")
         self.assertIn("source thread’s history", description)
         self.assertIn("billable", description)
+        self.assertIn("may keep a separate copy", description)
         self.assertIn("Continue using Send read-only", description)
         self.assertIn("Fake provider", content)
         self.assertIn("/workspaces/sample", content)
@@ -314,6 +315,7 @@ class NativeForkTests(unittest.TestCase):
         _, description, action = confirm.call_args.args
         self.assertIn("saved Fake provider fork receipt locally", description)
         self.assertIn("replays no commands", description)
+        self.assertIn("another app archived the thread", description)
         self.assertIn("transcript may be incomplete", description)
         self.assertIn("previous writer stopped separately", description)
         self.assertEqual(action, "Look up receipt")

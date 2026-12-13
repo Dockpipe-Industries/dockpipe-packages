@@ -1121,7 +1121,9 @@ class ConversationWindow(AgentsSurface):
         )
         description = (
             "The provider will copy the source thread’s history to a separate thread and receive this "
-            f"follow-up in a new chat. This can use billable provider resources. {guidance}"
+            "follow-up in a new chat. The provider may keep a separate copy even if setup fails "
+            "before the prompt is sent. Check provider history before retrying. "
+            f"This can use billable provider resources. {guidance}"
         )
         if not confirm_text(self, "Confirm provider thread fork", description, content, "Fork and send"):
             return
@@ -1160,6 +1162,7 @@ class ConversationWindow(AgentsSurface):
         title = conversation.get("title") or "New conversation"
         description = (
             f"Look up the saved {provider} fork receipt locally and link it to “{title}”. "
+            "This checks the local link only. It cannot tell whether another app archived the thread. "
             "Recovery sends no prompt and replays no commands. The local transcript may be incomplete.\n\n"
             "If workspace writes are paused, confirm the previous writer stopped separately in Workspace settings."
         )

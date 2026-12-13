@@ -217,6 +217,32 @@ else:
         launch.assert_not_called()
         self.assertEqual("\n".join(self.backend.db.iterdump()), before)
 
+    def test_older_writer_cannot_reserve_archive_of_pending_child(self):
+        with self.backend.db:
+            run = self.backend.add_run(self.cid, "fixture", "Branch", source="fork", read_only=True)
+            self.backend.db.execute("UPDATE runs SET status='unknown' WHERE id=?", (run,))
+            self.backend.db.execute("""
+                INSERT INTO pending_forks (run,attempt,parent_thread) VALUES (?,?,'parent')
+            """, (run, "c" * 64))
+
+        def reserve(connection, action, target):
+            reservation = json.dumps({"provider": "fixture", "thread": target, "action": action})
+            return connection.execute("""
+                INSERT OR IGNORE INTO preferences(key,value) VALUES ('native_thread_action',?)
+            """, (reservation,)).rowcount
+
+        with closing(sqlite3.connect(self.state / "history.sqlite3")) as older:
+            with self.assertRaises(sqlite3.IntegrityError), older:
+                reserve(older, "archive", "unknown")
+            with self.backend.db:
+                self.backend.db.execute("UPDATE pending_forks SET provisional='child' WHERE run=?", (run,))
+            with self.assertRaises(sqlite3.IntegrityError), older:
+                reserve(older, "archive", "child")
+            self.assertEqual(reserve(older, "archive", "unrelated"), 1)
+            older.rollback()
+            self.assertEqual(reserve(older, "rename", "child"), 1)
+            older.rollback()
+
     def test_archive_requires_resolving_unidentified_fork_for_same_provider(self):
         with self.backend.db:
             run = self.backend.add_run(self.cid, "fixture", "Branch", source="fork", read_only=True)

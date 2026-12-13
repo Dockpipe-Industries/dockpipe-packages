@@ -158,6 +158,22 @@ class History:
                     SELECT RAISE(ABORT, 'Recover the provider fork before editing its settings.');
                 END
             """)
+            # Older Agents releases reserve each native action before starting
+            # its worker. Reject conflicting archives at that same boundary.
+            self.db.execute("""
+                CREATE TRIGGER IF NOT EXISTS preserve_pending_fork_archive
+                BEFORE INSERT ON preferences
+                WHEN NEW.key='native_thread_action'
+                    AND json_extract(NEW.value, '$.action')='archive'
+                    AND EXISTS (
+                        SELECT 1 FROM pending_forks p JOIN runs r ON r.id=p.run
+                        WHERE r.provider=json_extract(NEW.value, '$.provider')
+                          AND (p.provisional IS NULL OR p.provisional=json_extract(NEW.value, '$.thread'))
+                    )
+                BEGIN
+                    SELECT RAISE(ABORT, 'Recover the provider fork before archiving this thread.');
+                END
+            """)
             self._index_transcripts()
 
         if owner:
