@@ -48,9 +48,9 @@ The largest current differences are:
   adapter against the provider catalog. The picker lists models and their effort options on demand.
 - Context supports reviewed UTF-8 text and up to four PNG or JPEG images for
   a capable lead. Audio and image steering remain open.
-- Command output is opt-in for one lead send, read-only and transient. Select a plan step,
-  diff hunk or arbitrary passage in the update viewer to quote it in a draft.
-  Interactive terminal, patch application and direct plan editing remain open.
+- Command output is opt-in for one lead send, read-only and transient. Interactive terminal, diff and
+  plan editing remain open. Select a plan step, diff hunk or arbitrary passage
+  in the update viewer to quote it in a draft.
 - Native inline reviews offer working tree, base branch, commit and
   custom targets on the lead's read-only thread. Detached delivery and
   the CLI command facade remain open. Reported token details include
