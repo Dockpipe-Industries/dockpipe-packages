@@ -3,6 +3,7 @@ kind: resolver
 name: claude-cli
 version: 0.1.0
 namespace: dockpipeproject
+license: Apache-2.0
 title: Claude CLI chat provider
 capability: agents.chat
 description: Structured local-process adapter for a separately installed and signed-in Claude Code CLI.
