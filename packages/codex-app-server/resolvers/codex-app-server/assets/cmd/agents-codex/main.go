@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -40,18 +41,22 @@ type turnPrompt struct {
 }
 
 type adapter struct {
-	review        bool
-	questionForms bool
-	start         promptDispatch
-	supervisor    *appserversupervisor.Supervisor
-	policy        appserversupervisor.LifecyclePolicy
-	output        *outputStream
-	claim         idleClaim
-	reservation   *idleReservation
-	state         string
-	thread        string
-	model         string
-	reasoning     string
+	review          bool
+	questionForms   bool
+	start           promptDispatch
+	supervisor      *appserversupervisor.Supervisor
+	policy          appserversupervisor.LifecyclePolicy
+	output          *outputStream
+	claim           idleClaim
+	reservation     *idleReservation
+	forkReservation *idleReservation
+	forkPoint       string
+	forkParent      string
+	forkAttempt     string
+	state           string
+	thread          string
+	model           string
+	reasoning       string
 }
 
 func main() {
@@ -91,9 +96,19 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	var inspectionRequest appserversupervisor.InspectionRequest
 	var inspectionCursor string
 	switch request.Operation {
+	case "recover_fork":
+		// Closed local recovery frame was validated before any provider work.
 	case "thread_action":
 		// Validated separately above.
 	case "start":
+		if (request.ForkAttempt != nil || request.ForkPoint != nil) && request.ForkThread == nil {
+			return terminal("failure", "A fork attempt requires its native parent.")
+		}
+		if request.ForkThread != nil {
+			if _, err := request.forkParent(line); err != nil {
+				return terminal("failure", "Invalid Codex fork request.")
+			}
+		}
 		if request.Answers != nil || (request.QuestionForms && request.ReadOnly) ||
 			request.Section != "" || request.Choice != nil || request.Search != nil || request.Cursor != nil || !validText(request.Prompt) ||
 			(request.Model != "" && !identifier.MatchString(request.Model)) ||
@@ -125,7 +140,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		request.Image = nil
 		request.Images = nil
 	case "inspect":
-		if request.SkillID != nil || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
+		if request.ForkPoint != nil || request.ForkAttempt != nil || request.ForkThread != nil || request.SkillID != nil || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
 			request.Reasoning != "" || request.ReadOnly || request.ID != "" ||
 			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.Images != nil || request.TerminalOutput {
 			return terminal("failure", "Invalid Codex inspection request.")
@@ -145,6 +160,9 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	workspace, err = filepath.EvalSymlinks(workspace)
 	if err != nil {
 		return terminal("failure", "Could not resolve the current workspace.")
+	}
+	if request.Operation == "recover_fork" {
+		return recoverFork(ctx, workspace, request)
 	}
 	if !reviewWorkspaceAvailable(workspace, prompt.review) {
 		return terminal("failure", "Open a Git checkout to review a branch or commit.")
@@ -174,7 +192,11 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			if err != nil {
 				return
 			}
-			if message.invalidControlPayload() {
+			if message.Operation == "steer_images" {
+				if !message.validImageSteer(scanner.Bytes()) {
+					continue
+				}
+			} else if message.invalidControlPayload() {
 				continue
 			}
 			select {
@@ -188,6 +210,9 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 }
 
 func codexExecutable() (string, error) {
+	if os.Getenv("DOCKPIPE_AGENTS_CODEX_LOCAL_ONLY") == "1" {
+		return "", errors.New("The Codex CLI was not found on PATH.")
+	}
 	if selected := os.Getenv("DOCKPIPE_AGENTS_CODEX_BIN"); selected != "" {
 		if !filepath.IsAbs(selected) {
 			return "", errors.New("The selected Codex executable must have an absolute path.")
@@ -219,7 +244,17 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 		model = appserversupervisor.PinnedModel
 	}
 	claim := idleClaim{Evidence: "evidence-" + process, Directory: process, Model: model, Reasoning: appserversupervisor.PinnedReasoningEffort, ReadOnly: request.ReadOnly}
+	forkPoint, err := request.forkPointID()
+	if err != nil {
+		return nil, err
+	}
+	forkAttempt, err := request.forkAttemptID()
+	if err != nil {
+		return nil, err
+	}
 	var reservation *idleReservation
+	var forkReservation *idleReservation
+	var forkParent string
 	session := providersession.SessionRef{Provider: providerName, SessionID: "session-" + process}
 	if request.Thread != "" {
 		reservation, err = reserveIdle(claimPath(state, workspace, request.Thread), process, request)
@@ -230,9 +265,33 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 		claim.Directory = process
 		session.SessionID = request.Thread
 	}
+	if request.ForkThread != nil {
+		forkParent, err = request.forkParentID()
+		if err != nil || request.Thread != "" {
+			return nil, errors.Join(errors.New("Invalid Codex fork parent."), reservation.finish(true))
+		}
+		forkReservation, err = reserveIdle(claimPath(state, workspace, forkParent), process, request)
+		if err != nil {
+			return nil, errors.New("This fork parent has no verified idle state for the requested workspace and policy.")
+		}
+		claim.Model = forkReservation.claim.Model
+		claim.Reasoning = forkReservation.claim.Reasoning
+	}
 	policy, err := appserversupervisor.AgentLifecyclePolicy(workspace, claim.Model, claim.Reasoning, claim.ReadOnly)
 	if err != nil {
-		return nil, errors.Join(errors.New("The requested Codex workspace or model policy is invalid."), reservation.finish(true))
+		return nil, errors.Join(errors.New("The requested Codex workspace or model policy is invalid."), finishReservations(reservation, forkReservation))
+	}
+	keepForkAttempt := false
+	if forkAttempt != "" {
+		claim.Directory, err = allocateForkAttempt(state, workspace, forkAttempt)
+		if err != nil {
+			return nil, errors.Join(errors.New("This Codex fork attempt cannot be reused."), finishReservations(reservation, forkReservation))
+		}
+		defer func() {
+			if !keepForkAttempt {
+				discardAttempt(state, claim.Directory)
+			}
+		}()
 	}
 	deadlines := appserversupervisor.Deadlines{Startup: 15 * time.Second, Request: providerRequestDeadline, Liveness: 3 * time.Minute, Shutdown: 1500 * time.Millisecond, Kill: 2 * time.Second}
 	initialization := appserversupervisor.InitializationConfig{
@@ -245,48 +304,64 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	current := evidenceDirectory(state, claim.Directory)
 	snapshots := stagedStore{current: appserversupervisor.FileSnapshotStore{Root: filepath.Join(current, "snapshots")}}
 	audit := stagedStore{current: appserversupervisor.FileAuditStore{Root: filepath.Join(current, "audit")}}
-	if reservation != nil {
-		prior := evidenceDirectory(state, reservation.claim.Directory)
+	priorReservation := reservation
+	if priorReservation == nil {
+		priorReservation = forkReservation
+	}
+	if priorReservation != nil {
+		prior := evidenceDirectory(state, priorReservation.claim.Directory)
 		snapshots.prior = appserversupervisor.FileSnapshotStore{Root: filepath.Join(prior, "snapshots")}
 		audit.prior = appserversupervisor.FileAuditStore{Root: filepath.Join(prior, "audit")}
 	}
 	supervisor, err := appserversupervisor.NewWithStoresAndIdentity(session, launcher, deadlines, initialization, snapshots, audit, identity)
 	if err != nil || supervisor.SetActivitySink(output.activity) != nil {
-		return nil, errors.Join(errors.New("Could not construct the Codex supervisor."), reservation.finish(true))
+		return nil, errors.Join(errors.New("Could not construct the Codex supervisor."), finishReservations(reservation, forkReservation))
 	}
 	if err := supervisor.SetTurnWrittenSink(func(threadID string) {
 		output.write(outputMessage{Type: "thread", Thread: threadID})
 	}); err != nil {
-		return nil, errors.Join(err, reservation.finish(true))
+		return nil, errors.Join(err, finishReservations(reservation, forkReservation))
 	}
 	if request.TerminalOutput {
 		if err := supervisor.SetTerminalSink(output.terminal); err != nil {
-			return nil, errors.Join(err, reservation.finish(true))
+			return nil, errors.Join(err, finishReservations(reservation, forkReservation))
 		}
 	}
+	keepForkAttempt = true
 	return &adapter{
-		review:        request.Review != nil,
-		supervisor:    supervisor,
-		policy:        policy,
-		output:        output,
-		claim:         claim,
-		reservation:   reservation,
-		state:         state,
-		thread:        request.Thread,
-		model:         request.Model,
-		reasoning:     request.Reasoning,
-		questionForms: request.QuestionForms,
+		review:          request.Review != nil,
+		supervisor:      supervisor,
+		policy:          policy,
+		output:          output,
+		claim:           claim,
+		reservation:     reservation,
+		forkReservation: forkReservation,
+		forkParent:      forkParent,
+		forkPoint:       forkPoint,
+		forkAttempt:     forkAttempt,
+		state:           state,
+		thread:          request.Thread,
+		model:           request.Model,
+		reasoning:       request.Reasoning,
+		questionForms:   request.QuestionForms,
 	}, nil
 }
 
-func (a *adapter) setup(ctx context.Context, prompt turnPrompt) setupResult {
+func (a *adapter) setup(ctx context.Context, prompt turnPrompt) (result setupResult) {
+	defer func() {
+		result.err = errors.Join(result.err, a.releaseForkParent())
+	}()
 	var thread appserversupervisor.LifecycleReference
 	var err error
 	if a.thread == "" {
 		if err := a.supervisor.Start(ctx); err != nil {
 			return setupResult{err: err}
 		}
-		model, reasoning, selectionErr := a.supervisor.PreferredModelReasoning(ctx, a.model, a.reasoning)
+		selectedModel, selectedReasoning := a.model, a.reasoning
+		if a.forkParent != "" {
+			selectedModel, selectedReasoning = a.claim.Model, a.claim.Reasoning
+		}
+		model, reasoning, selectionErr := a.supervisor.PreferredModelReasoning(ctx, selectedModel, selectedReasoning)
 		if selectionErr != nil {
 			return setupResult{err: selectionErr}
 		}
@@ -299,7 +374,19 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) setupResult {
 		if _, err := a.supervisor.SelectAgentPolicy(ctx, a.policy); err != nil {
 			return setupResult{err: err}
 		}
-		thread, err = a.supervisor.StartThreadForAttachments(ctx, a.policy, prompt.images)
+		if a.forkParent != "" {
+			parent := providersession.RecoveryRequest{
+				Session:          providersession.SessionRef{Provider: providerName, SessionID: a.forkParent},
+				RecoveryEvidence: a.forkReservation.claim.Evidence,
+			}
+			thread, err = a.supervisor.ForkThreadAt(ctx, a.policy, parent, a.forkPoint)
+			err = errors.Join(err, a.releaseForkParent())
+			if err == nil && thread.Session.SessionID == a.forkParent {
+				err = errors.New("Codex returned the parent as its fork child")
+			}
+		} else {
+			thread, err = a.supervisor.StartThreadForAttachments(ctx, a.policy, prompt.images)
+		}
 	} else {
 		request := providersession.RecoveryRequest{
 			Session: providersession.SessionRef{Provider: providerName, SessionID: a.thread}, RecoveryEvidence: a.claim.Evidence,
@@ -468,7 +555,13 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				automaticDenial = approval
 				approval = nil
 			} else {
-				a.output.write(outputMessage{Type: "approval", ID: approval.Correlation.DecisionID, Text: details})
+				a.output.write(outputMessage{
+					Type:           "approval",
+					ID:             approval.Correlation.DecisionID,
+					ApprovalKind:   approval.Reason,
+					DenialEndsTurn: true,
+					Text:           details,
+				})
 			}
 		case event.Kind == providersession.EventUserInputRequested:
 			if cancelRequested || completed.Type != "" {
@@ -560,7 +653,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			queuedDecision = nil
 			submitDecision(message)
 		}
-		if cancelRequested && !waitingForAnswerHandoff && completed.Type == "" && pendingOperation == "steer" {
+		if cancelRequested && !waitingForAnswerHandoff && completed.Type == "" && (pendingOperation == "steer" || pendingOperation == "steer_images") {
 			// The supervisor orders the interrupt after the steer write.
 			// dispatch buffers the steer result, so a missing steer reply
 			// cannot hold up the native interrupt or block its sender.
@@ -635,6 +728,16 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				}
 				continue
 			}
+			steering := message.Operation == "steer" || message.Operation == "steer_images"
+			if steering && !cancelRequested && completed.Type == "" &&
+				(pending != nil || (setup != nil && deferred != nil)) {
+				notice := "Text steering rejected. Another instruction is pending."
+				if message.Operation == "steer_images" {
+					notice = "Image steering rejected. Another instruction is pending."
+				}
+				a.output.write(outputMessage{Type: "tool", Text: notice})
+				continue
+			}
 			if setup != nil && deferred == nil {
 				deferred = &message
 			}
@@ -645,6 +748,21 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				}
 			}
 		case err := <-pending:
+			if errors.Is(err, appserversupervisor.ErrSteerRejected) && !cancelRequested {
+				notice := "Codex rejected the steering instruction."
+				if pendingOperation == "steer_images" {
+					notice = "Image steering rejected. Codex declined the instruction."
+				}
+				a.output.write(outputMessage{Type: "tool", Text: notice})
+			} else if pendingOperation == "steer_images" && err != nil && !cancelRequested {
+				notice := "Image steering delivery could not be confirmed."
+				if errors.Is(err, appserversupervisor.ErrImageModelUnsupported) {
+					notice = "Image steering rejected. The selected model does not advertise image input."
+				} else if errors.Is(err, appserversupervisor.ErrInvalidInlineImage) {
+					notice = "Image steering rejected. Check the image format and limits."
+				}
+				a.output.write(outputMessage{Type: "tool", Text: notice})
+			}
 			if pendingOperation == "cancel" && errors.Is(err, appserversupervisor.ErrCancellationApprovalPending) {
 				cancelling = false
 				awaitingCancelApproval = approval == nil && automaticDenial == nil
@@ -741,12 +859,18 @@ func (a *adapter) finishBy(active setupResult, completed outputMessage, knownIdl
 			return a.supervisor.VerifyIdleContinuation(shutdownCtx)
 		})
 	})
-	if reservationErr != nil || !finalized {
+	if !finalized {
 		return continuationLost(completed)
 	}
-	// The early thread event is provisional. Confirm the exact review
+	if errors.Is(reservationErr, errPredecessorCleanup) {
+		// The next reservation retries retirement before it can dispatch.
+		completed = withContinuationNotice(completed, "Codex continuation saved. Previous session cleanup is pending.")
+	} else if reservationErr != nil {
+		return continuationLost(completed)
+	}
+	// The early thread event is provisional. Confirm the exact review or fork
 	// binding only after the verified successor has been published.
-	if a.review && active.attempted && completed.Status == "success" {
+	if (a.review || a.forkParent != "") && active.attempted && completed.Status == "success" {
 		completed.Thread = active.turn.Session.SessionID
 	}
 	return completed
@@ -783,7 +907,14 @@ func (a *adapter) finalizeContinuation(active setupResult,
 	// The caller's wait can expire independently. A failed stage leaves both
 	// evidence sets and the consumed anchor intact.
 	path := claimPath(a.state, a.policy.Workspace, active.turn.Session.SessionID)
-	_, err := publishSuccessor(path, a.claim, a.reservation)
+	var err error
+	if a.forkAttempt != "" && completed.Status == "success" {
+		_, err = publishSuccessorPrepared(path, a.claim, a.reservation, func(claim idleClaim) error {
+			return a.prepareForkProof(active.turn.Session.SessionID, claim)
+		})
+	} else {
+		_, err = publishSuccessor(path, a.claim, a.reservation)
+	}
 	if a.reservation != nil {
 		err = errors.Join(err, a.reservation.lock.Close())
 	}
@@ -791,15 +922,34 @@ func (a *adapter) finalizeContinuation(active setupResult,
 }
 
 func continuationLost(completed outputMessage) outputMessage {
+	return withContinuationNotice(completed, "Codex continuation could not be saved.")
+}
+
+func withContinuationNotice(completed outputMessage, notice string) outputMessage {
 	if completed.Text != "" {
 		completed.Text += " "
 	}
-	completed.Text += "Codex continuation could not be saved."
+	completed.Text += notice
 	return completed
 }
 
 func (a *adapter) control(ctx context.Context, turn appserversupervisor.LifecycleReference, message inputMessage, approval *providersession.ApprovalRequest) <-chan error {
 	switch message.Operation {
+	case "steer_images":
+		if message.Text == nil || a.supervisor.State() != providersession.StateRunning {
+			return nil
+		}
+		return dispatch(func() error {
+			var urls []string
+			if json.Unmarshal(message.Images, &urls) != nil {
+				return appserversupervisor.ErrInvalidInlineImage
+			}
+			images, err := appserversupervisor.ParseInlineImages(urls)
+			if err != nil {
+				return err
+			}
+			return a.supervisor.SteerPromptImagesTurn(ctx, turn, a.policy, *message.Text, images)
+		})
 	case "steer":
 		if message.Text != nil && validText(*message.Text) && a.supervisor.State() == providersession.StateRunning {
 			return dispatch(func() error { return a.supervisor.SteerPromptTurn(ctx, turn, a.policy, *message.Text) })

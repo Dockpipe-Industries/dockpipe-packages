@@ -212,6 +212,10 @@
       "sha256": "72eda7e776a6a30f52bc161cd25703e1fd4fb60ed92969b9ddb3978bbae4ae21",
       "methods": []
     },
+    "v2/ThreadForkResponse.json": {
+      "sha256": "1d104081eb91648e7509904a40691a9fd0462955e346d41ab76948897f7b990b",
+      "methods": []
+    },
     "FuzzyFileSearchResponse.json": {
       "sha256": "73021c084fd72fb832e097c92797ec5ec2cbbd80b14e063d4770a22d9356632a",
       "methods": []
@@ -703,7 +707,25 @@
     {
       "id": "ClientRequest:thread/fork",
       "schema_file": "ClientRequest.json",
-      "operation": "thread/fork"
+      "operation": "thread/fork",
+      "status": "implemented",
+      "ui": "Chat options > Fork provider thread",
+      "test": "tests/test_native_fork.py, tests/test_ui_native_fork.py and parity/README.md native thread fork",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/fork.go",
+          "literal": "\"thread/fork\""
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
+          "symbol": "fork_thread"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_fork_provider_thread"
+        }
+      ],
+      "limitation": "Forks the latest verified native lead thread from an idle single-provider chat. Completed turns can be selected within the native history read limit. Import of external threads remains unavailable."
     },
     {
       "id": "ClientRequest:thread/goal/clear",
@@ -904,7 +926,8 @@
           "literal": "\"turn/steer\""
         }
       ],
-      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+      "test": "tests/test_sessions.py, tests/test_ui_image.py and parity/README.md image steering",
+      "limitation": "Text and up to four images for a single active run. Delivery is unconfirmed. Signed-in provider qualification remains pending."
     },
     {
       "id": "ClientRequest:windowsSandbox/readiness",
@@ -1605,8 +1628,8 @@
           "symbol": "ProviderThreadsDialog"
         }
       ],
-      "supported_route": "Workspace thread list, archived list, title and message search and read-only transcript preview. Local conversations support a selection-to-draft fork. The title list supports reviewed rename, archive and restore.",
-      "limitation": "The browser is limited to recent indexed threads and text previews. Native fork, rollback and history import are unavailable."
+      "supported_route": "Workspace thread list, archived list, title and message search and read-only transcript preview. Local conversations support selection-to-draft and verified native lead forks. The title list supports reviewed rename, archive and restore.",
+      "limitation": "The browser is limited to recent indexed threads and text previews. Earlier completed turns are available for verified lead forks. Rollback and external history import are unavailable."
     },
     {
       "id": "desktop:search",
@@ -1660,7 +1683,7 @@
         }
       ],
       "supported_route": "Up to four reviewed PNG or JPEG images in order with a text prompt to the selected lead",
-      "limitation": "Up to 512 KiB and 16,777,216 pixels in total, 4096 × 4096 per image. No audio or image steering controls."
+      "limitation": "Up to 512 KiB and 16,777,216 pixels in total, 4096 × 4096 per image. Image steering is available through Activity. Audio remains unavailable."
     },
     {
       "id": "desktop:context",
@@ -1727,7 +1750,7 @@
     {
       "id": "desktop:approvals",
       "operation": "item/commandExecution/requestApproval + item/fileChange/requestApproval",
-      "ui": "Activity > Allow/Deny",
+      "ui": "Activity > Review decision > Allow once or Deny",
       "test": "README.md native matrix: approvals",
       "anchors": [
         {
@@ -1736,7 +1759,7 @@
         }
       ],
       "supported_route": "item/commandExecution/requestApproval + item/fileChange/requestApproval",
-      "limitation": "Basic correlated decisions wired; richer action/scope rendering, permissions requests and secret questions remain gaps."
+      "limitation": "One-time command and workspace scopes, origin, denial warning and expiry are shown. Permission profiles, MCP elicitation and secret questions remain gaps."
     },
     {
       "id": "desktop:skills",
@@ -1817,7 +1840,7 @@
         }
       ],
       "supported_route": "thread/tokenUsage/updated and on-demand account rate limits",
-      "limitation": "Input, output, cached input and reasoning token counts when reported. No calculated cost or complete billing history."
+      "limitation": "Input, output, cached input and reasoning token counts when reported. Activity also shows reported USD estimates from Claude. Codex cost and complete billing history remain unavailable."
     },
     {
       "id": "desktop:settings",

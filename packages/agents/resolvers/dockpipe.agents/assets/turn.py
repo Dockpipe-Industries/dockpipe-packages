@@ -19,6 +19,7 @@ MAX_SECONDS = 30 * 60
 CANCEL_CONFIRM_SECONDS = 6
 # A source adapter can probe its toolchain for 10 seconds and build for 120.
 MAX_INSPECTION_SECONDS = 10 + 120 + 30
+INSPECTIONS = ("inspect", "thread_action", "recover_fork")
 TERMINAL = {"success", "failure", "cancelled", "unknown"}
 _STDOUT_CHUNK_BYTES = 16 * 1024
 _STDOUT_WAIT_SECONDS = 0.05
@@ -256,17 +257,23 @@ def decode(line, inspection=False):
         raise ValueError("Expected a thread identity.")
     if kind in ("approval", "decision_received") and not 0 < len(event.get("id", "")) <= 512:
         raise ValueError("Expected an approval identity.")
+    if kind == "approval" and type(event.get("denial_ends_turn", False)) is not bool:
+        raise ValueError("Invalid denial behavior.")
+    if kind == "approval" and "approval_kind" in event:
+        if event["approval_kind"] not in ("command_execution", "workspace_change"):
+            raise ValueError("Invalid approval kind.")
     if kind in ("approval", "tool", "delta", "terminal") and not event.get("text"):
         raise ValueError("Empty provider message.")
     if kind == "done" and (not isinstance(event.get("status"), str) or event["status"] not in TERMINAL):
         raise ValueError("Invalid terminal status.")
     if kind == "usage":
-        for field in ("input", "output", "cached_input", "reasoning_output"):
-            if field not in event and field in ("cached_input", "reasoning_output"):
+        optional = ("cached_input", "reasoning_output", "cost_usd_micros")
+        for field in ("input", "output", *optional):
+            if field in optional and field not in event:
                 continue
             count = event.get(field)
             if type(count) is not int or not 0 <= count < 2**63:
-                raise ValueError("Invalid token usage.")
+                raise ValueError("Invalid provider usage.")
     return event
 
 
@@ -301,7 +308,10 @@ def session_drained(leader):
 class Turn:
     def __init__(self, workspace: Path, provider, request, callback, *, inspection_deadline=None):
         self.workspace = workspace
-        self.command = provider.command()
+        if request.get("op") == "recover_fork":
+            self.command = provider.command(recover_fork=True)
+        else:
+            self.command = provider.command()
         if sys.platform == "linux" and request.get("op") == "thread_action":
             guard = Path(__file__).resolve().with_name("action_guard.py")
             self.command = [sys.executable, "-I", "-B", str(guard), str(provider.adapter)]
@@ -310,7 +320,8 @@ class Turn:
         self.terminal_conversation = None
         self.received_thread = False
         self.review_thread = None
-        self.inspection = request.get("op") in ("inspect", "thread_action")
+        self.fork_child = None
+        self.inspection = request.get("op") in INSPECTIONS
         self.callback = callback
         self.process = None
         self.parent_run = ""
@@ -363,9 +374,9 @@ class Turn:
             if operation == "start" and self.stopping:
                 self.cancelled_before_launch = True
                 return False
-            if operation in ("inspect", "thread_action") and self._inspection_stopped_locked():
+            if operation in INSPECTIONS and self._inspection_stopped_locked():
                 return False
-            if operation in ("start", "inspect", "thread_action"):
+            if operation == "start" or operation in INSPECTIONS:
                 self.dispatch_started = True
             return True
 

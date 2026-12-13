@@ -2039,7 +2039,8 @@ class AgentsSurfaceTests(unittest.TestCase):
                 sys.exit()
             emit(type="thread", thread="fake-thread")
             emit(type="delta", text="Received: " + start["prompt"])
-            emit(type="approval", id="decision-one", text="Inspect the selected text file.")
+            emit(type="approval", id="decision-one", text="Inspect the selected text file.",
+                 approval_kind="command_execution", denial_ends_turn=True)
             decision = json.loads(sys.stdin.readline())
             emit(type="delta", text=" Approved." if decision["allow"] else " Denied.")
             emit(type="usage", input=0, output=24)
@@ -2060,6 +2061,9 @@ class AgentsSurfaceTests(unittest.TestCase):
         QTest.mouseClick(chat.send, Qt.MouseButton.LeftButton)
 
         run = self._wait_for_status("approval")
+        self.assertEqual(run["approval_kind"], "command_execution")
+        self.assertTrue(run["denial_ends_turn"])
+        self.assertNotIn("approval_kind", observer.dashboard_snapshot(recent=False, show_titles=False)["runs"][0])
         attention.refresh()
         self.assertEqual(attention.activity.topLevelItemCount(), 1)
         QTest.mouseClick(attention.open_button, Qt.MouseButton.LeftButton)

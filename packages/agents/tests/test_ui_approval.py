@@ -1,0 +1,118 @@
+"""Check request identity, scope, and expiry across live Activity updates."""
+
+import sqlite3
+import unittest
+from unittest.mock import patch
+
+from test_ui_surfaces import QApplication, FakeBackend, create_window
+from ui_approval import ApprovalDialog
+
+
+class ApprovalDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.backend = FakeBackend()
+        self.cid = self.backend.create()
+        self.run = self.backend.add_run(
+            self.cid,
+            status="approval",
+            approval_id="once",
+            approval_text="Apply changes once\n\nupdate example.txt\n+<b>literal</b>",
+            approval_kind="workspace_change",
+            denial_ends_turn=True,
+        )
+        self.chat = create_window(self.backend, "chat", self.cid)
+        self.addCleanup(self.chat.deleteLater)
+        self.addCleanup(self.chat.close)
+        self.chat.show()
+        self.app.processEvents()
+
+    def review(self, interact):
+        with patch.object(ApprovalDialog, "exec", new=interact):
+            self.chat.run_panel._review()
+        return [call for call in self.backend.calls if call[0] == "decide"]
+
+    def test_another_request_cannot_redirect_review(self):
+        def allow(dialog):
+            self.assertEqual(dialog.heading.text(), "Apply workspace changes once")
+            self.assertIn("Fake provider · Lead", dialog.source.text())
+            self.assertIn(self.run["id"], dialog.origin.text())
+            self.assertIn("Deny ends this turn", dialog.notice.text())
+            self.assertEqual(dialog.details.toPlainText(), self.run["approval_text"])
+            self.assertTrue(dialog.later.isDefault())
+            self.backend.add_run(self.cid, status="approval", approval_id="once", approval_text="Another")
+            self.chat.refresh()
+            self.assertTrue(dialog.allow.isEnabled())
+            return ApprovalDialog.DialogCode.Accepted
+
+        self.assertEqual(self.review(allow), [("decide", self.run["id"], "once", True)])
+
+    def test_expired_or_replaced_request_cannot_be_submitted(self):
+        original = self.run.copy()
+        for change in (
+            {"status": "cancelled"},
+            {"approval_id": "next"},
+            {"approval_text": "changed scope"},
+            {"approval_kind": "command_execution"},
+            {"denial_ends_turn": False},
+            {"provider": "peer"},
+        ):
+            with self.subTest(change=change):
+                self.run.update(original)
+                self.chat.refresh()
+
+                def expire(dialog):
+                    self.run.update(change)
+                    self.chat.refresh()
+                    self.assertFalse(dialog.allow.isEnabled())
+                    self.assertFalse(dialog.deny.isEnabled())
+                    self.assertEqual(dialog.details.toPlainText(), "")
+                    self.assertEqual(dialog.later.text(), "Close")
+                    self.run.update(original)
+                    self.chat.refresh()
+                    return ApprovalDialog.DialogCode.Accepted
+
+                self.assertEqual(self.review(expire), [])
+
+    def test_failed_refresh_expires_review_until_reopened(self):
+        def unavailable(dialog):
+            with patch.object(self.backend, "snapshot", side_effect=sqlite3.OperationalError("busy")):
+                self.assertFalse(self.chat.refresh())
+            self.assertFalse(dialog.deny.isEnabled())
+            return ApprovalDialog.DENIED
+
+        self.assertEqual(self.review(unavailable), [])
+        self.assertFalse(self.chat.run_panel.review.isEnabled())
+        self.chat.refresh()
+        self.assertTrue(self.chat.run_panel.review.isEnabled())
+
+    def test_missing_action_can_only_be_denied_or_deferred(self):
+        self.run.pop("approval_text")
+        self.chat.refresh()
+
+        def attempt_allow(dialog):
+            self.assertFalse(dialog.allow.isEnabled())
+            self.assertTrue(dialog.deny.isEnabled())
+            return ApprovalDialog.DialogCode.Accepted
+
+        self.assertEqual(self.review(attempt_allow), [])
+        decisions = self.review(lambda dialog: ApprovalDialog.DENIED)
+        self.assertEqual(decisions, [("decide", self.run["id"], "once", False)])
+
+    def test_legacy_request_keeps_literal_text_without_inventing_scope(self):
+        self.run.pop("approval_kind")
+        self.run.pop("denial_ends_turn")
+        self.run.update(parent="parent-id", approval_text="Run this command once in /tmp")
+        self.chat.refresh()
+
+        def review_later(dialog):
+            self.assertEqual(dialog.heading.text(), "Review a one-time request")
+            self.assertIn("Worker", dialog.source.text())
+            self.assertIn("Parent run parent-id", dialog.origin.text())
+            self.assertNotIn("Deny ends", dialog.notice.text())
+            return ApprovalDialog.DialogCode.Rejected
+
+        self.assertEqual(self.review(review_later), [])
