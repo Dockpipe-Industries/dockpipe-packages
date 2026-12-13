@@ -132,3 +132,39 @@ func TestRefusedImageSteerPreservesActiveTurnAndContinuation(t *testing.T) {
 	checkEvents(t, resumed, "success", "thread", "delta", "usage", "done")
 	assertNoImageInState(t, state)
 }
+
+func TestPendingImageSteerRejectsTextAndImageCorrections(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	marker := filepath.Join(t.TempDir(), "steer-started")
+	t.Setenv("AGENTS_CODEX_FIXTURE_STEER_MARKER", marker)
+	t.Setenv(fixtureImageModalities, "text,image")
+	images, err := json.Marshal([]string{fixturePNGURL(t, 30, 30)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "busy image steer", StateDir: state}
+	instruction := "Inspect this"
+	correction := "Use this correction instead"
+	messages := scriptedTurnWithControls(t, start, func(message outputMessage) ([]inputMessage, bool) {
+		switch message.Type {
+		case "delta":
+			return []inputMessage{
+				{Operation: "steer_images", Text: &instruction, Images: images},
+				{Operation: "steer", Text: &correction},
+				{Operation: "steer_images", Text: &correction, Images: images},
+			}, false
+		case "tool":
+			if message.Text == "Image steering rejected. Another instruction is pending." {
+				if err := waitForFixtureMarker(marker); err != nil {
+					t.Fatal("original image steer did not reach the provider")
+				}
+				return []inputMessage{{Operation: "cancel"}}, false
+			}
+		}
+		return nil, false
+	})
+	checkEvents(t, messages, "cancelled", "thread", "delta", "tool", "tool", "done")
+	if messages[2].Text != "Text steering rejected. Another instruction is pending." {
+		t.Fatal("missing busy notice for the text correction")
+	}
+}

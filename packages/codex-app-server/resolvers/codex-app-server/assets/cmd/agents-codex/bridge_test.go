@@ -1086,6 +1086,16 @@ func runFakeCodex() error {
 				_ = encoder.Encode(fakeEnvelope{ID: &approvalID, Method: "item/commandExecution/requestApproval", Params: params})
 				continue
 			}
+			if prompt == "busy image steer" {
+				if len(params.Input) != 2 || params.Input[0].Text != "Inspect this" || params.Input[1].Type != "image" {
+					return errors.New("busy correction reached the provider")
+				}
+				marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
+				if err := os.WriteFile(marker, nil, 0o600); err != nil {
+					return err
+				}
+				continue
+			}
 			if prompt == "hold steer" || prompt == "hold steer and interrupt" || prompt == fixtureSteerStopPrompt || prompt == fixtureLateInterrupt {
 				marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
 				if err := os.WriteFile(marker, nil, 0o600); err != nil {

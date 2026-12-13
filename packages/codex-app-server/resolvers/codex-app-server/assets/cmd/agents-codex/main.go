@@ -722,9 +722,14 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				}
 				continue
 			}
-			if message.Operation == "steer_images" && !cancelRequested && completed.Type == "" &&
+			steering := message.Operation == "steer" || message.Operation == "steer_images"
+			if steering && !cancelRequested && completed.Type == "" &&
 				(pending != nil || (setup != nil && deferred != nil)) {
-				a.output.write(outputMessage{Type: "tool", Text: "Image steering rejected. Another instruction is pending."})
+				notice := "Text steering rejected. Another instruction is pending."
+				if message.Operation == "steer_images" {
+					notice = "Image steering rejected. Another instruction is pending."
+				}
+				a.output.write(outputMessage{Type: "tool", Text: notice})
 				continue
 			}
 			if setup != nil && deferred == nil {
