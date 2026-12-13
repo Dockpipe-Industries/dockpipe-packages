@@ -204,6 +204,9 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 }
 
 func codexExecutable() (string, error) {
+	if os.Getenv("DOCKPIPE_AGENTS_CODEX_LOCAL_ONLY") == "1" {
+		return "", errors.New("The Codex CLI was not found on PATH.")
+	}
 	if selected := os.Getenv("DOCKPIPE_AGENTS_CODEX_BIN"); selected != "" {
 		if !filepath.IsAbs(selected) {
 			return "", errors.New("The selected Codex executable must have an absolute path.")

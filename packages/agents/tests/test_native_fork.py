@@ -42,8 +42,9 @@ else:
         emit("thread", thread=child)
     if mode == "duplicate":
         emit("thread", thread="second")
-    if mode == "pause":
-        emit("question", id="choice", text="Continue?", options=[])
+    if mode in ("pause", "slow"):
+        if mode == "pause":
+            emit("question", id="choice", text="Continue?", options=[])
         control = json.loads(sys.stdin.readline())
         emit("done", status="cancelled" if control["op"] == "cancel" else "failure")
     elif mode == "missing":
@@ -243,6 +244,24 @@ class NativeForkTests(unittest.TestCase):
         self.wait_for(second, "unknown")
         self.assertIsNone(self.backend.native_fork_target(second))
         self.assertEqual(self.backend.native_fork_target(first).thread, "child")
+
+    def test_read_only_parent_can_resume_while_child_is_running(self):
+        child = self.backend.fork_thread(self.prepare(read_only=True), "slow")
+        run = self.wait_for(child, "running")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with self.backend.lock:
+                if self.backend.turns[run["id"]].fork_child == "child":
+                    break
+            time.sleep(0.01)
+        else:
+            self.fail("No provisional child event")
+        self.assertIsNone(self.backend.native_fork_target(child))
+        self.backend.send(self.parent, "Continue original", read_only=True)
+        self.wait_for(self.parent, "success")
+        self.assertEqual(self.requests()[-1]["thread"], "parent")
+        self.backend.cancel(run["id"])
+        self.wait_for(child, "cancelled")
 
     def test_stop_before_receipt_leaves_only_the_parent_bound(self):
         target = self.prepare()

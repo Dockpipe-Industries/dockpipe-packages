@@ -1106,7 +1106,11 @@ class Backend(History):
                 if "resume" not in provider.capabilities:
                     raise ValueError("Provider cannot resume this session.")
                 if any(
-                    turn.request.get("fork_thread") == thread[0] and turn.request.get("state_dir") == str(directory)
+                    # A distinct child event follows release of the parent
+                    # reservation. The writer gate still applies independently.
+                    turn.request.get("fork_thread") == thread[0]
+                    and turn.request.get("state_dir") == str(directory)
+                    and not turn.fork_child
                     for turn in self.turns.values()
                 ):
                     raise ValueError("Wait for the current fork before using this thread.")

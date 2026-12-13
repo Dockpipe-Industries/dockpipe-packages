@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -81,7 +82,7 @@ func TestRecoverForkAcknowledgesOnlyTheExactPublishedChildWithoutProvider(t *tes
 }
 
 func TestRecoverForkRejectsMismatchesMissingProofAndAdvancedClaims(t *testing.T) {
-	for _, variant := range []string{"attempt", "parent", "mode", "workspace", "source-state", "missing-proof", "missing-marker", "staged", "prepared", "missing-child", "advanced", "snapshot", "audit", "corrupt-proof", "missing-proof-key", "duplicate-proof-key", "oversized-proof", "proof-digest", "child-lock"} {
+	for _, variant := range []string{"attempt", "parent", "mode", "workspace", "source-state", "missing-proof", "missing-marker", "staged", "prepared", "missing-child", "advanced", "snapshot", "audit", "corrupt-proof", "missing-proof-key", "aliased-proof-key", "duplicate-proof-key", "oversized-proof", "proof-digest", "child-lock"} {
 		t.Run(variant, func(t *testing.T) {
 			workspace, state, attempt, claim := successfulRecoverableFork(t)
 			parent, readOnly := "thread-fixture", false
@@ -148,18 +149,21 @@ func TestRecoverForkRejectsMismatchesMissingProofAndAdvancedClaims(t *testing.T)
 				if err := os.WriteFile(proofPath, []byte(`{}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
-			case "missing-proof-key", "duplicate-proof-key", "oversized-proof":
+			case "missing-proof-key", "aliased-proof-key", "duplicate-proof-key", "oversized-proof":
 				data, err := os.ReadFile(proofPath)
 				if err != nil {
 					t.Fatal(err)
 				}
 				switch variant {
-				case "missing-proof-key":
+				case "missing-proof-key", "aliased-proof-key":
 					var document map[string]json.RawMessage
 					if err := json.Unmarshal(data, &document); err != nil {
 						t.Fatal(err)
 					}
 					delete(document, "read_only")
+					if variant == "aliased-proof-key" {
+						document["Child"] = document["child"]
+					}
 					data, err = json.Marshal(document)
 					if err != nil {
 						t.Fatal(err)
@@ -328,5 +332,36 @@ func TestForkProofIsPreparedBeforePromotionAndRecoversAfterPublicationCrash(t *t
 	messages = recoverForkFrame(t, state, attempt, "thread-fixture", false)
 	if len(messages) != 1 || messages[0].Status != "success" || messages[0].ID != attempt || messages[0].Thread != "thread-child" {
 		t.Fatalf("publication crash lost child: %+v", messages)
+	}
+}
+
+func TestForkAttemptRequiresPrivateParentDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permissions")
+	}
+	workspace, state := forkEnvironment(t)
+	parent := filepath.Dir(evidenceDirectory(state, "test"))
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := allocateForkAttempt(state, workspace, strings.Repeat("a", 64)); err == nil {
+		t.Fatal("allocated a fork under a non-private directory")
+	}
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := allocateForkAttempt(state, workspace, strings.Repeat("b", 64)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLocalOnlyBridgeRejectsProviderOperations(t *testing.T) {
+	t.Setenv("DOCKPIPE_AGENTS_CODEX_LOCAL_ONLY", "1")
+	t.Setenv("DOCKPIPE_AGENTS_CODEX_BIN", filepath.Join(t.TempDir(), "codex"))
+	if _, err := codexExecutable(); err == nil {
+		t.Fatal("local-only mode accepted a provider executable")
 	}
 }

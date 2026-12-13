@@ -112,6 +112,21 @@ class SafeEnvironmentTests(unittest.TestCase):
                         with patch.object(adapter.platform, "machine", return_value="AMD64"):
                             self.assertEqual(adapter.installed_tool("codex"), str(native))
 
+    def test_missing_codex_allows_only_local_bridge_operations(self):
+        def find_tool(name):
+            if name == "codex":
+                raise ValueError("Codex is not installed")
+            return sys.executable
+
+        with patch.dict(os.environ, {"DOCKPIPE_AGENTS_CODEX_BIN": "original"}):
+            with patch.object(adapter, "installed_tool", side_effect=find_tool):
+                with patch.object(adapter, "bridge_binary", return_value=Path("bridge")):
+                    with patch.object(os, "execve") as launch:
+                        adapter.main()
+        environment = launch.call_args.args[2]
+        self.assertEqual(environment["DOCKPIPE_AGENTS_CODEX_LOCAL_ONLY"], "1")
+        self.assertNotIn("DOCKPIPE_AGENTS_CODEX_BIN", environment)
+
     def test_filtered_path_is_inherited_by_build_and_bridge_exec(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch).resolve()

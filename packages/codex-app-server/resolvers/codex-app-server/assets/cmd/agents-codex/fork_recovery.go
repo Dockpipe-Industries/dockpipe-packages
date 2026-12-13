@@ -105,7 +105,14 @@ func allocateForkAttempt(state, workspace, attempt string) (string, error) {
 	if err := appserversupervisor.MakeStoreDirectory(filepath.Dir(attemptPath)); err != nil {
 		return "", err
 	}
+	if err := checkForkDirectory(filepath.Dir(attemptPath)); err != nil {
+		return "", err
+	}
 	if err := os.Mkdir(attemptPath, 0o700); err != nil {
+		return "", err
+	}
+	if err := checkForkDirectory(attemptPath); err != nil {
+		_ = os.Remove(attemptPath)
 		return "", err
 	}
 	if err := appserversupervisor.SyncDirectory(filepath.Dir(attemptPath)); err != nil {
@@ -196,16 +203,22 @@ func privateForkFile(path string, maximum int64) (*os.File, error) {
 	return file, nil
 }
 
+func checkForkDirectory(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || (runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0) {
+		return errors.New("invalid fork proof directory")
+	}
+	return nil
+}
+
 func readForkProof(state, directory string) (forkPreparedProof, error) {
 	var proof forkPreparedProof
 	root := evidenceDirectory(state, directory)
-	parent, err := os.Lstat(filepath.Dir(root))
-	if err != nil || !parent.IsDir() || (runtime.GOOS != "windows" && parent.Mode().Perm()&0o077 != 0) {
-		return proof, errors.New("invalid fork proof parent")
+	if err := checkForkDirectory(filepath.Dir(root)); err != nil {
+		return proof, err
 	}
-	info, err := os.Lstat(root)
-	if err != nil || !info.IsDir() || (runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0) {
-		return proof, errors.New("invalid fork proof directory")
+	if err := checkForkDirectory(root); err != nil {
+		return proof, err
 	}
 	marker, err := privateForkFile(forkUsedPath(state, directory), 0)
 	if err != nil {
@@ -222,8 +235,17 @@ func readForkProof(state, directory string) (forkPreparedProof, error) {
 		return proof, errors.New("oversized fork proof document")
 	}
 	fields, err := uniqueRequestFields(data)
-	if err != nil || len(fields) != 14 {
+	required := []string{
+		"v", "state", "workspace", "attempt", "parent", "read_only", "child", "directory",
+		"evidence", "model", "reasoning", "claim_digest", "snapshot_digest", "audit_digest",
+	}
+	if err != nil || len(fields) != len(required) {
 		return proof, errors.New("invalid fork proof fields")
+	}
+	for _, key := range required {
+		if fields[key] == nil {
+			return proof, errors.New("missing fork proof field")
+		}
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()

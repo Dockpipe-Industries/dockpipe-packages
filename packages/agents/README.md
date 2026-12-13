@@ -518,7 +518,9 @@ even when there is only one field. The same 4096-byte text limit applies.
 A resolver advertising both `thread_fork` and `resume` may accept a single
 text start with `fork_thread` instead of `thread`. The value identifies the
 native parent in the current workspace and access mode. No transcript or draft
-is attached. The adapter must emit the new child ID in a `thread` event, then
+is attached. The adapter must release the parent before emitting the new child
+ID in a `thread` event. Agents can then resume the parent while the child runs,
+subject to the usual workspace writer restriction. The adapter must
 repeat it on successful `done` only after saving the continuation. The parent
 must stay reusable. A missing, conflicting or already bound identity cannot
 establish a new link. A history trigger blocks new runs on unconfirmed forks

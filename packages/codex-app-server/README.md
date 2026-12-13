@@ -202,7 +202,8 @@ lives in that attempt's evidence directory and retires with the generation.
 
 If the host loses the final receipt, send `recover_fork` with exactly `v: 1`,
 `op: "recover_fork"`, `state_dir`, `fork_attempt`, `fork_thread` and `read_only`.
-This local operation starts no provider and replays no prompt. A matching
+This local operation starts no provider and replays no prompt. It requires
+Python and Go but works with the Codex CLI absent from `PATH`. A matching
 published child returns one `done` with `status: "success"`, `id` equal to the
 attempt token and `thread` equal to the child. All other cases return failure
 without a child acknowledgment. A prepared or staged-only claim cannot recover.
