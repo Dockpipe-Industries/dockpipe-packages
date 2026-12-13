@@ -50,6 +50,7 @@ from ui_skill import SkillPicker, SkillSendTarget
 from ui_threads import ThreadSidebar
 from ui_terminal import TerminalDialog
 from ui_transcript import EarlierMessages, Transcript
+from worker_budget import MAX_TOKEN_THRESHOLD
 
 
 INTERRUPTED_ACTION_NOTICE = (
@@ -141,6 +142,7 @@ class ConversationWindow(AgentsSurface):
         settings.addAction("Search workspace messages…", self._open_workspace_search)
         settings.addSeparator()
         self.default_action = settings.addAction("Set default lead…", self._set_default_lead)
+        settings.addAction("Worker token threshold…", self._set_worker_token_threshold)
         self.confirm_writer = settings.addAction("Confirm previous writer stopped…", self._confirm_writer_stopped)
         self.confirm_action = settings.addAction(
             "Confirm interrupted provider action stopped…", self._confirm_action_stopped,
@@ -408,7 +410,7 @@ class ConversationWindow(AgentsSurface):
         can_delegate = False
         summary = None
         worker_options = []
-        budget_reached = False
+        budget_message = ""
         self._transcript_available = False
         if conversation:
             try:
@@ -425,7 +427,8 @@ class ConversationWindow(AgentsSurface):
                 can_delegate = self.backend.can_delegate(self.conversation_id)
                 summary = self.backend.summary_availability(self.conversation_id)
                 worker_options = self.backend.worker_options(self.conversation_id)
-                budget_reached = self.backend.worker_budget_reached(self.conversation_id)
+                if not can_delegate:
+                    budget_message = self.backend.worker_budget_message(self.conversation_id)
             except BACKEND_ERRORS as error:
                 self._show_error(str(error))
 
@@ -442,7 +445,7 @@ class ConversationWindow(AgentsSurface):
         new_request = self.run_panel.update_runs(
             conversation, self._runs, self._providers,
             can_delegate and not self._uncertain_action() and not conversation.get("native_fork_blocked"),
-            worker_options, budget_reached,
+            worker_options, budget_message,
         )
         linked_run = bool(run_to_focus) and link_resolved and self.run_panel.select_run(run_to_focus)
         if linked_run:
@@ -1999,6 +2002,26 @@ class ConversationWindow(AgentsSurface):
         provider = self._pick_provider("Workspace default lead", self._ready_providers())
         if provider:
             self._perform(self.backend.set_default_lead, provider)
+
+    def _set_worker_token_threshold(self):
+        try:
+            current = self.backend.worker_token_threshold()
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        prompt = (
+            "Reported worker input + output tokens per lead turn in this workspace (0 = off).\n"
+            "When enabled, workers run one at a time per lead turn. Missing usage or reaching\n"
+            "the threshold blocks the next worker. A single call can exceed the threshold."
+        )
+        if current is None:
+            prompt = "The saved threshold is invalid. Choose a replacement.\n" + prompt
+        threshold, accepted = QInputDialog.getInt(
+            self, "Worker token threshold", prompt, current or 0, 0, MAX_TOKEN_THRESHOLD,
+        )
+        if accepted:
+            self._perform(self.backend.set_worker_token_threshold, threshold)
 
     def _change_lead(self, index):
         candidate = self.lead.itemData(index)
