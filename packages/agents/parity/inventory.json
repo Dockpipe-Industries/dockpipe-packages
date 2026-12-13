@@ -1674,7 +1674,7 @@
         }
       ],
       "supported_route": "turn/start text input",
-      "limitation": "Reviewed plaintext copying exists; structured file references and provider-native context missing."
+      "limitation": "Reviewed files and selected excerpts with line references are copied as text. Structured file references and provider-native context remain missing."
     },
     {
       "id": "desktop:plans",

@@ -8,9 +8,9 @@ from unittest.mock import patch
 
 from test_ui_surfaces import QApplication, FakeBackend, QTest, QTimer, create_window
 
-from PySide6.QtWidgets import QDialogButtonBox
+from PySide6.QtWidgets import QDialogButtonBox, QPlainTextEdit, QPushButton
 
-from ui_composer import MAX_ATTACHMENT_BYTES, _read_attachment
+from ui_composer import MAX_ATTACHMENT_BYTES, _read_attachment, review_file
 
 
 class ComposerAttachmentTests(unittest.TestCase):
@@ -81,7 +81,7 @@ class ComposerAttachmentTests(unittest.TestCase):
         self._when_loading(entered, click_cancel)
         with (
             patch("ui_composer.QFileDialog.getOpenFileName", return_value=(str(self.path), "")),
-            patch("ui_composer.confirm_text", return_value=True) as preview,
+            patch("ui_composer.review_file", return_value=("notes.txt", "Reviewed context")) as preview,
             patch("ui_composer.QMessageBox.warning") as warning,
         ):
             self.composer.attach_file()
@@ -101,7 +101,7 @@ class ComposerAttachmentTests(unittest.TestCase):
 
             self.composer.attach_file()
             preview.assert_called_once_with(
-                self.composer, "Attach text file", "notes.txt", "Reviewed context", "Add to draft"
+                self.composer, "notes.txt", "Reviewed context"
             )
             self.assertEqual(self.composer.draft_text(), "Original draft\n\nnotes.txt\nReviewed context")
 
@@ -117,7 +117,7 @@ class ComposerAttachmentTests(unittest.TestCase):
         self._when_loading(entered, switch_chat)
         with (
             patch("ui_composer.QFileDialog.getOpenFileName", return_value=(str(self.path), "")),
-            patch("ui_composer.confirm_text") as preview,
+            patch("ui_composer.review_file") as preview,
             patch("ui_composer.QMessageBox.warning") as warning,
         ):
             self.composer.attach_file()
@@ -134,7 +134,7 @@ class ComposerAttachmentTests(unittest.TestCase):
         self._when_loading(entered, self.chat.close)
         with (
             patch("ui_composer.QFileDialog.getOpenFileName", return_value=(str(self.path), "")),
-            patch("ui_composer.confirm_text") as preview,
+            patch("ui_composer.review_file") as preview,
             patch("ui_composer.QMessageBox.warning") as warning,
         ):
             self.composer.attach_file()
@@ -150,7 +150,7 @@ class ComposerAttachmentTests(unittest.TestCase):
         self._when_loading(entered, lambda: self.app.activeModalWidget().accept())
         with (
             patch("ui_composer.QFileDialog.getOpenFileName", return_value=(str(self.path), "")),
-            patch("ui_composer.confirm_text") as preview,
+            patch("ui_composer.review_file") as preview,
             patch("ui_composer.QMessageBox.warning") as warning,
         ):
             self.composer.attach_file()
@@ -166,16 +166,47 @@ class ComposerAttachmentTests(unittest.TestCase):
 
         def switch_chat(*_args):
             self.assertTrue(self.chat._open_thread(other))
-            return True
+            return "notes.txt#L1", "Reviewed"
 
         with (
             patch("ui_composer.QFileDialog.getOpenFileName", return_value=(str(self.path), "")),
-            patch("ui_composer.confirm_text", side_effect=switch_chat) as preview,
+            patch("ui_composer.review_file", side_effect=switch_chat) as preview,
         ):
             self.composer.attach_file()
             preview.assert_called_once()
         self.assertEqual(self.chat.conversation_id, other)
         self.assertEqual(self.composer.draft_text(), "")
+
+    def test_file_preview_distinguishes_selection_whole_file_and_cancel(self):
+        contents = "private\r\nchoose 🐈\u00a0here\r\nprivate"
+        for action, expected in (
+            ("Add selection to draft", ("notes.txt#L2", "🐈\u00a0here")),
+            ("Add whole file to draft", ("notes.txt", contents.replace("\r\n", "\n"))),
+            ("Cancel", None),
+        ):
+            with self.subTest(action=action):
+                initial = []
+
+                def select():
+                    dialog = self.app.activeModalWidget()
+                    try:
+                        buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+                        editor = dialog.findChild(QPlainTextEdit)
+                        initial.append(buttons["Add selection to draft"].isEnabled())
+                        cursor = editor.textCursor()
+                        cursor.setPosition(editor.document().findBlockByNumber(1).position() + len("choose "))
+                        cursor.movePosition(cursor.MoveOperation.EndOfBlock, cursor.MoveMode.KeepAnchor)
+                        editor.setTextCursor(cursor)
+                        buttons[action].click()
+                    finally:
+                        if dialog.isVisible():
+                            dialog.reject()
+
+                QTimer.singleShot(0, select)
+                result = review_file(self.composer, "notes.txt", contents)
+                self.assertEqual(initial, [False])
+                self.assertEqual(result, expected)
+                self.assertEqual(self.backend.calls, [])
 
     def test_invalid_data_is_rejected_before_preview(self):
         cases = (
@@ -188,7 +219,7 @@ class ComposerAttachmentTests(unittest.TestCase):
                 self.path.write_bytes(data)
                 with (
                     patch("ui_composer.QFileDialog.getOpenFileName", return_value=(str(self.path), "")),
-                    patch("ui_composer.confirm_text") as preview,
+                    patch("ui_composer.review_file") as preview,
                     patch("ui_composer.QMessageBox.warning") as warning,
                 ):
                     self.composer.attach_file()
@@ -205,7 +236,7 @@ class ComposerAttachmentTests(unittest.TestCase):
                 "ui_composer.QFileDialog.getOpenFileName",
                 side_effect=[(str(self.path.parent), ""), (str(self.path), "")],
             ),
-            patch("ui_composer.confirm_text", return_value=False) as preview,
+            patch("ui_composer.review_file", return_value=None) as preview,
             patch("ui_composer.QMessageBox.warning") as warning,
         ):
             self.composer.attach_file()
@@ -213,7 +244,7 @@ class ComposerAttachmentTests(unittest.TestCase):
             warning.assert_called_once_with(self.composer, "Could not attach file", "Select a regular text file.")
             self.composer.attach_file()
             preview.assert_called_once_with(
-                self.composer, "Attach text file", "notes.txt", exact_limit, "Add to draft"
+                self.composer, "notes.txt", exact_limit
             )
         self.assertEqual(self.composer.draft_text(), "Original draft")
 
@@ -221,7 +252,7 @@ class ComposerAttachmentTests(unittest.TestCase):
         with (
             patch("ui_composer.QFileDialog.getOpenFileName", return_value=(str(self.path), "")),
             patch("ui_composer._read_attachment", side_effect=RuntimeError("private details")),
-            patch("ui_composer.confirm_text") as preview,
+            patch("ui_composer.review_file") as preview,
             patch("ui_composer.QMessageBox.warning") as warning,
         ):
             self.composer.attach_file()

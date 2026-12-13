@@ -22,6 +22,7 @@ from workspace_files import MAX_FILE_BYTES as MAX_ATTACHMENT_BYTES
 
 
 _ATTACHMENT_READ = Lock()
+_ACCEPT_SELECTION = 2
 
 
 def _read_attachment(selected):
@@ -114,9 +115,9 @@ class Composer(QPlainTextEdit):
             QMessageBox.warning(self, "Could not attach file", str(error))
             return
 
-        accepted = confirm_text(self, "Attach text file", selected.name, contents, "Add to draft")
-        if accepted and self._attachment_current(revision):
-            self._insert_context(selected.name, contents)
+        reviewed = review_file(self, selected.name, contents)
+        if reviewed is not None and self._attachment_current(revision):
+            self._insert_context(*reviewed)
 
     def cancel_attachment(self):
         """Discard any file selection, read, or review for the previous draft."""
@@ -181,6 +182,42 @@ class Composer(QPlainTextEdit):
             self.append_context(source, contents)
         except ValueError as error:
             QMessageBox.warning(self, "Could not add context", str(error))
+
+
+def file_selection(editor, path):
+    """Use Qt offsets throughout, including for text containing surrogate pairs."""
+    cursor = editor.textCursor()
+    if not cursor.hasSelection():
+        return None
+    document = editor.document()
+    start = document.findBlock(cursor.selectionStart()).blockNumber() + 1
+    end = document.findBlock(cursor.selectionEnd() - 1).blockNumber() + 1
+    location = f"{path}#L{start}"
+    if end != start:
+        location += f"-L{end}"
+    return location, normalize_editor_text(cursor.selectedText())
+
+
+def review_file(parent, name, contents):
+    dialog, editor = _text_dialog(
+        parent, "Attach text file", name, normalize_editor_text(contents),
+        "Add whole file to draft", read_only=True,
+    )
+    buttons = dialog.findChild(QDialogButtonBox)
+    selection = buttons.addButton("Add selection to draft", QDialogButtonBox.ButtonRole.ActionRole)
+    selection.setAutoDefault(False)
+    selection.setEnabled(False)
+    editor.copyAvailable.connect(selection.setEnabled)
+    selection.clicked.connect(lambda: dialog.done(_ACCEPT_SELECTION))
+    try:
+        result = dialog.exec()
+        if result == _ACCEPT_SELECTION:
+            return file_selection(editor, name)
+        if result == QDialog.DialogCode.Accepted:
+            return name, editor_text(editor)
+        return None
+    finally:
+        dialog.deleteLater()
 
 
 def confirm_text(parent, title, description, content, action, *, opt_in=None):

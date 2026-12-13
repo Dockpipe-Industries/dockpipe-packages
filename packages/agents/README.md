@@ -102,7 +102,10 @@ current workspace. The list shows up to 64 relative paths. Search results
 are transient. **Add path to draft** inserts only the selected path.
 **Preview text** reads the selected regular UTF-8 file, up to 32 KiB.
 Links and junctions are excluded. Check the preview before choosing
-**Add reviewed text to draft**. These actions leave the message unsent.
+**Add whole file to draft**. In either file preview, highlight an excerpt
+and choose **Add selection to draft** to copy just that text with a line
+reference such as `docs/guide.md#L3-L5`. Local file picks use the file name
+only. Workspace searches use the relative path. These actions leave the message unsent.
 The draft and any text you choose to include are saved in local history.
 
 Enter a prompt and choose **Context → Send images** for up to four still
