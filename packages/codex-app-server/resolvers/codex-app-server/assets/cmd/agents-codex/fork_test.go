@@ -136,8 +136,18 @@ func TestForkRejectsNonPlainOrAmbiguousFrames(t *testing.T) {
 	}
 }
 
-func TestBridgeForkPreservesParentAndPublishesDistinctResumableChild(t *testing.T) {
+func forkEnvironment(t *testing.T) (string, string) {
+	t.Helper()
 	workspace, state := fakeEnvironment(t)
+	canonical, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return canonical, state
+}
+
+func TestBridgeForkPreservesParentAndPublishesDistinctResumableChild(t *testing.T) {
+	workspace, state := forkEnvironment(t)
 	request := inputMessage{Version: 1, Operation: "start", Prompt: "fork parent", StateDir: state}
 	messages := scriptedTurn(t, request, func(outputMessage) (*inputMessage, bool) { return nil, false })
 	if messages[len(messages)-1].Status != "success" {
@@ -182,7 +192,7 @@ func TestBridgeForkPreservesParentAndPublishesDistinctResumableChild(t *testing.
 func TestBridgeForkFailureNeverConsumesParentOrStartsFreshFallback(t *testing.T) {
 	for _, mode := range []string{"failure", "same-child", "active", "archived"} {
 		t.Run(mode, func(t *testing.T) {
-			workspace, state := fakeEnvironment(t)
+			workspace, state := forkEnvironment(t)
 			request := inputMessage{Version: 1, Operation: "start", Prompt: "fork parent", StateDir: state}
 			messages := scriptedTurn(t, request, func(outputMessage) (*inputMessage, bool) { return nil, false })
 			if messages[len(messages)-1].Status != "success" {
@@ -231,7 +241,7 @@ func TestBridgeForkFailureNeverConsumesParentOrStartsFreshFallback(t *testing.T)
 func TestBridgeForkRejectsMismatchedOrUnverifiableParentBeforeNativeDispatch(t *testing.T) {
 	for _, variant := range []string{"access", "model", "reasoning", "snapshot", "audit", "missing", "busy"} {
 		t.Run(variant, func(t *testing.T) {
-			workspace, state := fakeEnvironment(t)
+			workspace, state := forkEnvironment(t)
 			request := inputMessage{Version: 1, Operation: "start", Prompt: "fork parent", StateDir: state}
 			messages := scriptedTurn(t, request, func(outputMessage) (*inputMessage, bool) { return nil, false })
 			if messages[len(messages)-1].Status != "success" {

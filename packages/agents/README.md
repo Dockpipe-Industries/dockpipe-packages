@@ -512,7 +512,8 @@ native parent in the current workspace and access mode. No transcript or draft
 is attached. The adapter must emit the new child ID in a `thread` event, then
 repeat it on successful `done` only after saving the continuation. The parent
 must stay reusable. A missing, conflicting or already bound identity cannot
-establish a new link.
+establish a new link. A history trigger blocks new runs on unconfirmed forks
+even if an older Agents host opens the same database after a downgrade.
 
 ## Verification
 

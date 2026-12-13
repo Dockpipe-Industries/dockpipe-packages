@@ -124,6 +124,20 @@ class History:
             self.db.execute("""
                 CREATE INDEX IF NOT EXISTS native_fork_runs ON runs(conversation) WHERE source='fork'
             """)
+            # Older hosts schedule a run before dispatch but do not know
+            # about provisional fork bindings. Keep the guard in the history
+            # itself so a downgrade cannot silently start a fresh thread.
+            self.db.execute("""
+                CREATE TRIGGER IF NOT EXISTS require_confirmed_fork
+                BEFORE INSERT ON runs
+                WHEN EXISTS (
+                    SELECT 1 FROM runs
+                    WHERE conversation=NEW.conversation AND source='fork' AND status!='success'
+                )
+                BEGIN
+                    SELECT RAISE(ABORT, 'Unconfirmed provider fork. Return to the original chat.');
+                END
+            """)
             self._index_transcripts()
 
         if owner:

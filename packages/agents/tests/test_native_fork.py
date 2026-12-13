@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import json
+import sqlite3
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -189,6 +190,30 @@ class NativeForkTests(unittest.TestCase):
                     self.backend.send(child, "Do not start over")
         self.assertEqual(len(self.requests()), 7)
         self.assertEqual(self.backend.db.execute("SELECT COUNT(*) FROM threads").fetchone()[0], 1)
+
+    def test_older_scheduler_cannot_start_a_fresh_thread_in_an_unconfirmed_fork(self):
+        target = self.prepare(read_only=True)
+        child = self.backend.fork_thread(target, "missing")
+        self.wait_for(child, "unknown")
+        self.backend.close()
+
+        # Exercise the previous scheduler's insert without loading any new
+        # host code on this connection. The old host knows only normal starts.
+        older = sqlite3.connect(self.root / "state" / "history.sqlite3")
+        try:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "Unconfirmed provider fork"), older:
+                older.execute("""
+                    INSERT INTO runs (id,conversation,provider,status,parent,objective,source,read_only)
+                    VALUES ('fresh',?,'fixture','running','','Unexpected start','prompt',1)
+                """, (child,))
+        finally:
+            older.close()
+
+        self.open_history()
+        self.assertEqual(len(self.requests()), 2)
+        self.backend.send(self.parent, "Resume original", read_only=True)
+        self.wait_for(self.parent, "success")
+        self.assertEqual(self.requests()[-1]["thread"], "parent")
 
     def test_cannot_bind_another_conversations_thread(self):
         target = self.prepare()
