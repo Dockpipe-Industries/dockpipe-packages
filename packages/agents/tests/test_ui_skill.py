@@ -1,0 +1,205 @@
+"""Exercise transient skill selection, one-message review, and exact dispatch."""
+
+from concurrent.futures import Future
+import unittest
+from unittest.mock import Mock, patch
+
+from test_ui_surfaces import QApplication, FakeBackend, create_window
+
+
+SKILL_ID = "skill-" + "a" * 64
+SKILL = {"id": SKILL_ID, "text": "Review checklist", "efforts": []}
+
+
+class SkillInputTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.backend = FakeBackend()
+        self.provider = self.backend.state["providers"][0]
+        self.provider["capabilities"].extend(("skill_input", "read_only", "reasoning", "terminal_output"))
+        self.cid = self.backend.create()
+        self.backend.edit(self.cid, models={"fake": "review-model"}, reasoning={"fake": "medium"})
+        self.lookups = []
+
+        def inspect(*_args, **_options):
+            future = Future()
+            self.lookups.append(future)
+            return future
+
+        self.backend.inspect = Mock(side_effect=inspect)
+        self.chat = create_window(self.backend, "chat", self.cid)
+        self.chat.show()
+        self.addCleanup(self.chat.close)
+
+    def open_picker(self):
+        self.chat.send_skill.trigger()
+        picker = self.chat._skill_picker
+        self.assertIsNotNone(picker)
+        self.assertTrue(picker.isVisible())
+        return picker
+
+    def select_skill(self):
+        picker = self.open_picker()
+        self.lookups[-1].set_result([SKILL])
+        picker.poll_result()
+        self.assertFalse(picker.review_button.isEnabled())
+        picker.skills.setCurrentRow(0)
+        self.assertTrue(picker.review_button.isEnabled())
+        return picker
+
+    def test_skill_capability_and_nonblank_message_gate_the_lookup(self):
+        self.assertFalse(self.chat.send_skill.isEnabled())
+        self.backend.inspect.assert_not_called()
+        self.chat.composer.setPlainText("Ordinary lead message")
+        self.assertTrue(self.chat.send.isEnabled())
+        self.assertTrue(self.chat.send_skill.isEnabled())
+        self.backend.inspect.assert_not_called()
+        self.provider["capabilities"].remove("skill_input")
+        self.chat.refresh()
+        self.assertFalse(self.chat.send_skill.isVisible())
+        self.assertTrue(self.chat.send.isEnabled())
+        self.backend.inspect.assert_not_called()
+
+    def test_skill_send_reviews_current_saved_route_and_leaves_capture_for_later(self):
+        draft = "Read notes\u00a0file.txt"
+        self.chat.composer.setPlainText(draft)
+        self.chat.model.setText("updated-model")
+        self.chat._mark_model_dirty("updated-model")
+        self.chat.capture_output.setChecked(True)
+        picker = self.select_skill()
+        self.backend.inspect.assert_called_once_with("fake", "skill_choices")
+
+        def send_message(cid, prompt, **_options):
+            self.assertEqual(self.backend.state["conversations"][0]["draft"], prompt)
+            self.backend.edit(cid, draft="")
+
+        with (
+            patch("ui_main.confirm_text", return_value=True) as confirm,
+            patch.object(self.backend, "send", side_effect=send_message) as send,
+        ):
+            picker.review_button.click()
+        send.assert_called_once_with(
+            self.cid, draft, skill_id=SKILL_ID, skill_name="Review checklist",
+            expected_skill_route=("fake", "updated-model", "medium"), read_only=False,
+        )
+        description, scope = confirm.call_args.args[2:4]
+        self.assertIn("Fake provider", description)
+        self.assertIn("workspace write access", description)
+        self.assertIn("billable", description)
+        self.assertIn("command-output selection stays ready", description)
+        self.assertIn("Skill · Review checklist", scope)
+        self.assertIn("Workspace · /workspaces/sample", scope)
+        self.assertIn("Model · updated-model", scope)
+        self.assertIn("Reasoning · medium", scope)
+        self.assertTrue(scope.endswith(draft))
+        self.assertTrue(self.chat.capture_output.isChecked())
+        self.assertEqual(self.chat.composer.draft_text(), "")
+
+    def test_reviewed_read_only_skill_stays_read_only_when_writer_finishes(self):
+        draft = "Read code with the selected skill"
+        self.chat.composer.setPlainText(draft)
+        self.backend.state["active_writer"] = "another-writer"
+        self.chat.refresh()
+        self.assertFalse(self.chat.send.isEnabled())
+        picker = self.select_skill()
+
+        def writer_finishes(*args):
+            self.assertIn("in read-only mode", args[2])
+            self.assertEqual(args[4], "Send read-only with skill")
+            self.backend.state["active_writer"] = ""
+            return True
+
+        with (
+            patch("ui_main.confirm_text", side_effect=writer_finishes),
+            patch.object(self.backend, "send") as send,
+        ):
+            picker.review_button.click()
+        send.assert_called_once_with(
+            self.cid, draft, skill_id=SKILL_ID, skill_name=SKILL["text"],
+            expected_skill_route=("fake", "review-model", "medium"), read_only=True,
+        )
+
+    def test_lookup_cancels_on_draft_edit_or_dashboard_navigation(self):
+        self.chat.composer.setPlainText("First draft")
+        self.open_picker()
+        initial = self.lookups[-1]
+        self.chat.composer.setPlainText("Other draft")
+        self.assertTrue(initial.cancelled())
+        self.assertIsNone(self.chat._skill_picker)
+
+        picker = self.open_picker()
+        pending = self.lookups[-1]
+        other = self.backend.create()
+        self.backend.focus(other)
+        self.chat.refresh()
+        self.assertTrue(pending.cancelled())
+        self.assertIsNone(self.chat._skill_picker)
+        self.assertFalse(picker.isVisible())
+        self.assertEqual(self.chat.conversation_id, other)
+        self.assertFalse(self.backend.calls)
+
+    def test_review_blocks_stale_draft_or_workspace_action_without_consuming_draft(self):
+        self.chat.composer.setPlainText("Reviewed draft")
+        picker = self.select_skill()
+
+        def edit_draft(*_args):
+            self.chat.composer.setPlainText("Updated draft")
+            return True
+
+        with (
+            patch("ui_main.confirm_text", side_effect=edit_draft),
+            patch.object(self.backend, "send") as send,
+        ):
+            picker.review_button.click()
+        send.assert_not_called()
+        self.assertEqual(self.chat.composer.draft_text(), "Updated draft")
+
+        picker = self.select_skill()
+
+        def pause_workspace(*_args):
+            self.backend.state["uncertain_action"] = {"id": "paused"}
+            return True
+
+        with (
+            patch("ui_main.confirm_text", side_effect=pause_workspace),
+            patch.object(self.backend, "send") as send,
+        ):
+            picker.review_button.click()
+        send.assert_not_called()
+        self.assertEqual(self.chat.composer.draft_text(), "Updated draft")
+        self.assertFalse(self.chat.send_skill.isEnabled())
+
+    def test_changed_saved_reasoning_during_confirmation_prevents_dispatch(self):
+        self.chat.composer.setPlainText("Keep my reviewed message")
+        picker = self.select_skill()
+
+        def change_reasoning(*_args):
+            self.backend.edit(self.cid, reasoning={"fake": "high"})
+            return True
+
+        with (
+            patch("ui_main.confirm_text", side_effect=change_reasoning),
+            patch.object(self.backend, "send") as send,
+        ):
+            picker.review_button.click()
+        send.assert_not_called()
+        self.assertIn("settings changed", self.chat.flash.text())
+        self.assertEqual(self.chat.composer.draft_text(), "Keep my reviewed message")
+
+    def test_cancel_and_invalid_list_preserve_draft(self):
+        self.chat.composer.setPlainText("Keep this message")
+        picker = self.select_skill()
+        with patch("ui_main.confirm_text", return_value=False):
+            picker.review_button.click()
+        self.assertFalse(self.backend.calls)
+        self.assertEqual(self.chat.composer.draft_text(), "Keep this message")
+
+        picker = self.open_picker()
+        self.lookups[-1].set_result([{"id": SKILL_ID, "text": "/private/path/SKILL.md", "efforts": []}])
+        picker.poll_result()
+        self.assertEqual(picker.skills.count(), 0)
+        self.assertFalse(picker.review_button.isEnabled())
+        self.assertNotIn("/private/path", picker.status.text())

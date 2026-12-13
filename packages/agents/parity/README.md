@@ -1,0 +1,246 @@
+# Agents parity inventory
+
+This is the review inventory for [#48](https://github.com/Dockpipe-Industries/dockpipe-packages/issues/48),
+with unmet interactions owned by [#52](https://github.com/Dockpipe-Industries/dockpipe-packages/issues/52).
+It is not a Codex parity signoff. The current scope has basic source routes and
+portable fixtures; native desktop and real-provider acceptance remain pending.
+A disabled control, parsed notification or method in a schema does not establish
+working interaction parity.
+
+`inventory.json` pins installed `codex-cli 0.144.1`, observed 2026-12-12. The CLI
+reference comes from `codex --version` and `codex --help`. The protocol reference
+comes from its previously generated default App Server JSON schemas. The inventory
+contains operation names and canonical SHA-256 digests only, without vendored
+schema definitions. Each of 166 protocol rows records direction/schema file,
+operation, classification, version, owner, UI route, source, test, limitation and
+follow-up. Common fields are inherited from `defaults.protocol` or
+`defaults.workflows`; `check.load_inventory()` materializes each complete row.
+Thirty-six separate desktop/CLI workflow rows cover the broader product
+interactions. Desktop reference version and native captures have not been obtained;
+those rows are an explicit acceptance checklist, not a complete verified inventory
+of a particular Codex Desktop release. Add evidence-driven rows during that pass.
+
+The schema includes methods whose descriptions say experimental or deprecated,
+even in default generation. Such rows are `version-gated`; their presence does not
+permit experimental capability enablement. `implemented` means the bounded source
+route is present, with a source anchor; every such row still has native evidence
+pending. `missing` means the complete intended interaction is absent, including
+partially implemented workflows. `unavailable-upstream` means no operation for
+that workflow was found in the captured stable method unions, not that the Codex
+product lacks the feature. This currently applies to automation CRUD.
+
+The supervisor negotiates initialize/initialized and validates provider-backed
+model, reasoning and native-policy catalogs. Optional capability planning is
+separate and does not grant authority by default. A schema-advertised method is
+not a negotiated runtime capability. The bridge descriptor currently advertises
+resume, cancel, model, reasoning, read_only, review, steer, approval, question, question_forms, image,
+images, skill_input, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
+
+The largest current differences are:
+
+- Provider threads supports browsing of indexed active and archived
+  threads for the current workspace, title and message search and paged text previews.
+  Local conversations support rename, archive, message search and retention
+  cleanup. A selection can become a draft after review. Title search offers
+  provider rename, archive and restore after confirmation. Provider-native
+  fork and cross-workspace search remain open.
+- Model text input and capability-gated reasoning choices are validated by the
+  adapter against the provider catalog. The picker lists models and their effort options on demand.
+- Context supports reviewed UTF-8 text and up to four PNG or JPEG images for
+  a capable lead. Audio and image steering remain open.
+- Command output is opt-in for one lead send, read-only and transient. Interactive terminal, diff and
+  plan actions remain open.
+- Native inline reviews offer working tree, base branch, commit and
+  custom targets on the lead's read-only thread. Detached delivery and
+  the CLI command facade remain open. Reported token details include
+  cached input and reasoning output when available. Cost reporting is absent.
+  Rate limits are available for supported accounts.
+- Approval decisions have a source route, but complete action/scope rendering,
+  richer permission requests and MCP elicitation need work. A writable turn
+  can present up to eight non-secret questions in one reviewed submission.
+  Choice fields can explicitly allow custom answers. Secret prompts remain unsupported.
+- Package-owned readonly workers are separate provider calls; they do not establish
+  provider-native subagent parity.
+- Account switching, skills configuration, plugin installation, MCP management, automation scheduling, remote work and
+  full provider settings require dedicated capability-gated routes.
+
+## Repeatable offline checks
+
+Run the portable source/reference tests through the owning package test workflow
+with an explicitly pinned Dockpipe binary. The standard Agents test discovery
+includes `tests/test_parity.py`; it does not require Codex or a schema directory.
+
+```bash
+"$DOCKPIPE_BIN" package test --workdir "$PWD" --only agents
+python3 -B -m unittest discover -s packages/agents/tests -p test_parity.py
+python3 -B packages/agents/parity/check.py
+```
+
+The last command validates inventory coverage and source anchors only. It explicitly
+reports that schema drift was not checked. For the independently generated schema:
+
+```bash
+python3 -B packages/agents/parity/check.py \
+  --schema-dir /tmp/reviewed-codex-schema \
+  --codex-version 0.144.1
+```
+
+Both schema arguments are required together. The checker never starts a model,
+reads authentication, modifies configuration or updates pins. It fails on version
+changes, added/removed methods and any canonical schema structure change, including
+method definitions and separately pinned responses for model listing and
+thread startup, listing and reading, plus fuzzy file search. JSON object key/whitespace changes alone do not
+change the digest. Synthetic tests exercise additions, removals, parameter drift,
+version changes, malformed unions and missing source anchors.
+
+For an upgrade, generate schemas using the exact reviewed installed executable
+into a temporary artifact directory, without experimental flags:
+
+```bash
+/absolute/path/to/codex --version
+/absolute/path/to/codex app-server generate-json-schema --out /tmp/reviewed-codex-schema
+```
+
+Run the checker against that explicit version. Review each difference and update
+the authored inventory only after its method classifications, mappings and tests
+are reviewed. Never silently refresh digests as part of the check. Schema drift
+can reveal an API change, but a matching schema cannot establish desktop UI parity.
+
+## Native acceptance matrix
+
+Each workflow identifier below matches the `README.md native matrix` test field
+in `inventory.json`. For every missing protocol row, first add a method-specific
+fake App Server fixture with capability-present/absent cases, then demonstrate its
+mapped native workflow. The existing drift command checks operation coverage;
+it does not substitute for an interaction that has not been implemented.
+
+| Workflow IDs | Reproducible native acceptance | Required degradation/failure cases |
+| --- | --- | --- |
+| chat, resume | Launch installed Agents with only Codex; send, stream, reopen and follow up after restart | Missing provider, revoked auth, interrupted/unknown turn, stale continuation |
+| accounts, auth-doctor | Sign in/out and switch the selected account through a supported scoped route | Expired auth, refresh refusal, no credentials in evidence |
+| models-reasoning, reasoning-choice, policy | Enumerate provider choices, choose model/effort, verify effective policy | Model unavailable, changed capability catalog, unsupported policy denied |
+| projects, threads, search, archive, local-fork, local-retention, transcript-search | Open two workspaces; list/read/fork, search, archive/unarchive provider threads | Cross-workspace isolation, stale IDs, local versus provider state clearly identified |
+| multimodal, context | Preview and submit text, image and supported context; verify exact provider inputs | Unsupported MIME, size bound, cancelled preview, attachment revoked |
+| plans, review, plan-preview, diff-preview | Start plan/review, stream updates, inspect final state and follow up | Capability absent, invalid review scope, cancellation midstream |
+| tools-terminal, files-diffs, diff-apply, exec-review | Inspect tool output and diff; review an explicit apply action; verify resulting files | Approval refusal, changed files, failed command, truncated output, duplicate events |
+| approvals | Present origin/session/action/scope; allow or deny exactly once | Duplicate, late, expired and concurrent decisions; unknown request type |
+| skills, plugins, mcp, extensions | List/configure supported extensions and observe effective runtime state | Missing capability, auth/elicitation cancellation, install failure, removed extension |
+| automations | Create and inspect a separately authorized scheduler-backed task | No upstream method, unsupported provider, cancellation and permission refusal |
+| remote, cloud-remote | Connect through a supported scoped remote route; reconnect to exact session | Lost connection, invalid endpoint, expired token, experimental capability absent |
+| subagents | Delegate, identify exact worker/native agent, interrupt and inspect result | Worker failure, provider capability absent, concurrent requests, no implicit context sharing |
+| notifications, usage | Trigger attention and system notifications; compare token/quota values to provider evidence | Rate limit, no notification permission, unknown usage, interrupted accounting |
+| settings | Read/edit supported settings and verify managed constraints | Managed refusal, schema mismatch, invalid edit, restart persistence |
+
+Run every supported workflow with Codex-only installation, then verify degraded
+controls with Claude-only and a fake provider. Run native Linux, macOS and Windows
+at the qualified package revision. Preserve redacted evidence containing OS, CLI
+and desktop versions, negotiated capabilities, package/archive digests, exact
+workflow, result and open gaps. Offscreen Qt tests can establish control wiring
+and keyboard behavior; they cannot qualify native rendering, window integration,
+installation, authentication or real-provider execution.
+
+### Provider thread browser acceptance
+
+Use two disposable workspaces A and B under one isolated provider profile.
+Use only synthetic data and an authorized endpoint. Keep both workspaces
+separate from the package sources. Install Agents and Codex App Server from
+the compiled archives.
+
+1. Create a native conversation in A with a distinctive first line. Save
+   the expected user and assistant text in the test evidence. Start a fresh
+   Agents conversation with Codex as its lead.
+2. Open **Chat options → Provider catalog → Provider threads**. Search for
+   part of the title and then for a term known to be absent. Check that the
+   two queries produce the expected match and empty result.
+3. Explicitly open the matching thread. Compare the preview with the
+   expected text and message order. Close it. The local chat, draft, model,
+   activity list and native continuation must remain unchanged.
+4. From B, verify the same title is absent. A direct inspection using the
+   thread ID from A must fail without returning any messages.
+5. With `thread_actions` and a synthetic thread unbound to the local store,
+   cancel a rename in A. Verify the name did not change. Confirm a rename,
+   verify the new title, then open **Archive with descendants** from
+   **Titles**. Require the `archive_descendants` capability. Check that
+   confirmation stays disabled until consent covers eligible descendants
+   across workspaces. Confirm only on the isolated synthetic history.
+   Confirm the result moves to **Archived only** and remains readable.
+   Restore it and check the title and original messages. Verify that
+   stale selections and direct actions from B fail without changing A,
+   and that the local chat and its draft remain unchanged.
+6. When the provider advertises `thread_pages`, create more than 32
+   synthetic threads and a preview with more than 64 text messages. Read
+   both pages of titles and compare the combined IDs against the fixture.
+   Navigate both directions in the preview and verify the exact boundary
+   messages, including the original prompt. Change the search and verify
+   that both panes return to the first page.
+7. For `thread_search`, choose Messages. Use a phrase found only in an
+   assistant reply after the first 4096 bytes. Confirm it is visible in the
+   matching excerpt and in Preview matches. Page through more than eight
+   threads, including a page without matches, and more than 64 matching
+   messages. Verify the ordinary thread preview still shows nonmatches.
+   Check the archived scope separately, and confirm workspace B cannot
+   see A's matches. No search term or excerpt should appear in local history.
+8. Switch to a provider without the thread browsing capability. Confirm
+   the browser action disappears and no lookup starts on its own.
+9. In an isolated workspace, have a fixture pause after reading a rename.
+   End only the fixture chat owner abruptly and open a replacement. Verify
+   that thread browsing still works while new turns and mutations are
+   blocked. Let the fixture finish and check its final title. Cancel the
+   recovery dialog once and check the reservation remains. Confirm the
+   matching change in Workspace settings, reopen and verify that no extra
+   rename or turn was dispatched. Repeat with archive and restore fixtures.
+
+The current browser reads the provider index. It does not scan the filesystem
+to repair missing records or resume a thread. A history response of 1 MiB or
+more fails the normal frame limit. Use the provider to inspect such threads.
+
+### Selected skill acceptance
+
+1. Use an isolated Codex profile with a synthetic enabled skill. Put a
+   unique marker only in the body of its SKILL.md. Select **Context →
+   Send with skill** and verify that the list omits disabled skills.
+2. Cancel the review and verify the draft is intact and no turn started.
+   Choose the skill again, check scope and settings, and confirm. Verify
+   the model fixture received both the marker and the original draft.
+   Check the transcript for the chosen name and one assistant response.
+3. Disable or replace the skill metadata between selection and confirmation.
+   Verify the provider sends no prompt and a subsequent fresh selection
+   can resume the same thread. Confirm a provider without `skill_input`
+   has no skill-send action. Installation and configuration remain external.
+
+### Workspace file search acceptance
+
+Create separate temporary workspaces with distinct UTF-8 fixtures. Use
+**Context → Find workspace file** to search for a non-contiguous substring.
+Confirm the result is a relative path in the current workspace. Check the
+path-only action and explicit text preview separately. Change the file
+after preview and verify the draft contains the reviewed text. Try a binary
+file, a file over 32 KiB and a symbolic link. Confirm no text is attached.
+Check that switching conversations invalidates the open search and that
+a provider without `workspace_files` does not offer this command.
+
+### Multiple image acceptance
+
+Use four visually distinct synthetic PNG and JPEG files with harmless metadata
+in an isolated workspace. Install both packages from compiled archives. Select
+the files with a text prompt. Check the order and destination in the review.
+Cancel and verify that the draft is intact with no new run or provider call.
+Repeat and accept. Compare the prepared image bytes and order with the four
+image inputs received by the test endpoint. Confirm that no local file path
+or data URL entered Agents history. Repeat with a single image on an older
+provider and check that only the singular wire field is used.
+
+### Native inline review verification
+
+1. Select a review-capable lead, save a draft and open **Start code review**.
+   Check each of the four scope forms. Cancel the confirmation and verify
+   there is no run or model call. Confirming the working tree must mention
+   untracked files. Changing chats or settings invalidates the selection.
+2. With an isolated test profile, set a different default review model.
+   Check that the confirmed model and effort reach the fixture. Verify
+   the review appears once, without the provider's intermediate JSON or
+   duplicate rollout. Verify the original draft is unchanged.
+3. Confirm a second review with custom instructions. Verify exact read-only
+   thread continuity. Stop during a blocked response and require an
+   acknowledged interrupt and matching interrupted terminal event.
+4. Confirm a lead lacking either capability has no native review action.

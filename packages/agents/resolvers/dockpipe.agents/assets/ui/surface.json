@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "id": "dockpipe.agents",
+  "title": "Agents",
+  "snapshot": "assets/ui/snapshot/config.yml",
+  "actions": [
+    {
+      "id": "chat",
+      "title": "Open chat",
+      "scope": "surface",
+      "workflow_id": "agents.chat"
+    },
+    {
+      "id": "active",
+      "title": "Active agents",
+      "scope": "surface",
+      "workflow_id": "agents.active"
+    },
+    {
+      "id": "attention",
+      "title": "Needs attention",
+      "scope": "surface",
+      "workflow_id": "agents.attention"
+    },
+    {
+      "id": "recent",
+      "title": "Recent conversations",
+      "scope": "surface",
+      "workflow_id": "agents.recent"
+    }
+  ]
+}

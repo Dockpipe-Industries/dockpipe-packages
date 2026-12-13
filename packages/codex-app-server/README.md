@@ -1,0 +1,342 @@
+# Codex App Server
+
+Install the `codex-app-server` resolver to make the `codex` provider available to
+Dockpipe Agents. The resolver advertises the `agents.chat` capability, and Agents
+loads `assets/agents-provider.json` from the installed resolver. It requires a
+signed-in Codex CLI, Python 3.9 or newer, and Go 1.22 or newer on `PATH`. The
+launcher builds the standard-library-only bridge in the user's cache and runs it
+in the requested workspace. The launcher resolves executable links before
+use. Supported Codex targets are the direct executable and the npm package's
+`@openai/codex/bin/codex.js` entry point. Keep both tools and the build cache
+outside the workspace.
+
+The adapter starts one direct Codex App Server stdio session for a turn. It
+streams text, validated tool activity, bounded plan and diff previews, token
+usage, and exact one-time approval requests. Agents can steer an active turn or cancel it. Closing input requests
+cancellation. A cancellation is confirmed by the matching terminal event.
+After a committed start, Stop allows up to three seconds for the exact native
+turn ID and setup to finish within the host's five-second shutdown window.
+An interrupt can follow a written steer before its reply arrives. All Stop
+paths share a four-second deadline for terminal confirmation, including
+time spent waiting for setup. The last second is reserved for shutdown.
+If the turn ID or interruption cannot be confirmed, the outcome remains
+unknown.
+
+An Agents start request can name a model advertised by Codex, or use the
+provider's advertised default. A request can select any reasoning effort
+advertised for the model, including `none` and `minimal` where available. With no
+explicit effort, the adapter requires the pinned `high` default to be
+advertised for the selected model. A native thread can be resumed for a new prompt
+when this adapter has verified its idle state in the same workspace and policy.
+The ordinary frame limit is 1 MiB. A stable thread resume response can
+carry up to 16 MiB including prior turns. The resolver discards that history
+before validating the remaining metadata against the ordinary limit. Larger
+frames fail closed. No experimental resume flags are used.
+
+A turn takes a per-thread operating-system lock before startup. The original
+claim remains available through preflight and preparation. If preparation is
+interrupted, the next invocation can reopen the prepared claim under the same
+lock and must still verify the native idle thread. The bridge consumes the
+claim at the prompt write boundary. If the transport confirms that no write
+started, the bridge restores the prior claim after any pending commit finishes.
+If cleanup exceeds the shutdown deadline, it reports lost continuation.
+A timeout during the write leaves delivery uncertain and closes the session.
+After dispatch, a successor claim requires a terminal event, a correlated idle
+notification, and a confirmed clean child shutdown. The bridge syncs a
+recoverable successor before retiring its consumed predecessor. If publication
+is interrupted after the successor is staged, the next invocation can complete
+it under the same lock and must still verify native idle state. An interruption
+before the verified successor is staged leaves a possibly dispatched claim
+unavailable. A loss of continuation is reported alongside the confirmed turn
+outcome. Recovery requires an idle snapshot with a confirmed completion audit.
+Earlier development snapshots without this marker cannot resume. The bridge
+can read existing claim records. Older bridge builds cannot read the extended
+claims created by recoverable publication.
+Agents supplies a private
+`state_dir` outside the workspace. Standalone use defaults to the user's
+Dockpipe configuration directory.
+
+The bridge syncs claim files and their containing directories where supported.
+Windows continuation uses file sync and same-directory renames for
+process-level recovery. Directory metadata syncing and power-loss durability
+remain unqualified on Windows. The bridge exits with a nonzero code when it cannot
+confirm that its native child stopped, even if it reports a confirmed turn result.
+
+Interactive turns use Codex's workspace-write sandbox with network disabled,
+user-reviewed approvals, and the workspace as the writable root. The approval
+control shows the exact command and working directory or the complete bounded
+patch. When Codex also offers to save a matching rule, the bridge discards
+that alternative and can return only a one-time decision. Missing scope and permission-profile requests are automatically declined. Read-only
+turns require Codex CLI 0.144.1. The adapter checks effective configuration and
+native thread policy before dispatch. It requests a read-only sandbox, disables
+network access, denies escalation, and rejects any configured enabled MCP
+servers. Hooks, plugins, apps, web search, and subagents are disabled for this
+mode. Codex model traffic and normal session storage still use the installed CLI.
+
+The bridge accepts one JSONL start request with `v`, `op`, and `prompt`, plus
+optional `thread`, `model`, `reasoning`, `read_only`, and `state_dir`. Subsequent lines can
+request `cancel`, `steer` with `text`, or `decision` with `id` and `allow`. Output
+uses `thread`, `delta`, `tool`, `approval`, `decision_received`, `usage`, and
+`done` messages. The decision receipt confirms that the supervisor delivered
+the correlated response. One `done` terminates every request. For prompts
+and reviews, the bridge announces the native thread after writing the
+complete start frame and before publishing turn output. A rejected write
+does not establish a thread binding. A write alone does not prove that
+the turn completed or the thread is safe to resume.
+
+For a native review, send `read_only: true` and exactly one `review` object
+on the start line. The required `prompt` describes the request in local
+history. Only the structured target is sent to `review/start`. Codex runs
+the review inline on the selected read-only thread. Thread startup and
+resume set `review_model` and `model_reasoning_effort` from the selected
+model and effort so an inherited review model cannot silently replace it.
+
+| Review target | Required object fields |
+| --- | --- |
+| Working tree including untracked files | `type: "uncommittedChanges"` |
+| Base branch | `type: "baseBranch"`, `branch` (up to 128 ASCII bytes, conservative Git names) |
+| Single commit | `type: "commit"`, `sha` (40 or 64 lowercase hexadecimal characters) |
+| Custom | `type: "custom"`, `instructions` (printable UTF-8, LF and tabs, up to 8192 bytes) |
+
+Branch and commit targets require a Git checkout. The bridge checks for
+a worktree marker before starting Codex. Codex resolves the requested ref
+at runtime, so a missing or changed ref can still prevent completion.
+
+Review cannot include attachments, a terminal preview, steering or
+interactive decisions. Use `cancel` to interrupt. Only a reply naming the
+selected thread is accepted. The supervisor emits the completed review
+text once, ignoring the private draft and the repeated rollout message.
+The first `thread` event is provisional. A successful review repeats the ID
+on `done.thread` only after publishing a verified continuation. If the
+review fails or the confirmation is missing, do not create a new binding.
+Detached delivery is unsupported. Review launches request `turn/started`
+to correlate Codex's separate interrupt ID. An early Stop waits within
+the cancellation deadline for this ID. Only an acknowledged interruption
+and the original review turn's interrupted event confirm cancellation.
+
+A start request with the required text prompt may include one `image` or an
+`images` array of two to four attachments. Send only one of those fields.
+Each attachment is a canonical `data:image/png;base64,...` or
+`data:image/jpeg;base64,...` URL with dimensions up to 4096 × 4096. The
+combined limit is 512 KiB decoded and 16,777,216 pixels. The selected model
+must advertise image and text input. Codex receives the attachments in array
+order. The resolver never fetches URLs or reads an attachment path. Codex may
+retain content in its own native thread.
+
+Agents limits the complete JSONL start request to 1 MiB for either form.
+Direct adapter clients have the same 1 MiB limit for `images` and the
+existing 2 MiB frame limit for `image`.
+
+Set `terminal_output` to true on start to receive `terminal` events with
+bounded plain text. The bridge emits command output deltas or, if no output
+streamed, the completed command's aggregate. It includes lifecycle labels and
+the exit code when available. The preview stops at 64 KiB per turn plus a
+truncation marker. These events may contain private data. They bypass the
+supervisor audit and recovery stores. No command input is accepted through
+this channel. Usage events include the last call's reported `cached_input`
+and `reasoning_output` when available.
+
+A writable turn can also emit a non-secret `question` with an opaque `id`,
+`text` and `options`. Reply once with `op: "answer"`, the matching `id` and
+either a listed `choice` ID or, when the list is empty, nonblank `text` up to
+4096 UTF-8 bytes. The `answer_received` event acknowledges dispatch.
+
+For a writable turn, a host can also request `question_forms: true` on
+`start`. A batch of two to eight questions arrives as one `question`
+with a request `id` and ordered `fields`. A single choice question that
+allows a custom answer also uses this form. Each field has its own opaque
+`id`, a header, question text and options. Return a single `answer` with
+the request ID and an ordered `answers` list. Each entry must have the
+matching field ID and either a listed choice ID or text as above.
+A choice field permits free text only when it has `allow_other: true`.
+The bridge checks the entire form before mapping it to one native reply.
+Question and option identifiers from Codex stay inside the supervisor.
+A host without form support never receives a partial batch.
+
+Secret prompts are unsupported. Stopping
+a pending question never fabricates a response. The adapter respects the
+native configuration. In Codex CLI 0.144.1, `codex features list` reports
+`default_mode_request_user_input` under development and off by default.
+
+Plan previews use a `Plan update v1` heading and one line per step. An optional
+`Explanation` line separates the steps from the remaining literal text. Older
+unversioned updates are displayed literally. The model catalog advertises
+`high` as the adapter's default effort through `agents-provider.json`.
+
+## Provider thread changes
+
+The `thread_actions` capability adds an explicit `thread_action` request
+for a reviewed provider operation. It starts a separate App Server with the
+inspection launch restrictions. It does not start a model turn, adopt a
+continuation, edit local chats or enable writes through `inspect`.
+
+Use the exact native `thread` ID and the complete displayed `expected` row
+returned by `threads` for `rename` or `archive`, or by `archived_threads`
+for `restore`. Repeat the page's title `search` and input `cursor` if used.
+Archive also requires the `archive_descendants` capability and explicit
+`"include_descendants": true` consent. Codex can archive eligible spawned
+descendants even outside the selected workspace. Only the parent is
+individually validated. Restoring it may leave descendants archived.
+The bridge rejects this field on any other operation.
+
+Only `rename` accepts a new `name`, up to 256 printable UTF-8 bytes, with
+single spaces between words and no leading or trailing spaces.
+
+```json
+{
+  "v": 1,
+  "op": "thread_action",
+  "action": "rename",
+  "thread": "example-thread-id",
+  "expected": "Orchard\n2025-01-01T00:00:00Z",
+  "name": "Orchard review"
+}
+```
+
+The adapter rechecks the reviewed row on that page and reads the thread's
+identity, workspace and status before making a single request. It requires
+an idle or unloaded thread. This check cannot lock out clients using a
+different App Server. Close other sessions using the thread first.
+
+Success requires the native RPC reply and matching notification. The only
+output is a `done` event. On success its `id` is the action and `thread`
+matches the request. A lost acknowledgement, timeout or interruption can
+leave the change unconfirmed. Refresh the provider list before deciding
+what to do next. The bridge does not retry a change. A confirmed change
+retains its success receipt even if child shutdown is uncertain. The bridge
+then exits nonzero to signal the cleanup problem.
+
+## Provider inspection
+
+Agents can explicitly send `{"v":1,"op":"inspect","section":"models"}` in the
+workspace. The adapter emits `option` events with `id` and `text`, then one
+`done` event. Model options also carry the advertised `efforts`. Inspection
+accepts `state_dir` for transport compatibility and leaves continuation state
+untouched.
+
+| Section | Projected information |
+| --- | --- |
+| `models` | Visible model IDs and their advertised reasoning efforts |
+| `account` | Current sign-in status and a recognized ChatGPT plan |
+| `usage` | Remaining percentages for the primary and secondary ChatGPT quota windows, using an existing sign-in |
+| `skills` | Skill names and enabled state for the current workspace |
+| `skill_choices` | Up to 64 enabled, unambiguous choices for a single prompt |
+| `mcp` | Configured server names and enabled state from Codex configuration |
+| `plugins` | Configured plugin names and enabled state from Codex configuration |
+| `threads` | Up to 32 current threads in the exact workspace, newest update first |
+| `archived_threads` | Up to 32 archived threads in the exact workspace, newest update first |
+| `thread_messages` | Up to 64 recent user and assistant text messages in chronological order |
+| `search_threads` | Up to eight current thread candidates searched for matching user or assistant text |
+| `search_archived_threads` | The same bounded content search over archived thread candidates |
+| `search_messages` | Up to 64 matching user and assistant messages in one verified native thread |
+| `workspace_files` | Up to 64 ranked file paths in the exact workspace |
+
+Inspection initializes a dedicated App Server and sends only the reads needed
+for the selected section. The bridge bounds response size, row count, and
+request time. Account reads disable proactive token refresh. Usage uses the
+provider's authenticated rate-limit API. MCP connection health, tool and
+resource discovery, marketplace inventory, and interactive sign-in are outside
+this inspection interface. [Codex App Server protocol](https://developers.openai.com/codex/app-server)
+
+For `threads` and `archived_threads`, an optional `search` of up to 256 UTF-8
+bytes filters titles with the native substring search. Each option uses the
+native thread ID and displays a first-line title or short preview followed by
+an RFC3339 UTC timestamp. Lists use the native state database and check the
+returned workspace again.
+
+For `thread_messages`, set `thread` to the native thread ID. The adapter
+verifies the ID and workspace with a metadata-only read before requesting
+history and checks both again on the history reply. Message option IDs
+identify the role and position within the returned preview. Text longer
+than 4096 UTF-8 bytes is truncated with a marker inside that limit. Thread
+browsing uses read-only native requests and the ordinary 1 MiB reply limit.
+
+The `thread_pages` capability adds an optional `next_cursor` on the successful
+`done` event of a browsable section. Send it back as `cursor` with the same
+section and filters. Cursors use up to 2048 printable ASCII bytes without
+spaces. Thread-list cursors come from Codex. History cursors are bound to the
+thread ID, workspace and exact returned turns. Each history continuation
+returns the preceding page in chronological order. A changed thread history
+requires starting again without a cursor.
+
+The `thread_search` capability enables these three content-search sections.
+They are intentionally absent from the legacy `inspect` list, preserving
+compatibility with clients that recognize only the earlier sections. Each
+search requires a nonblank, single-line `search` of up to 256 UTF-8 bytes.
+Control characters and directional formatting marks are rejected. Matching is
+literal and Unicode case-insensitive, and happens before displayed text is
+truncated. Search reads provider history on request and never adopts a thread,
+resumes a turn, or writes an Agents continuation claim.
+
+`search_threads` and `search_archived_threads` first list up to eight native
+candidates in the exact workspace with the corresponding archive flag and no
+native title filter. Every eligible candidate then passes the same scoped
+metadata and history reads as `thread_messages`. Each matching thread yields
+one option containing its native ID, title, UTC update time, and an excerpt
+from its newest matching user or assistant message. Reasoning, commands, and attachment paths
+are excluded. Each page searches only its returned candidates. A failure reading
+any candidate stops that page.
+The native continuation cursor remains available even when a page has no matches.
+
+For `search_messages`, also supply `thread`. Matching messages are returned in
+chronological order, with up to 64 per page. Its history cursor binds the exact
+query bytes as well as the thread, workspace, and returned history. Changing
+the query or history requires a new first page. Search results can contain
+private prompt or response text. They remain transient in the inspection client.
+
+The optional `skill_input` capability adds `{"v":1,"op":"inspect","section":"skill_choices"}`.
+This is a fresh `skills/list` lookup for the current workspace. It accepts no
+query, thread ID or cursor. At most 256 native entries are scanned. The
+adapter returns the display name as `text` and an opaque `id` consisting of
+`skill-` followed by 64 lowercase hexadecimal digits. It skips disabled and
+ambiguous entries. If Codex reports a skill discovery error, resolve it
+before choosing a skill. An unparsed file may shadow the selected name.
+The picker omits skill paths and bodies.
+
+Supply exactly one such ID as `skill_id` on an ordinary text `start`. Images,
+review targets and terminal capture cannot accompany this selection. Before
+claiming the prompt, the adapter checks the current workspace, name, native
+path, scope, description and optional plugin identity against a fresh catalog. A stale selection fails
+without binding a new conversation or consuming a saved continuation.
+A successful lookup sends the original text and a native `skill` item in one
+`turn/start`. Codex resolves the actual instructions. The ID does not pin the
+file contents, so select only skills whose current instructions you trust.
+
+The optional `workspace_files` capability enables file-path lookup with
+`section` set to `workspace_files`. Supply a nonblank, single-line `search`
+of up to 256 UTF-8 bytes. Native fuzzy matching ranks filenames and paths.
+The request supplies the exact workspace as its only search root. Results
+contain IDs such as `file-1` and slash-separated paths relative to that root.
+Directory matches, stale entries, links, and filenames unsuitable for portable
+display are omitted while valid matches retain their rank. For example,
+the Unix name `draft:note.md` is omitted. Containment checks take precedence
+over display filtering. A path beginning with an ASCII letter followed by a
+colon, such as `a:b.md`, is treated as a drive-qualified path even on Unix
+and fails the whole lookup. Rooted paths, traversal with either separator
+and malformed responses also fail the lookup. This section accepts neither
+`thread` nor `cursor`. The adapter queries file
+metadata only. Results remain transient in the inspection client.
+
+## Validation
+
+Use the pinned Dockpipe CLI and an explicit Go toolchain to run the package hook.
+
+```sh
+GO_BIN=/absolute/path/to/go \
+  "$DOCKPIPE_BIN" package test --workdir "$PWD" --only codex-app-server
+```
+
+The tests exercise the native protocol and exact correlation, including an
+offline subprocess fixture for streaming, steering, approval, cancellation,
+read-only rejection, verified-idle continuation, and metadata projection. Live Codex, native sandbox
+execution, and platform-specific installation require separate qualification.
+
+## Source provenance
+
+The Go supervisor and neutral session contracts were extracted from tracked
+Apache-2.0 sources in DorkPipe at revision
+`19053d471c105c09bcd140dafecea65eaae8d8b5`. The standalone adapter owns the
+module import paths, stable stdio lifecycle framing, transient activity
+projection, fixed native policy selection, and the Agents transport and state
+bridge. The extracted suite excludes the upstream opt-in live provider and
+SQLite platform tests. [DorkPipe supervisor and tests](https://github.com/Dockpipe-Industries/dorkpipe/tree/19053d471c105c09bcd140dafecea65eaae8d8b5/packages/dorkpipe/lib/appserversupervisor), [DorkPipe session contract and tests](https://github.com/Dockpipe-Industries/dorkpipe/tree/19053d471c105c09bcd140dafecea65eaae8d8b5/packages/dorkpipe/lib/providersession).

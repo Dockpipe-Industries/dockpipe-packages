@@ -1,0 +1,14 @@
+name: agents.chat
+title: Agents — Open chat
+description: Open the chat view for the current workspace.
+docker_preflight: false
+dependencies:
+  host:
+    - id: python3
+      command: python3
+      description: Python 3.10+ with PySide6 Essentials 6.8+.
+steps:
+  - id: open
+    kind: host
+    cwd: repo
+    run: launch.sh

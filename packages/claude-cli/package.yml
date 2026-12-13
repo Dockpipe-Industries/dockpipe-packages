@@ -1,0 +1,25 @@
+schema: 1
+kind: package
+name: claude-cli
+version: 0.1.0
+title: Claude CLI chat provider
+description: Independent Agents chat adapter for a user-installed Claude Code CLI.
+author: Dockpipe
+license: Apache-2.0
+repository: https://github.com/Dockpipe-Industries/dockpipe-packages
+tags: [resolver, agents, chat, ai]
+platforms: [deb, macos, windows]
+dependencies:
+  host:
+    - id: python3
+      command: python3
+      description: Python 3.10 or later runs the standard-library-only adapter.
+    - id: claude
+      command: claude
+      description: Separately installed Claude Code 2.x with structured streaming and auth status.
+includes_resolvers:
+  - claude-cli
+script_contract:
+  inject: [workdir, workflow_name, script_dir, package_root, assets_dir, dockpipe_bin]
+test:
+  script: tests/run.sh

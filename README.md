@@ -13,6 +13,9 @@ Pipeon source currently requires repository access.
 | Source | Purpose |
 | --- | --- |
 | [agent](packages/agent) | AI resolver integrations and cloud-lane diagnostics |
+| [agents](packages/agents) | Optional workspace chat, delegated tasks and dashboard views |
+| [claude-cli](packages/claude-cli) | Claude Code CLI chat resolver |
+| [codex-app-server](packages/codex-app-server) | Standalone Codex App Server chat resolver |
 | [cloud](packages/cloud) | Cloud storage, registry and publication workflows |
 | [Cockpit (external)](docs/migration/cockpit-retirement.md) | Independently owned SpatialPipe package; consume its pinned published runtime |
 | [ide](packages/ide) | Editor and development-container integrations |

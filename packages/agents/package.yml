@@ -1,0 +1,13 @@
+schema: 1
+kind: package
+name: agents
+version: 0.1.0
+license: Apache-2.0
+title: Agents
+description: Workspace conversations, delegated tasks and dashboard views for optional chat resolvers.
+includes_resolvers: [dockpipe.agents]
+test:
+  script: tests/run.sh
+package_state:
+  compatibility_import: package-owned
+  owner_ids: [dockpipe.agents]

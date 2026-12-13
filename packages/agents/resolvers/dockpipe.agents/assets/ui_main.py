@@ -1,0 +1,2018 @@
+"""Qt entry point for the Agents conversation and dashboard surfaces."""
+
+from pathlib import Path
+
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer
+from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QInputDialog,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from backend import PartialStartError, unsupported_saved_settings
+from ui_activity import DASHBOARD_TITLES, DashboardWidget
+from ui_activity_preview import ActivityPreviewDialog, activity_previews
+from ui_provider_threads import ProviderThreadsDialog
+from ui_catalog import CATALOG_EFFORT_LABELS, CATALOG_SECTIONS, EFFORT_LABELS, ProviderCatalogDialog
+from ui_common import (
+    BACKEND_ERRORS,
+    LIVE_STATUSES,
+    REQUEST_STATUSES,
+    STOPPABLE_STATUSES,
+    AgentsSurface,
+    plain_label,
+    provider_name,
+)
+from ui_composer import Composer, _text_dialog, confirm_text, editor_text, normalize_editor_text
+from ui_file_search import WorkspaceFileSearchDialog
+from ui_find import TranscriptSearch
+from ui_image import ImageSendTarget, confirm_image, confirm_images, load_image, load_images
+from ui_review import CodeReviewDialog, review_scope_text
+from ui_run_panel import RunPanel
+from ui_search import WorkspaceSearch
+from ui_skill import SkillPicker, SkillSendTarget
+from ui_threads import ThreadSidebar
+from ui_terminal import TerminalDialog
+from ui_transcript import EarlierMessages, Transcript
+
+
+INTERRUPTED_ACTION_NOTICE = (
+    "New turns and provider thread changes are paused. Verify the interrupted provider action in Workspace settings."
+)
+
+
+class ConversationWindow(AgentsSurface):
+    """Own the view state for one workspace-scoped conversation surface."""
+
+    def __init__(self, backend, conversation_id=None):
+        super().__init__()
+        self.backend = backend
+        self.conversation_id = conversation_id
+        self._snapshot = {}
+        self._conversations = {}
+        self._providers = {}
+        self._messages = []
+        self._messages_conversation = None
+        self._flash_source = None
+        self._activity_previews = []
+        self._runs = []
+        self._linked_run = None
+        self._pending_focus = None
+        self._last_prompt = ""
+        self._draft_pending = False
+        self._model_dirty = False
+        self._lead_shown = None
+        self._catalog = None
+        self._catalog_target = None
+        self._file_search = None
+        self._file_search_target = None
+        self._skill_picker = None
+        self._skill_target = None
+        self.setWindowTitle("Agents")
+        self.resize(1000, 690)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 12)
+        root.setSpacing(10)
+        root.addLayout(self._header())
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        self.sidebar = ThreadSidebar()
+        self.sidebar.create.connect(self._create_thread)
+        self.sidebar.opened.connect(self._open_thread)
+        splitter.addWidget(self.sidebar)
+        splitter.addWidget(self._chat_panel())
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([225, 750])
+        root.addWidget(splitter, 1)
+
+        self.flash = plain_label("", "error")
+        self.flash.setWordWrap(True)
+        self.flash.hide()
+        root.addWidget(self.flash)
+
+        self._draft_timer = QTimer(self)
+        self._draft_timer.setSingleShot(True)
+        self._draft_timer.setInterval(350)
+        self._draft_timer.timeout.connect(self._save_draft)
+        self._poll = QTimer(self)
+        self._poll.setInterval(400)
+        self._poll.timeout.connect(self.refresh)
+        self._bind_shortcuts()
+        self.refresh()
+
+    def _header(self):
+        layout = QHBoxLayout()
+        layout.addWidget(plain_label("Agents", "surfaceTitle"))
+        self.workspace = plain_label("", "muted")
+        self.workspace.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        layout.addWidget(self.workspace, 1)
+
+        self.show_threads = QPushButton("Chats")
+        self.show_threads.setCheckable(True)
+        self.show_threads.setChecked(True)
+        self.show_threads.toggled.connect(lambda visible: self.sidebar.setVisible(visible))
+        layout.addWidget(self.show_threads)
+
+        self.workspace_options = QPushButton("Workspace settings")
+        settings = QMenu(self.workspace_options)
+        settings.addAction("Search workspace messages…", self._open_workspace_search)
+        settings.addSeparator()
+        self.default_action = settings.addAction("Set default lead…", self._set_default_lead)
+        self.confirm_writer = settings.addAction("Confirm previous writer stopped…", self._confirm_writer_stopped)
+        self.confirm_action = settings.addAction(
+            "Confirm interrupted provider action stopped…", self._confirm_action_stopped,
+        )
+        settings.addAction("Review archived chat cleanup…", self._review_retention)
+        self.workspace_options.setMenu(settings)
+        layout.addWidget(self.workspace_options)
+        return layout
+
+    def _chat_panel(self):
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(5, 0, 0, 0)
+        layout.setSpacing(8)
+
+        toolbar = QHBoxLayout()
+        self.title = plain_label("", "threadTitle")
+        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        toolbar.addWidget(self.title, 1)
+
+        self.show_activity = QPushButton("Activity")
+        self.show_activity.setCheckable(True)
+        toolbar.addWidget(self.show_activity)
+
+        self.thread_options = QPushButton("Chat options")
+        menu = QMenu(self.thread_options)
+        menu.setToolTipsVisible(True)
+        self.find_transcript = menu.addAction("Find in transcript", self._focus_transcript_search)
+        self.find_transcript.setShortcut(QKeySequence.StandardKey.Find)
+        self.fork = menu.addAction("Fork selected text into new draft…", self._fork_selection)
+        self.view_terminal = menu.addAction("Command output…", self._open_terminal)
+        self.review_updates = menu.addAction("Review plans and diffs…", self._open_activity_previews)
+        self.start_review = menu.addAction("Start code review…", self._start_code_review)
+        menu.addSeparator()
+        self.rename = menu.addAction("Rename…", self._rename_thread)
+        self.archive = menu.addAction("Archive", self._toggle_archive)
+        self.delete = menu.addAction("Delete local conversation…", self._delete_thread)
+        menu.addSeparator()
+        self.dual = menu.addAction("Enable multiple providers…", self._toggle_dual)
+        self.reasoning_menu = menu.addMenu("Reasoning effort")
+        reasoning_group = QActionGroup(self.reasoning_menu)
+        reasoning_group.setExclusive(True)
+        reasoning_group.triggered.connect(self._select_reasoning)
+        self.reasoning_actions = {}
+        for value, label in EFFORT_LABELS.items():
+            action = self.reasoning_menu.addAction(label)
+            action.setCheckable(True)
+            action.setData(value)
+            reasoning_group.addAction(action)
+            self.reasoning_actions[value] = action
+        self.reset_unsupported = menu.addAction("Reset unsupported settings…", self._reset_unsupported_settings)
+        self.catalog_menu = menu.addMenu("Provider catalog")
+        self.catalog_actions = {}
+        for section, label in CATALOG_SECTIONS.items():
+            action = self.catalog_menu.addAction(label)
+            action.triggered.connect(lambda checked=False, selected=section: self._open_catalog(selected))
+            self.catalog_actions[section] = action
+        self.retry = menu.addAction("Restore last prompt", self._restore_prompt)
+        self.summarize = menu.addAction("Summarize worker results…", self._summarize)
+        self.thread_options.setMenu(menu)
+        toolbar.addWidget(self.thread_options)
+        layout.addLayout(toolbar)
+
+        self.setup = plain_label("", "muted")
+        self.setup.setWordWrap(True)
+        layout.addWidget(self.setup)
+
+        self.transcript = Transcript()
+        self.transcript.set_history_loader(self.backend.messages)
+        self.transcript.setMinimumHeight(90)
+        self.transcript.selectionChanged.connect(self._refresh_fork_action)
+        self.transcript_search = TranscriptSearch(self.transcript)
+        layout.addWidget(self.transcript_search)
+        layout.addWidget(self.transcript.earlier_button)
+        layout.addWidget(self.transcript, 1)
+
+        self.run_panel = RunPanel()
+        self.run_panel.execute.connect(self._run_action)
+        self.run_panel.answer.connect(self._answer_question)
+        self.run_panel.answer_fields.connect(self._answer_questions)
+        self.run_panel.delegate.connect(self._delegate)
+        self.run_panel.hide()
+        self.show_activity.toggled.connect(self.run_panel.setVisible)
+        layout.addWidget(self.run_panel)
+
+        routing = QHBoxLayout()
+        self.lead = QComboBox()
+        self.lead.setAccessibleName("Conversation lead")
+        self.lead.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.lead.setMinimumContentsLength(13)
+        self.lead.setMaximumWidth(225)
+        self.lead.activated.connect(self._change_lead)
+        routing.addWidget(self.lead)
+
+        self.model = QLineEdit()
+        self.model.setAccessibleName("Lead model")
+        self.model.setPlaceholderText("Provider default model")
+        self.model.setClearButtonEnabled(True)
+        self.model.textEdited.connect(self._mark_model_dirty)
+        self.model.editingFinished.connect(self._save_model)
+        routing.addWidget(self.model, 1)
+
+        self.browse_models = QPushButton("Browse models…")
+        self.browse_models.clicked.connect(lambda: self._open_catalog("models"))
+        routing.addWidget(self.browse_models)
+        layout.addLayout(routing)
+
+        self.composer = Composer()
+        self.composer.textChanged.connect(self._draft_changed)
+        layout.addWidget(self.composer)
+
+        self.capture_output = QCheckBox("Collect the lead’s command output for this send (may contain sensitive text)")
+        self.capture_output.setToolTip("Preview in Chat options → Command output. Kept in memory until cleared or evicted.")
+        self._capture_target = None
+        layout.addWidget(self.capture_output)
+
+        composer_toolbar = QHBoxLayout()
+        self.context = QPushButton("Context")
+        context_menu = QMenu(self.context)
+        context_menu.addAction("Add text…", self.composer.add_context)
+        context_menu.addAction("Attach text file…", self.composer.attach_file)
+        self.find_workspace_file = context_menu.addAction("Find workspace file…", self._open_file_search)
+        self.send_image = context_menu.addAction("Send image…", self._send_image)
+        self.send_skill = context_menu.addAction("Send with skill…", self._open_skill_picker)
+        self.context.setMenu(context_menu)
+        composer_toolbar.addWidget(self.context)
+        composer_toolbar.addStretch(1)
+
+        self.stop = QPushButton("Stop all")
+        self.stop.clicked.connect(self._stop_all)
+        composer_toolbar.addWidget(self.stop)
+
+        self.broadcast = QPushButton("Send to both…")
+        self.broadcast.clicked.connect(self._broadcast)
+        composer_toolbar.addWidget(self.broadcast)
+
+        self.send_read_only = QPushButton("Send read-only…")
+        self.send_read_only.clicked.connect(self._send_read_only)
+        composer_toolbar.addWidget(self.send_read_only)
+
+        self.send = QPushButton("Send")
+        self.send.setObjectName("primary")
+        self.send.setToolTip("Send to the lead agent (Ctrl+Enter)")
+        self.send.clicked.connect(self._send)
+        composer_toolbar.addWidget(self.send)
+        layout.addLayout(composer_toolbar)
+        return widget
+
+    def _bind_shortcuts(self):
+        shortcuts = (
+            (QKeySequence.StandardKey.New, self._create_thread),
+            (QKeySequence("Ctrl+Shift+F"), self._focus_search),
+            (QKeySequence("Ctrl+Shift+H"), self._open_workspace_search),
+            (QKeySequence("Ctrl+Return"), self._send),
+            (QKeySequence("Ctrl+Enter"), self._send),
+        )
+        for sequence, handler in shortcuts:
+            shortcut = QShortcut(sequence, self)
+            shortcut.activated.connect(handler)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh()
+        self._poll.start()
+
+    def closeEvent(self, event):
+        unsaved = []
+        if not self._save_draft():
+            unsaved.append("draft")
+        if not self._save_model():
+            unsaved.append("model")
+        if unsaved:
+            fields = " and ".join(unsaved)
+            if not self._confirm(
+                f"Discard unsaved {fields}?",
+                f"The {fields} could not be saved. Keep the chat open to edit or retry.",
+                "Discard and close",
+            ):
+                event.ignore()
+                return
+            self._draft_pending = False
+            self._model_dirty = False
+
+        self.composer.cancel_attachment()
+        super().closeEvent(event)
+
+    def hideEvent(self, event):
+        self._poll.stop()
+        self._close_catalog()
+        self._close_file_search()
+        self._close_skill_picker()
+        self._save_model()
+        self._save_draft()
+        super().hideEvent(event)
+
+    def refresh(self, *, selected_chat=None):
+        """Refresh local state before applying a chat selection or dashboard deep link."""
+        modal_open = QApplication.activeModalWidget() is not None
+        try:
+            if selected_chat is not None:
+                # Hold the observed dashboard link until the manual selection succeeds.
+                focus = self.backend.take_focus(strict=True)
+                if focus:
+                    self._pending_focus = focus
+            self._snapshot = self.backend.snapshot()
+            if selected_chat is None and not modal_open:
+                focus = self.backend.take_focus()
+                if focus:
+                    self._pending_focus = focus
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return False
+
+        self._conversations = {item["id"]: item for item in self._snapshot.get("conversations", [])}
+        self._providers = {item["id"]: item for item in self._snapshot.get("providers", [])}
+        selected = False
+        run_to_focus = ""
+        if selected_chat is not None:
+            if selected_chat not in self._conversations:
+                self._show_error("The requested conversation was deleted.")
+            elif self._select(selected_chat):
+                selected = True
+                self._pending_focus = None
+        elif not modal_open:
+            run_to_focus = self._select_pending_focus()
+
+        if self.conversation_id not in self._conversations:
+            self._select(self._latest_thread())
+
+        self._render_chat(run_to_focus)
+        return selected_chat is None or selected
+
+    def _render_chat(self, run_to_focus=""):
+        workspace = self._snapshot.get("workspace", "")
+        self.workspace.setText(Path(workspace).name or workspace)
+        self.workspace.setToolTip(workspace)
+
+        conversation = self._conversation()
+        provider = self._providers.get(conversation.get("lead"), {})
+        title = conversation.get("title") or "New conversation"
+        self.title.setText(title)
+        self.title.setToolTip(title)
+        self.sidebar.set_threads(self._conversations.values(), self._providers, self.conversation_id)
+        self._refresh_setup(conversation, provider)
+        self._refresh_route(conversation, provider)
+        self._refresh_catalog(conversation, provider)
+        if not self._draft_pending:
+            self._load_draft(conversation.get("draft") or "")
+
+        update_transcript = self._messages_conversation != self.conversation_id or not conversation
+        if update_transcript:
+            self._messages = []
+            self._clear_error("transcript")
+        self._last_prompt = ""
+        can_delegate = False
+        summary = None
+        worker_options = []
+        budget_reached = False
+        if conversation:
+            try:
+                self._messages = self.backend.messages(self.conversation_id)
+            except BACKEND_ERRORS as error:
+                self._show_lookup_error(str(error), source="transcript")
+            else:
+                update_transcript = True
+                self._clear_error("transcript")
+
+            try:
+                self._last_prompt = self.backend.last_prompt(self.conversation_id)
+                can_delegate = self.backend.can_delegate(self.conversation_id)
+                summary = self.backend.summary_availability(self.conversation_id)
+                worker_options = self.backend.worker_options(self.conversation_id)
+                budget_reached = self.backend.worker_budget_reached(self.conversation_id)
+            except BACKEND_ERRORS as error:
+                self._show_error(str(error))
+
+        self._runs = [run for run in self._snapshot.get("runs", [])
+                      if run["conversation"] == self.conversation_id]
+        link_resolved = self._include_linked_run(run_to_focus)
+        workers = {run["id"] for run in self._runs if run.get("parent")}
+        if update_transcript:
+            self._messages_conversation = self.conversation_id
+            if self.transcript.update_messages(self.conversation_id, self._messages, self._providers, workers):
+                self._activity_previews = activity_previews(self._messages, self._providers)
+                self.transcript_search.refresh_matches()
+
+        new_request = self.run_panel.update_runs(
+            conversation, self._runs, self._providers, can_delegate and not self._uncertain_action(),
+            worker_options, budget_reached,
+        )
+        linked_run = bool(run_to_focus) and link_resolved and self.run_panel.select_run(run_to_focus)
+        if linked_run:
+            self._linked_run = run_to_focus
+            self._pending_focus = None
+        if new_request or linked_run:
+            self.show_activity.setChecked(True)
+        self._refresh_actions(conversation, summary)
+
+    def _select_pending_focus(self):
+        if self._pending_focus is None:
+            return ""
+
+        requested, run_id = self._pending_focus
+        if requested not in self._conversations:
+            self._pending_focus = None
+            self._show_error("The requested conversation was deleted.")
+            return ""
+        if not self._select(requested):
+            return ""
+
+        if not run_id:
+            self._pending_focus = None
+        return run_id
+
+    def _include_linked_run(self, requested_run):
+        run_id = requested_run or self._linked_run
+        if run_id is None:
+            return False
+        error_source = ("linked_run", self.conversation_id, run_id)
+
+        index = next((index for index, run in enumerate(self._runs) if run["id"] == run_id), None)
+        if index is not None and not requested_run:
+            self._clear_error(error_source)
+            return True
+
+        try:
+            run = self.backend.selected_run(self.conversation_id, run_id)
+        except ValueError:
+            if requested_run:
+                self._pending_focus = None
+            if self._linked_run == run_id:
+                self._linked_run = None
+            if index is not None:
+                del self._runs[index]
+            self._show_error("The requested run was deleted.")
+            return False
+        except BACKEND_ERRORS as error:
+            self._show_lookup_error(f"The requested run could not be loaded · {error}", source=error_source)
+            return False
+
+        if index is None:
+            self._runs.append(run)
+        else:
+            self._runs[index] = run
+        self._clear_error(error_source)
+        return True
+
+    def _refresh_setup(self, conversation, provider):
+        ready = self._ready_providers()
+        message = ""
+        if not self._providers:
+            message = "Install an Agents conversation provider for this workspace, then reopen Agents."
+        elif not ready:
+            message = "No provider is ready. Check provider setup and credentials."
+            for item in self._providers.values():
+                if item.get("error"):
+                    message += f"\n{item.get('name', item['id'])} · {item['error']}"
+        elif not conversation:
+            message = "Start a chat to choose a provider and send a message."
+        elif conversation.get("archived"):
+            message = "This conversation is archived. Restore it from Chat options to continue."
+        elif conversation.get("lead") and not provider:
+            message = "The saved lead is unavailable. Choose a new lead to continue."
+        elif provider.get("error"):
+            message = f"{provider.get('name', provider['id'])} · {provider['error']}"
+        elif self._model_bound(conversation) and not self._unsupported_provider_settings(conversation, provider):
+            message = self._bound_model_guidance(conversation)
+
+        if conversation and not conversation.get("archived"):
+            for destination in self._settings_destinations(conversation):
+                issue = self._provider_settings_issue(conversation, destination)
+                if issue:
+                    message = f"{message}\n{issue}" if message else issue
+
+        notice = ""
+        if self._snapshot.get("uncertain_writer"):
+            notice = "Workspace writes are paused. Use Workspace settings after verifying the previous writer stopped."
+        elif self._snapshot.get("active_writer") and not self._conversation_has_live_runs(conversation):
+            notice = "Workspace writes are in use by another turn."
+        if notice:
+            message = f"{message}\n{notice}" if message else notice
+        if self._uncertain_action():
+            message = f"{message}\n{INTERRUPTED_ACTION_NOTICE}" if message else INTERRUPTED_ACTION_NOTICE
+        recovery = self._snapshot.get("recovery_warning")
+        if recovery:
+            message = f"{message}\n{recovery}" if message else recovery
+        self.setup.setText(message)
+        self.setup.setVisible(bool(message))
+
+    def _refresh_route(self, conversation, provider):
+        lead = conversation.get("lead")
+        options = [("Choose lead", "")]
+        for item in self._providers.values():
+            name = provider_name(self._providers, item["id"])
+            if item.get("error"):
+                name += " (unavailable)"
+            options.append((f"Lead · {name}", item["id"]))
+        if lead and lead not in self._providers:
+            options.append((f"Lead · {lead} (unavailable)", lead))
+
+        with QSignalBlocker(self.lead):
+            if options != [(self.lead.itemText(i), self.lead.itemData(i)) for i in range(self.lead.count())]:
+                self.lead.clear()
+                for name, provider_id in options:
+                    self.lead.addItem(name, provider_id)
+            index = self.lead.findData(lead or "")
+            self.lead.setCurrentIndex(index)
+
+        self.lead.setToolTip(provider_name(self._providers, lead))
+        live = self._conversation_has_live_runs(conversation)
+        self.lead.setEnabled(
+            bool(conversation and not conversation.get("archived") and self._ready_providers()) and not live
+        )
+        show_model = bool(provider and "model" in provider.get("capabilities", []))
+        self.model.setVisible(show_model)
+        model_bound = self._model_bound(conversation)
+        settings_editable = self._model_settings_editable(conversation)
+        can_reset = bool(self._reset_destinations(conversation))
+        self.reset_unsupported.setVisible(can_reset)
+        self.reset_unsupported.setEnabled(can_reset and not live and not conversation.get("archived"))
+        self.model.setEnabled(settings_editable)
+        model_tooltip = self._model_settings_tooltip(conversation)
+        self.model.setToolTip(model_tooltip)
+        reasoning_available = bool(
+            provider and not provider.get("error") and "reasoning" in provider.get("capabilities", [])
+        )
+        self.reasoning_menu.menuAction().setVisible(reasoning_available)
+        self.reasoning_menu.setEnabled(settings_editable)
+        selected_effort = conversation.get("reasoning", {}).get(lead, "")
+        for value, action in self.reasoning_actions.items():
+            action.setChecked(value == selected_effort)
+        effort_label = CATALOG_EFFORT_LABELS.get(selected_effort, EFFORT_LABELS[""])
+        self.reasoning_menu.setTitle(f"Reasoning effort · {effort_label}")
+        if lead != self._lead_shown or not self._model_dirty or model_bound or live:
+            model = conversation.get("models", {}).get(lead) or ""
+            if self.model.text() != model:
+                self.model.setText(model)
+            self._model_dirty = False
+        self._lead_shown = lead
+
+    @staticmethod
+    def _model_bound(conversation):
+        return conversation.get("lead") in conversation.get("bound_models", ())
+
+    @staticmethod
+    def _unsupported_provider_settings(conversation, provider):
+        if not provider or provider.get("error"):
+            return {}
+        return unsupported_saved_settings(conversation, provider["id"], provider.get("capabilities", ()))
+
+    def _settings_destinations(self, conversation):
+        return [
+            provider for provider in self._ready_providers()
+            if provider["id"] == conversation.get("lead")
+            or (conversation.get("both") and "read_only" in provider.get("capabilities", ()))
+        ]
+
+    def _reset_destinations(self, conversation):
+        return [
+            provider for provider in self._settings_destinations(conversation)
+            if provider["id"] not in conversation.get("bound_models", ())
+            and self._unsupported_provider_settings(conversation, provider)
+        ]
+
+    def _provider_settings_issue(self, conversation, provider):
+        unsupported = self._unsupported_provider_settings(conversation, provider)
+        if not unsupported:
+            return ""
+
+        labels = {"models": "model", "reasoning": "reasoning effort"}
+        fields = " and ".join(labels[field] for field in unsupported)
+        name = provider_name(self._providers, provider["id"])
+        guidance = "Use Chat options → Reset unsupported settings."
+        if provider["id"] in conversation.get("bound_models", ()):
+            guidance = "Start a new chat to change the bound settings."
+        return f"{name} no longer supports its saved {fields}. {guidance}"
+
+    def _conversation_has_live_runs(self, conversation, snapshot=None):
+        source = self._snapshot if snapshot is None else snapshot
+        identity = conversation.get("id")
+        return bool(identity) and any(
+            run["conversation"] == identity and run["status"] in LIVE_STATUSES for run in source.get("runs", ())
+        )
+
+    def _model_settings_editable(self, conversation, snapshot=None):
+        return (
+            bool(conversation) and not conversation.get("archived") and not self._model_bound(conversation)
+            and not self._conversation_has_live_runs(conversation, snapshot)
+        )
+
+    def _model_settings_tooltip(self, conversation):
+        if self._model_bound(conversation):
+            return self._bound_model_guidance(conversation)
+        if self._conversation_has_live_runs(conversation):
+            return "Model and reasoning changes become available after this conversation's tasks finish."
+        return "Each provider keeps its own model choice for this conversation."
+
+    def _bound_model_guidance(self, conversation):
+        lead = provider_name(self._providers, conversation.get("lead"))
+        return f"This {lead} thread keeps its model and reasoning effort. Start a new chat to change them."
+
+    def _refresh_catalog(self, conversation, provider):
+        advertised = self._catalog_sections(conversation, provider)
+        self.catalog_menu.menuAction().setVisible(bool(advertised))
+        for section, action in self.catalog_actions.items():
+            action.setVisible(section in advertised)
+        self.browse_models.setVisible("models" in advertised)
+        settings_editable = self._model_settings_editable(conversation)
+        self.browse_models.setEnabled(settings_editable)
+        self.catalog_actions["models"].setEnabled(settings_editable)
+        self.browse_models.setToolTip(self._model_settings_tooltip(conversation) if not settings_editable else "")
+        if self._catalog_target is not None:
+            identity, lead, section = self._catalog_target
+            if (
+                identity != conversation.get("id") or lead != conversation.get("lead")
+                or section not in advertised or (section == "models" and not settings_editable)
+                or (section == "threads" and (
+                    self._catalog.sections != frozenset(provider.get("inspect", ()))
+                    or self._catalog.paging != ("thread_pages" in provider.get("capabilities", ()))
+                    or self._catalog.message_search != ProviderThreadsDialog.supports_message_search(provider)
+                    or self._catalog.thread_actions != (
+                        callable(getattr(self.backend, "thread_action", None))
+                        and ProviderThreadsDialog.supports_thread_actions(provider)
+                    )
+                    or self._catalog.archive_descendants != (
+                        self._catalog.thread_actions and ProviderThreadsDialog.supports_archive_descendants(provider)
+                    )
+                ))
+            ):
+                self._close_catalog()
+            elif section == "threads":
+                self._catalog.set_actions_blocked(INTERRUPTED_ACTION_NOTICE if self._uncertain_action() else "")
+
+    @staticmethod
+    def _catalog_sections(conversation, provider):
+        if not conversation or not provider or provider.get("error"):
+            return set()
+
+        advertised = set(provider.get("inspect", ())).intersection(CATALOG_SECTIONS)
+        if "archived_threads" in provider.get("inspect", ()):
+            advertised.add("threads")
+        if conversation.get("archived") or "model" not in provider.get("capabilities", ()):
+            advertised.discard("models")
+        return advertised
+
+    def _open_catalog(self, section):
+        conversation = self._conversation()
+        lead = conversation.get("lead")
+        provider = self._providers.get(lead, {})
+        if section not in self._catalog_sections(conversation, provider):
+            return
+        if section == "models" and not self._model_settings_editable(conversation):
+            return
+
+        self._close_catalog()
+        if section == "threads":
+            action = getattr(self.backend, "thread_action", None)
+
+            def change_thread(*args, **kwargs):
+                if not self.refresh() or self._catalog is not dialog:
+                    raise ValueError("The active provider thread browser changed.")
+                if self._uncertain_action():
+                    raise ValueError(INTERRUPTED_ACTION_NOTICE)
+                return action(*args, **kwargs)
+
+            dialog = ProviderThreadsDialog(
+                provider, self.backend.inspect, self, thread_action=change_thread if callable(action) else None,
+            )
+            dialog.set_actions_blocked(INTERRUPTED_ACTION_NOTICE if self._uncertain_action() else "")
+            self._show_catalog(dialog, conversation["id"], lead, section)
+            return
+        try:
+            future = self.backend.inspect(lead, section)
+        except BACKEND_ERRORS:
+            self._show_error("Could not load provider information. Check the provider setup and sign-in.")
+            return
+
+        dialog = ProviderCatalogDialog(
+            provider_name(self._providers, lead),
+            section,
+            future,
+            conversation.get("models", {}).get(lead, ""),
+            conversation.get("reasoning", {}).get(lead, ""),
+            "reasoning" in provider.get("capabilities", ()),
+            provider.get("default_effort") or "",
+            self,
+        )
+        dialog.apply_model.connect(lambda model, effort: self._apply_catalog_model(dialog, model, effort))
+        self._show_catalog(dialog, conversation["id"], lead, section)
+
+    def _show_catalog(self, dialog, identity, lead, section):
+        self._catalog = dialog
+        self._catalog_target = (identity, lead, section)
+        dialog.finished.connect(lambda _: self._catalog_finished(dialog))
+        dialog.show()
+
+    def _apply_catalog_model(self, dialog, model, effort):
+        if dialog is not self._catalog:
+            return
+        if self._model_dirty:
+            dialog.show_error("Save or correct the model edit in the chat before applying catalog settings.")
+            return
+
+        try:
+            snapshot = self.backend.snapshot()
+        except BACKEND_ERRORS:
+            dialog.show_error("The conversation settings could not be checked.")
+            return
+
+        conversation = next(
+            (item for item in snapshot.get("conversations", []) if item["id"] == self.conversation_id),
+            {},
+        )
+        lead = conversation.get("lead")
+        provider = next((item for item in snapshot.get("providers", []) if item["id"] == lead), {})
+        if (
+            self._catalog_target != (self.conversation_id, lead, "models")
+            or "models" not in self._catalog_sections(conversation, provider)
+            or not self._model_settings_editable(conversation, snapshot)
+            or (effort is not None and "reasoning" not in provider.get("capabilities", []))
+        ):
+            self._close_catalog()
+            return
+
+        models = conversation.get("models", {}).copy()
+        current_model = models.get(lead, "")
+        if current_model not in (dialog.current_model, model):
+            dialog.show_error("Model changed while browsing. Reopen the picker to review the saved model.")
+            return
+        reasoning = conversation.get("reasoning", {}).copy()
+        if model:
+            models[lead] = model
+        else:
+            models.pop(lead, None)
+        if effort is not None:
+            current_effort = reasoning.get(lead, "")
+            if current_effort != dialog.current_effort and current_effort != effort:
+                dialog.show_error("Reasoning changed while browsing. Reopen the model picker to review the current effort.")
+                return
+            if effort:
+                reasoning[lead] = effort
+            else:
+                reasoning.pop(lead, None)
+
+        try:
+            changes = {"models": models}
+            if effort is not None:
+                changes["reasoning"] = reasoning
+            self.backend.edit(self.conversation_id, **changes)
+        except BACKEND_ERRORS:
+            dialog.show_error("The provider settings could not be saved.")
+            return
+
+        self._model_dirty = False
+        dialog.accept()
+        self.flash.hide()
+        self.refresh()
+
+    def _catalog_finished(self, dialog):
+        if dialog is self._catalog:
+            self._catalog = None
+            self._catalog_target = None
+        dialog.deleteLater()
+
+    def _close_catalog(self):
+        if self._catalog is not None:
+            self._catalog.reject()
+
+    def _refresh_actions(self, conversation, summary):
+        pending_count = sum(run["status"] in REQUEST_STATUSES for run in self._runs)
+        live = any(run["status"] in LIVE_STATUSES for run in self._runs)
+        self.show_activity.setText(f"Activity ({pending_count})" if pending_count else "Activity")
+        self.show_activity.setEnabled(bool(conversation))
+        if not conversation:
+            self.show_activity.setChecked(False)
+        self.stop.setVisible(any(self._can_cancel(run) for run in self._runs))
+        self.thread_options.setEnabled(bool(conversation))
+        self.find_transcript.setEnabled(bool(conversation))
+        self.view_terminal.setVisible(any(
+            "terminal_output" in provider.get("capabilities", ()) for provider in self._providers.values()
+        ))
+        self.view_terminal.setEnabled(bool(conversation))
+        self.review_updates.setEnabled(bool(self._activity_previews))
+        if not conversation:
+            self.transcript_search.hide()
+        self._refresh_fork_action()
+        default = provider_name(self._providers, self._snapshot.get("default_lead"))
+        self.default_action.setText(f"Set default lead… · {default}")
+        self.default_action.setEnabled(bool(self._ready_providers()))
+        self.confirm_writer.setEnabled(bool(self._snapshot.get("uncertain_writer")))
+        self.confirm_action.setEnabled(
+            bool(self._uncertain_action().get("id")) and callable(getattr(self.backend, "confirm_action_stopped", None))
+        )
+        self.rename.setEnabled(bool(conversation))
+        self.archive.setText("Restore" if conversation.get("archived") else "Archive")
+        self.archive.setEnabled(bool(conversation and not live))
+        self.delete.setEnabled(bool(conversation and not live))
+        self.dual.setText("Disable multiple providers" if conversation.get("both") else "Enable multiple providers…")
+        editable = bool(conversation and not conversation.get("archived"))
+        self.dual.setEnabled(
+            editable and not live and (conversation.get("both") or len(self._ready_providers()) >= 2)
+        )
+        self.retry.setEnabled(editable and not live and bool(self._last_prompt))
+        summary_blocked = summary.blocked_reason if summary else ""
+        self.summarize.setText(
+            "Summarize worker results… (workspace writes blocked)" if summary_blocked else "Summarize worker results…"
+        )
+        self.summarize.setToolTip(summary_blocked)
+        provider = self._providers.get(conversation.get("lead"), {})
+        supports_review = self._provider_supports_review(provider)
+        self.start_review.setVisible(supports_review)
+        self.start_review.setEnabled(self._code_review_context() is not None)
+        self.summarize.setEnabled(
+            editable and not live and summary is not None and not summary_blocked and not self._uncertain_action()
+            and not self._unsupported_provider_settings(conversation, provider)
+        )
+        capture_target = None
+        if editable and not provider.get("error") and "terminal_output" in provider.get("capabilities", ()):
+            capture_target = (self.conversation_id, conversation["lead"])
+        if capture_target != self._capture_target:
+            self.capture_output.setChecked(False)
+            self._capture_target = capture_target
+        self.capture_output.setVisible(capture_target is not None and not live)
+        self.composer.setEnabled(editable)
+        self.context.setEnabled(editable)
+        file_target = self._workspace_file_target()
+        self.find_workspace_file.setVisible(file_target is not None)
+        self.find_workspace_file.setEnabled(file_target is not None)
+        if self._file_search_target is not None and self._file_search_target != file_target:
+            self._close_file_search()
+        self.broadcast.setVisible(editable and bool(conversation.get("both")))
+        self._update_send()
+
+    def _conversation(self):
+        return self._conversations.get(self.conversation_id, {})
+
+    def _ready_providers(self):
+        return [item for item in self._providers.values() if not item.get("error")]
+
+    def _latest_thread(self):
+        open_threads = (item for item in self._conversations.values() if not item.get("archived"))
+        latest = max(open_threads, key=lambda item: item.get("updated", 0), default=None)
+        return latest["id"] if latest else None
+
+    def _select(self, identity):
+        if self.conversation_id == identity:
+            return True
+        if not self._save_draft() or not self._save_model():
+            return False
+
+        self._close_catalog()
+        self._close_file_search()
+        self._close_skill_picker()
+        self.composer.cancel_attachment()
+        source = self._flash_source
+        if isinstance(source, tuple) and source[:2] == ("linked_run", self.conversation_id):
+            self._clear_error(source)
+        self.conversation_id = identity
+        self._linked_run = None
+        self._model_dirty = False
+        return True
+
+    def _open_thread(self, identity):
+        selected = self.refresh(selected_chat=identity)
+        if not selected:
+            self.sidebar.set_threads(self._conversations.values(), self._providers, self.conversation_id)
+        return selected
+
+    def _create_thread(self):
+        if not self._save_draft() or not self._save_model():
+            return
+
+        try:
+            identity = self.backend.create()
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        self._open_thread(identity)
+        self.composer.setFocus()
+
+    def _open_terminal(self):
+        conversation = self._conversation()
+        if not conversation:
+            return
+        dialog = TerminalDialog(self, self.backend, conversation, self._providers)
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.show()
+
+    def _open_activity_previews(self):
+        if self._activity_previews:
+            ActivityPreviewDialog(self._activity_previews, self).exec()
+
+    def _provider_supports_review(self, provider):
+        return (
+            not provider.get("error") and {"review", "read_only"}.issubset(provider.get("capabilities", ()))
+            and callable(getattr(self.backend, "review", None))
+        )
+
+    def _code_review_context(self):
+        conversation = self._conversation()
+        lead = conversation.get("lead")
+        provider = self._providers.get(lead, {})
+        workspace = self._snapshot.get("workspace", "")
+        if (
+            not workspace or not conversation or conversation.get("archived") or self._conversation_has_live_runs(conversation)
+            or self._uncertain_action()
+            or not self._provider_supports_review(provider) or self._unsupported_provider_settings(conversation, provider)
+        ):
+            return None
+        model = conversation.get("models", {}).get(lead, "")
+        reasoning = conversation.get("reasoning", {}).get(lead, "")
+        return self.conversation_id, lead, workspace, model, reasoning
+
+    def _check_review_context(self, context):
+        if not self.refresh():
+            return False
+        if context != self._code_review_context() or self._model_dirty:
+            self._show_error("The chat or lead settings changed. Choose the code review scope again.")
+            return False
+        return True
+
+    def _start_code_review(self):
+        context = self._code_review_context()
+        if context is None or not self.refresh() or context != self._code_review_context():
+            return
+        if not self._save_model() or self._model_dirty:
+            return
+        context = self._code_review_context()
+        if context is None:
+            return
+        dialog = CodeReviewDialog(self)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted or dialog.target is None:
+                return
+            target = dialog.target
+        finally:
+            dialog.deleteLater()
+
+        if not self._check_review_context(context):
+            return
+        conversation, lead, workspace, model, reasoning = context
+        name = provider_name(self._providers, lead)
+        scope = (
+            f"Workspace · {workspace}\n"
+            f"Model · {model or 'Provider default'}\n"
+            f"Reasoning · {reasoning or 'Provider default'}\n\n"
+            f"{review_scope_text(target)}"
+        )
+        description = (
+            f"{name} will use its saved settings to review this scope in read-only mode. "
+            "This starts a billable provider call."
+        )
+        if not confirm_text(self, "Confirm code review", description, scope, "Start read-only review"):
+            return
+        if self._check_review_context(context):
+            self._perform(self.backend.review, conversation, lead, target, expected_settings=(model, reasoning))
+
+    def _focus_transcript_search(self):
+        if self.conversation_id:
+            self.transcript_search.open_search()
+
+    def _refresh_fork_action(self):
+        self.fork.setEnabled(bool(self._messages and self.transcript.textCursor().hasSelection()))
+
+    def _focus_search(self):
+        self.show_threads.setChecked(True)
+        self.sidebar.search.setFocus()
+        self.sidebar.search.selectAll()
+
+    def _open_workspace_search(self):
+        dialog = WorkspaceSearch(self, self.backend.search_messages, self._open_message_match)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def _workspace_file_target(self):
+        conversation = self._conversation()
+        lead = conversation.get("lead")
+        provider = self._providers.get(lead, {})
+        if (
+            conversation and not conversation.get("archived") and not provider.get("error")
+            and "workspace_files" in provider.get("capabilities", ())
+        ):
+            return conversation["id"], lead
+        return None
+
+    def _open_file_search(self):
+        target = self._workspace_file_target()
+        if target is None:
+            return
+        if self._file_search is not None:
+            self._file_search.raise_()
+            self._file_search.activateWindow()
+            return
+        draft = self.composer.draft_text()
+
+        def check_target():
+            if not self.refresh() or self._file_search is not dialog or self._workspace_file_target() != target:
+                raise ValueError("Could not verify the selected chat and lead. Reopen file search.")
+
+        def lookup(query):
+            check_target()
+            return self.backend.inspect(target[1], "workspace_files", search=query)
+
+        def read_text(path):
+            check_target()
+            return self.backend.workspace_file_text(path)
+
+        def add_context(path, text):
+            check_target()
+            if self.composer.draft_text() != draft:
+                raise ValueError("The draft changed while file search was open. Reopen file search to add context.")
+            self.composer.append_context(path, text)
+
+        dialog = WorkspaceFileSearchDialog(self, lookup, read_text, add_context)
+        self._file_search = dialog
+        self._file_search_target = target
+        dialog.finished.connect(lambda _: self._file_search_finished(dialog))
+        dialog.show()
+
+    def _file_search_finished(self, dialog):
+        if dialog is self._file_search:
+            self._file_search = None
+            self._file_search_target = None
+        dialog.deleteLater()
+
+    def _close_file_search(self):
+        if self._file_search is not None:
+            self._file_search.reject()
+
+    def _open_message_match(self, hit):
+        if not self._open_thread(hit.conversation):
+            if self.flash.text() == "The requested conversation was deleted.":
+                return "This conversation was deleted."
+            return "The chat could not be opened. Your current draft and settings are still available."
+
+        dialog = EarlierMessages(
+            self, self.backend.messages, hit.conversation, hit.sequence + 1, self._providers, match=hit,
+        )
+        try:
+            if dialog.open_error:
+                return dialog.open_error
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+        return ""
+
+    def _load_draft(self, draft):
+        if draft == self.composer.draft_text():
+            return
+
+        with QSignalBlocker(self.composer):
+            self.composer.setPlainText(draft)
+
+    def _draft_changed(self):
+        if self.conversation_id:
+            self._draft_pending = True
+            self._draft_timer.start()
+        self._update_send()
+
+    def _save_draft(self):
+        if not self._draft_pending or not self.conversation_id:
+            return True
+
+        self._draft_timer.stop()
+        draft = self.composer.draft_text()
+        try:
+            self.backend.edit(self.conversation_id, draft=draft)
+        except BACKEND_ERRORS as error:
+            self._show_error(f"Draft could not be saved · {error}")
+            return False
+
+        conversation = self._conversation()
+        if conversation:
+            conversation["draft"] = draft
+        self._draft_pending = False
+        if self.flash.text().startswith("Draft could not be saved"):
+            self.flash.hide()
+        return True
+
+    def _mark_model_dirty(self, _):
+        self._model_dirty = True
+
+    def _save_model(self):
+        conversation = self._conversation()
+        lead = conversation.get("lead")
+        provider = self._providers.get(lead, {})
+        if not self._model_dirty or "model" not in provider.get("capabilities", []):
+            return True
+        if not self._model_settings_editable(conversation):
+            return True
+
+        choices = conversation.get("models", {}).copy()
+        model = self.model.text().strip()
+        if model:
+            choices[lead] = model
+        else:
+            choices.pop(lead, None)
+
+        try:
+            self.backend.edit(self.conversation_id, models=choices)
+        except BACKEND_ERRORS as error:
+            self._show_error(f"Model could not be saved · {error}")
+            return False
+
+        conversation["models"] = choices
+        self._model_dirty = False
+        if self.flash.text().startswith("Model could not be saved"):
+            self.flash.hide()
+        return True
+
+    def _update_send(self):
+        conversation = self._conversation()
+        lead = self._providers.get(conversation.get("lead"), {})
+        live = any(run["status"] in LIVE_STATUSES for run in self._runs)
+        ready = (
+            self.composer.isEnabled()
+            and bool(self.composer.draft_text().strip())
+            and bool(lead)
+            and not lead.get("error")
+            and not live
+            and not self._uncertain_action()
+            and not self._unsupported_provider_settings(conversation, lead)
+        )
+        writes_paused = bool(self._snapshot.get("uncertain_writer") or self._snapshot.get("active_writer"))
+        self.send.setEnabled(ready and not writes_paused)
+        read_only_available = (
+            self.composer.isEnabled() and writes_paused and not lead.get("error")
+            and "read_only" in lead.get("capabilities", ())
+        )
+        self.send_read_only.setVisible(read_only_available)
+        self.send_read_only.setEnabled(ready and read_only_available)
+        capabilities = lead.get("capabilities", ())
+        supports_image = "image" in capabilities
+        supports_images = supports_image and "images" in capabilities
+        lead_send_available = ready and (not writes_paused or read_only_available)
+        self.send_image.setText("Send images…" if supports_images else "Send image…")
+        self.send_image.setVisible(supports_image)
+        self.send_image.setEnabled(lead_send_available and supports_image)
+        supports_skill = "skill_input" in capabilities
+        self.send_skill.setVisible(supports_skill)
+        self.send_skill.setEnabled(lead_send_available and supports_skill)
+        target = self._skill_target
+        if target is not None and (self._model_dirty or self._skill_send_target(read_only=target.read_only) != target):
+            self._close_skill_picker()
+        both = self._broadcast_providers()
+        issues = self._broadcast_issues(both)
+        self.broadcast.setEnabled(ready and bool(both) and not issues)
+        help_text = "Review a message for both providers" if both else "Requires two ready providers with read-only support"
+        self.broadcast.setToolTip(issues or help_text)
+
+    def _outbound(self):
+        model = self.model.text().strip() if self.model.isVisible() else ""
+        prompt = self.composer.draft_text()
+        return self.conversation_id, self._conversation().get("lead"), prompt, model
+
+    def _send(self):
+        if self.send.isEnabled():
+            self._submit(self._outbound(), False)
+
+    def _send_read_only(self):
+        if not self.send_read_only.isEnabled():
+            return
+
+        outbound = self._outbound()
+        provider = provider_name(self._providers, outbound[1])
+        description = f"{provider} will receive the text below in read-only mode. This starts a provider call."
+        if not confirm_text(self, "Send to lead in read-only mode", description, outbound[2], "Send read-only"):
+            return
+        if not self.refresh() or not self._check_new_turn_allowed():
+            return
+
+        lead = self._providers.get(outbound[1], {})
+        if (
+            outbound != self._outbound()
+            or not self.composer.isEnabled()
+            or lead.get("error")
+            or "read_only" not in lead.get("capabilities", ())
+            or any(run["status"] in LIVE_STATUSES for run in self._runs)
+        ):
+            self._show_error("The draft or provider selection changed. Review the message again.")
+            return
+
+        self._submit(outbound, False, read_only=True)
+
+    def _image_target(self, snapshot, read_only=None, *, require_multiple=False):
+        conversation = next(
+            (chat for chat in snapshot.get("conversations", ()) if chat["id"] == self.conversation_id),
+            {},
+        )
+        lead_id = conversation.get("lead")
+        provider = next((item for item in snapshot.get("providers", ()) if item["id"] == lead_id), {})
+        capabilities = provider.get("capabilities", ())
+        draft = self.composer.draft_text()
+        writes_paused = bool(snapshot.get("active_writer") or snapshot.get("uncertain_writer"))
+        if read_only is None:
+            read_only = writes_paused
+        if (
+            not conversation
+            or snapshot.get("uncertain_action")
+            or conversation.get("archived")
+            or not draft.strip()
+            or not provider
+            or provider.get("error")
+            or self._unsupported_provider_settings(conversation, provider)
+            or "image" not in capabilities
+            or (require_multiple and "images" not in capabilities)
+            or (read_only and "read_only" not in capabilities)
+            or (writes_paused and not read_only)
+            or self._conversation_has_live_runs(conversation, snapshot)
+        ):
+            return None, provider
+        return ImageSendTarget(
+            conversation["id"], lead_id, draft, conversation.get("models", {}).get(lead_id, ""),
+            conversation.get("reasoning", {}).get(lead_id, ""), read_only,
+        ), provider
+
+    def _send_image(self):
+        if self.send_image.isEnabled():
+            provider = self._providers.get(self._conversation().get("lead"), {})
+            self._send_image_selection(multiple="images" in provider.get("capabilities", ()))
+
+    def _send_image_selection(self, *, multiple):
+        if not self._save_model() or self._model_dirty:
+            return
+        try:
+            target, provider = self._image_target(self.backend.snapshot(), require_multiple=multiple)
+            if target is None:
+                raise ValueError("The current lead cannot send the requested images in this chat.")
+
+            file_filter = "PNG and JPEG images (*.png *.jpg *.jpeg)"
+            if multiple:
+                paths, _ = QFileDialog.getOpenFileNames(self, "Choose one to four images", "", file_filter)
+                if not paths:
+                    return
+                attachments = load_images(paths)
+            else:
+                path, _ = QFileDialog.getOpenFileName(self, "Choose one image", "", file_filter)
+                if not path:
+                    return
+                attachments = (load_image(path),)
+
+            name = provider.get("name") or target.lead
+            if len(attachments) == 1:
+                approved = confirm_image(self, attachments[0], target, name)
+            else:
+                approved = confirm_images(self, attachments, target, name)
+            if not approved:
+                return
+
+            current, _ = self._image_target(
+                self.backend.snapshot(), read_only=target.read_only, require_multiple=multiple,
+            )
+            if current != target or self._model_dirty:
+                raise ValueError("The draft or provider settings changed. Review the image and message again.")
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        outbound = target.conversation, target.lead, target.draft, target.model
+        if len(attachments) == 1:
+            media = {"image": attachments[0].data_url}
+        else:
+            media = {"images": [attachment.data_url for attachment in attachments]}
+        self._submit(
+            outbound, False, read_only=target.read_only, expected_image_route=target.expected_route, **media,
+        )
+
+    def _skill_send_target(self, *, read_only=None):
+        chat = self._conversation()
+        lead = chat.get("lead")
+        provider = self._providers.get(lead, {})
+        capabilities = provider.get("capabilities", ())
+        draft = self.composer.draft_text()
+        writes_paused = bool(self._snapshot.get("active_writer") or self._snapshot.get("uncertain_writer"))
+        if read_only is None:
+            read_only = writes_paused
+        if (
+            not chat or chat.get("archived") or self._conversation_has_live_runs(chat)
+            or self._uncertain_action() or not draft.strip() or provider.get("error")
+            or self._unsupported_provider_settings(chat, provider) or "skill_input" not in capabilities
+            or (read_only and "read_only" not in capabilities) or (writes_paused and not read_only)
+        ):
+            return None
+        return SkillSendTarget(
+            self.conversation_id, lead, provider_name(self._providers, lead), self._snapshot.get("workspace", ""),
+            draft, chat.get("models", {}).get(lead, ""), chat.get("reasoning", {}).get(lead, ""), read_only,
+        )
+
+    def _open_skill_picker(self):
+        if not self.send_skill.isEnabled():
+            return
+        if self._skill_picker is not None:
+            self._skill_picker.raise_()
+            self._skill_picker.activateWindow()
+            return
+        identity = self.conversation_id
+        if not self.refresh() or identity != self.conversation_id:
+            return
+        target = self._skill_send_target()
+        if target is None or not self._save_model() or self._model_dirty:
+            return
+        target = self._skill_send_target(read_only=target.read_only)
+        if target is None:
+            return
+
+        try:
+            future = self.backend.inspect(target.lead, "skill_choices")
+        except BACKEND_ERRORS:
+            self._show_error("Could not load enabled skills. Check the provider setup and try again.")
+            return
+        dialog = SkillPicker(self, target.provider_name, future)
+        self._skill_picker = dialog
+        self._skill_target = target
+        dialog.finished.connect(lambda result: self._skill_picker_finished(dialog, result))
+        dialog.show()
+
+    def _close_skill_picker(self):
+        if self._skill_picker is not None:
+            self._skill_picker.reject()
+
+    def _skill_picker_finished(self, dialog, result):
+        target = None
+        if dialog is self._skill_picker:
+            target = self._skill_target
+            self._skill_picker = None
+            self._skill_target = None
+        selected = dialog.selected if result == QDialog.DialogCode.Accepted else None
+        dialog.selected = None
+        dialog.deleteLater()
+        if target is not None and selected is not None:
+            self._review_skill_send(target, selected)
+
+    def _check_skill_target(self, target):
+        if not self.refresh() or not self._check_new_turn_allowed():
+            return False
+        if self._model_dirty or self._skill_send_target(read_only=target.read_only) != target:
+            self._show_error("The draft or provider settings changed. Choose the skill and review the message again.")
+            return False
+        return True
+
+    def _review_skill_send(self, target, selected):
+        if not self._check_skill_target(target):
+            return
+        skill_id, skill_name = selected
+        mode = "in read-only mode" if target.read_only else "with workspace write access"
+        description = (
+            f"{target.provider_name} will receive this message with the selected skill {mode}. "
+            "This starts a billable provider call."
+        )
+        if self.capture_output.isChecked():
+            description += " Your command-output selection stays ready for a later regular send."
+        details = (
+            f"Skill · {skill_name}\nWorkspace · {target.workspace}\n"
+            f"Model · {target.model or 'Provider default'}\n"
+            f"Reasoning · {target.reasoning or 'Provider default'}\n\n{target.draft}"
+        )
+        action = "Send read-only with skill" if target.read_only else "Send with skill"
+        if not confirm_text(self, "Review skill and message", description, details, action):
+            return
+        if not self._check_skill_target(target) or not self._save_draft():
+            return
+        try:
+            self.backend.send(
+                target.conversation, target.draft, skill_id=skill_id, skill_name=skill_name,
+                expected_skill_route=target.expected_route, read_only=target.read_only,
+            )
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        self._clear_dispatched_draft()
+        self.flash.hide()
+        self.refresh()
+
+    def _broadcast_providers(self):
+        conversation = self._conversation()
+        providers = self._ready_providers()
+        if (
+            not conversation.get("both") or len(providers) != 2
+            or any("read_only" not in item.get("capabilities", ()) for item in providers)
+        ):
+            return ()
+        models = conversation.get("models", {})
+        reasoning = conversation.get("reasoning", {})
+        return tuple(
+            (item["id"], provider_name(self._providers, item["id"]),
+             models.get(item["id"], ""), reasoning.get(item["id"], ""))
+            for item in providers
+        )
+
+    def _broadcast_issues(self, targets):
+        conversation = self._conversation()
+        issues = [
+            self._provider_settings_issue(conversation, self._providers[identifier])
+            for identifier, *_ in targets
+        ]
+        return "\n".join(issue for issue in issues if issue)
+
+    def _broadcast(self):
+        if not self.broadcast.isEnabled():
+            return
+        identity = self.conversation_id
+        if not self.refresh() or identity != self.conversation_id:
+            return
+        if not self.broadcast.isEnabled():
+            issue = self._broadcast_issues(self._broadcast_providers())
+            if issue:
+                self._show_error(issue)
+            return
+        if not self._save_model() or self._model_dirty:
+            return
+
+        targets = self._broadcast_providers()
+        outbound = self._outbound()
+        options = "\n".join(
+            f"{name} · Model {model or 'provider default'} · Reasoning {reasoning or 'provider default'}"
+            for _, name, model, reasoning in targets
+        )
+        description = (
+            "These providers will each receive the text in read-only mode. This starts two billable calls."
+            f"\n\n{options}"
+        )
+        if not confirm_text(self, "Send to both providers", description, outbound[2], "Send to both"):
+            return
+
+        if not self.refresh():
+            return
+        current_targets = self._broadcast_providers()
+        if outbound != self._outbound() or targets != current_targets or not self.broadcast.isEnabled():
+            issue = self._broadcast_issues(current_targets)
+            self._show_error(issue or "The draft or provider selection changed. Review the message again.")
+            return
+
+        self._submit(outbound, True)
+
+    def _submit(self, outbound, broadcast, read_only=False, *, image=None, images=None, expected_image_route=None):
+        conversation_id, lead, prompt, model = outbound
+        if not self._check_new_turn_allowed() or not self._save_model():
+            return
+
+        try:
+            send_options = {}
+            if self.capture_output.isChecked():
+                if self._capture_target != (conversation_id, lead):
+                    self.capture_output.setChecked(False)
+                    raise ValueError("The lead changed. Review command output collection again.")
+                send_options["capture_output_from"] = lead
+            if image is not None:
+                send_options.update(image=image, expected_image_route=expected_image_route)
+            if images is not None:
+                send_options.update(images=images, expected_image_route=expected_image_route)
+            self.backend.send(conversation_id, prompt, model=model, broadcast=broadcast, read_only=read_only,
+                              **send_options)
+        except PartialStartError as error:
+            if "capture_output_from" in send_options:
+                self.capture_output.setChecked(False)
+            self._clear_dispatched_draft()
+            self._show_error(str(error))
+            self.show_activity.setChecked(True)
+            self.refresh()
+            return
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        if "capture_output_from" in send_options:
+            self.capture_output.setChecked(False)
+        self._clear_dispatched_draft()
+        self.flash.hide()
+        self.refresh()
+
+    def _clear_dispatched_draft(self):
+        self._draft_timer.stop()
+        self._draft_pending = False
+        self._load_draft("")
+
+    def _show_error(self, message, *, source=None):
+        self._flash_source = source
+        self.flash.setText(message)
+        self.flash.show()
+
+    def _show_lookup_error(self, message, *, source):
+        if self.flash.isHidden() or self._flash_source == source:
+            self._show_error(message, source=source)
+
+    def _clear_error(self, source):
+        if self._flash_source == source:
+            self.flash.hide()
+            self._flash_source = None
+
+    def _edit_thread(self, **values):
+        self._perform(self.backend.edit, self.conversation_id, **values)
+
+    def _perform(self, action, *args, **values):
+        try:
+            action(*args, **values)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return False
+
+        self.flash.hide()
+        self.refresh()
+        return True
+
+    def _fork_selection(self):
+        if not self.fork.isEnabled():
+            return
+
+        fragment = self.transcript.textCursor().selection()
+        selection = normalize_editor_text(fragment.toRawText())
+        if not selection.strip():
+            return
+
+        description = "Create a separate chat with only this selected transcript text in its unsent draft."
+        if not confirm_text(self, "Review context for new draft", description, selection, "Create draft"):
+            return
+
+        if not self._save_draft() or not self._save_model():
+            return
+
+        identity = None
+        try:
+            identity = self.backend.create()
+            self.backend.edit(identity, draft=selection)
+        except BACKEND_ERRORS as error:
+            if identity:
+                try:
+                    self.backend.delete(identity)
+                except BACKEND_ERRORS:
+                    self._show_error(f"The new chat was created without its draft · {error}")
+                    return
+            self._show_error(str(error))
+            return
+
+        self.flash.hide()
+        self._open_thread(identity)
+        self.composer.setFocus()
+
+    def _review_retention(self):
+        days, accepted = QInputDialog.getInt(
+            self,
+            "Review archived chat cleanup",
+            "Include archived chats last updated more than this many days ago",
+            value=30,
+            minValue=1,
+            maxValue=36500,
+        )
+        if not accepted:
+            return
+
+        try:
+            candidates = self.backend.preview_retention(days)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+        if not candidates:
+            QMessageBox.information(self, "Archived chat cleanup", "No archived chats match this age filter.")
+            return
+
+        listing = "\n".join(f"{item['title']} · {item['id']}" for item in candidates)
+        description = (
+            f"Remove the listed archived chats older than {days} days? "
+            "This deletes local transcripts, drafts, and session references. "
+            "Provider records are managed separately."
+        )
+        if confirm_text(self, "Remove local archived chats", description, listing, "Remove locally"):
+            self._perform(self.backend.purge_archived, days, expected=candidates)
+
+    def _reset_unsupported_settings(self):
+        conversation = self._conversation()
+        identity = self.conversation_id
+        lead = conversation.get("lead")
+        destinations = self._reset_destinations(conversation)
+        if not destinations or conversation.get("archived") or self._conversation_has_live_runs(conversation):
+            return
+        provider_id = destinations[0]["id"]
+        if len(destinations) > 1:
+            provider_id = self._pick_provider("Reset settings for provider", destinations)
+        if not provider_id:
+            return
+        settings = self._unsupported_provider_settings(conversation, self._providers.get(provider_id, {}))
+        if not settings:
+            return
+
+        labels = {"models": "Model", "reasoning": "Reasoning effort"}
+        options = "\n".join(f"{labels[field]} · {value}" for field, value in settings.items())
+        name = provider_name(self._providers, provider_id)
+        if not self._confirm(
+            "Reset unsupported settings",
+            f"{name} no longer supports the saved options below. Reset them to the provider defaults?\n\n{options}",
+            "Reset settings",
+        ):
+            return
+        if identity != self.conversation_id:
+            self._show_error("The selected chat changed. Review the reset again.")
+            return
+        try:
+            self.backend.reset_unsupported_settings(identity, provider_id, settings, expected_lead=lead)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        if provider_id == lead and "models" in settings:
+            self._model_dirty = False
+        self.flash.hide()
+        self.refresh()
+
+    def _select_reasoning(self, action):
+        conversation = self._conversation()
+        if not self._model_settings_editable(conversation):
+            return
+
+        lead = conversation.get("lead")
+        values = conversation.get("reasoning", {}).copy()
+        effort = action.data()
+        if effort:
+            values[lead] = effort
+        else:
+            values.pop(lead, None)
+        if not self._perform(self.backend.edit, self.conversation_id, reasoning=values):
+            self.refresh()
+
+    def _confirm_writer_stopped(self):
+        run_id = self._snapshot.get("uncertain_writer")
+        if not run_id:
+            return
+
+        details = self._snapshot.get("writer_details") or {}
+        provider = details.get("provider") or "Unavailable"
+        conversation = details.get("conversation") or "Unavailable"
+        started = details.get("started") or "Unavailable"
+        description = (
+            f"Verify that the provider process and any commands it started for run {run_id} have stopped "
+            "before allowing new workspace writes.\n\n"
+            f"Provider ID: {provider}\nConversation ID: {conversation}\nStarted (UTC): {started}"
+        )
+        if self._confirm("Confirm previous writer stopped", description, "Release workspace writes"):
+            self._perform(self.backend.confirm_writer_stopped, run_id)
+
+    def _uncertain_action(self):
+        return self._snapshot.get("uncertain_action") or {}
+
+    def _check_new_turn_allowed(self):
+        if not self._uncertain_action():
+            return True
+        self._show_error(INTERRUPTED_ACTION_NOTICE)
+        return False
+
+    def _confirm_action_stopped(self):
+        details = self._uncertain_action()
+        action_id = details.get("id")
+        confirm_action = getattr(self.backend, "confirm_action_stopped", None)
+        if not action_id or not callable(confirm_action):
+            return
+
+        provider = details.get("provider") or "Unavailable"
+        action = details.get("action") or "Unavailable"
+        thread = details.get("thread") or "Unavailable"
+        started = details.get("started") or "Unavailable"
+        description = (
+            "Verify that the provider action and the process handling it have stopped. "
+            "Refresh the provider thread list and check what changed before resuming workspace work.\n\n"
+            f"Action ID · {action_id}\nProvider ID · {provider}\nAction · {action}\n"
+            f"Native thread · {thread}\nStarted (UTC) · {started}"
+        )
+        if details.get("include_descendants"):
+            description += "\n\nThe archive may have affected descendants in other workspaces. Check them as well."
+        if not self._confirm("Confirm interrupted provider action stopped", description, "Confirm stopped and refreshed"):
+            return
+        if not self.refresh():
+            return
+        if self._uncertain_action().get("id") != action_id:
+            self._show_error("The interrupted provider action changed. Check its status again.")
+            return
+        self._perform(confirm_action, action_id)
+
+    def _set_default_lead(self):
+        provider = self._pick_provider("Workspace default lead", self._ready_providers())
+        if provider:
+            self._perform(self.backend.set_default_lead, provider)
+
+    def _change_lead(self, index):
+        candidate = self.lead.itemData(index)
+        conversation = self._conversation()
+        previous = conversation.get("lead")
+        if candidate == previous:
+            return
+
+        provider = self._providers.get(candidate, {})
+        self._refresh_route(conversation, self._providers.get(previous, {}))
+        if not provider or provider.get("error"):
+            return
+
+        if previous:
+            name = provider_name(self._providers, candidate)
+            if not self._confirm(
+                "Hand off conversation",
+                f"Make {name} the lead? Review any context you want to include in your next message.",
+                "Change lead",
+            ):
+                return
+
+        if self._conversation().get("lead") != previous:
+            self._show_error("The lead changed. Choose the new lead again.")
+            return
+        if self._save_model():
+            self._edit_thread(lead=candidate)
+
+    def _rename_thread(self):
+        title, accepted = QInputDialog.getText(
+            self,
+            "Rename conversation",
+            "Conversation title",
+            text=self._conversation().get("title", ""),
+        )
+        if accepted and title.strip():
+            self._edit_thread(title=title.strip())
+
+    def _toggle_archive(self):
+        archived = bool(self._conversation().get("archived"))
+        if archived or (self._save_draft() and self._save_model()):
+            self._edit_thread(archived=not archived)
+
+    def _delete_thread(self):
+        identity = self.conversation_id
+        if identity is None:
+            return
+        confirmed = self._confirm(
+            "Delete local conversation",
+            "Delete the local transcript, draft, and session references? Provider records are managed separately.",
+            "Delete locally",
+        )
+        if not confirmed:
+            return
+        if self.conversation_id != identity:
+            self._show_error("The selected conversation changed. Review the deletion again.")
+            return
+
+        try:
+            self.backend.delete(identity)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        self._draft_timer.stop()
+        self._draft_pending = False
+        self._model_dirty = False
+        self._close_catalog()
+        self.composer.cancel_attachment()
+        self.conversation_id = None
+        self._linked_run = None
+        if self._pending_focus is not None and self._pending_focus[0] == identity:
+            self._pending_focus = None
+        self._conversations.pop(identity, None)
+        self.flash.hide()
+        self._render_chat()
+        self.refresh()
+
+    def _toggle_dual(self):
+        if self._conversation().get("both"):
+            self._edit_thread(both=False)
+            return
+
+        description = (
+            "The lead remains the default recipient. Eligible providers can accept worker tasks. "
+            "Send to both requires exactly two available providers, both with read-only support."
+        )
+        if self._confirm("Enable multiple providers", description, "Enable"):
+            self._edit_thread(both=True)
+
+    def _restore_prompt(self):
+        last_prompt = self._last_prompt
+        if not last_prompt:
+            return
+
+        if self.composer.draft_text().strip() and not self._confirm(
+            "Replace draft",
+            "Replace the current draft with the last sent message?",
+            "Replace draft",
+        ):
+            return
+
+        self.composer.setPlainText(last_prompt)
+        self.composer.setFocus()
+
+    @staticmethod
+    def _can_cancel(run):
+        return run["status"] in STOPPABLE_STATUSES
+
+    def _stop_all(self):
+        runs = [run for run in self._runs if self._can_cancel(run)]
+        if not runs:
+            return
+        roots = {run["id"] for run in runs if not run.get("parent")}
+        errors = []
+        for run in runs:
+            if run.get("parent") in roots:
+                continue
+            try:
+                self.backend.cancel(run["id"])
+            except BACKEND_ERRORS as error:
+                errors.append(f"Run {run['id']} · {error}")
+        self.flash.hide()
+        self.refresh()
+        if errors:
+            self._show_error("\n".join(errors))
+
+    def _run_action(self, operation, args):
+        actions = {
+            "cancel": self.backend.cancel,
+            "decide": self.backend.decide,
+            "steer": self.backend.steer,
+        }
+        self._perform(actions[operation], *args)
+
+    def _answer_question(self, run_id, question_id, choice, text):
+        self._submit_answer(run_id, question_id, choice=choice, text=text)
+
+    def _answer_questions(self, run_id, question_id, answers):
+        self._submit_answer(run_id, question_id, answers=answers)
+
+    def _submit_answer(self, run_id, question_id, **response):
+        try:
+            self.backend.answer(run_id, question_id, **response)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            pending = self._answer_is_pending(run_id, question_id)
+            self.run_panel.finish_answer(run_id, question_id, pending=pending)
+            if not pending:
+                self.refresh()
+            return
+
+        self.run_panel.finish_answer(run_id, question_id, submitted=True)
+        self.flash.hide()
+        self.refresh()
+
+    def _answer_is_pending(self, run_id, question_id):
+        try:
+            run = self.backend.selected_run(self.conversation_id, run_id)
+        except ValueError:
+            return False
+        except BACKEND_ERRORS:
+            # The backend still checks request identity on the next attempt.
+            return True
+        return run["status"] == "question" and run.get("question_id") == question_id
+
+    def _delegate(self):
+        if not self._check_new_turn_allowed() or not self._save_model():
+            return
+        conversation_id = self.conversation_id
+        try:
+            eligible = self.backend.worker_options(conversation_id)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        providers = [self._providers[provider] for provider in eligible if provider in self._providers]
+        provider = self._pick_provider("Delegate a task", providers)
+        if not provider:
+            return
+
+        objective = self._worker_objective()
+        if not objective:
+            return
+
+        if not self.refresh() or not self._check_new_turn_allowed():
+            return
+        if self.conversation_id != conversation_id:
+            self._show_error("The active conversation changed. Review the worker request again.")
+            return
+        issue = self._provider_settings_issue(self._conversation(), self._providers.get(provider, {}))
+        if issue:
+            self._show_error(issue)
+            return
+        try:
+            route = self.backend.worker_route(conversation_id, provider)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+        name = provider_name(self._providers, provider)
+        model = route["model"] or "Provider default"
+        effort = route["reasoning"] or "Provider default"
+        workspace = self._snapshot.get("workspace")
+        description = (
+            f"Provider: {name}\nModel: {model}\nReasoning: {effort}\nWorkspace: {workspace}\n"
+            "Access: Read-only · Result: Text reply in this chat\n"
+            "A new provider call may be billed."
+        )
+        if not confirm_text(self, "Review worker task", description, objective, "Start worker"):
+            return
+
+        if not self.refresh() or not self._check_new_turn_allowed():
+            return
+        if self.conversation_id != conversation_id or self._model_dirty:
+            self._show_error("The conversation settings changed. Review the worker request again.")
+            return
+        issue = self._provider_settings_issue(self._conversation(), self._providers.get(provider, {}))
+        if issue:
+            self._show_error(issue)
+            return
+
+        self._perform(self.backend.delegate, conversation_id, provider, objective, reviewed_route=route)
+
+    def _worker_objective(self):
+        dialog, editor = _text_dialog(
+            self, "Worker objective", "Include only task instructions and context approved for this worker.",
+            "", "Review objective", read_only=False,
+        )
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                return editor_text(editor).strip()
+            return None
+        finally:
+            dialog.deleteLater()
+
+    def _summarize(self):
+        if not self._check_new_turn_allowed() or not self._save_model() or self._model_dirty:
+            return
+
+        conversation_id = self.conversation_id
+        lead_id = self._conversation().get("lead")
+        try:
+            summary = self.backend.summary_availability(conversation_id)
+            if summary is None:
+                raise ValueError("No worker reports are available to summarize.")
+            if summary.blocked_reason:
+                raise ValueError(summary.blocked_reason)
+            preview = self.backend.preview_summary(conversation_id)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        lead = provider_name(self._providers, lead_id)
+        mode = "in read-only mode" if summary.read_only else "with workspace write access"
+        description = f"{lead} will receive the worker reports below {mode}. This starts another provider call."
+        if not confirm_text(self, "Review worker reports", description, preview, "Ask lead to summarize"):
+            return
+        if not self.refresh() or not self._check_new_turn_allowed():
+            return
+
+        if self.conversation_id != conversation_id or self._conversation().get("lead") != lead_id or self._model_dirty:
+            self._show_error("The conversation settings changed. Review the worker reports again.")
+            return
+
+        self._perform(
+            self.backend.summarize, conversation_id, expected_prompt=preview, expected_read_only=summary.read_only,
+        )
+
+    def _pick_provider(self, title, providers):
+        if not providers:
+            self._show_error("No eligible provider is available.")
+            return ""
+
+        labels = [f"{item.get('name', item['id'])} ({item['id']})" for item in providers]
+        selected, accepted = QInputDialog.getItem(self, title, "Provider", labels, editable=False)
+        return providers[labels.index(selected)]["id"] if accepted else ""
+
+    def _confirm(self, title, description, action):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle(title)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(description)
+        confirm = dialog.addButton(action, QMessageBox.ButtonRole.AcceptRole)
+        cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(cancel)
+        try:
+            dialog.exec()
+            return dialog.clickedButton() == confirm
+        finally:
+            dialog.deleteLater()
+
+
+def create_window(backend, view, conversation_id=None):
+    """Create a Qt widget for Agents or one of its dashboard surfaces."""
+    if view == "chat":
+        return ConversationWindow(backend, conversation_id)
+    if view in DASHBOARD_TITLES:
+        return DashboardWidget(backend, view)
+    raise ValueError(f"Unknown Agents view {view!r}")

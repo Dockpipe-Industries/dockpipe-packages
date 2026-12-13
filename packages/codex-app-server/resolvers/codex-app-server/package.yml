@@ -1,0 +1,23 @@
+schema: 1
+kind: resolver
+name: codex-app-server
+version: 0.1.0
+namespace: dockpipeproject
+title: Codex App Server adapter
+platforms: [deb, macos, windows]
+license: Apache-2.0
+description: Supervised Codex App Server JSONL adapter for Dockpipe Agents.
+capability: agents.chat
+catalog_type: integration
+categories: [ai, development]
+dependencies:
+  host:
+    - id: codex
+      command: codex
+      description: User-installed, signed-in Codex CLI with App Server support. Read-only turns require version 0.144.1.
+    - id: go
+      command: go
+      description: Go 1.22 or newer builds the standalone adapter from source.
+    - id: python3
+      command: python3
+      description: Python 3.9 or newer launches the adapter outside the provider workspace.

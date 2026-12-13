@@ -1,0 +1,147 @@
+"""Shared Qt controls and presentation for the Agents surfaces."""
+
+import sqlite3
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QLabel, QWidget
+
+
+BACKEND_ERRORS = (OSError, ValueError, sqlite3.Error)
+
+REQUEST_STATUSES = frozenset({"approval", "question"})
+STOPPABLE_STATUSES = REQUEST_STATUSES | {"running"}
+LIVE_STATUSES = STOPPABLE_STATUSES | {"cancelling"}
+STATUS_LABELS = {
+    "running": "Running",
+    "cancelling": "Stopping",
+    "approval": "Decision needed",
+    "question": "Answer needed",
+    "failure": "Failed",
+    "cancelled": "Stopped",
+    "success": "Completed",
+    "unknown": "Interrupted",
+}
+
+
+def plain_label(text="", name=""):
+    """Create a label that always displays its content literally."""
+    label = QLabel(text)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setObjectName(name)
+    return label
+
+
+def provider_name(providers, provider_id):
+    """Return the configured provider name or the stored identifier."""
+    provider = providers.get(provider_id, {})
+    return provider.get("name") or provider_id or "No provider"
+
+
+def status_label(status):
+    """Translate a run state into a label for the shared UI."""
+    return STATUS_LABELS.get(status, "Unknown")
+
+
+def usage_label(run):
+    """Format input and output token usage, preserving unknown values."""
+    def format_count(value):
+        if type(value) is int and value >= 0:
+            return f"{value:,}"
+        return "—"
+
+    input_count = format_count(run.get("input"))
+    output_count = format_count(run.get("output"))
+    return f"{input_count} in · {output_count} out"
+
+
+def usage_subset_label(run):
+    """Label known subsets without adding them to the main token counters."""
+    parts = []
+    cached = run.get("cached_input")
+    reasoning = run.get("reasoning_output")
+    if type(cached) is int and cached >= 0:
+        parts.append(f"{cached:,} cached included in input")
+    if type(reasoning) is int and reasoning >= 0:
+        parts.append(f"{reasoning:,} reasoning included in output")
+    return " · ".join(parts)
+
+
+def usage_tooltip(run):
+    """Explain the scope of the latest reported usage without estimating cost."""
+    parts = [usage_label(run)]
+    subsets = usage_subset_label(run)
+    if subsets:
+        parts.append(subsets)
+    parts.append("Latest provider-reported counters. Included subsets are not additional tokens.")
+    return "\n".join(parts)
+
+
+def text_color(palette, first, second, ratio):
+    """Blend two application palette roles with the given foreground weight."""
+    primary = palette.color(first)
+    background = palette.color(second)
+    channels = []
+    for foreground_channel, background_channel in zip(
+        primary.getRgb()[:3],
+        background.getRgb()[:3],
+    ):
+        channels.append(round(foreground_channel * ratio + background_channel * (1 - ratio)))
+    return QColor(*channels).name()
+
+
+class AgentsSurface(QWidget):
+    """Apply the application palette to chat and dashboard chrome."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("agentsSurface")
+        palette = self.palette()
+        text = QPalette.ColorRole.WindowText
+        background = QPalette.ColorRole.Window
+        muted = text_color(palette, text, background, 0.74)
+        border = text_color(palette, text, background, 0.24)
+        panel = text_color(palette, text, background, 0.045)
+        active = palette.color(QPalette.ColorRole.Highlight).name()
+        on_active = palette.color(QPalette.ColorRole.HighlightedText).name()
+        self.setStyleSheet(f"""
+            QWidget#agentsSurface {{ background: palette(window); }}
+            QWidget#navigation {{ background: {panel}; border-radius: 9px; }}
+            QLabel#surfaceTitle {{ font-size: 20px; font-weight: 700; }}
+            QLabel#threadTitle {{ font-size: 17px; font-weight: 650; }}
+            QLabel#muted {{ color: {muted}; }}
+            QLabel#error {{ color: {muted}; font-weight: 600; }}
+            QLineEdit, QComboBox, QPlainTextEdit, QTextBrowser, QListWidget,
+            QTreeWidget {{
+                border: 1px solid {border};
+                border-radius: 6px;
+                background: palette(base);
+            }}
+            QLineEdit, QComboBox {{ min-height: 24px; padding: 3px 7px; }}
+            QPlainTextEdit {{ padding: 5px; }}
+            QTextBrowser {{ padding: 3px; }}
+            QListWidget::item {{ padding: 7px 5px; }}
+            QTreeWidget::item {{ padding: 5px 3px; }}
+            QPushButton {{
+                border: 1px solid {border};
+                border-radius: 6px;
+                min-height: 25px;
+                padding: 3px 10px;
+                background: palette(button);
+            }}
+            QPushButton#primary {{
+                background: {active};
+                color: {on_active};
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ border-color: {active}; }}
+            QPushButton:checked {{ border-color: {active}; background: {panel}; }}
+            QPushButton:disabled, QPushButton#primary:disabled {{
+                background: {panel};
+                color: {muted};
+            }}
+            QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus, QTextBrowser:focus,
+            QListWidget:focus, QTreeWidget:focus, QPushButton:focus {{
+                border: 1px solid {active};
+            }}
+        """)
