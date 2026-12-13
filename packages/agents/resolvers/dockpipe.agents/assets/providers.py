@@ -48,6 +48,7 @@ class Provider:
     inspection: tuple[str, ...] = ()
     default_effort: str = ""
     recovery_error: Optional[str] = None
+    read_only_tools: str = ""
 
     @property
     def can_recover_fork(self):
@@ -119,6 +120,12 @@ def load_provider(assets):
     if not isinstance(sections, list) or any(section not in allowed for section in sections):
         raise ValueError("Invalid inspection capabilities.")
 
+    read_only_tools = document.get("read_only_tools", "")
+    if read_only_tools not in ("", "disabled", "workspace_read"):
+        raise ValueError("Invalid read-only tool policy.")
+    if read_only_tools and "read_only" not in document["capabilities"]:
+        raise ValueError("A read-only tool policy requires read-only support.")
+
     default_effort = document.get("default_effort", "")
     if not isinstance(default_effort, str) or default_effort and default_effort not in EFFORTS:
         raise ValueError("Invalid default reasoning effort.")
@@ -140,7 +147,7 @@ def load_provider(assets):
     missing_recovery = [tool for tool in missing if tool in recovery_tools]
     return Provider(
         identifier, name, tuple(document["capabilities"]), adapter, error,
-        inspection=tuple(sections), default_effort=default_effort,
+        inspection=tuple(sections), default_effort=default_effort, read_only_tools=read_only_tools,
         recovery_error="Missing tools: " + ", ".join(missing_recovery) if missing_recovery else "",
     )
 

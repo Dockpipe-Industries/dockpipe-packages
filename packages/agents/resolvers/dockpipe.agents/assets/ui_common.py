@@ -47,12 +47,19 @@ def worker_scope(route):
     """Describe exactly what a fresh read-only worker receives."""
     model = route["model"] or "Provider default"
     reasoning = route["reasoning"] or "Provider default"
+    tools = route.get("read_only_tools")
+    access = "File access is unspecified. Include any necessary excerpts in the objective."
+    if tools == "disabled":
+        access = "Tools are disabled. Include the relevant text in the objective. File paths alone are insufficient."
+    elif tools == "workspace_read":
+        access = "The worker can use read-only tools to inspect workspace files."
     return (
         f'Worker: {route["provider_name"]} ({route["provider"]})\n'
         f'Model: {model} · Reasoning: {reasoning}\n'
         f'Workspace: {route["workspace"]}\n'
         "Access: Read-only · Result: Text reply in this chat\n"
-        "Context: Only the objective below is sent. The worker can read workspace files.\n"
+        "Context: Only the objective below is sent as the prompt. Agents attaches no files.\n"
+        f"{access}\n"
         "A new provider call may be billed."
     )
 

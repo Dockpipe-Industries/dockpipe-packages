@@ -6,6 +6,7 @@
   "requires": ["codex", "python3", "go"],
   "fork_recovery_requires": ["python3", "go"],
   "default_effort": "high",
+  "read_only_tools": "workspace_read",
   "capabilities": ["resume", "cancel", "model", "reasoning", "read_only", "review", "steer", "image_steer", "approval", "question", "question_forms", "image", "images", "terminal_output", "thread_pages", "thread_actions", "archive_descendants", "thread_search", "workspace_files", "skill_input", "thread_fork", "fork_points", "fork_recovery"],
   "inspect": ["models", "account", "usage", "skills", "mcp", "plugins", "threads", "archived_threads", "thread_messages"]
 }

@@ -82,10 +82,12 @@ class CatalogTests(unittest.TestCase):
             provider = providers.load_provider(assets)
             browsing = {"threads", "archived_threads", "thread_messages"}
             if name == "codex-app-server":
+                self.assertEqual(provider.read_only_tools, "workspace_read")
                 self.assertTrue(browsing.issubset(provider.inspection))
                 self.assertIn("thread_pages", provider.capabilities)
                 self.assertTrue({"image", "images"}.issubset(provider.capabilities))
             elif name == "claude-cli":
+                self.assertEqual(provider.read_only_tools, "disabled")
                 self.assertTrue(browsing.isdisjoint(provider.inspection))
                 self.assertNotIn("thread_pages", provider.capabilities)
                 self.assertNotIn("images", provider.capabilities)
@@ -181,6 +183,17 @@ class ProviderDescriptorTests(unittest.TestCase):
         }
         (assets / "agents-provider.json").write_text(json.dumps(document), encoding="utf-8")
         return assets
+
+    def test_worker_tool_policy_is_optional_and_cannot_grant_read_only_access(self):
+        self.assertEqual(providers.load_provider(self.provider_assets()).read_only_tools, "")
+        for index, overrides in enumerate((
+            {"read_only_tools": "workspace_read"},
+            {"read_only_tools": "write", "capabilities": ["read_only"]},
+            {"read_only_tools": None, "capabilities": ["read_only"]},
+        )):
+            assets = self.provider_assets(directory=f"invalid-policy-{index}", **overrides)
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                providers.load_provider(assets)
 
     def test_invalid_utf8_display_name_is_rejected(self):
         # JSON escaping can encode a surrogate even though UTF-8 display cannot.

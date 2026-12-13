@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from test_ui_surfaces import QApplication, FakeBackend, create_window
 from ui_approval import ApprovalDialog
+from ui_common import worker_scope
 
 
 class ApprovalDialogTests(unittest.TestCase):
@@ -102,6 +103,20 @@ class ApprovalDialogTests(unittest.TestCase):
         decisions = self.review(lambda dialog: ApprovalDialog.DENIED)
         self.assertEqual(decisions, [("decide", self.run["id"], "once", False)])
 
+    def test_worker_scope_describes_resolver_access_without_assuming_file_access(self):
+        route = {
+            "provider": "peer", "provider_name": "Peer provider", "model": "",
+            "reasoning": "", "workspace": "/workspace",
+        }
+        self.assertIn("File access is unspecified", worker_scope(route))
+        route["read_only_tools"] = "workspace_read"
+        self.assertIn("inspect workspace files", worker_scope(route))
+        route["read_only_tools"] = "disabled"
+        description = worker_scope(route)
+        self.assertIn("Tools are disabled", description)
+        self.assertIn("Include the relevant text", description)
+        self.assertNotIn("inspect workspace files", description)
+
     def test_proposed_worker_shows_scope_and_expires_on_route_change(self):
         self.run.update(
             approval_kind="delegation",
@@ -110,6 +125,7 @@ class ApprovalDialogTests(unittest.TestCase):
             worker_route={
                 "provider": "peer", "provider_name": "Peer provider",
                 "model": "selected-model", "reasoning": "high", "workspace": "/workspaces/sample",
+                "read_only_tools": "disabled",
             },
         )
         self.chat.refresh()
@@ -122,6 +138,7 @@ class ApprovalDialogTests(unittest.TestCase):
             self.assertIn("/workspaces/sample", text)
             self.assertIn("Read-only", text)
             self.assertIn("Only the objective", text)
+            self.assertIn("Tools are disabled", text)
             self.assertIn("Text reply in this chat", text)
             self.assertTrue(text.endswith("Check <draft> only."))
             self.run["worker_route"]["model"] = "new-model"

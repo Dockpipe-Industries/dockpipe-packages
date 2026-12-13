@@ -1618,6 +1618,7 @@ class Backend(History):
         return {
             "workspace": str(self.workspace),
             "provider_name": worker.name,
+            "read_only_tools": worker.read_only_tools,
             "parent": self._parent(chat),
             "lead": chat["lead"],
             "both": bool(chat["both"]),

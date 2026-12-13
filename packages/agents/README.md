@@ -326,7 +326,10 @@ objective. A lead can also propose a worker by returning a final JSON line with
 `delegate` and `objective` fields. Agents asks for a one-use decision before
 dispatch. Both review paths show the worker provider and ID, model, reasoning,
 workspace, access, reply format and exact objective. Agents sends only this
-objective as the worker prompt. The worker can read workspace files. A changed
+objective as the worker prompt and attaches no files. Codex workers can use
+read-only tools to inspect workspace files. Claude workers have tools disabled,
+so include the necessary text in the objective. Provider configuration and
+ambient context still apply. A changed
 route blocks dispatch. Deny the stale proposal and review a new task.
 A child cannot delegate again or inherit an approval. There are four
 concurrent slots and at most eight children per lead turn. Stop a worker, its
@@ -357,6 +360,10 @@ Dockpipe catalog discovery filters `agents.chat` resolvers. Each exports
 `name`, `requires`, `capabilities` and `command: ["python3", "adapter.py"]`.
 Agents resolves the assets through Dockpipe and runs the fixed adapter with the
 current Python interpreter. No shell command is accepted from the descriptor.
+
+Resolvers with `read_only` can declare `read_only_tools` as `disabled` or
+`workspace_read` to explain tool access during delegation review. Omit it
+when file access is unspecified. This field grants no permissions.
 
 The optional `default_effort` names the reasoning effort used when an adapter
 receives no explicit choice. For a model that excludes this effort, select an
