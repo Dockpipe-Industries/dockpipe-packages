@@ -38,11 +38,11 @@ class UsageDecodeTests(unittest.TestCase):
         self.assertEqual(usage_event(input=12, output=3), {"type": "usage", "input": 12, "output": 3})
         counters = {"input": 12, "output": 3, "cached_input": 0, "reasoning_output": 2}
         self.assertEqual(usage_event(**counters), {"type": "usage", **counters})
-        for field in ("cached_input", "reasoning_output"):
+        for field in ("cached_input", "reasoning_output", "cost_usd_micros"):
             self.assertEqual(usage_event(input=0, output=0, **{field: 2**63 - 1})[field], 2**63 - 1)
 
     def test_optional_counters_must_be_nonnegative_int64_when_present(self):
-        for field in ("cached_input", "reasoning_output"):
+        for field in ("cached_input", "reasoning_output", "cost_usd_micros"):
             for value in (None, True, False, -1, 1.0, "1", [], {}, 2**63):
                 with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                     usage_event(input=20, output=10, **{field: value})
@@ -77,6 +77,25 @@ class UsageHistoryTests(unittest.TestCase):
                 self.backend._event(rid, usage_event(input=5, output=2))
                 run = self.backend.run(rid)
                 self.assertEqual((run["input"], run["output"], run["cached_input"], run["reasoning_output"]), (5, 2, None, None))
+
+    def test_cost_is_per_run_after_reopening_history(self):
+        with self.backend.db:
+            first = self.backend.add_run(self.cid, "first", "comparison")
+            second = self.backend.add_run(self.cid, "second", "comparison")
+        self.backend._event(first, usage_event(input=12, output=3, cost_usd_micros=105))
+        self.backend._event(second, usage_event(input=7, output=2))
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.assertEqual(self.backend.run(first)["cost_usd_micros"], 105)
+        self.assertIsNone(self.backend.run(second)["cost_usd_micros"])
+
+    def test_replacing_usage_does_not_retain_a_stale_cost(self):
+        with self.backend.db:
+            rid = self.backend.add_run(self.cid, "first", "usage fixture")
+        self.backend._event(rid, usage_event(input=12, output=3, cost_usd_micros=0))
+        self.assertEqual(self.backend.run(rid)["cost_usd_micros"], 0)
+        self.backend._event(rid, usage_event(input=20, output=5))
+        self.assertIsNone(self.backend.run(rid)["cost_usd_micros"])
 
     def test_subset_counts_survive_reopening_history(self):
         with self.backend.db:
@@ -113,6 +132,7 @@ class UsageHistoryTests(unittest.TestCase):
             self.assertEqual((run["input"], run["output"]), (120, 45))
             self.assertIsNone(run["cached_input"])
             self.assertIsNone(run["reasoning_output"])
+            self.assertIsNone(run["cost_usd_micros"])
         finally:
             migrated.close()
 
@@ -131,6 +151,23 @@ class UsagePresentationTests(unittest.TestCase):
         self.assertEqual(usage_label({"input": None, "output": 0}), "— in · 0 out")
         self.assertEqual(usage_subset_label({}), "")
         self.assertNotIn("cost", usage_tooltip(run).lower())
+
+    def test_run_cost_distinguishes_unknown_zero_and_precise_values(self):
+        panel = RunPanel()
+        self.addCleanup(panel.close)
+        run = {"id": "run", "provider": "first", "status": "success", "parent": ""}
+        for micros, label in (
+            (0, "$0.000000"),
+            (105, "$0.000105"),
+            (2**63 - 1, "$9,223,372,036,854.775807"),
+            (None, "—"),
+        ):
+            with self.subTest(micros=micros):
+                run["cost_usd_micros"] = micros
+                panel.update_runs({"id": "chat"}, [run], {}, False, [], False)
+                item = panel.runs.topLevelItem(0)
+                self.assertEqual(item.text(3), label)
+                self.assertIn("No cost" if micros is None else "Provider estimate", item.toolTip(3))
 
     def test_run_panel_keeps_rows_compact_and_clears_missing_details(self):
         panel = RunPanel()

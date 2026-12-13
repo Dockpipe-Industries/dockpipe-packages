@@ -33,8 +33,8 @@ The supervisor negotiates initialize/initialized and validates provider-backed
 model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
-resume, cancel, model, reasoning, read_only, review, steer, approval, question, question_forms, image,
-images, skill_input, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
+resume, cancel, model, reasoning, read_only, review, steer, image_steer, approval, question, question_forms, image,
+images, skill_input, thread_fork, fork_points, fork_recovery, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
@@ -42,27 +42,74 @@ The largest current differences are:
   threads for the current workspace, title and message search and paged text previews.
   Local conversations support rename, archive, message search and retention
   cleanup. A selection can become a draft after review. Title search offers
-  provider rename, archive and restore after confirmation. Provider-native
-  fork and cross-workspace search remain open.
+  provider rename, archive and restore after confirmation. Native fork supports
+  the latest verified lead thread and inclusive completed-turn selection.
+  Cross-workspace search remains open.
 - Model text input and capability-gated reasoning choices are validated by the
   adapter against the provider catalog. The picker lists models and their effort options on demand.
 - Context supports reviewed UTF-8 text and up to four PNG or JPEG images for
-  a capable lead. Audio and image steering remain open.
+  a capable lead. Image steering targets one selected active turn or worker.
+  Audio remains open.
 - Command output is opt-in for one lead send, read-only and transient. Interactive terminal, diff and
-  plan actions remain open.
+  plan editing remain open. Select a plan step, diff hunk or arbitrary passage
+  in the update viewer to quote it in a draft.
 - Native inline reviews offer working tree, base branch, commit and
   custom targets on the lead's read-only thread. Detached delivery and
   the CLI command facade remain open. Reported token details include
-  cached input and reasoning output when available. Cost reporting is absent.
+  cached input and reasoning output when available. Activity displays provider-reported USD estimates
+  when available from Claude. Codex cost reporting remains open.
   Rate limits are available for supported accounts.
-- Approval decisions have a source route, but complete action/scope rendering,
-  richer permission requests and MCP elicitation need work. A writable turn
+- Approval review distinguishes one-time commands, workspace patches and
+  worker proposals. Stale requests lose their details and decision buttons.
+  Richer permission requests and MCP elicitation need work. A writable turn
   can present up to eight non-secret questions in one reviewed submission.
   Choice fields can explicitly allow custom answers. Secret prompts remain unsupported.
 - Package-owned readonly workers are separate provider calls; they do not establish
   provider-native subagent parity.
 - Account switching, skills configuration, plugin installation, MCP management, automation scheduling, remote work and
   full provider settings require dedicated capability-gated routes.
+
+## Image steering
+
+Use an isolated model that can hold a response open. Start a text turn and
+leave a separate unsent draft. Select the active run, open **Steer…**, enter
+instructions and select four distinct PNG and JPEG files. Cancel at preview.
+Confirm that the original request is still the only model call. Repeat and
+confirm. Release the response and check that the next model input contains
+the exact prepared data URLs in order and the new instructions. Check that
+the draft is unchanged and the history database contains no image data or
+paths. Repeat with a text-only model and stop while a steer is pending.
+
+## Native thread fork
+
+With an isolated Codex profile and a synthetic model, complete a lead prompt
+with a unique marker. Leave a different marker in the draft. Open **Fork
+provider thread…** and cancel at confirmation. Verify that no request ran.
+Repeat and confirm. Check that the child model input includes the parent
+prompt and the new follow-up, excludes the draft and returns a different
+native ID. Restart Agents. Continue both branches in their original access
+mode and verify the parent never receives the child's messages. Repeat in
+read-only mode. Try an archived parent and an interrupted fork and check
+that neither can silently fall back to an unrelated new thread.
+
+Complete two parent turns with different markers. Select the first using
+**Fork through a completed turn**. Verify the child receives the first marker
+and the new prompt without the second marker. Restart and verify the same
+separation after continuing both chats. Cancel a lookup and verify that
+changing the parent invalidates a reviewed choice.
+
+For paging, use an isolated synthetic model to complete at least 65 short
+turns in a single parent thread within the 1 MiB inspection limit. With
+exactly 65 completed turns and no interruptions, check that the picker
+starts with turns 65 through 2. Choose **Older turns** and verify that only
+turn 1 remains, the previous selection clears and review requires a new
+selection. The Go fixture also checks paging across an interrupted turn.
+
+Simulate a failed terminal history commit after the provider publishes the
+fork. Remove Codex from `PATH` before rediscovering providers, keeping Go and
+Python available. Restart and choose **Recover provider fork…**. Assert no new model call,
+a separate writer pause and exact resume. Swap the attempt, child or parent
+and require rejection. Interrupt the lookup and retry without resending.
 
 ## Repeatable offline checks
 
@@ -244,3 +291,17 @@ provider and check that only the singular wire field is used.
    thread continuity. Stop during a blocked response and require an
    acknowledged interrupt and matching interrupted terminal event.
 4. Confirm a lead lacking either capability has no native review action.
+
+## Plan and diff feedback
+
+1. Ask an isolated Codex fixture to call `update_plan` with three steps. In
+   **Chat options → Review plans and diffs**, select the second step and
+   choose **Quote in draft**. Verify only that step and its status are quoted.
+   Confirm no new request arrives until Send. Append a comment and compare the
+   exact message received on the resumed conversation.
+2. Use a diff containing two files and multiple hunks. Choose a middle hunk,
+   then narrow the selection manually. Verify only the selected lines appear
+   after the existing draft. Check that neither file changes.
+3. Repeat with an archived conversation, a changed lead, a replaced draft,
+   an unavailable transcript and an oversized combined message. Verify the
+   draft remains intact and the provider receives no requests.

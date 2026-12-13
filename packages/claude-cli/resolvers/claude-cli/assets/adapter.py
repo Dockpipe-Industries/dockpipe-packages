@@ -1,6 +1,7 @@
 """Translate installed Claude Code streaming output into Agents provider JSONL."""
 
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import errno
 import json
 import os
@@ -462,6 +463,36 @@ def validate_cli(executable: list[str], cancelled, read_only):
         raise AdapterError("Claude CLI is signed out; use claude auth login in a terminal")
 
 
+def parse_stream_decimal(literal):
+    """Keep exact costs without letting an extreme exponent discard the result."""
+    try:
+        return Decimal(literal)
+    except InvalidOperation:
+        return Decimal("NaN")
+
+
+def parse_stream_integer(literal):
+    """Avoid unbounded integer conversion. Required token counts still reject non-integers."""
+    if len(literal) > 20:
+        return Decimal("NaN")
+    return int(literal)
+
+
+def reported_cost_micros(value):
+    """Round a Claude result's USD amount once without binary floating point."""
+    if type(value) not in (int, Decimal):
+        return None
+    amount = Decimal(value)
+    # Bound the amount before quantizing even when the exponent is huge.
+    if not amount.is_finite() or amount < 0 or amount >= Decimal("9223372036854.775808"):
+        return None
+    rounded = amount.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+    micros = int(rounded * 1_000_000)
+    if micros >= 2**63:
+        return None
+    return micros
+
+
 class ClaudeEvents:
     """Normalize Claude CLI records while avoiding duplicate complete-message text."""
 
@@ -521,7 +552,11 @@ class ClaudeEvents:
                 raise AdapterError("Malformed Claude CLI token counts")
             if input_tokens < 0 or output_tokens < 0:
                 raise AdapterError("Malformed Claude CLI token counts")
-            self.emit("usage", input=input_tokens, output=output_tokens)
+            counters = {"input": input_tokens, "output": output_tokens}
+            cost = reported_cost_micros(record.get("total_cost_usd"))
+            if cost is not None:
+                counters["cost_usd_micros"] = cost
+            self.emit("usage", **counters)
 
 
 def read_host_line():
@@ -778,7 +813,8 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
                 if monitor.expired.is_set() or not monitor.timely_eof():
                     return "unknown", "Claude CLI stream completion could not be confirmed"
                 break
-            normalized.accept(json.loads(line))
+            record = json.loads(line, parse_float=parse_stream_decimal, parse_int=parse_stream_integer)
+            normalized.accept(record)
         monitor.close()
         try:
             returncode = wait_for_exit(process, cancelled, min(time.monotonic() + 2, deadline.expires))

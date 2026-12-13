@@ -1,5 +1,6 @@
 """Qt entry point for the Agents conversation and dashboard surfaces."""
 
+from concurrent.futures import CancelledError
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
@@ -35,11 +36,13 @@ from ui_common import (
     AgentsSurface,
     plain_label,
     provider_name,
+    worker_scope,
 )
 from ui_composer import Composer, _text_dialog, confirm_text, editor_text, normalize_editor_text
 from ui_file_search import WorkspaceFileSearchDialog
 from ui_find import TranscriptSearch
 from ui_image import ImageSendTarget, confirm_image, confirm_images, load_image, load_images
+from ui_native_fork import NativeForkDialog
 from ui_review import CodeReviewDialog, review_scope_text
 from ui_run_panel import RunPanel
 from ui_search import WorkspaceSearch
@@ -52,6 +55,7 @@ from ui_transcript import EarlierMessages, Transcript
 INTERRUPTED_ACTION_NOTICE = (
     "New turns and provider thread changes are paused. Verify the interrupted provider action in Workspace settings."
 )
+UNCONFIRMED_FORK_NOTICE = "This fork is awaiting provider confirmation. New messages in this chat are paused."
 
 
 class ConversationWindow(AgentsSurface):
@@ -68,6 +72,7 @@ class ConversationWindow(AgentsSurface):
         self._messages_conversation = None
         self._flash_source = None
         self._activity_previews = []
+        self._transcript_available = False
         self._runs = []
         self._linked_run = None
         self._pending_focus = None
@@ -81,6 +86,8 @@ class ConversationWindow(AgentsSurface):
         self._file_search_target = None
         self._skill_picker = None
         self._skill_target = None
+        self._fork_recovery = None
+        self._recovered_fork = None
         self.setWindowTitle("Agents")
         self.resize(1000, 690)
 
@@ -164,6 +171,8 @@ class ConversationWindow(AgentsSurface):
         self.find_transcript = menu.addAction("Find in transcript", self._focus_transcript_search)
         self.find_transcript.setShortcut(QKeySequence.StandardKey.Find)
         self.fork = menu.addAction("Fork selected text into new draft…", self._fork_selection)
+        self.fork_native_thread = menu.addAction("Fork provider thread…", self._fork_provider_thread)
+        self.recover_native_fork = menu.addAction("Recover provider fork…", self._recover_provider_fork)
         self.view_terminal = menu.addAction("Command output…", self._open_terminal)
         self.review_updates = menu.addAction("Review plans and diffs…", self._open_activity_previews)
         self.start_review = menu.addAction("Start code review…", self._start_code_review)
@@ -318,6 +327,10 @@ class ConversationWindow(AgentsSurface):
             self._model_dirty = False
 
         self.composer.cancel_attachment()
+        if self._fork_recovery is not None:
+            _, lookup = self._fork_recovery
+            self._fork_recovery = None
+            lookup.cancel()
         super().closeEvent(event)
 
     def hideEvent(self, event):
@@ -332,6 +345,7 @@ class ConversationWindow(AgentsSurface):
     def refresh(self, *, selected_chat=None):
         """Refresh local state before applying a chat selection or dashboard deep link."""
         modal_open = QApplication.activeModalWidget() is not None
+        recovery_ready = self._fork_recovery is not None and self._fork_recovery[1].done()
         try:
             if selected_chat is not None:
                 # Hold the observed dashboard link until the manual selection succeeds.
@@ -344,6 +358,7 @@ class ConversationWindow(AgentsSurface):
                 if focus:
                     self._pending_focus = focus
         except BACKEND_ERRORS as error:
+            self.run_panel.expire_approval()
             self._show_error(str(error))
             return False
 
@@ -363,6 +378,8 @@ class ConversationWindow(AgentsSurface):
         if self.conversation_id not in self._conversations:
             self._select(self._latest_thread())
 
+        if recovery_ready:
+            self._finish_fork_recovery()
         self._render_chat(run_to_focus)
         return selected_chat is None or selected
 
@@ -392,6 +409,7 @@ class ConversationWindow(AgentsSurface):
         summary = None
         worker_options = []
         budget_reached = False
+        self._transcript_available = False
         if conversation:
             try:
                 self._messages = self.backend.messages(self.conversation_id)
@@ -399,6 +417,7 @@ class ConversationWindow(AgentsSurface):
                 self._show_lookup_error(str(error), source="transcript")
             else:
                 update_transcript = True
+                self._transcript_available = True
                 self._clear_error("transcript")
 
             try:
@@ -421,7 +440,8 @@ class ConversationWindow(AgentsSurface):
                 self.transcript_search.refresh_matches()
 
         new_request = self.run_panel.update_runs(
-            conversation, self._runs, self._providers, can_delegate and not self._uncertain_action(),
+            conversation, self._runs, self._providers,
+            can_delegate and not self._uncertain_action() and not conversation.get("native_fork_blocked"),
             worker_options, budget_reached,
         )
         linked_run = bool(run_to_focus) and link_resolved and self.run_panel.select_run(run_to_focus)
@@ -517,6 +537,23 @@ class ConversationWindow(AgentsSurface):
             message = f"{message}\n{notice}" if message else notice
         if self._uncertain_action():
             message = f"{message}\n{INTERRUPTED_ACTION_NOTICE}" if message else INTERRUPTED_ACTION_NOTICE
+        fork_notice = ""
+        if self._fork_recovery is not None and self._fork_recovery[0] == self.conversation_id:
+            fork_notice = "Looking up the saved provider fork receipt…"
+        elif conversation.get("native_fork_blocked"):
+            if self._conversation_has_live_runs(conversation):
+                fork_notice = UNCONFIRMED_FORK_NOTICE
+            elif self._can_recover_fork(conversation):
+                fork_notice = "Use Chat options → Recover provider fork… to look up the saved receipt."
+            else:
+                fork_notice = "The provider did not confirm this fork. Start a new chat to send another message."
+        elif self._is_read_only_fork(conversation):
+            fork_notice = "Use Send read-only to continue the provider fork. Regular Send uses a separate history."
+        if self._recovered_fork is not None and self._recovered_fork == self.conversation_id:
+            recovered = "Provider fork recovered. The local transcript may be incomplete."
+            fork_notice = f"{recovered}\n{fork_notice}" if fork_notice else recovered
+        if fork_notice:
+            message = f"{message}\n{fork_notice}" if message else fork_notice
         recovery = self._snapshot.get("recovery_warning")
         if recovery:
             message = f"{message}\n{recovery}" if message else recovery
@@ -592,6 +629,8 @@ class ConversationWindow(AgentsSurface):
         ]
 
     def _reset_destinations(self, conversation):
+        if conversation.get("native_fork_blocked"):
+            return []
         return [
             provider for provider in self._settings_destinations(conversation)
             if provider["id"] not in conversation.get("bound_models", ())
@@ -609,6 +648,8 @@ class ConversationWindow(AgentsSurface):
         guidance = "Use Chat options → Reset unsupported settings."
         if provider["id"] in conversation.get("bound_models", ()):
             guidance = "Start a new chat to change the bound settings."
+        if conversation.get("native_fork_blocked"):
+            guidance = self._model_settings_tooltip(conversation)
         return f"{name} no longer supports its saved {fields}. {guidance}"
 
     def _conversation_has_live_runs(self, conversation, snapshot=None):
@@ -621,10 +662,13 @@ class ConversationWindow(AgentsSurface):
     def _model_settings_editable(self, conversation, snapshot=None):
         return (
             bool(conversation) and not conversation.get("archived") and not self._model_bound(conversation)
+            and not conversation.get("native_fork_blocked")
             and not self._conversation_has_live_runs(conversation, snapshot)
         )
 
     def _model_settings_tooltip(self, conversation):
+        if conversation.get("native_fork_blocked"):
+            return "Model and reasoning settings stay locked until the provider fork is confirmed."
         if self._model_bound(conversation):
             return self._bound_model_guidance(conversation)
         if self._conversation_has_live_runs(conversation):
@@ -836,18 +880,26 @@ class ConversationWindow(AgentsSurface):
         self.dual.setEnabled(
             editable and not live and (conversation.get("both") or len(self._ready_providers()) >= 2)
         )
-        self.retry.setEnabled(editable and not live and bool(self._last_prompt))
+        self.retry.setEnabled(
+            editable and not live and bool(self._last_prompt) and not conversation.get("native_fork_blocked")
+        )
         summary_blocked = summary.blocked_reason if summary else ""
         self.summarize.setText(
             "Summarize worker results… (workspace writes blocked)" if summary_blocked else "Summarize worker results…"
         )
         self.summarize.setToolTip(summary_blocked)
         provider = self._providers.get(conversation.get("lead"), {})
+        self.fork_native_thread.setVisible(self._provider_supports_native_fork(provider))
+        self.fork_native_thread.setEnabled(self._native_fork_target() is not None)
+        can_recover = self._can_recover_fork(conversation)
+        self.recover_native_fork.setVisible(can_recover)
+        self.recover_native_fork.setEnabled(can_recover and self._fork_recovery is None)
         supports_review = self._provider_supports_review(provider)
         self.start_review.setVisible(supports_review)
         self.start_review.setEnabled(self._code_review_context() is not None)
         self.summarize.setEnabled(
             editable and not live and summary is not None and not summary_blocked and not self._uncertain_action()
+            and not conversation.get("native_fork_blocked")
             and not self._unsupported_provider_settings(conversation, provider)
         )
         capture_target = None
@@ -891,6 +943,8 @@ class ConversationWindow(AgentsSurface):
         source = self._flash_source
         if isinstance(source, tuple) and source[:2] == ("linked_run", self.conversation_id):
             self._clear_error(source)
+        self._clear_error(("fork_recovery", self.conversation_id))
+        self._recovered_fork = None
         self.conversation_id = identity
         self._linked_run = None
         self._model_dirty = False
@@ -924,8 +978,27 @@ class ConversationWindow(AgentsSurface):
         dialog.show()
 
     def _open_activity_previews(self):
-        if self._activity_previews:
-            ActivityPreviewDialog(self._activity_previews, self).exec()
+        if not self._activity_previews:
+            return
+        target = self._quote_target()
+        draft = self.composer.draft_text()
+
+        def add_quote(preview, quoted):
+            if not self.refresh() or target != self._quote_target() or preview not in self._activity_previews:
+                raise ValueError("The conversation or update changed. Reopen the preview to quote it.")
+            if self.composer.draft_text() != draft:
+                raise ValueError("The draft changed. Reopen the preview to add a quote.")
+            self.composer.append_context(preview.title, quoted + "\n\n")
+
+        dialog = ActivityPreviewDialog(self._activity_previews, self, add_quote=add_quote if target else None)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.composer.setFocus()
+
+    def _quote_target(self):
+        conversation = self._conversation()
+        if not conversation or conversation.get("archived") or not self._transcript_available:
+            return None
+        return self._snapshot.get("workspace"), self.conversation_id, conversation.get("lead"), conversation.get("both")
 
     def _provider_supports_review(self, provider):
         return (
@@ -940,7 +1013,7 @@ class ConversationWindow(AgentsSurface):
         workspace = self._snapshot.get("workspace", "")
         if (
             not workspace or not conversation or conversation.get("archived") or self._conversation_has_live_runs(conversation)
-            or self._uncertain_action()
+            or self._uncertain_action() or conversation.get("native_fork_blocked")
             or not self._provider_supports_review(provider) or self._unsupported_provider_settings(conversation, provider)
         ):
             return None
@@ -998,6 +1071,179 @@ class ConversationWindow(AgentsSurface):
 
     def _refresh_fork_action(self):
         self.fork.setEnabled(bool(self._messages and self.transcript.textCursor().hasSelection()))
+
+    def _provider_supports_native_fork(self, provider):
+        return (
+            "thread_fork" in provider.get("capabilities", ())
+            and callable(getattr(self.backend, "native_fork_target", None))
+            and callable(getattr(self.backend, "fork_thread", None))
+        )
+
+    def _native_fork_target(self):
+        conversation = self._conversation()
+        provider = self._providers.get(conversation.get("lead"), {})
+        switching_chat = self._pending_focus and self._pending_focus[0] != self.conversation_id
+        if (
+            not self._provider_supports_native_fork(provider) or provider.get("error")
+            or conversation.get("archived") or conversation.get("both")
+            or self._conversation_has_live_runs(conversation) or self._uncertain_action()
+            or conversation.get("native_fork_blocked")
+            or self._model_dirty or switching_chat
+        ):
+            return None
+
+        try:
+            target = self.backend.native_fork_target(self.conversation_id)
+        except BACKEND_ERRORS as error:
+            self._show_lookup_error(str(error), source="native_fork")
+            return None
+        self._clear_error("native_fork")
+        if target is not None and not target.read_only and (
+            self._snapshot.get("active_writer") or self._snapshot.get("uncertain_writer")
+        ):
+            return None
+        return target
+
+    def _check_native_fork_target(self, target):
+        if not self.refresh():
+            return False
+        if target != self._native_fork_target():
+            self._show_error("The source chat, provider settings, or native thread changed. Open the fork dialog again.")
+            return False
+        return True
+
+    def _fork_provider_thread(self):
+        target = self._native_fork_target()
+        if target is None or not self._check_native_fork_target(target):
+            return
+
+        name = provider_name(self._providers, target.provider)
+        lookup = None
+        if "fork_points" in self._providers[target.provider].get("capabilities", ()):
+            def lookup(cursor):
+                return self.backend.inspect(target.provider, "fork_points", thread=target.thread, cursor=cursor)
+
+        dialog = NativeForkDialog(self, name, lookup)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted or dialog.prompt is None:
+                return
+            prompt = dialog.prompt
+            point = dialog.point
+            point_label = dialog.point_label
+        finally:
+            dialog.deleteLater()
+        if not self._check_native_fork_target(target):
+            return
+
+        if target.read_only:
+            mode = "Read-only"
+            guidance = "Continue using Send read-only in the new chat. A regular Send starts a separate history."
+        else:
+            mode = "Workspace writes allowed"
+            guidance = "Continue using regular Send in the new chat. Read-only messages use a separate history."
+        endpoint = "Latest history"
+        if point is not None:
+            endpoint = f"Through {point_label} (inclusive)"
+        content = (
+            f"Provider · {name}\n"
+            f"Workspace · {target.workspace}\n"
+            f"Source provider thread · {target.thread}\n"
+            f"Fork point · {endpoint}\n"
+            f"Model · {target.model or 'Provider default'}\n"
+            f"Reasoning · {target.reasoning or 'Provider default'}\n"
+            f"Mode · {mode}\n\n"
+            f"First follow-up prompt\n{prompt}"
+        )
+        description = (
+            "The provider will copy the source thread’s history to a separate thread and receive this "
+            "follow-up in a new chat. The provider may keep a separate copy even if setup fails "
+            "before the prompt is sent. Check provider history before retrying. "
+            f"This can use billable provider resources. {guidance}"
+        )
+        if not confirm_text(self, "Confirm provider thread fork", description, content, "Fork and send"):
+            return
+        if not self._check_native_fork_target(target) or not self._save_draft():
+            return
+
+        try:
+            if point is None:
+                child = self.backend.fork_thread(target, prompt)
+            else:
+                child = self.backend.fork_thread(target, prompt, point=point)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+
+        self.flash.hide()
+        if self._open_thread(child):
+            self.composer.setFocus()
+        else:
+            self._show_error("The fork chat was created. Select it from Chats when local history is available.")
+
+    def _can_recover_fork(self, conversation):
+        return (
+            bool(conversation.get("native_fork_blocked") and conversation.get("native_fork_recoverable"))
+            and not self._conversation_has_live_runs(conversation)
+            and callable(getattr(self.backend, "recover_fork", None))
+        )
+
+    def _recover_provider_fork(self):
+        identity = self.conversation_id
+        if self._fork_recovery is not None or not self._can_recover_fork(self._conversation()):
+            return
+        if not self.refresh() or identity != self.conversation_id or not self._can_recover_fork(self._conversation()):
+            return
+
+        conversation = self._conversation()
+        fork_provider = conversation.get("native_fork_provider")
+        provider = provider_name(self._providers, fork_provider)
+        title = conversation.get("title") or "New conversation"
+        description = (
+            f"Look up the saved {provider} fork receipt locally and link it to “{title}”. "
+            "This checks the local link only. It cannot tell whether another app archived the thread. "
+            "Recovery sends no prompt and replays no commands. The local transcript may be incomplete.\n\n"
+            "If workspace writes are paused, confirm the previous writer stopped separately in Workspace settings."
+        )
+        if not self._confirm("Recover provider fork", description, "Look up receipt"):
+            return
+        if not self.refresh():
+            return
+        switching_chat = self._pending_focus and self._pending_focus[0] != identity
+        if (
+            identity != self.conversation_id or switching_chat or self._fork_recovery is not None
+            or not self._can_recover_fork(self._conversation())
+            or fork_provider != self._conversation().get("native_fork_provider")
+        ):
+            self._show_error("The selected fork changed. Review the recovery again.")
+            return
+
+        source = ("fork_recovery", identity)
+        try:
+            lookup = self.backend.recover_fork(identity)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error), source=source)
+            return
+        self._clear_error(source)
+        self._fork_recovery = (identity, lookup)
+        self.refresh()
+
+    def _finish_fork_recovery(self):
+        identity, lookup = self._fork_recovery
+        self._fork_recovery = None
+        if identity != self.conversation_id or identity not in self._conversations:
+            return
+        source = ("fork_recovery", identity)
+        try:
+            recovered = lookup.result()
+        except CancelledError:
+            self._show_error("Provider fork recovery was cancelled.", source=source)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error), source=source)
+        else:
+            if recovered:
+                self._recovered_fork = identity
+            else:
+                self._show_error("The provider fork could not be recovered.", source=source)
 
     def _focus_search(self):
         self.show_threads.setChecked(True)
@@ -1158,20 +1404,27 @@ class ConversationWindow(AgentsSurface):
             and not lead.get("error")
             and not live
             and not self._uncertain_action()
+            and not conversation.get("native_fork_blocked")
             and not self._unsupported_provider_settings(conversation, lead)
         )
         writes_paused = bool(self._snapshot.get("uncertain_writer") or self._snapshot.get("active_writer"))
+        read_only_fork = self._is_read_only_fork(conversation)
+        self.send.setText("Send (separate history)…" if read_only_fork else "Send")
+        self.send.setToolTip(
+            "Review a message for the lead’s writable history (Ctrl+Enter)" if read_only_fork
+            else "Send to the lead agent (Ctrl+Enter)"
+        )
         self.send.setEnabled(ready and not writes_paused)
         read_only_available = (
-            self.composer.isEnabled() and writes_paused and not lead.get("error")
-            and "read_only" in lead.get("capabilities", ())
+            self.composer.isEnabled() and (writes_paused or read_only_fork) and not lead.get("error")
+            and not conversation.get("native_fork_blocked") and "read_only" in lead.get("capabilities", ())
         )
         self.send_read_only.setVisible(read_only_available)
         self.send_read_only.setEnabled(ready and read_only_available)
         capabilities = lead.get("capabilities", ())
         supports_image = "image" in capabilities
         supports_images = supports_image and "images" in capabilities
-        lead_send_available = ready and (not writes_paused or read_only_available)
+        lead_send_available = ready and (read_only_available or not (writes_paused or read_only_fork))
         self.send_image.setText("Send images…" if supports_images else "Send image…")
         self.send_image.setVisible(supports_image)
         self.send_image.setEnabled(lead_send_available and supports_image)
@@ -1193,8 +1446,32 @@ class ConversationWindow(AgentsSurface):
         return self.conversation_id, self._conversation().get("lead"), prompt, model
 
     def _send(self):
-        if self.send.isEnabled():
-            self._submit(self._outbound(), False)
+        if not self.send.isEnabled():
+            return
+        outbound = self._outbound()
+        if self._is_read_only_fork(self._conversation()):
+            description = (
+                "Regular Send uses a separate provider history with workspace write access. "
+                "Use Send read-only to continue the fork."
+            )
+            if not confirm_text(self, "Send to separate history", description, outbound[2], "Send to separate history"):
+                return
+            if not self.refresh() or not self._check_new_turn_allowed():
+                return
+            if (
+                outbound != self._outbound() or not self.send.isEnabled()
+                or not self._is_read_only_fork(self._conversation())
+            ):
+                self._show_error("The draft or provider selection changed. Review the message again.")
+                return
+        self._submit(outbound, False)
+
+    @staticmethod
+    def _is_read_only_fork(conversation):
+        return (
+            conversation.get("native_fork_mode") == "read_only"
+            and conversation.get("native_fork_provider") == conversation.get("lead")
+        )
 
     def _send_read_only(self):
         if not self.send_read_only.isEnabled():
@@ -1232,11 +1509,12 @@ class ConversationWindow(AgentsSurface):
         draft = self.composer.draft_text()
         writes_paused = bool(snapshot.get("active_writer") or snapshot.get("uncertain_writer"))
         if read_only is None:
-            read_only = writes_paused
+            read_only = writes_paused or self._is_read_only_fork(conversation)
         if (
             not conversation
             or snapshot.get("uncertain_action")
             or conversation.get("archived")
+            or conversation.get("native_fork_blocked")
             or not draft.strip()
             or not provider
             or provider.get("error")
@@ -1312,9 +1590,10 @@ class ConversationWindow(AgentsSurface):
         draft = self.composer.draft_text()
         writes_paused = bool(self._snapshot.get("active_writer") or self._snapshot.get("uncertain_writer"))
         if read_only is None:
-            read_only = writes_paused
+            read_only = writes_paused or self._is_read_only_fork(chat)
         if (
             not chat or chat.get("archived") or self._conversation_has_live_runs(chat)
+            or chat.get("native_fork_blocked")
             or self._uncertain_action() or not draft.strip() or provider.get("error")
             or self._unsupported_provider_settings(chat, provider) or "skill_input" not in capabilities
             or (read_only and "read_only" not in capabilities) or (writes_paused and not read_only)
@@ -1680,10 +1959,13 @@ class ConversationWindow(AgentsSurface):
         return self._snapshot.get("uncertain_action") or {}
 
     def _check_new_turn_allowed(self):
-        if not self._uncertain_action():
-            return True
-        self._show_error(INTERRUPTED_ACTION_NOTICE)
-        return False
+        if self._uncertain_action():
+            self._show_error(INTERRUPTED_ACTION_NOTICE)
+            return False
+        if self._conversation().get("native_fork_blocked"):
+            self._show_error("The provider has not confirmed this fork. Use another chat to send a message.")
+            return False
+        return True
 
     def _confirm_action_stopped(self):
         details = self._uncertain_action()
@@ -1844,11 +2126,28 @@ class ConversationWindow(AgentsSurface):
         if errors:
             self._show_error("\n".join(errors))
 
+    def _steer_images(self, run_id, text):
+        target = self.backend.image_steer_target(run_id, text)
+        if target.conversation != self.conversation_id:
+            raise ValueError("The active conversation changed. Select the run again.")
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Choose one to four images", "", "PNG and JPEG images (*.png *.jpg *.jpeg)"
+        )
+        if not paths:
+            return
+        attachments = load_images(paths)
+        if not confirm_images(self, attachments, target, target.provider_name):
+            return
+        if target.conversation != self.conversation_id:
+            raise ValueError("The active conversation changed. Select the run again.")
+        self.backend.steer_images(target, [attachment.data_url for attachment in attachments])
+
     def _run_action(self, operation, args):
         actions = {
             "cancel": self.backend.cancel,
             "decide": self.backend.decide,
             "steer": self.backend.steer,
+            "steer_images": self._steer_images,
         }
         self._perform(actions[operation], *args)
 
@@ -1916,15 +2215,7 @@ class ConversationWindow(AgentsSurface):
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
-        name = provider_name(self._providers, provider)
-        model = route["model"] or "Provider default"
-        effort = route["reasoning"] or "Provider default"
-        workspace = self._snapshot.get("workspace")
-        description = (
-            f"Provider: {name}\nModel: {model}\nReasoning: {effort}\nWorkspace: {workspace}\n"
-            "Access: Read-only · Result: Text reply in this chat\n"
-            "A new provider call may be billed."
-        )
+        description = worker_scope(route)
         if not confirm_text(self, "Review worker task", description, objective, "Start worker"):
             return
 
