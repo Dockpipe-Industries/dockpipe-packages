@@ -172,6 +172,8 @@ func scanInputLine(data []byte, atEOF bool) (int, []byte, error) {
 }
 
 type outputMessage struct {
+	ApprovalKind        string            `json:"approval_kind,omitempty"`
+	DenialEndsTurn      bool              `json:"denial_ends_turn,omitempty"`
 	Type                string            `json:"type"`
 	Thread              string            `json:"thread,omitempty"`
 	Text                string            `json:"text,omitempty"`

@@ -1750,7 +1750,7 @@
     {
       "id": "desktop:approvals",
       "operation": "item/commandExecution/requestApproval + item/fileChange/requestApproval",
-      "ui": "Activity > Allow/Deny",
+      "ui": "Activity > Review decision > Allow once or Deny",
       "test": "README.md native matrix: approvals",
       "anchors": [
         {
@@ -1759,7 +1759,7 @@
         }
       ],
       "supported_route": "item/commandExecution/requestApproval + item/fileChange/requestApproval",
-      "limitation": "Basic correlated decisions wired; richer action/scope rendering, permissions requests and secret questions remain gaps."
+      "limitation": "One-time command and workspace scopes, origin, denial warning and expiry are shown. Permission profiles, MCP elicitation and secret questions remain gaps."
     },
     {
       "id": "desktop:skills",

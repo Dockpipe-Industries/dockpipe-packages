@@ -309,6 +309,14 @@ A dash means the provider did not report a usable amount. For example, Codex
 token counters alone give no dollar amount. Estimates are stored with the run
 and rounded to six decimal places. Actual charges may differ.
 
+Use **Activity → Review decision…** to check the provider, role, conversation,
+run and request. Codex labels the exact command and working directory or the
+workspace patch. **Allow once** applies to this request only. **Deny** ends
+the supervised Codex turn and can prevent resuming its thread. **Review later**
+leaves the request pending until the provider deadline. A separate worker
+proposal shows the proposed objective and billing scope. If the request
+expires, changes or cannot be verified, close the dialog and check Activity.
+
 **Activity → Delegate** starts a fresh read-only worker with just the reviewed
 objective. A lead can also propose a worker by returning a final JSON line with
 `delegate` and `objective` fields. Agents asks for a one-use decision before
@@ -479,7 +487,10 @@ is 512 KiB. A rejected image control must never become a text-only steer.
 Other controls use `op` values `cancel`, `steer` with `text`, or `decision` with
 `id` and boolean `allow`. Each event carries a `type`. Both `delta` and `tool`
 require a nonempty `text` string. An `approval` requires nonempty `text` and an
-`id` of 1–512 characters. Allow at most one pending request per turn at a
+`id` of 1–512 characters. Providers may include `approval_kind` with the
+value `command_execution` or `workspace_change` and a boolean
+`denial_ends_turn`. The complete action and scope must remain in `text` for
+older clients. Only the host can label a delegation. Allow at most one pending request per turn at a
 time, whether it is an approval or a question. Use a unique ID for every
 request across both kinds for the entire turn, even after an answer or denial.
 An optional `decision_received` receipt with the same `id` confirms that the

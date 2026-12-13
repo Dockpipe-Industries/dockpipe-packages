@@ -58,8 +58,9 @@ The largest current differences are:
   cached input and reasoning output when available. Activity displays provider-reported USD estimates
   when available from Claude. Codex cost reporting remains open.
   Rate limits are available for supported accounts.
-- Approval decisions have a source route, but complete action/scope rendering,
-  richer permission requests and MCP elicitation need work. A writable turn
+- Approval review distinguishes one-time commands, workspace patches and
+  worker proposals. Stale requests lose their details and decision buttons.
+  Richer permission requests and MCP elicitation need work. A writable turn
   can present up to eight non-secret questions in one reviewed submission.
   Choice fields can explicitly allow custom answers. Secret prompts remain unsupported.
 - Package-owned readonly workers are separate provider calls; they do not establish

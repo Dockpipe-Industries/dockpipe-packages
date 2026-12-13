@@ -191,6 +191,7 @@ class ConversationTests(unittest.TestCase):
         self.backend.edit(self.cid, both=True)
         self.backend.send(self.cid, "split")
         lead = self.wait("approval")[0]
+        self.assertEqual(lead["approval_kind"], "delegation")
         with patch("threading.Thread.start", side_effect=RuntimeError("no threads")):
             with self.assertRaises(ValueError):
                 self.backend.decide(lead["id"], lead["approval_id"], True)
@@ -494,6 +495,18 @@ class ConversationTests(unittest.TestCase):
             event = {"type": "question", "text": "Which?", "id": "q1", "options": options}
             with self.assertRaises(ValueError):
                 decode((json.dumps(event) + "\n").encode())
+
+    def test_approval_metadata_cannot_claim_a_host_proposal_or_invalid_denial(self):
+        base = {"type": "approval", "text": "Request", "id": "a"}
+        for fields in (
+            {"approval_kind": "delegation"},
+            {"approval_kind": None},
+            {"approval_kind": []},
+            {"denial_ends_turn": "true"},
+            {"denial_ends_turn": 1},
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                decode((json.dumps({**base, **fields}) + "\n").encode())
 
     def test_native_approval_and_mismatched_resume(self):
         self.backend.send(self.cid, "approve")

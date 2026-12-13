@@ -356,6 +356,7 @@ class ConversationWindow(AgentsSurface):
                 if focus:
                     self._pending_focus = focus
         except BACKEND_ERRORS as error:
+            self.run_panel.expire_approval()
             self._show_error(str(error))
             return False
 

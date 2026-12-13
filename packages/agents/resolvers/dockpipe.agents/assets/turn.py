@@ -257,6 +257,11 @@ def decode(line, inspection=False):
         raise ValueError("Expected a thread identity.")
     if kind in ("approval", "decision_received") and not 0 < len(event.get("id", "")) <= 512:
         raise ValueError("Expected an approval identity.")
+    if kind == "approval" and type(event.get("denial_ends_turn", False)) is not bool:
+        raise ValueError("Invalid denial behavior.")
+    if kind == "approval" and "approval_kind" in event:
+        if event["approval_kind"] not in ("command_execution", "workspace_change"):
+            raise ValueError("Invalid approval kind.")
     if kind in ("approval", "tool", "delta", "terminal") and not event.get("text"):
         raise ValueError("Empty provider message.")
     if kind == "done" and (not isinstance(event.get("status"), str) or event["status"] not in TERMINAL):

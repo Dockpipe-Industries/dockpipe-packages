@@ -870,7 +870,13 @@ class Backend(History):
                 raise ValueError("Wait for the previous writer's launch and cleanup before confirming it stopped.")
             self._release_writer(run_id)
 
-    def _include_question(self, run):
+    def _include_request(self, run):
+        if self.owner and run["status"] == "approval":
+            if run["id"] in self.proposals:
+                run["approval_kind"] = "delegation"
+            else:
+                requests = self.seen_decisions.get(run["id"], {})
+                run.update(requests.get(run["approval_id"]) or {})
         question = self.questions.get(run["id"])
         if self.owner and run["status"] == "question" and question:
             run["question_id"] = question["id"]
@@ -883,7 +889,7 @@ class Backend(History):
     def selected_run(self, cid, run_id):
         with self.lock:
             run = super().selected_run(cid, run_id)
-            self._include_question(run)
+            self._include_request(run)
             return run
 
     def dashboard_snapshot(self, *, recent, show_titles):
@@ -911,7 +917,7 @@ class Backend(History):
                 warning = "Cannot save unsent status. Keep Agents open while history retries."
             conversations, runs = self.snapshot_rows()
             for run in runs:
-                self._include_question(run)
+                self._include_request(run)
             pinned = {row[0] for row in self.db.execute(
                 "SELECT DISTINCT conversation FROM threads WHERE provider='codex'"
             )}
@@ -1965,10 +1971,10 @@ class Backend(History):
                     event.get("reasoning_output"), event.get("cost_usd_micros"), rid,
                 ))
             elif kind in ("approval", "question"):
-                seen = self.seen_decisions.setdefault(rid, set())
+                seen = self.seen_decisions.setdefault(rid, {})
                 if event["id"] in seen or run["status"] != "running":
                     raise ValueError("Stale or overlapping decision.")
-                seen.add(event["id"])
+                seen[event["id"]] = None
                 if kind == "question":
                     provider = self.providers[run["provider"]]
                     if self.turns[rid].request["read_only"] or "question" not in provider.capabilities:
@@ -1982,6 +1988,10 @@ class Backend(History):
                     self.turns[rid].control({"op": "decision", "id": event["id"], "allow": False})
                     self.pending_receipts.setdefault(rid, {})[event["id"]] = PendingReceipt("Deny")
                     return
+                seen[event["id"]] = {
+                    "approval_kind": event.get("approval_kind"),
+                    "denial_ends_turn": event.get("denial_ends_turn", False),
+                }
                 self.db.execute("""
                     UPDATE runs SET status='approval',approval_id=?,approval_text=? WHERE id=?
                 """, (event["id"], event["text"], rid))

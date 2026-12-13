@@ -68,7 +68,9 @@ confirm that its native child stopped, even if it reports a confirmed turn resul
 Interactive turns use Codex's workspace-write sandbox with network disabled,
 user-reviewed approvals, and the workspace as the writable root. The approval
 control shows the exact command and working directory or the complete bounded
-patch. When Codex also offers to save a matching rule, the bridge discards
+patch. The bridge sends the validated request reason as `approval_kind`
+and sets `denial_ends_turn` to true. Declining ends this supervised turn and
+can prevent saving a continuation. When Codex also offers to save a matching rule, the bridge discards
 that alternative and can return only a one-time decision. Missing scope and permission-profile requests are automatically declined. Read-only
 turns require Codex CLI 0.144.1. The adapter checks effective configuration and
 native thread policy before dispatch. It requests a read-only sandbox, disables

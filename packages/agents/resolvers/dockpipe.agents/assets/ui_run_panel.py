@@ -6,13 +6,13 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
-    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from ui_activity import ActivityList, ITEM_DATA
+from ui_approval import ApprovalDialog
 from ui_common import (
     STOPPABLE_STATUSES,
     plain_label,
@@ -41,6 +41,7 @@ class RunPanel(QWidget):
         self._runs = {}
         self._conversation = None
         self._request_keys = set()
+        self._approval_dialog = None
         self._question_dialog = None
         self._question_key = None
         self._title = ""
@@ -97,6 +98,7 @@ class RunPanel(QWidget):
         budget_reached,
     ):
         """Refresh available actions and return whether a new request arrived."""
+        self.review.setEnabled(True)
         self._conversation = conversation.get("id")
         self._title = conversation.get("title", "")
         self._providers = providers
@@ -138,6 +140,10 @@ class RunPanel(QWidget):
                 requests.append(("question", run["id"], question_id))
         new_request = next((key for key in requests if key not in self._request_keys), None)
         self._request_keys = set(requests)
+        if self._approval_dialog is not None:
+            reviewed = self._runs.get(self._approval_dialog.run_id, {})
+            if not self._approval_dialog.matches(self._conversation, reviewed):
+                self._approval_dialog.expire()
         if self._question_dialog is not None and self._question_key not in self._request_keys:
             self._question_dialog.expire()
         if new_request:
@@ -185,40 +191,34 @@ class RunPanel(QWidget):
         self.token_details.setToolTip(usage_tooltip(run))
         self.token_details.setVisible(bool(subsets))
 
+    def expire_approval(self):
+        """Prevent decisions when a live snapshot cannot be verified."""
+        if self._approval_dialog is not None:
+            self._approval_dialog.expire()
+        self.review.setEnabled(False)
+
     def _review(self):
         run = self._selected_run()
-        approval_id = run.get("approval_id")
-        if not approval_id or run.get("status") != "approval":
+        if self._approval_dialog is not None or run.get("status") != "approval":
+            return
+        if not run.get("approval_id") or not self.review.isEnabled():
             return
 
         name = provider_name(self._providers, run.get("provider"))
-        dialog = QDialog(self)
-        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        dialog.setWindowTitle("Review agent request")
-        dialog.resize(550, 400)
-        layout = QVBoxLayout(dialog)
-        layout.addWidget(plain_label(f"{name} · {self._title}", "threadTitle"))
-        origin = plain_label(f"Conversation {self._conversation} · Run {run['id']} · Request {approval_id}")
-        origin.setWordWrap(True)
-        layout.addWidget(origin)
-        details = QPlainTextEdit(run.get("approval_text") or "This provider requested approval.")
-        details.setAccessibleName("Approval action and scope")
-        details.setReadOnly(True)
-        layout.addWidget(details, 1)
-        buttons = QDialogButtonBox()
-        allow = buttons.addButton("Allow once", QDialogButtonBox.ButtonRole.AcceptRole)
-        deny = buttons.addButton("Deny", QDialogButtonBox.ButtonRole.DestructiveRole)
-        later = buttons.addButton("Review later", QDialogButtonBox.ButtonRole.RejectRole)
-        allow.setAutoDefault(False)
-        deny.setAutoDefault(False)
-        later.setDefault(True)
-        allow.clicked.connect(dialog.accept)
-        deny.clicked.connect(lambda: dialog.done(2))
-        later.clicked.connect(dialog.reject)
-        layout.addWidget(buttons)
-        decision = dialog.exec()
-        if decision:
-            self.execute.emit("decide", (run["id"], approval_id, decision == QDialog.DialogCode.Accepted))
+        dialog = ApprovalDialog(name, self._conversation, self._title, run, self)
+        self._approval_dialog = dialog
+        try:
+            decision = dialog.exec()
+            if decision not in (QDialog.DialogCode.Accepted, ApprovalDialog.DENIED):
+                return
+            if dialog.matches(self._conversation, self._runs.get(dialog.run_id, {})):
+                allow = decision == QDialog.DialogCode.Accepted
+                if allow and not dialog.has_scope:
+                    return
+                self.execute.emit("decide", (dialog.run_id, dialog.request_id, allow))
+        finally:
+            self._approval_dialog = None
+            dialog.deleteLater()
 
     def _answer_question(self):
         run = self._selected_run()

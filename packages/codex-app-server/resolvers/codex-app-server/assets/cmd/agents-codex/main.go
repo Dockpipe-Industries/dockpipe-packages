@@ -555,7 +555,13 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				automaticDenial = approval
 				approval = nil
 			} else {
-				a.output.write(outputMessage{Type: "approval", ID: approval.Correlation.DecisionID, Text: details})
+				a.output.write(outputMessage{
+					Type:           "approval",
+					ID:             approval.Correlation.DecisionID,
+					ApprovalKind:   approval.Reason,
+					DenialEndsTurn: true,
+					Text:           details,
+				})
 			}
 		case event.Kind == providersession.EventUserInputRequested:
 			if cancelRequested || completed.Type != "" {

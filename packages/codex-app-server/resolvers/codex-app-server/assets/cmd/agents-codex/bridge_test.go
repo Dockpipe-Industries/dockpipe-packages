@@ -287,6 +287,24 @@ func TestBridgeRestoresClaimAfterCancelledCommitWithNoWrite(t *testing.T) {
 	}
 }
 
+func TestBridgeClassifiesWorkspaceApprovalAndPreservesPatch(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "request patch", StateDir: state}
+	messages := scriptedTurn(t, start, func(message outputMessage) (*inputMessage, bool) {
+		if message.Type == "approval" {
+			allow := true
+			return &inputMessage{Operation: "decision", ID: message.ID, Allow: &allow}, false
+		}
+		return nil, false
+	})
+	checkEvents(t, messages, "success", "thread", "tool", "approval", "decision_received", "done")
+	request := messages[2]
+	if request.ApprovalKind != "workspace_change" || !request.DenialEndsTurn ||
+		!strings.HasSuffix(request.Text, "example.txt\n+sample\n") || request.ID != messages[3].ID {
+		t.Fatal("expected a correlated workspace change with complete patch")
+	}
+}
+
 func TestBridgeForwardsApprovalAndCancelsOnEOF(t *testing.T) {
 	_, state := fakeEnvironment(t)
 	start := inputMessage{Version: 1, Operation: "start", Prompt: "request approval", StateDir: state}
@@ -300,6 +318,9 @@ func TestBridgeForwardsApprovalAndCancelsOnEOF(t *testing.T) {
 	checkEvents(t, approval, "success", "thread", "tool", "approval", "decision_received", "done")
 	if approval[3].ID != approval[2].ID || approval[4].Text != "" {
 		t.Fatalf("approval receipt or idle continuation was lost: %+v", approval)
+	}
+	if approval[2].ApprovalKind != "command_execution" || !approval[2].DenialEndsTurn {
+		t.Fatal("missing native command classification")
 	}
 	if !strings.HasSuffix(approval[2].Text, "\n\npwd") {
 		t.Fatalf("approval did not include the exact command: %+v", approval[2])
@@ -1002,6 +1023,21 @@ func runFakeCodex() error {
 				}
 				continue
 			}
+			if prompt == "request patch" {
+				change := map[string]any{
+					"path": filepath.Join(workspace, "example.txt"),
+					"kind": map[string]string{"type": "add"},
+					"diff": "+sample\n",
+				}
+				item := map[string]any{"id": itemID, "type": "fileChange", "status": "inProgress", "changes": []any{change}}
+				notice("item/started", map[string]any{"threadId": threadID, "turnId": turnID, "item": item})
+				id := uint64(0)
+				params := map[string]string{"threadId": threadID, "turnId": turnID, "itemId": itemID}
+				if err := encoder.Encode(fakeEnvelope{ID: &id, Method: "item/fileChange/requestApproval", Params: params}); err != nil {
+					return err
+				}
+				continue
+			}
 			if prompt == "request approval" || prompt == "request approval then interrupt" || prompt == "restricted approval" {
 				itemNotice("item/started", "commandExecution", "inProgress", "")
 				id := uint64(0)
@@ -1194,6 +1230,12 @@ func runFakeCodex() error {
 			}
 			if request.ID != 0 || json.Unmarshal(request.Result, &result) != nil {
 				return errors.New("uncorrelated approval decision")
+			}
+			if prompt == "request patch" && result.Decision == "accept" {
+				notice("serverRequest/resolved", map[string]any{"threadId": threadID, "requestId": request.ID})
+				itemNotice("item/completed", "fileChange", "completed", "")
+				terminalNotice("completed")
+				continue
 			}
 			if prompt == "restricted approval" && result.Decision == "decline" {
 				continue
