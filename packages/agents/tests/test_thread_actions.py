@@ -217,6 +217,24 @@ else:
         launch.assert_not_called()
         self.assertEqual("\n".join(self.backend.db.iterdump()), before)
 
+    def test_archive_protects_known_child_until_fork_recovery(self):
+        with self.backend.db:
+            run = self.backend.add_run(self.cid, "fixture", "Branch", source="fork", read_only=True)
+            self.backend.db.execute("UPDATE runs SET status='unknown' WHERE id=?", (run,))
+            self.backend.db.execute("""
+                INSERT INTO pending_forks (run,attempt,parent_thread,provisional)
+                VALUES (?,?,'parent','child')
+            """, (run, "a" * 64))
+
+        with patch("backend.Turn") as launch, self.assertRaisesRegex(ValueError, "local conversation"):
+            self.backend.thread_action("fixture", "archive", "child", EXPECTED, include_descendants=True)
+        launch.assert_not_called()
+
+        self.configure("archive")
+        with self.verified_fixture_shutdown():
+            result = self.backend.thread_action("fixture", "archive", "native", EXPECTED, include_descendants=True)
+            self.assertIsNone(result.result(timeout=4))
+
     def test_action_exclusivity_lasts_until_native_cleanup(self):
         from turn import Turn
 

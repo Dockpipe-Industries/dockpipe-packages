@@ -752,9 +752,13 @@ class Backend(History):
             if action == "archive":
                 if "archive_descendants" not in provider.capabilities:
                     raise ValueError("This provider cannot confirm descendant archiving.")
-                bound = self.db.execute(
-                    "SELECT 1 FROM threads WHERE provider=? AND thread=? LIMIT 1", (provider_id, thread)
-                ).fetchone()
+                bound = self.db.execute("""
+                    SELECT 1 FROM threads WHERE provider=:provider AND thread=:thread
+                    UNION ALL
+                    SELECT 1 FROM pending_forks p JOIN runs r ON r.id=p.run
+                    WHERE r.provider=:provider AND p.provisional=:thread
+                    LIMIT 1
+                """, {"provider": provider_id, "thread": thread}).fetchone()
                 if bound:
                     raise ValueError("A local conversation uses this native thread. Preserve its continuation.")
             request = {
