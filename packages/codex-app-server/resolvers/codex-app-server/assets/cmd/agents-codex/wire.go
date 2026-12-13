@@ -182,6 +182,7 @@ type outputMessage struct {
 	Output              *uint64           `json:"output,omitempty"`
 	CachedInput         *uint64           `json:"cached_input,omitempty"`
 	ReasoningOutput     *uint64           `json:"reasoning_output,omitempty"`
+	RunTokens           *uint64           `json:"run_tokens,omitempty"`
 	Status              string            `json:"status,omitempty"`
 	Efforts             []string          `json:"efforts,omitempty"`
 	NextCursor          string            `json:"next_cursor,omitempty"`
@@ -351,6 +352,16 @@ func (s *outputStream) terminal(text string) {
 	s.enqueueLocked(outputMessage{Type: "terminal", Text: text})
 }
 
+func (s *outputStream) activitySink(freshThread bool) func(appserversupervisor.TransientActivity) {
+	return func(activity appserversupervisor.TransientActivity) {
+		// Resumed and forked threads may include earlier turns in their totals.
+		if !freshThread {
+			activity.ThreadTokens = nil
+		}
+		s.activity(activity)
+	}
+}
+
 func (s *outputStream) activity(activity appserversupervisor.TransientActivity) {
 	switch {
 	case activity.Delta != "":
@@ -361,6 +372,7 @@ func (s *outputStream) activity(activity appserversupervisor.TransientActivity) 
 		s.write(outputMessage{
 			Type: "usage", Input: activity.InputTokens, Output: activity.OutputTokens,
 			CachedInput: activity.CachedInputTokens, ReasoningOutput: activity.ReasoningOutputTokens,
+			RunTokens: activity.ThreadTokens,
 		})
 	}
 }

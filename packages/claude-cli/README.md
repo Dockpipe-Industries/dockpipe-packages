@@ -39,7 +39,8 @@ Signals also cancel. No approval or arbitrary command operation is accepted.
 Output consists of `thread`, `delta`, `tool`, `usage` and exactly one final `done`
 event with `success`, `failure`, `cancelled` or `unknown` status. Tool events carry
 the tool name, excluding inputs and outputs. Token counts use the final Claude
-`usage.input_tokens` and `usage.output_tokens` fields. When both counts are
+`usage.input_tokens` and `usage.output_tokens` fields. The adapter reports
+their sum as `run_tokens` when it fits a signed 64-bit integer. When both counts are
 available, the adapter includes a valid numeric `total_cost_usd` estimate as
 `cost_usd_micros`, rounded to the nearest millionth of a dollar with ties rounded
 up. Missing, negative, nonfinite or out-of-range estimates are omitted. A zero

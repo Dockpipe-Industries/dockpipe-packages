@@ -1582,7 +1582,7 @@ class Backend(History):
 
     def _worker_budget(self, parent):
         workers = self.db.execute(
-            "SELECT status, input, output FROM runs WHERE parent=? LIMIT ?", (parent, MAX_CHILDREN)
+            "SELECT status, run_tokens FROM runs WHERE parent=? LIMIT ?", (parent, MAX_CHILDREN)
         ).fetchall()
         return WorkerBudget.evaluate(self.worker_token_threshold(), workers)
 
@@ -2010,10 +2010,10 @@ class Backend(History):
                 # details become unknown instead of retaining an earlier value.
                 self.db.execute("""
                     UPDATE runs SET input=?, output=?, cached_input=?,
-                        reasoning_output=?, cost_usd_micros=? WHERE id=?
+                        reasoning_output=?, cost_usd_micros=?, run_tokens=? WHERE id=?
                 """, (
                     event["input"], event["output"], event.get("cached_input"),
-                    event.get("reasoning_output"), event.get("cost_usd_micros"), rid,
+                    event.get("reasoning_output"), event.get("cost_usd_micros"), event.get("run_tokens"), rid,
                 ))
             elif kind in ("approval", "question"):
                 seen = self.seen_decisions.setdefault(rid, {})

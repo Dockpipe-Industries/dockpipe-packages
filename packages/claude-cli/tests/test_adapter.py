@@ -99,7 +99,7 @@ class AdapterTests(unittest.TestCase):
         })
         self.assertEqual(events[-1]["status"], "success")
         self.assertEqual([event["text"] for event in events if event["type"] == "delta"], ["Hello"])
-        self.assertIn({"type": "usage", "input": 12, "output": 3}, events)
+        self.assertIn({"type": "usage", "input": 12, "output": 3, "run_tokens": 15}, events)
         self.assertIn({"type": "thread", "thread": "native-session-123"}, events)
         self.assertIn({"type": "tool", "text": "Read"}, events)
         arguments = captured["arguments"]
@@ -116,7 +116,7 @@ class AdapterTests(unittest.TestCase):
         events, _ = self.run_adapter("cost")
         self.assertEqual(events[-1]["status"], "success")
         usage = [event for event in events if event["type"] == "usage"]
-        self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3, "cost_usd_micros": 12346}])
+        self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3, "run_tokens": 15, "cost_usd_micros": 12346}])
 
     def test_unrepresentable_cost_preserves_valid_result_and_usage(self):
         for scenario in ("extreme_exponent", "extreme_integer"):
@@ -124,7 +124,7 @@ class AdapterTests(unittest.TestCase):
                 events, _ = self.run_adapter(scenario)
                 self.assertEqual(events[-1]["status"], "success")
                 usage = [event for event in events if event["type"] == "usage"]
-                self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3}])
+                self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3, "run_tokens": 15}])
 
     def test_cost_handles_zero_precision_and_signed_storage_limit(self):
         for amount, expected in (
@@ -148,7 +148,7 @@ class AdapterTests(unittest.TestCase):
                     "usage": {"input_tokens": 3, "output_tokens": 1},
                     "total_cost_usd": amount,
                 })
-                emit.assert_called_once_with("usage", input=3, output=1)
+                emit.assert_called_once_with("usage", input=3, output=1, run_tokens=4)
 
     def test_refuses_a_different_session_and_preserves_unknown_usage(self):
         emit = mock.Mock()

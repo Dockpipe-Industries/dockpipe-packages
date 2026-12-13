@@ -553,6 +553,10 @@ class ClaudeEvents:
             if input_tokens < 0 or output_tokens < 0:
                 raise AdapterError("Malformed Claude CLI token counts")
             counters = {"input": input_tokens, "output": output_tokens}
+            # The CLI result covers the whole invocation, including tool turns.
+            run_tokens = input_tokens + output_tokens
+            if run_tokens < 2**63:
+                counters["run_tokens"] = run_tokens
             cost = reported_cost_micros(record.get("total_cost_usd"))
             if cost is not None:
                 counters["cost_usd_micros"] = cost
