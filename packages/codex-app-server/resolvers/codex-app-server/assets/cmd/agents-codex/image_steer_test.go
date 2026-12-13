@@ -1,0 +1,96 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestImageSteerValidatesClosedFrame(t *testing.T) {
+	valid := `{"op":"steer_images","text":"check","images":["reviewed"]}`
+	for _, line := range []string{
+		strings.Replace(valid, "check", " ", 1),
+		strings.Replace(valid, "check", strings.Repeat("x", 4097), 1),
+		strings.Replace(valid, "images", "Images", 1),
+		strings.Replace(valid, "steer_images", "steer", 1),
+		valid[:len(valid)-1] + `,"images":[]}`,
+		valid[:len(valid)-1] + `,"thread":"other"}`,
+		valid + strings.Repeat(" ", maxMultiImageRequestBytes),
+	} {
+		message, err := decodeMessage([]byte(line))
+		if err == nil && message.validImageSteer([]byte(line)) {
+			t.Fatal("malformed image steering frame accepted")
+		}
+	}
+	message, err := decodeMessage([]byte(valid))
+	if err != nil || !message.validImageSteer([]byte(valid)) {
+		t.Fatal("valid envelope rejected")
+	}
+}
+
+func TestBridgeSteersWithOrderedImagesOrRejectsWithoutTextFallback(t *testing.T) {
+	for _, mode := range []string{"single", "ordered", "text-only", "invalid", "over-count"} {
+		t.Run(mode, func(t *testing.T) {
+			_, state := fakeEnvironment(t)
+			marker := filepath.Join(t.TempDir(), "steered")
+			t.Setenv(fixtureImageMarker, marker)
+			t.Setenv(fixtureImageModalities, "text,image")
+			urls := []string{fixturePNGURL(t, 160, 112), fixturePNGURL(t, 164, 128)}
+			switch mode {
+			case "single":
+				urls = urls[:1]
+			case "text-only":
+				t.Setenv(fixtureImageModalities, "text")
+			case "invalid":
+				urls[1] = "data:image/png;base64,AA=="
+			case "over-count":
+				urls = append(urls, urls[0], urls[0], urls[0])
+			}
+			var digests []string
+			for _, url := range urls {
+				digests = append(digests, fmt.Sprintf("%x", sha256.Sum256([]byte(url))))
+			}
+			t.Setenv(fixtureImageDigest, strings.Join(digests, ","))
+			images, err := json.Marshal(urls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := inputMessage{Version: 1, Operation: "start", Prompt: "image steer", StateDir: state, ReadOnly: true}
+			messages := scriptedTurn(t, start, func(message outputMessage) (*inputMessage, bool) {
+				if message.Type == "delta" {
+					text := fixtureImagePrompt
+					return &inputMessage{Operation: "steer_images", Text: &text, Images: images}, false
+				}
+				if message.Type == "tool" && strings.HasPrefix(message.Text, "Image steering rejected.") {
+					return &inputMessage{Operation: "cancel"}, false
+				}
+				return nil, false
+			})
+			_, err = os.Stat(marker)
+			if mode == "ordered" || mode == "single" {
+				checkEvents(t, messages, "success", "thread", "delta", "usage", "done")
+				if err != nil {
+					t.Fatal("steering did not reach native turn")
+				}
+			} else {
+				checkEvents(t, messages, "cancelled", "thread", "delta", "tool", "done")
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("rejected instruction reached native turn")
+				}
+			}
+			assertNoImageInState(t, state)
+		})
+	}
+}
+
+func TestBridgeCancelsWithoutWaitingForImageSteerReply(t *testing.T) {
+	t.Setenv(fixtureImageModalities, "text,image")
+	checkPendingSteer(t, "hold steer", "cancelled", map[string]any{
+		"op": "steer_images", "text": "Inspect this", "images": []string{fixturePNGURL(t, 30, 30)},
+	})
+}

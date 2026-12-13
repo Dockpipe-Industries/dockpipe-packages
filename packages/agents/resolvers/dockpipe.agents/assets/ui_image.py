@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from backend import MAX_IMAGE_BYTES, MAX_IMAGES
+from backend import ImageSteerTarget, MAX_IMAGE_BYTES, MAX_IMAGES
 from ui_common import plain_label
 
 
@@ -188,13 +188,24 @@ def confirm_images(parent, attachments, target, provider):
     """Review the exact images in delivery order and confirm a single provider call."""
     dialog = QDialog(parent)
     multiple = len(attachments) > 1
-    dialog.setWindowTitle("Review images and message" if multiple else "Review image and message")
+    steering = isinstance(target, ImageSteerTarget)
+    if steering:
+        dialog.setWindowTitle("Review image steering")
+    else:
+        dialog.setWindowTitle("Review images and message" if multiple else "Review image and message")
     dialog.resize(660, 620)
     try:
         layout = QVBoxLayout(dialog)
         mode = "in read-only mode" if target.read_only else "with workspace write access"
         media = f"these {len(attachments)} images and message" if multiple else "this image and message"
-        description = plain_label(f"{provider} will receive {media} {mode}. This starts a provider call.")
+        if steering:
+            kind = "worker" if target.worker else "turn"
+            description = plain_label(
+                f"Steer {provider} · {kind} {target.run_id} {mode}. "
+                f"Only this active run receives {media}. The provider may retain the images."
+            )
+        else:
+            description = plain_label(f"{provider} will receive {media} {mode}. This starts a provider call.")
         description.setWordWrap(True)
         layout.addWidget(description)
 
@@ -223,10 +234,10 @@ def confirm_images(parent, attachments, target, provider):
         layout.addWidget(prompt)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        send = buttons.addButton(
-            "Send images and message" if multiple else "Send image and message",
-            QDialogButtonBox.ButtonRole.AcceptRole,
-        )
+        action = "Send images and message" if multiple else "Send image and message"
+        if steering:
+            action = "Steer selected run"
+        send = buttons.addButton(action, QDialogButtonBox.ButtonRole.AcceptRole)
         cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
         send.setAutoDefault(False)
         cancel.setDefault(True)

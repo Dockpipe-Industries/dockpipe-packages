@@ -33,7 +33,7 @@ The supervisor negotiates initialize/initialized and validates provider-backed
 model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
-resume, cancel, model, reasoning, read_only, review, steer, approval, question, question_forms, image,
+resume, cancel, model, reasoning, read_only, review, steer, image_steer, approval, question, question_forms, image,
 images, skill_input, thread_fork, fork_points, fork_recovery, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
@@ -48,7 +48,8 @@ The largest current differences are:
 - Model text input and capability-gated reasoning choices are validated by the
   adapter against the provider catalog. The picker lists models and their effort options on demand.
 - Context supports reviewed UTF-8 text and up to four PNG or JPEG images for
-  a capable lead. Audio and image steering remain open.
+  a capable lead. Image steering targets one selected active turn or worker.
+  Audio remains open.
 - Command output is opt-in for one lead send, read-only and transient. Interactive terminal, diff and
   plan actions remain open.
 - Native inline reviews offer working tree, base branch, commit and
@@ -64,6 +65,17 @@ The largest current differences are:
   provider-native subagent parity.
 - Account switching, skills configuration, plugin installation, MCP management, automation scheduling, remote work and
   full provider settings require dedicated capability-gated routes.
+
+## Image steering
+
+Use an isolated model that can hold a response open. Start a text turn and
+leave a separate unsent draft. Select the active run, open **Steer…**, enter
+instructions and select four distinct PNG and JPEG files. Cancel at preview.
+Confirm that the original request is still the only model call. Repeat and
+confirm. Release the response and check that the next model input contains
+the exact prepared data URLs in order and the new instructions. Check that
+the draft is unchanged and the history database contains no image data or
+paths. Repeat with a text-only model and stop while a steer is pending.
 
 ## Native thread fork
 

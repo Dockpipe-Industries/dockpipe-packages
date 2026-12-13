@@ -1,6 +1,7 @@
 """Exercise the orchestration contract with independent subprocesses and durable history."""
 
 from contextlib import closing, contextmanager
+from dataclasses import replace
 import json
 import os
 import sqlite3
@@ -665,6 +666,67 @@ class ConversationTests(unittest.TestCase):
                 self.assertEqual(messages.count(f"Could not queue the {action}. Requested cancellation."), 1)
                 self.assertNotIn("private response", str(messages))
                 self.assertNotIn("No adapter receipt", str(messages))
+
+    def image_steer_run(self):
+        provider = self.providers["first"]
+        self.providers["first"] = replace(provider, capabilities=provider.capabilities + ("image_steer",))
+        with self.backend.db:
+            rid, turn = self.backend._schedule(
+                self.cid, self.providers["first"], "fixture",
+                {"read_only": True, "model": "selected", "reasoning": "high"},
+            )
+        self.backend.turns[rid] = turn
+        self.addCleanup(self.backend.turns.pop, rid, None)
+        return rid, turn
+
+    def test_image_steer_binds_reviewed_run_and_keeps_data_out_of_history(self):
+        rid, turn = self.image_steer_run()
+        text = "  Compare these in order  "
+        target = self.backend.image_steer_target(rid, text)
+        self.assertTrue(target.read_only)
+        self.assertEqual((target.model, target.reasoning), ("selected", "high"))
+        urls = ["data:image/png;base64,YQ==", "data:image/jpeg;base64,Yg=="]
+        with patch.object(turn, "control") as dispatch:
+            self.backend.steer_images(target, urls)
+            dispatch.assert_called_once_with({"op": "steer_images", "text": text, "images": urls})
+            urls.clear()
+            self.assertEqual(len(dispatch.call_args.args[0]["images"]), 2)
+        history = str(list(self.backend.db.iterdump()))
+        self.assertNotIn("data:image/", history)
+        self.assertIn(text, history)
+        self.assertIn("Attached images (2)", history)
+
+    def test_image_steer_rejects_invalid_or_stale_inputs_before_queue_or_history(self):
+        rid, turn = self.image_steer_run()
+        target = self.backend.image_steer_target(rid, "Compare")
+        url = "data:image/png;base64,YQ=="
+        with patch.object(turn, "control") as dispatch:
+            for invalid in ([], [url] * 5, ["file:///image.png"], [url, "invalid"]):
+                with self.assertRaises(ValueError):
+                    self.backend.steer_images(target, invalid)
+            for change in ({"model": "other"}, {"read_only": False}, {"provider": "second"}):
+                with self.assertRaises(ValueError):
+                    self.backend.steer_images(replace(target, **change), [url])
+            turn.completion_received = True
+            with self.assertRaises(ValueError):
+                self.backend.steer_images(target, [url])
+            turn.completion_received = False
+            self.providers["first"] = replace(self.providers["first"], capabilities=("steer",))
+            with self.assertRaises(ValueError):
+                self.backend.steer_images(target, [url])
+            dispatch.assert_not_called()
+        self.assertNotIn("Compare", str(self.backend.messages(self.cid)))
+
+    def test_image_steer_queue_failure_leaves_only_the_correction_and_text(self):
+        rid, turn = self.image_steer_run()
+        target = self.backend.image_steer_target(rid, "Compare")
+        with patch.object(turn, "control", side_effect=ValueError("busy")) as dispatch:
+            with self.assertRaises(ValueError):
+                self.backend.steer_images(target, ["data:image/png;base64,YQ=="])
+            dispatch.assert_called_once()
+        history = str(self.backend.messages(self.cid))
+        self.assertIn("Steering could not be queued", history)
+        self.assertNotIn("data:image/", history)
 
     def test_rejected_steer_survives_failed_commit_without_redispatch(self):
         self.backend.db.execute("PRAGMA busy_timeout=0")

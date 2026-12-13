@@ -156,6 +156,14 @@ the lead receives the attachments. Local history retains the text prompt and
 an attachment notice. Restoring the prompt restores text alone. The provider
 may retain the images as part of its native thread.
 
+To send images to an active turn or worker, select it in **Activity** and
+choose **Steer…**. Enter instructions, check **Include images with these
+instructions** and choose **Choose images…**. Check the provider, run ID,
+access mode, images and message before choosing **Steer selected run**.
+Only the selected run receives this instruction. The chat draft stays intact.
+The same file limits apply. The provider may retain the images. A completed
+run cannot be steered. An unconfirmed delivery is never retried automatically.
+
 Command output collection is off by default. For a capable lead, select
 **Collect the lead’s command output for this send** below the draft. This
 applies to one submission, including only the lead when sending to both.
@@ -456,7 +464,13 @@ A resolver advertising `resume` must emit a `thread` event with the native
 thread ID in the `thread` field (1–1024 characters) before each successful
 `done`, including on resumed turns. The ID must match any supplied `thread`.
 Missing confirmation leaves the outcome unknown.
-Controls use `op` values `cancel`, `steer` with `text`, or `decision` with
+When a resolver advertises both `steer` and `image_steer`, an active turn can
+receive a separate control containing exactly `op` set to `steer_images`,
+`text` (nonblank, up to 4096 UTF-8 bytes) and `images` (an ordered array of
+one to four prepared PNG or JPEG data URLs). The combined decoded budget
+is 512 KiB. A rejected image control must never become a text-only steer.
+
+Other controls use `op` values `cancel`, `steer` with `text`, or `decision` with
 `id` and boolean `allow`. Each event carries a `type`. Both `delta` and `tool`
 require a nonempty `text` string. An `approval` requires nonempty `text` and an
 `id` of 1–512 characters. Allow at most one pending request per turn at a

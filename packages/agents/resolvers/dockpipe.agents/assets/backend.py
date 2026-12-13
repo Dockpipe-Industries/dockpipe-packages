@@ -72,6 +72,19 @@ class PendingDraft:
 
 
 @dataclass(frozen=True)
+class ImageSteerTarget:
+    run_id: str
+    conversation: str
+    provider: str
+    provider_name: str
+    worker: bool
+    read_only: bool
+    model: str
+    reasoning: str
+    draft: str
+
+
+@dataclass(frozen=True)
 class NativeForkTarget:
     conversation: str
     provider: str
@@ -2095,24 +2108,65 @@ class Backend(History):
                     raise
             self.proposals.pop(run_id, None)
 
+    def _steering_turn(self, run):
+        provider = self._provider(run["provider"])
+        turn = self.turns.get(run["id"])
+        if (
+            run["source"] == "review" or run["status"] != "running"
+            or "steer" not in provider.capabilities or not turn or self.storage_failure
+        ):
+            raise ValueError("Cannot steer this run.")
+        return turn, provider
+
+    def image_steer_target(self, run_id, text):
+        """Review the live run's actual settings, including an explicitly selected worker."""
+        validate_text(text, 4096)
+        if not text.strip():
+            raise ValueError("Enter instructions for the selected run.")
+        with self.lock:
+            run = self.run(run_id)
+            turn, provider = self._steering_turn(run)
+            if "image_steer" not in provider.capabilities or turn.stopping or turn.completion_received:
+                raise ValueError("This run cannot receive images.")
+            return ImageSteerTarget(
+                run_id, run["conversation"], provider.id, provider.name, bool(run["parent"]),
+                bool(run["read_only"]), turn.request.get("model", ""), turn.request.get("reasoning", ""), text,
+            )
+
+    def steer_images(self, target, images):
+        if not isinstance(target, ImageSteerTarget) or not isinstance(images, list) or not images:
+            raise ValueError("Review the images and active run before sending.")
+        if len(images) == 1:
+            selected = images.copy()
+            validate_image(selected[0])
+        else:
+            selected = validated_images(images)
+        command = {"op": "steer_images", "text": target.draft, "images": selected}
+        with self.lock, self.db:
+            if self.image_steer_target(target.run_id, target.draft) != target:
+                raise ValueError("The selected run changed. Review the images again.")
+            self._queue_steer(self.turns[target.run_id], target.run_id, command)
+
     def steer(self, run_id, text):
         validate_text(text, 4096)
         with self.lock, self.db:
-            run = self.run(run_id)
-            if run["source"] == "review" or run["status"] != "running" or "steer" not in self._provider(run["provider"]).capabilities:
-                raise ValueError("Cannot steer this run.")
-            turn = self.turns.get(run_id)
-            if not turn or self.storage_failure:
-                raise ValueError("Cannot steer this run.")
-            self._flush_control_rejection(run_id)
-            self.append(run_id, "user", text)
-            self.append(run_id, "system", "Steering requested. Delivery unconfirmed.")
-            self.db.commit()
-            try:
-                turn.control({"op": "steer", "text": text})
-            except ValueError:
-                self._save_control_rejection(run_id, "Steering could not be queued.")
-                raise
+            turn, _ = self._steering_turn(self.run(run_id))
+            self._queue_steer(turn, run_id, {"op": "steer", "text": text})
+
+    def _queue_steer(self, turn, run_id, command):
+        self._flush_control_rejection(run_id)
+        self.append(run_id, "user", command["text"])
+        notice = "Steering requested. Delivery unconfirmed."
+        if "images" in command:
+            count = len(command["images"])
+            notice += f" Attached images ({count}) are not saved in local history."
+        self.append(run_id, "system", notice)
+        self.db.commit()
+        try:
+            turn.control(command)
+        except ValueError:
+            self._save_control_rejection(run_id, "Steering could not be queued.")
+            raise
 
     def cancel(self, run_id):
         with self._process_lock:

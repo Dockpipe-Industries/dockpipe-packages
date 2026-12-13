@@ -131,7 +131,11 @@ func scriptedTurnWithInput(t *testing.T, writeStart func(io.Writer) error, contr
 		messages = append(messages, message)
 		next, closeInput := controls(message)
 		for _, control := range next {
-			if err := encoder.Encode(control); err != nil {
+			var frame any = control
+			if control.Operation == "steer_images" {
+				frame = map[string]any{"op": control.Operation, "text": control.Text, "images": control.Images}
+			}
+			if err := encoder.Encode(frame); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -618,6 +622,12 @@ func TestBridgeDoesNotInferCancellationWithoutInterruptConfirmation(t *testing.T
 
 func checkUnansweredSteer(t *testing.T, prompt, expectedStatus string) {
 	t.Helper()
+	text := "Wait for confirmation."
+	checkPendingSteer(t, prompt, expectedStatus, inputMessage{Operation: "steer", Text: &text})
+}
+
+func checkPendingSteer(t *testing.T, prompt, expectedStatus string, control any) {
+	t.Helper()
 	_, state := fakeEnvironment(t)
 	marker := filepath.Join(t.TempDir(), "steer-started")
 	t.Setenv("AGENTS_CODEX_FIXTURE_STEER_MARKER", marker)
@@ -634,8 +644,7 @@ func checkUnansweredSteer(t *testing.T, prompt, expectedStatus string) {
 	if err := encoder.Encode(inputMessage{Version: 1, Operation: "start", Prompt: prompt, StateDir: state}); err != nil {
 		t.Fatal(err)
 	}
-	text := "Wait for confirmation."
-	if err := encoder.Encode(inputMessage{Operation: "steer", Text: &text}); err != nil {
+	if err := encoder.Encode(control); err != nil {
 		t.Fatal(err)
 	}
 	if err := waitForFixtureMarker(marker); err != nil {
@@ -1036,10 +1045,17 @@ func runFakeCodex() error {
 			}
 		case "turn/steer":
 			var params struct {
-				ExpectedTurnID string `json:"expectedTurnId"`
+				ExpectedTurnID string             `json:"expectedTurnId"`
+				ThreadID       string             `json:"threadId"`
+				Input          []fixtureTurnInput `json:"input"`
 			}
-			if json.Unmarshal(request.Params, &params) != nil || params.ExpectedTurnID != turnID {
+			if json.Unmarshal(request.Params, &params) != nil || params.ExpectedTurnID != turnID || params.ThreadID != threadID {
 				return errors.New("incorrect steering correlation")
+			}
+			if prompt == "image steer" {
+				if err := verifyFixtureImageInput(params.Input); err != nil {
+					return err
+				}
 			}
 			if prompt == "approval before steer reply" {
 				id := request.ID

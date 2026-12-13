@@ -2102,11 +2102,28 @@ class ConversationWindow(AgentsSurface):
         if errors:
             self._show_error("\n".join(errors))
 
+    def _steer_images(self, run_id, text):
+        target = self.backend.image_steer_target(run_id, text)
+        if target.conversation != self.conversation_id:
+            raise ValueError("The active conversation changed. Select the run again.")
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Choose one to four images", "", "PNG and JPEG images (*.png *.jpg *.jpeg)"
+        )
+        if not paths:
+            return
+        attachments = load_images(paths)
+        if not confirm_images(self, attachments, target, target.provider_name):
+            return
+        if target.conversation != self.conversation_id:
+            raise ValueError("The active conversation changed. Select the run again.")
+        self.backend.steer_images(target, [attachment.data_url for attachment in attachments])
+
     def _run_action(self, operation, args):
         actions = {
             "cancel": self.backend.cancel,
             "decide": self.backend.decide,
             "steer": self.backend.steer,
+            "steer_images": self._steer_images,
         }
         self._perform(actions[operation], *args)
 

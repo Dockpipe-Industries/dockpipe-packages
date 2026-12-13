@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -191,7 +192,11 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			if err != nil {
 				return
 			}
-			if message.invalidControlPayload() {
+			if message.Operation == "steer_images" {
+				if !message.validImageSteer(scanner.Bytes()) {
+					continue
+				}
+			} else if message.invalidControlPayload() {
 				continue
 			}
 			select {
@@ -642,7 +647,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			queuedDecision = nil
 			submitDecision(message)
 		}
-		if cancelRequested && !waitingForAnswerHandoff && completed.Type == "" && pendingOperation == "steer" {
+		if cancelRequested && !waitingForAnswerHandoff && completed.Type == "" && (pendingOperation == "steer" || pendingOperation == "steer_images") {
 			// The supervisor orders the interrupt after the steer write.
 			// dispatch buffers the steer result, so a missing steer reply
 			// cannot hold up the native interrupt or block its sender.
@@ -717,6 +722,11 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				}
 				continue
 			}
+			if message.Operation == "steer_images" && !cancelRequested && completed.Type == "" &&
+				(pending != nil || (setup != nil && deferred != nil)) {
+				a.output.write(outputMessage{Type: "tool", Text: "Image steering rejected. Another instruction is pending."})
+				continue
+			}
 			if setup != nil && deferred == nil {
 				deferred = &message
 			}
@@ -727,6 +737,15 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				}
 			}
 		case err := <-pending:
+			if pendingOperation == "steer_images" && err != nil && !cancelRequested {
+				notice := "Image steering delivery could not be confirmed."
+				if errors.Is(err, appserversupervisor.ErrImageModelUnsupported) {
+					notice = "Image steering rejected. The selected model does not advertise image input."
+				} else if errors.Is(err, appserversupervisor.ErrInvalidInlineImage) {
+					notice = "Image steering rejected. Check the image format and limits."
+				}
+				a.output.write(outputMessage{Type: "tool", Text: notice})
+			}
 			if pendingOperation == "cancel" && errors.Is(err, appserversupervisor.ErrCancellationApprovalPending) {
 				cancelling = false
 				awaitingCancelApproval = approval == nil && automaticDenial == nil
@@ -899,6 +918,21 @@ func withContinuationNotice(completed outputMessage, notice string) outputMessag
 
 func (a *adapter) control(ctx context.Context, turn appserversupervisor.LifecycleReference, message inputMessage, approval *providersession.ApprovalRequest) <-chan error {
 	switch message.Operation {
+	case "steer_images":
+		if message.Text == nil || a.supervisor.State() != providersession.StateRunning {
+			return nil
+		}
+		return dispatch(func() error {
+			var urls []string
+			if json.Unmarshal(message.Images, &urls) != nil {
+				return appserversupervisor.ErrInvalidInlineImage
+			}
+			images, err := appserversupervisor.ParseInlineImages(urls)
+			if err != nil {
+				return err
+			}
+			return a.supervisor.SteerPromptImagesTurn(ctx, turn, a.policy, *message.Text, images)
+		})
 	case "steer":
 		if message.Text != nil && validText(*message.Text) && a.supervisor.State() == providersession.StateRunning {
 			return dispatch(func() error { return a.supervisor.SteerPromptTurn(ctx, turn, a.policy, *message.Text) })

@@ -926,7 +926,8 @@
           "literal": "\"turn/steer\""
         }
       ],
-      "limitation": "Bounded bridge source route only; provider integration and native UI evidence remain pending."
+      "test": "tests/test_sessions.py, tests/test_ui_image.py and parity/README.md image steering",
+      "limitation": "Text and up to four images for a single active run. Delivery is unconfirmed. Signed-in provider qualification remains pending."
     },
     {
       "id": "ClientRequest:windowsSandbox/readiness",
@@ -1682,7 +1683,7 @@
         }
       ],
       "supported_route": "Up to four reviewed PNG or JPEG images in order with a text prompt to the selected lead",
-      "limitation": "Up to 512 KiB and 16,777,216 pixels in total, 4096 × 4096 per image. No audio or image steering controls."
+      "limitation": "Up to 512 KiB and 16,777,216 pixels in total, 4096 × 4096 per image. Image steering is available through Activity. Audio remains unavailable."
     },
     {
       "id": "desktop:context",

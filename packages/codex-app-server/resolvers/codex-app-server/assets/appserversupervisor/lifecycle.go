@@ -624,12 +624,17 @@ func (s *Supervisor) StartPromptImagesTurnWithClaim(ctx context.Context,
 	if !validTransientPrompt(prompt) {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
+	input := promptImageItems(prompt, images)
+	return s.startTurn(ctx, reference, policy, turnStartInput{items: input, hasImage: len(images.dataURLs) != 0}, beforeWrite)
+}
+
+func promptImageItems(prompt string, images InlineImages) []any {
 	input := make([]any, 0, len(images.dataURLs)+1)
 	input = append(input, nativePromptInputItem{Type: "text", Text: prompt})
 	for _, dataURL := range images.dataURLs {
 		input = append(input, nativePromptInputItem{Type: "image", URL: dataURL})
 	}
-	return s.startTurn(ctx, reference, policy, turnStartInput{items: input, hasImage: len(images.dataURLs) != 0}, beforeWrite)
+	return input
 }
 
 func validTransientPrompt(prompt string) bool {
@@ -859,18 +864,24 @@ func (s *Supervisor) SteerTurn(ctx context.Context, reference LifecycleReference
 	if err := validateInputReference(input); err != nil {
 		return s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
-	return s.steerTurn(ctx, reference, policy, inputParam(input))
+	return s.steerTurn(ctx, reference, policy, inputParam(input), false)
 }
 
 // SteerPromptTurn steers the exact active turn with bounded transient text.
 func (s *Supervisor) SteerPromptTurn(ctx context.Context, reference LifecycleReference, policy LifecyclePolicy, text string) error {
-	if strings.TrimSpace(text) == "" || len(text) > maxTransientPromptBytes || !utf8.ValidString(text) || strings.ContainsRune(text, '\x00') {
-		return s.rejectLifecycle(DisconnectLifecycleRejected)
-	}
-	return s.steerTurn(ctx, reference, policy, []any{map[string]any{"type": "text", "text": text}})
+	return s.SteerPromptImagesTurn(ctx, reference, policy, text, InlineImages{})
 }
 
-func (s *Supervisor) steerTurn(ctx context.Context, reference LifecycleReference, policy LifecyclePolicy, input []any) error {
+// SteerPromptImagesTurn targets the exact active turn. Attachment order and
+// model eligibility follow the same rules as the initial prompt.
+func (s *Supervisor) SteerPromptImagesTurn(ctx context.Context, reference LifecycleReference, policy LifecyclePolicy, text string, images InlineImages) error {
+	if !validTransientPrompt(text) {
+		return s.rejectLifecycle(DisconnectLifecycleRejected)
+	}
+	return s.steerTurn(ctx, reference, policy, promptImageItems(text, images), len(images.dataURLs) > 0)
+}
+
+func (s *Supervisor) steerTurn(ctx context.Context, reference LifecycleReference, policy LifecyclePolicy, input []any, hasImages bool) error {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
 	defer cancel()
@@ -902,6 +913,7 @@ func (s *Supervisor) steerTurn(ctx context.Context, reference LifecycleReference
 		return ErrLifecycleUnavailable
 	}
 	ready := s.ownsLifecycleClientLocked(client)
+	acceptsImages := !hasImages || s.supportsImageModelLocked(policy.Model)
 	turnID, active, steerable := s.lifecycle.turnID, s.lifecycle.active, s.lifecycle.steerable
 	current, selectedPolicyKey := s.lifecycleReferenceLocked(turnID), s.lifecycle.selectedPolicyKey
 	s.mu.RUnlock()
@@ -910,6 +922,9 @@ func (s *Supervisor) steerTurn(ctx context.Context, reference LifecycleReference
 	}
 	if selectedPolicyKey != resolved.key {
 		return s.rejectLifecycle(DisconnectPolicyMismatch)
+	}
+	if !acceptsImages {
+		return ErrImageModelUnsupported
 	}
 	params := policy.params()
 	params["threadId"], params["turnId"], params["input"] = current.Session.SessionID, turnID, input

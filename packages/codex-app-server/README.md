@@ -117,6 +117,15 @@ to correlate Codex's separate interrupt ID. An early Stop waits within
 the cancellation deadline for this ID. Only an acknowledged interruption
 and the original review turn's interrupted event confirm cancellation.
 
+For an active turn, `image_steer` supports a JSONL control containing exactly
+`op` set to `steer_images`, nonblank `text` up to 4096 UTF-8 bytes and an
+`images` array of one to four data URLs. The entire control must fit in
+1 MiB. The bridge applies the same decoded image limits and model checks as
+the initial prompt. It requests `turn/steer` with the current thread ID and
+expected turn ID. A rejected image instruction is never resent as text.
+The host records unconfirmed delivery and no attachment bytes. Codex can
+retain the images in its own history.
+
 A start request with the required text prompt may include one `image` or an
 `images` array of two to four attachments. Send only one of those fields.
 Each attachment is a canonical `data:image/png;base64,...` or

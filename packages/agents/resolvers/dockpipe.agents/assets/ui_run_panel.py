@@ -2,6 +2,7 @@
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
@@ -281,14 +282,29 @@ class RunPanel(QWidget):
         dialog, editor = _text_dialog(
             self, "Steer agent", "Send additional instructions to this run.", "", "Send instructions", read_only=False,
         )
+        provider = self._providers.get(run["provider"], {})
+        attachments = None
+        if "image_steer" in provider.get("capabilities", ()):
+            attachments = QCheckBox("Include images with these instructions")
+            dialog.layout().insertWidget(dialog.layout().count() - 1, attachments)
+            buttons = dialog.findChild(QDialogButtonBox)
+            send = next(
+                button for button in buttons.buttons()
+                if buttons.buttonRole(button) == QDialogButtonBox.ButtonRole.AcceptRole
+            )
+            attachments.toggled.connect(
+                lambda enabled: send.setText("Choose images…" if enabled else "Send instructions")
+            )
         try:
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             text = editor_text(editor)
+            with_images = attachments is not None and attachments.isChecked()
         finally:
             dialog.deleteLater()
         if text.strip():
-            self.execute.emit("steer", (run["id"], text))
+            operation = "steer_images" if with_images else "steer"
+            self.execute.emit(operation, (run["id"], text))
 
     def _stop(self):
         run = self._selected_run()
