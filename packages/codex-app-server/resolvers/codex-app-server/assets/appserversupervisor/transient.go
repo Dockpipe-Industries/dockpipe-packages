@@ -77,6 +77,7 @@ type TransientActivity struct {
 	OutputTokens          *uint64
 	CachedInputTokens     *uint64
 	ReasoningOutputTokens *uint64
+	ThreadTokens          *uint64
 }
 
 func (a TransientActivity) hasValue() bool {

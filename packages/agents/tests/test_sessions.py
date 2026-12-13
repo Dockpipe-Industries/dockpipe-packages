@@ -252,7 +252,25 @@ class ConversationTests(unittest.TestCase):
         self.assertFalse(self.requests("second"))
         self.backend.decide(lead["id"], lead["approval_id"], False)
 
-    def test_worker_threshold_counts_only_input_and_output_without_integer_overflow(self):
+    def test_worker_threshold_uses_latest_run_total_even_with_duplicate_snapshots(self):
+        self.backend.set_worker_token_threshold(100)
+        with self.backend.db:
+            parent = self.backend.add_run(self.cid, "first", "lead")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (parent,))
+            child = self.backend.add_run(self.cid, "first", "worker", parent=parent)
+        for counts in ((60, 10, 70), (50, 10, 130), (50, 10, 130)):
+            self.backend._event(child, {
+                "type": "usage", "input": counts[0], "output": counts[1], "run_tokens": counts[2],
+            })
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (child,))
+        self.assertEqual(self.backend.run(child)["input"], 50)
+        with self.assertRaisesRegex(ValueError, "130 of 100"):
+            self.backend.delegate(self.cid, "first", "blocked")
+        self.backend.set_worker_token_threshold(131)
+        self.assertTrue(self.backend.can_delegate(self.cid))
+
+    def test_worker_threshold_requires_explicit_run_totals_even_after_success(self):
         with self.backend.db:
             parent = self.backend.add_run(self.cid, "first", "lead")
             child = self.backend.add_run(self.cid, "first", "worker", parent=parent)
@@ -260,12 +278,15 @@ class ConversationTests(unittest.TestCase):
                 "UPDATE runs SET status='success', input=5, output=7, cached_input=4, reasoning_output=6"
             )
         self.backend.set_worker_token_threshold(13)
+        self.assertFalse(self.backend.can_delegate(self.cid))
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET run_tokens=12 WHERE id=?", (child,))
         self.assertEqual(self.backend.worker_route(self.cid, "first")["reported_tokens"], 12)
         with self.backend.db:
-            self.backend.db.execute("UPDATE runs SET input=? WHERE id=?", (2**63 - 1, child))
+            self.backend.db.execute("UPDATE runs SET run_tokens=? WHERE id=?", (2**63 - 1, child))
         self.assertTrue(self.backend.worker_budget_reached(self.cid))
         with self.backend.db:
-            self.backend.db.execute("UPDATE runs SET input=0, output=0 WHERE id=?", (child,))
+            self.backend.db.execute("UPDATE runs SET input=0, output=0, run_tokens=0 WHERE id=?", (child,))
         self.assertTrue(self.backend.can_delegate(self.cid))
         with self.backend.db:
             self.backend.db.execute("UPDATE runs SET status='unknown' WHERE id=?", (child,))

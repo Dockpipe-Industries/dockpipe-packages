@@ -91,7 +91,8 @@ class History:
                 output INTEGER,
                 cached_input INTEGER,
                 reasoning_output INTEGER,
-                cost_usd_micros INTEGER
+                cost_usd_micros INTEGER,
+                run_tokens INTEGER
             );
             CREATE TABLE IF NOT EXISTS pending_forks (
                 run TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
@@ -122,7 +123,7 @@ class History:
                 self.db.execute("UPDATE runs SET source='worker' WHERE parent!=''")
             if "read_only" not in columns:
                 self.db.execute("ALTER TABLE runs ADD COLUMN read_only INTEGER DEFAULT 1")
-            for field in ("cached_input", "reasoning_output", "cost_usd_micros"):
+            for field in ("cached_input", "reasoning_output", "cost_usd_micros", "run_tokens"):
                 if field not in columns:
                     # NULL preserves unknown usage in history created before
                     # providers supplied these optional details.

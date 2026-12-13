@@ -267,13 +267,15 @@ def decode(line, inspection=False):
     if kind == "done" and (not isinstance(event.get("status"), str) or event["status"] not in TERMINAL):
         raise ValueError("Invalid terminal status.")
     if kind == "usage":
-        optional = ("cached_input", "reasoning_output", "cost_usd_micros")
+        optional = ("cached_input", "reasoning_output", "cost_usd_micros", "run_tokens")
         for field in ("input", "output", *optional):
             if field in optional and field not in event:
                 continue
             count = event.get(field)
             if type(count) is not int or not 0 <= count < 2**63:
                 raise ValueError("Invalid provider usage.")
+        if "run_tokens" in event and event["run_tokens"] < event["input"] + event["output"]:
+            raise ValueError("Run usage cannot be lower than the reported call.")
     return event
 
 

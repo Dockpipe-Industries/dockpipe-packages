@@ -148,7 +148,9 @@ the exit code when available. The preview stops at 64 KiB per turn plus a
 truncation marker. These events may contain private data. They bypass the
 supervisor audit and recovery stores. No command input is accepted through
 this channel. Usage events include the last call's reported `cached_input`
-and `reasoning_output` when available.
+and `reasoning_output` when available. For fresh threads only, `run_tokens`
+reports the cumulative thread input plus output across model calls.
+Resumed and forked threads omit it because their totals can include earlier turns.
 
 A writable turn can also emit a non-secret `question` with an opaque `id`,
 `text` and `options`. Reply once with `op: "answer"`, the matching `id` and

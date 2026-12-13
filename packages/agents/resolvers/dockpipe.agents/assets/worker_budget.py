@@ -31,11 +31,10 @@ class WorkerBudget:
 
         reported = 0
         for worker in workers:
-            counts = (worker["input"], worker["output"])
-            if worker["status"] == "unknown" or any(type(count) is not int or count < 0 for count in counts):
+            count = worker["run_tokens"]
+            if worker["status"] != "success" or type(count) is not int or count < 0:
                 return cls(blocked_reason="Worker usage is unconfirmed. Start a new lead turn to delegate again.")
-            # Cached input and reasoning are already included in these counts.
-            reported += sum(counts)
+            reported += count
         if reported >= threshold:
             return cls(blocked_reason=(
                 f"Worker token threshold reached ({reported:,} of {threshold:,}). "

@@ -170,6 +170,9 @@ func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
 	}
 	first := scriptedTurn(t, start, steerOnDelta)
 	checkEvents(t, first, "success", "thread", "tool", "tool", "delta", "usage", "done")
+	if first[4].RunTokens == nil || *first[4].RunTokens != 130 {
+		t.Fatal("fresh thread should report cumulative usage separately from the last model call")
+	}
 	wantPlan := "Plan update v1\n- [pending] Inspect workspace\nExplanation\nEarlier work:\n- [completed] Build"
 	if first[4].CachedInput == nil || *first[4].CachedInput != 0 || first[4].ReasoningOutput == nil || *first[4].ReasoningOutput != 1 {
 		t.Fatal("last model call usage details missing")
@@ -198,6 +201,9 @@ func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
 	t.Setenv("AGENTS_CODEX_FIXTURE_FAIL_RESUME", "")
 	second := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
 	checkEvents(t, second, "success", "thread", "delta", "usage", "done")
+	if second[2].RunTokens != nil {
+		t.Fatal("resumed thread usage includes older turns")
+	}
 	if second[1].Text != "final answer" {
 		t.Fatalf("completed text was not projected: %+v", second)
 	}
@@ -1267,7 +1273,8 @@ func runFakeCodex() error {
 
 func noticeUsage(notice func(string, any), threadID, turnID string) {
 	usage := map[string]int{"inputTokens": 11, "outputTokens": 2, "cachedInputTokens": 0, "reasoningOutputTokens": 1, "totalTokens": 13}
+	total := map[string]int{"inputTokens": 110, "outputTokens": 20, "cachedInputTokens": 0, "reasoningOutputTokens": 1, "totalTokens": 130}
 	notice("thread/tokenUsage/updated", map[string]any{
-		"threadId": threadID, "turnId": turnID, "tokenUsage": map[string]any{"last": usage, "total": usage, "modelContextWindow": 128000},
+		"threadId": threadID, "turnId": turnID, "tokenUsage": map[string]any{"last": usage, "total": total, "modelContextWindow": 128000},
 	})
 }
