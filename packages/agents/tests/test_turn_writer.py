@@ -75,44 +75,31 @@ print(json.dumps({"type": "done", "status": "success"}), flush=True)
                 if event["type"] == "thread":
                     ready.set()
 
-            class BlockedControlInput:
-                def __init__(self, stream):
-                    self.stream = stream
-
-                def write(self, payload):
-                    message = json.loads(payload)
-                    if message["op"] == "start":
-                        return self.stream.write(payload)
-                    control_writes.append(message)
-                    blocked_write.set()
-                    if not release_write.wait(timeout=5):
-                        raise OSError("fixture stdin write watchdog expired")
-                    # Model an already in-flight write settling after done.
-                    # No adapter receipt is fabricated for this command.
-                    return len(payload)
-
-                def flush(self):
-                    return self.stream.flush()
-
-                def close(self):
-                    return self.stream.close()
-
-            real_popen = subprocess.Popen
-
-            def launch(*args, **kwargs):
-                process = real_popen(*args, **kwargs)
-                process.stdin = BlockedControlInput(process.stdin)
-                return process
-
             turn = Turn(workspace, provider, {"v": 1, "op": "start", "prompt": "fixture"}, collect)
             original_line = turn._line
+            original_write = turn._write_frame
+
+            def blocked_control_frame(write_chunk, payload):
+                message = json.loads(payload)
+                if message["op"] == "start":
+                    return original_write(write_chunk, payload)
+                control_writes.append(message)
+                blocked_write.set()
+                if not release_write.wait(timeout=5):
+                    raise OSError("fixture stdin write watchdog expired")
+                # Model an admitted write blocked until after done. The
+                # fixture does not fabricate any provider receipt for it.
+                return True
 
             def read_line(final=False):
                 if final:
                     final_verification.set()
                 return original_line(final)
 
-            with patch("turn.subprocess.Popen", side_effect=launch), patch.object(turn, "_line", side_effect=read_line):
+            with (
+                patch.object(turn, "_write_frame", side_effect=blocked_control_frame),
+                patch.object(turn, "_line", side_effect=read_line),
+            ):
                 try:
                     turn.worker.start()
                     self.assertTrue(ready.wait(timeout=2), "adapter did not receive start")

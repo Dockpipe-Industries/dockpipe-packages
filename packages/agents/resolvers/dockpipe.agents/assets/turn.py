@@ -1,6 +1,6 @@
 """A bounded, one-turn JSON Lines connection to an installed resolver."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -22,6 +22,9 @@ MAX_INSPECTION_SECONDS = 10 + 120 + 30
 TERMINAL = {"success", "failure", "cancelled", "unknown"}
 _STDOUT_CHUNK_BYTES = 16 * 1024
 _STDOUT_WAIT_SECONDS = 0.05
+_STDIN_CHUNK_BYTES = 16 * 1024
+_STDIN_WAIT_SECONDS = 0.05
+_STDIN_WINDOWS_INITIAL_WAIT_SECONDS = 0.001
 
 
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
@@ -90,6 +93,65 @@ def _stdout_chunks(descriptor, finished):
             yield chunk
             if not chunk:
                 return
+
+
+def _windows_stdin_chunk_writer(descriptor, shutdown):
+    # WriteFile exposes byte-mode partial writes unambiguously, including
+    # on Python versions where Windows os.set_blocking is unavailable.
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    dword_pointer = ctypes.POINTER(wintypes.DWORD)
+    set_state = kernel.SetNamedPipeHandleState
+    set_state.argtypes = (wintypes.HANDLE, dword_pointer, dword_pointer, dword_pointer)
+    set_state.restype = wintypes.BOOL
+    write_file = kernel.WriteFile
+    write_file.argtypes = (wintypes.HANDLE, ctypes.c_char_p, wintypes.DWORD, dword_pointer, wintypes.LPVOID)
+    write_file.restype = wintypes.BOOL
+
+    handle = msvcrt.get_osfhandle(descriptor)
+    byte_pipe_nowait = wintypes.DWORD(1)  # PIPE_READMODE_BYTE | PIPE_NOWAIT
+    if not set_state(handle, ctypes.byref(byte_pipe_nowait), None, None):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    def write_chunk(chunk):
+        written = wintypes.DWORD()
+        retry_delay = _STDIN_WINDOWS_INITIAL_WAIT_SECONDS
+        while not shutdown.is_set():
+            if not write_file(handle, chunk, len(chunk), ctypes.byref(written), None):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if written.value:
+                return written.value
+            # Windows selectors cannot wait on an anonymous pipe. Poll
+            # only while it makes no progress, with an interruptible wait.
+            shutdown.wait(retry_delay)
+            retry_delay = min(_STDIN_WAIT_SECONDS, retry_delay * 2)
+        return 0
+
+    return write_chunk
+
+
+@contextmanager
+def _stdin_chunk_writer(descriptor, shutdown):
+    if os.name == "nt":
+        yield _windows_stdin_chunk_writer(descriptor, shutdown)
+        return
+
+    os.set_blocking(descriptor, False)
+    with selectors.DefaultSelector() as selector:
+        selector.register(descriptor, selectors.EVENT_WRITE)
+
+        def write_chunk(chunk):
+            while not shutdown.is_set():
+                try:
+                    return os.write(descriptor, chunk)
+                except BlockingIOError:
+                    selector.select(timeout=_STDIN_WAIT_SECONDS)
+            return 0
+
+        yield write_chunk
 
 
 def display_field(value, limit):
@@ -309,19 +371,18 @@ class Turn:
 
     def _write(self):
         try:
-            while not self.writer_shutdown.is_set():
-                self.writer_wakeup.wait()
-                self.writer_wakeup.clear()
+            with _stdin_chunk_writer(self.process.stdin.fileno(), self.writer_shutdown) as write_chunk:
                 while not self.writer_shutdown.is_set():
-                    try:
-                        message = self.commands.get_nowait()
-                    except queue.Empty:
-                        break
-                    payload = json.dumps(message, ensure_ascii=False).encode("utf-8") + b"\n"
-                    if not self._claim_write(message):
-                        return
-                    self.process.stdin.write(payload)
-                    self.process.stdin.flush()
+                    self.writer_wakeup.wait()
+                    self.writer_wakeup.clear()
+                    while not self.writer_shutdown.is_set():
+                        try:
+                            message = self.commands.get_nowait()
+                        except queue.Empty:
+                            break
+                        payload = json.dumps(message, ensure_ascii=False).encode("utf-8") + b"\n"
+                        if not self._claim_write(message) or not self._write_frame(write_chunk, payload):
+                            return
         except (OSError, ValueError):
             if not self.writer_shutdown.is_set() and not self._exited():
                 self.kill()
@@ -330,6 +391,16 @@ class Turn:
                 self.process.stdin.close()
             except OSError:
                 pass
+
+    def _write_frame(self, write_chunk, payload):
+        """Write an admitted frame in order until it finishes or shutdown wins."""
+        offset = 0
+        while offset < len(payload) and not self.writer_shutdown.is_set():
+            written = write_chunk(payload[offset:offset + _STDIN_CHUNK_BYTES])
+            if written == 0:
+                return False
+            offset += written
+        return offset == len(payload)
 
     def control(self, message):
         with self.lock:
@@ -350,6 +421,11 @@ class Turn:
                 return
             self.stopping = True
             self.cancelled_at = time.monotonic()
+            if self.request.get("op") == "start" and not self.dispatch_started:
+                # Stop owns writer admission here even if the writer never
+                # runs its first claim. Shutdown proof remains independent.
+                self.cancelled_before_launch = True
+                self._stop_writer_locked()
             if self.finished.is_set():
                 return
             if not self.process:

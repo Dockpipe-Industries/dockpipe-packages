@@ -190,6 +190,56 @@ if line:
         self.turn.worker.join(timeout=2)
         self.assertFalse(self.turn.worker.is_alive())
 
+    def test_stop_before_writer_runs_recovers_prompt_when_attached_adapter_exits(self):
+        self.adapter.write_text(
+            'import json\nprint(json.dumps({"type": "done", "status": "cancelled"}), flush=True)\n',
+            encoding="utf-8",
+        )
+        for shutdown_confirmed in (False, True):
+            with self.subTest(shutdown_confirmed=shutdown_confirmed):
+                writer_start_entered = threading.Event()
+                release_writer_start = threading.Event()
+
+                def create(workspace, provider, request, callback):
+                    turn = self.create_turn("none")(workspace, provider, request, callback)
+
+                    def never_run_writer():
+                        writer_start_entered.set()
+                        if not release_writer_start.wait(timeout=3):
+                            raise AssertionError("fixture did not release writer startup")
+
+                    turn.writer.start = never_run_writer
+                    return turn
+
+                self.backend.edit(self.cid, draft="plain unsent prompt")
+                with patch("backend.Turn", side_effect=create), patch.object(
+                    Turn, "_startup_session_drained", return_value=shutdown_confirmed
+                ):
+                    self.backend.send(self.cid, "plain unsent prompt")
+                    try:
+                        self.assertTrue(writer_start_entered.wait(timeout=2))
+                        rid = self.backend.snapshot()["runs"][0]["id"]
+                        self.assertIsNotNone(self.turn.process)
+                        self.backend.cancel(rid)
+                        self.assertTrue(self.turn.cancelled_before_launch)
+                        self.assertFalse(self.turn.dispatch_started)
+                        self.assertTrue(self.turn.writer_shutdown.is_set())
+                    finally:
+                        release_writer_start.set()
+                        self.turn.worker.join(timeout=3)
+                self.assertFalse(self.turn.worker.is_alive())
+                self.assertIsNone(self.turn.writer.ident)
+                self.assertEqual(self.backend.run(rid)["source"], "unsent_prompt")
+                self.assertEqual(self.backend.conversation(self.cid)["draft"], "plain unsent prompt")
+                self.assertFalse((self.workspace / "received-start").exists())
+                if shutdown_confirmed:
+                    self.assertEqual(self.backend.run(rid)["status"], "cancelled")
+                    self.assertFalse(self.backend.preference("workspace_writer"))
+                else:
+                    self.assertEqual(self.backend.run(rid)["status"], "unknown")
+                    self.assertEqual(self.backend.preference("workspace_writer"), rid)
+                    self.backend.confirm_writer_stopped(rid)
+
     def test_failed_outcome_commit_retains_undispatched_facts_for_retry(self):
         self.backend.db.execute("""
             CREATE TRIGGER reject_startup_outcome BEFORE UPDATE OF status ON runs

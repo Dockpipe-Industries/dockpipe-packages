@@ -191,18 +191,38 @@ else:
 
         completion_ready = threading.Event()
         release_completion = threading.Event()
-        callback_entered = threading.Event()
+        lock_attempted = threading.Event()
         turns = []
         terminal_statuses = []
+        callback_threads = set()
+        original_lock = self.backend.lock
+
+        class AcquisitionSignalLock:
+            def acquire(self, *arguments, **keywords):
+                if threading.get_ident() in callback_threads:
+                    lock_attempted.set()
+                return original_lock.acquire(*arguments, **keywords)
+
+            def release(self):
+                original_lock.release()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *arguments):
+                self.release()
+
+        self.backend.lock = AcquisitionSignalLock()
 
         def create_turn(workspace, provider, request, callback, **arguments):
             def receive(event):
                 if event["type"] == "done":
+                    callback_threads.add(threading.get_ident())
                     terminal_statuses.append(event["status"])
                     completion_ready.set()
                     if not release_completion.wait(timeout=3):
                         raise AssertionError("fixture did not release completion")
-                    callback_entered.set()
                 callback(event)
 
             turn = Turn(workspace, provider, request, receive, **arguments)
@@ -217,7 +237,7 @@ else:
                 self.assertEqual(terminal_statuses, ["success"])
                 with self.backend.lock:
                     release_completion.set()
-                    self.assertTrue(callback_entered.wait(timeout=1))
+                    self.assertTrue(lock_attempted.wait(timeout=1), "terminal callback never attempted the history lock")
                     self.assertFalse(future.done())
                     self.assertFalse(future.running())
                     self.assertFalse(clock.cancelled)
@@ -228,6 +248,7 @@ else:
             finally:
                 release_completion.set()
                 turns[0].worker.join(timeout=3)
+                self.backend.lock = original_lock
             self.assertFalse(turns[0].worker.is_alive())
         self.assertNotIn("first", self.backend._skill_choices)
         self.assertFalse(self.backend.inspections)
