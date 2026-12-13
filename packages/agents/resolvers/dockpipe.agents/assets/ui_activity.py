@@ -53,6 +53,26 @@ class ActivityList(QTreeWidget):
         for column in range(1, len(headings)):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self._rows = None
+        self._compact = False
+
+    def set_compact(self, compact):
+        if self._compact == compact:
+            return
+
+        self._compact = compact
+        self.setHeaderHidden(compact)
+        for column in range(1, self.columnCount()):
+            self.setColumnHidden(column, compact)
+        for index, (_, values) in enumerate(self._rows or []):
+            self._format_row(self.topLevelItem(index), values)
+
+    def _format_row(self, item, values):
+        title = values[0]
+        if self._compact:
+            details = " · ".join(values[1:])
+            title = f"{title}\n{details}"
+        item.setText(0, title)
+        item.setToolTip(0, title)
 
     def replace_rows(self, rows):
         """Replace changed rows and recover the selected identity when possible."""
@@ -67,7 +87,7 @@ class ActivityList(QTreeWidget):
             for identity, values in rows:
                 item = QTreeWidgetItem(values)
                 item.setData(0, ITEM_DATA, identity)
-                item.setToolTip(0, values[0])
+                self._format_row(item, values)
                 self.addTopLevelItem(item)
                 if identity == selected:
                     self.setCurrentItem(item)
@@ -111,6 +131,7 @@ class DashboardWidget(AgentsSurface):
         self.show_titles.toggled.connect(self.refresh)
         footer.addWidget(self.show_titles, 1)
         self.open_button = QPushButton("Open conversation")
+        self.open_button.setAccessibleName("Open conversation")
         self.open_button.clicked.connect(self._open_current)
         footer.addWidget(self.open_button)
         root.addLayout(footer)
@@ -120,6 +141,12 @@ class DashboardWidget(AgentsSurface):
         self._timer.setInterval(400)
         self._timer.timeout.connect(self.refresh)
         self.refresh()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        compact = event.size().width() < 400
+        self.activity.set_compact(compact)
+        self.open_button.setText("Open" if compact else "Open conversation")
 
     def showEvent(self, event):
         super().showEvent(event)
