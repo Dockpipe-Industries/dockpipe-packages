@@ -38,6 +38,9 @@ type inputMessage struct {
 	Model          string          `json:"model"`
 	Reasoning      string          `json:"reasoning"`
 	Thread         string          `json:"thread"`
+	ForkPoint      json.RawMessage `json:"fork_point,omitempty"`
+	ForkThread     json.RawMessage `json:"fork_thread,omitempty"`
+	ForkAttempt    json.RawMessage `json:"fork_attempt,omitempty"`
 	Search         json.RawMessage `json:"search,omitempty"`
 	Cursor         json.RawMessage `json:"cursor,omitempty"`
 	ReadOnly       bool            `json:"read_only"`
@@ -67,8 +70,19 @@ func decodeMessage(line []byte) (inputMessage, error) {
 	return message, nil
 }
 
+// A separate operation prevents old resolvers from sending the instructions
+// without the reviewed images. Validate the original keys before dispatch.
+func (message inputMessage) validImageSteer(line []byte) bool {
+	if len(line) > maxMultiImageRequestBytes || message.Operation != "steer_images" ||
+		message.Text == nil || len(*message.Text) > 4096 || !validText(*message.Text) {
+		return false
+	}
+	fields, err := uniqueRequestFields(line)
+	return err == nil && len(fields) == 3 && fields["op"] != nil && fields["text"] != nil && fields["images"] != nil
+}
+
 func (message inputMessage) invalidControlPayload() bool {
-	return message.SkillID != nil || message.Review != nil || message.Image != nil || message.Images != nil || message.TerminalOutput ||
+	return message.ForkPoint != nil || message.ForkAttempt != nil || message.ForkThread != nil || message.SkillID != nil || message.Review != nil || message.Image != nil || message.Images != nil || message.TerminalOutput ||
 		message.Search != nil || message.Cursor != nil || message.Thread != "" ||
 		message.QuestionForms || (message.Answers != nil && message.Operation != "answer")
 }
@@ -158,6 +172,8 @@ func scanInputLine(data []byte, atEOF bool) (int, []byte, error) {
 }
 
 type outputMessage struct {
+	ApprovalKind        string            `json:"approval_kind,omitempty"`
+	DenialEndsTurn      bool              `json:"denial_ends_turn,omitempty"`
 	Type                string            `json:"type"`
 	Thread              string            `json:"thread,omitempty"`
 	Text                string            `json:"text,omitempty"`

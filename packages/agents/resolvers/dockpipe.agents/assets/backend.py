@@ -8,6 +8,7 @@ import base64
 import binascii
 import json
 import re
+import secrets
 import sqlite3
 from pathlib import Path
 import threading
@@ -15,6 +16,7 @@ import time
 import unicodedata
 import uuid
 
+from fork_recovery import ForkRecovery
 from history import History, LIVE
 from terminal_output import TerminalOutput
 from turn import EFFORTS, MAX_INSPECTION_SECONDS, Turn
@@ -64,9 +66,40 @@ class PendingReceipt:
 
 
 @dataclass(frozen=True)
+class WorkerProposal:
+    route: dict
+    objective: str
+
+
+@dataclass(frozen=True)
 class PendingDraft:
     prompt: str
     run_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ImageSteerTarget:
+    run_id: str
+    conversation: str
+    provider: str
+    provider_name: str
+    worker: bool
+    read_only: bool
+    model: str
+    reasoning: str
+    draft: str
+
+
+@dataclass(frozen=True)
+class NativeForkTarget:
+    conversation: str
+    provider: str
+    thread: str
+    model: str
+    reasoning: str
+    read_only: bool
+    workspace: str
+    source_run: str = ""
 
 
 @dataclass(frozen=True)
@@ -119,10 +152,12 @@ THREAD_ROW_LIMITS = {
     "threads": 32,
     "archived_threads": 32,
     "thread_messages": 64,
+    "fork_points": 64,
     "search_threads": 8,
     "search_archived_threads": 8,
     "search_messages": 64,
 }
+FORK_POINT = re.compile(r"point-[0-9a-f]{64}")
 THREAD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 MESSAGE_ID = re.compile(r"(?:user|assistant)-[1-9][0-9]*")
 BIDI_CONTROLS = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
@@ -158,7 +193,7 @@ def inspection_request(section, search, thread):
     elif search is not None:
         raise ValueError("This inspection section does not accept a search query.")
 
-    if section in ("thread_messages", "search_messages"):
+    if section in ("thread_messages", "search_messages", "fork_points"):
         if not isinstance(thread, str) or not THREAD_ID.fullmatch(thread):
             raise ValueError("Select a valid native thread identity.")
         request["thread"] = thread
@@ -173,6 +208,8 @@ def thread_option(section, event, identifiers):
     text = event.get("text")
     messages = section in ("thread_messages", "search_messages")
     pattern = MESSAGE_ID if messages else THREAD_ID
+    if section == "fork_points":
+        pattern = FORK_POINT
     limit = THREAD_ROW_LIMITS[section]
     if not isinstance(identifier, str) or len(identifier) > 128 or not pattern.fullmatch(identifier):
         raise ValueError("Invalid native inspection row identity.")
@@ -546,6 +583,9 @@ class Backend(History):
             if section == "workspace_files":
                 if section not in provider.capabilities:
                     raise ValueError("This provider does not support workspace file search.")
+            elif section == "fork_points":
+                if not {"fork_points", "thread_fork", "resume"}.issubset(provider.capabilities):
+                    raise ValueError("This provider cannot list fork points.")
             elif section == "skill_choices":
                 if "skill_input" not in provider.capabilities:
                     raise ValueError("This provider does not support selected skills.")
@@ -738,9 +778,21 @@ class Backend(History):
             if action == "archive":
                 if "archive_descendants" not in provider.capabilities:
                     raise ValueError("This provider cannot confirm descendant archiving.")
-                bound = self.db.execute(
-                    "SELECT 1 FROM threads WHERE provider=? AND thread=? LIMIT 1", (provider_id, thread)
-                ).fetchone()
+                unidentified = self.db.execute("""
+                    SELECT 1 FROM pending_forks p JOIN runs r ON r.id=p.run
+                    WHERE r.provider=? AND p.provisional IS NULL LIMIT 1
+                """, (provider_id,)).fetchone()
+                if unidentified:
+                    raise ValueError(
+                        "An interrupted fork has no saved child ID. Recover it before archiving provider threads."
+                    )
+                bound = self.db.execute("""
+                    SELECT 1 FROM threads WHERE provider=:provider AND thread=:thread
+                    UNION ALL
+                    SELECT 1 FROM pending_forks p JOIN runs r ON r.id=p.run
+                    WHERE r.provider=:provider AND p.provisional=:thread
+                    LIMIT 1
+                """, {"provider": provider_id, "thread": thread}).fetchone()
                 if bound:
                     raise ValueError("A local conversation uses this native thread. Preserve its continuation.")
             request = {
@@ -824,7 +876,16 @@ class Backend(History):
                 raise ValueError("Wait for the previous writer's launch and cleanup before confirming it stopped.")
             self._release_writer(run_id)
 
-    def _include_question(self, run):
+    def _include_request(self, run):
+        if self.owner and run["status"] == "approval":
+            proposal = self.proposals.get(run["id"])
+            if proposal is not None:
+                run["approval_kind"] = "delegation"
+                run["worker_route"] = proposal.route.copy()
+                run["approval_text"] = proposal.objective
+            else:
+                requests = self.seen_decisions.get(run["id"], {})
+                run.update(requests.get(run["approval_id"]) or {})
         question = self.questions.get(run["id"])
         if self.owner and run["status"] == "question" and question:
             run["question_id"] = question["id"]
@@ -837,7 +898,7 @@ class Backend(History):
     def selected_run(self, cid, run_id):
         with self.lock:
             run = super().selected_run(cid, run_id)
-            self._include_question(run)
+            self._include_request(run)
             return run
 
     def dashboard_snapshot(self, *, recent, show_titles):
@@ -865,12 +926,32 @@ class Backend(History):
                 warning = "Cannot save unsent status. Keep Agents open while history retries."
             conversations, runs = self.snapshot_rows()
             for run in runs:
-                self._include_question(run)
+                self._include_request(run)
             pinned = {row[0] for row in self.db.execute(
                 "SELECT DISTINCT conversation FROM threads WHERE provider='codex'"
             )}
+            forks = {row["conversation"]: row for row in self.db.execute("""
+                SELECT r.conversation,r.provider,r.status,r.read_only,p.run AS pending
+                FROM runs r LEFT JOIN pending_forks p ON p.run=r.id WHERE r.source='fork'
+            """)}
             for conversation in conversations:
-                conversation["bound_models"] = ["codex"] if conversation["id"] in pinned else []
+                fork = forks.get(conversation["id"])
+                conversation["native_fork_blocked"] = fork is not None and fork["status"] != "success"
+                conversation["native_fork_mode"] = ""
+                conversation["native_fork_provider"] = ""
+                conversation["native_fork_recoverable"] = False
+                if fork:
+                    provider = self.providers.get(fork["provider"])
+                    conversation["native_fork_recoverable"] = bool(
+                        fork["pending"] and fork["status"] == "unknown" and not conversation["archived"]
+                        and conversation["lead"] == fork["provider"] and provider and provider.can_recover_fork
+                    )
+                    conversation["native_fork_mode"] = "read_only" if fork["read_only"] else "write"
+                    conversation["native_fork_provider"] = fork["provider"]
+                bound = ["codex"] if conversation["id"] in pinned else []
+                if fork and fork["pending"] and fork["provider"] not in bound:
+                    bound.append(fork["provider"])
+                conversation["bound_models"] = bound
                 conversation["models"] = json.loads(conversation["models"])
                 conversation["reasoning"] = json.loads(conversation["reasoning"])
             return {
@@ -897,6 +978,13 @@ class Backend(History):
             """, (cid, "New conversation", time.time(), self._default()))
             return cid
 
+    def _pending_fork_provider(self, cid):
+        row = self.db.execute("""
+            SELECT r.provider FROM runs r JOIN pending_forks p ON p.run=r.id
+            WHERE r.conversation=? AND r.source='fork'
+        """, (cid,)).fetchone()
+        return row["provider"] if row else None
+
     def edit(self, cid, **changes):
         with self.lock, self.db:
             chat = self.conversation(cid)
@@ -913,6 +1001,9 @@ class Backend(History):
                     if not isinstance(value, dict) or len(value) > 32:
                         raise ValueError("Invalid model selection.")
                     previous = json.loads(chat[field])
+                    pending = self._pending_fork_provider(cid)
+                    if pending and previous != value:
+                        raise ValueError("Recover the provider fork before changing its model or reasoning.")
                     if previous.get("codex", "") != value.get("codex", "") and self.db.execute(
                         "SELECT 1 FROM threads WHERE conversation=? AND provider='codex'", (cid,)
                     ).fetchone():
@@ -952,6 +1043,8 @@ class Backend(History):
             provider = self._provider(provider_id)
             if provider_id != chat["lead"] and (not chat["both"] or "read_only" not in provider.capabilities):
                 raise ValueError("This provider is no longer a destination for this chat.")
+            if self._pending_fork_provider(cid):
+                raise ValueError("Recover the provider fork before resetting its settings.")
             if provider_id == "codex" and self.db.execute(
                 "SELECT 1 FROM threads WHERE conversation=? AND provider='codex'", (cid,)
             ).fetchone():
@@ -1038,6 +1131,11 @@ class Backend(History):
         if model and "model" not in provider.capabilities:
             raise ValueError("This provider cannot select a model.")
 
+        if self.db.execute("""
+            SELECT 1 FROM runs WHERE conversation=? AND source='fork' AND status!='success' LIMIT 1
+        """, (chat["id"],)).fetchone():
+            raise ValueError("This fork was not confirmed. Return to the source chat or start a new conversation.")
+
         directory = self.state / ("provider-" + provider.id)
         if directory.is_symlink():
             raise ValueError("Linked provider state is not supported.")
@@ -1068,6 +1166,15 @@ class Backend(History):
                     raise ValueError("Start a new chat to select a different Codex model.")
                 if "resume" not in provider.capabilities:
                     raise ValueError("Provider cannot resume this session.")
+                if any(
+                    # A distinct child event follows release of the parent
+                    # reservation. The writer gate still applies independently.
+                    turn.request.get("fork_thread") == thread[0]
+                    and turn.request.get("state_dir") == str(directory)
+                    and not turn.fork_child
+                    for turn in self.turns.values()
+                ):
+                    raise ValueError("Wait for the current fork before using this thread.")
                 request["thread"] = thread[0]
         provider.command()
         return request
@@ -1298,6 +1405,101 @@ class Backend(History):
             clear_draft_for = None if preserve_draft else cid
             self._start(scheduled, clear_draft_for=clear_draft_for, model_update=model_update)
 
+    def native_fork_target(self, conversation_id):
+        """Freeze the last successful lead route, including its access mode."""
+        with self.lock:
+            chat = self.conversation(conversation_id)
+            if (
+                not self.owner or self._closing or self.storage_failure or chat["archived"]
+                or chat["both"] or self.live(conversation_id)
+            ):
+                return None
+            provider = self.providers.get(chat["lead"])
+            if not provider or provider.error or not {"resume", "thread_fork"}.issubset(provider.capabilities):
+                return None
+            latest = self.db.execute("""
+                SELECT id,status,read_only,source FROM runs
+                WHERE conversation=? AND provider=? AND parent=''
+                ORDER BY rowid DESC LIMIT 1
+            """, (conversation_id, provider.id)).fetchone()
+            if not latest or latest["status"] != "success" or latest["source"] not in ("prompt", "summary", "fork"):
+                return None
+            read_only = bool(latest["read_only"])
+            if read_only and "read_only" not in provider.capabilities:
+                return None
+            binding = self.db.execute("""
+                SELECT thread FROM threads WHERE conversation=? AND provider=? AND read_only=?
+            """, (conversation_id, provider.id, read_only)).fetchone()
+            if not binding or not THREAD_ID.fullmatch(binding["thread"]):
+                return None
+            settings = {field: json.loads(chat[field]) for field in ("models", "reasoning")}
+            if unsupported_saved_settings(settings, provider.id, provider.capabilities):
+                return None
+            return NativeForkTarget(
+                conversation=conversation_id,
+                provider=provider.id,
+                thread=binding["thread"],
+                model=settings["models"].get(provider.id, ""),
+                reasoning=settings["reasoning"].get(provider.id, ""),
+                read_only=read_only,
+                workspace=str(self.workspace),
+                source_run=latest["id"],
+            )
+
+    def fork_thread(self, target, prompt, *, point=None):
+        """Start a new conversation using only the reviewed native parent."""
+        if not isinstance(target, NativeForkTarget):
+            raise ValueError("Review a provider thread before forking.")
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            current = self.native_fork_target(target.conversation)
+            if current is None or current != target:
+                raise ValueError("The source thread changed. Review the fork again.")
+            self._reserve(1)
+            provider = self._provider(current.provider)
+            request = self._request(
+                self.conversation(current.conversation), provider, prompt, current.model, read_only=current.read_only
+            )
+            if request.pop("thread", None) != current.thread:
+                raise ValueError("The source thread is no longer available.")
+            request["fork_thread"] = current.thread
+            if point is not None:
+                if "fork_points" not in provider.capabilities or not isinstance(point, str) or not FORK_POINT.fullmatch(point):
+                    raise ValueError("Select a valid completed provider turn.")
+                request["fork_point"] = point
+
+            cid = uuid.uuid4().hex
+            self.db.execute("""
+                INSERT INTO conversations (id,title,updated,lead,models,reasoning)
+                VALUES (?,?,?,?,?,?)
+            """, (
+                cid, "Fork " + cid[:6], time.time(), provider.id,
+                json.dumps({provider.id: current.model} if current.model else {}),
+                json.dumps({provider.id: current.reasoning} if current.reasoning else {}),
+            ))
+            if "fork_recovery" in provider.capabilities:
+                request["fork_attempt"] = secrets.token_hex(32)
+            rid, turn = self._schedule(cid, provider, prompt, request, source="fork")
+            if "fork_attempt" in request:
+                self.db.execute("""
+                    INSERT INTO pending_forks (run,attempt,parent_thread) VALUES (?,?,?)
+                """, (rid, request["fork_attempt"], current.thread))
+            mode = "read-only" if current.read_only else "workspace write"
+            self.append(rid, "system", f"Requested a native fork of chat {current.conversation[:6]} ({mode}).")
+            try:
+                self._start([(rid, turn)])
+            except WorkerStartError:
+                self.db.execute("DELETE FROM pending_forks WHERE run=?", (rid,))
+                # The failed run and its objective are already committed. Open
+                # that transcript instead of reporting a lost or unsent draft.
+                return cid
+            return cid
+
+    def recover_fork(self, conversation_id):
+        """Verify a durable child receipt locally, without submitting a prompt."""
+        with self.lock:
+            return ForkRecovery(self, conversation_id).start()
+
     def review(self, cid, expected_lead, target, *, expected_settings=None):
         """Start one read-only native review using the lead's saved settings.
 
@@ -1340,6 +1542,8 @@ class Backend(History):
         """, (chat["id"], chat["lead"])).fetchone()
         if not row or row["status"] not in ("running", "success", "approval"):
             raise ValueError("Start a lead conversation before delegating.")
+        if row["source"] == "fork" and row["status"] != "success":
+            raise ValueError("Wait for the provider to confirm the fork before delegating.")
         return row["id"]
 
     def worker_options(self, cid):
@@ -1410,7 +1614,11 @@ class Backend(History):
             return self._worker_route(self.conversation(cid), provider)
 
     def _worker_route(self, chat, provider):
+        worker = self._provider(provider)
         return {
+            "workspace": str(self.workspace),
+            "provider_name": worker.name,
+            "read_only_tools": worker.read_only_tools,
             "parent": self._parent(chat),
             "lead": chat["lead"],
             "both": bool(chat["both"]),
@@ -1545,10 +1753,13 @@ class Backend(History):
             validate_text(objective, 8000)
             if not objective.strip():
                 return
+            route = self._worker_route(chat, provider.id)
+            if route["parent"] != run["id"]:
+                return
         except (TypeError, ValueError, RecursionError):
             return
         key = uuid.uuid4().hex
-        self.proposals[run["id"]] = (provider.id, objective)
+        self.proposals[run["id"]] = WorkerProposal(route, objective)
         self.db.execute("""
             UPDATE runs SET status='approval',approval_id=?,approval_text=? WHERE id=?
         """, (key, f"Send a separate billable, read-only task to {provider.name}?\n{objective}", run["id"]))
@@ -1691,6 +1902,19 @@ class Backend(History):
                 elif status == "success" and run["source"] == "review" and "resume" in provider.capabilities:
                     if not self._confirm_review_thread(run, turn, event):
                         status = "unknown"
+                if run["source"] == "fork":
+                    child = turn.fork_child
+                    if status == "success" and (
+                        not child or event.get("thread") != child or not self._bind_thread(run, turn, child)
+                    ):
+                        status = "unknown"
+                    if status != "unknown":
+                        self.db.execute("DELETE FROM pending_forks WHERE run=?", (rid,))
+                    if status != "success":
+                        self.append(
+                            rid, "system",
+                            "Fork not confirmed. Check the provider before retrying from the original chat.",
+                        )
                 # Only the host can establish that the prompt never dispatched.
                 # Ordinary adapter failures and unknown outcomes may have consumed it.
                 source = run["source"]
@@ -1701,7 +1925,7 @@ class Backend(History):
                 """, (status, source, rid))
                 if event.get("text"):
                     self.append(rid, "system", event["text"])
-                if status == "success" and run["status"] == "running":
+                if status == "success" and run["status"] == "running" and source != "fork":
                     self._propose(run)
                 settled_draft = self._recover_unsent_draft(run, source)
                 if settled_draft is not None:
@@ -1730,7 +1954,13 @@ class Backend(History):
                 if "resume" not in self.providers[run["provider"]].capabilities:
                     return
                 turn = self.turns[rid]
-                if run["source"] == "review":
+                if run["source"] == "fork":
+                    child = event["thread"]
+                    if not THREAD_ID.fullmatch(child) or child == turn.request["fork_thread"] or turn.fork_child:
+                        raise ValueError("Invalid forked provider thread.")
+                    self.db.execute("UPDATE pending_forks SET provisional=? WHERE run=?", (child, rid))
+                    turn.fork_child = child
+                elif run["source"] == "review":
                     expected = turn.request.get("thread") or turn.review_thread
                     if expected is not None and event["thread"] != expected:
                         raise ValueError("Unexpected review thread.")
@@ -1748,15 +1978,19 @@ class Backend(History):
                 self.append(rid, "tool", event["text"])
             elif kind == "usage":
                 # Usage replaces the latest reported call; omitted optional
-                # subsets become unknown instead of retaining an earlier value.
+                # details become unknown instead of retaining an earlier value.
                 self.db.execute("""
-                    UPDATE runs SET input=?,output=?,cached_input=?,reasoning_output=? WHERE id=?
-                """, (event["input"], event["output"], event.get("cached_input"), event.get("reasoning_output"), rid))
+                    UPDATE runs SET input=?, output=?, cached_input=?,
+                        reasoning_output=?, cost_usd_micros=? WHERE id=?
+                """, (
+                    event["input"], event["output"], event.get("cached_input"),
+                    event.get("reasoning_output"), event.get("cost_usd_micros"), rid,
+                ))
             elif kind in ("approval", "question"):
-                seen = self.seen_decisions.setdefault(rid, set())
+                seen = self.seen_decisions.setdefault(rid, {})
                 if event["id"] in seen or run["status"] != "running":
                     raise ValueError("Stale or overlapping decision.")
-                seen.add(event["id"])
+                seen[event["id"]] = None
                 if kind == "question":
                     provider = self.providers[run["provider"]]
                     if self.turns[rid].request["read_only"] or "question" not in provider.capabilities:
@@ -1770,6 +2004,10 @@ class Backend(History):
                     self.turns[rid].control({"op": "decision", "id": event["id"], "allow": False})
                     self.pending_receipts.setdefault(rid, {})[event["id"]] = PendingReceipt("Deny")
                     return
+                seen[event["id"]] = {
+                    "approval_kind": event.get("approval_kind"),
+                    "denial_ends_turn": event.get("denial_ends_turn", False),
+                }
                 self.db.execute("""
                     UPDATE runs SET status='approval',approval_id=?,approval_text=? WHERE id=?
                 """, (event["id"], event["text"], rid))
@@ -1892,7 +2130,10 @@ class Backend(History):
                     raise ValueError("Could not queue the decision. Requested cancellation.") from error
             if proposal and allow:
                 try:
-                    self.delegate(run["conversation"], *proposal)
+                    self.delegate(
+                        run["conversation"], proposal.route["provider"], proposal.objective,
+                        reviewed_route=proposal.route,
+                    )
                 except WorkerStartError:
                     # _start committed both the lead decision and the failed child.
                     # A validation error instead rolls back and leaves it retryable.
@@ -1900,24 +2141,65 @@ class Backend(History):
                     raise
             self.proposals.pop(run_id, None)
 
+    def _steering_turn(self, run):
+        provider = self._provider(run["provider"])
+        turn = self.turns.get(run["id"])
+        if (
+            run["source"] == "review" or run["status"] != "running"
+            or "steer" not in provider.capabilities or not turn or self.storage_failure
+        ):
+            raise ValueError("Cannot steer this run.")
+        return turn, provider
+
+    def image_steer_target(self, run_id, text):
+        """Review the live run's actual settings, including an explicitly selected worker."""
+        validate_text(text, 4096)
+        if not text.strip():
+            raise ValueError("Enter instructions for the selected run.")
+        with self.lock:
+            run = self.run(run_id)
+            turn, provider = self._steering_turn(run)
+            if "image_steer" not in provider.capabilities or turn.stopping or turn.completion_received:
+                raise ValueError("This run cannot receive images.")
+            return ImageSteerTarget(
+                run_id, run["conversation"], provider.id, provider.name, bool(run["parent"]),
+                bool(run["read_only"]), turn.request.get("model", ""), turn.request.get("reasoning", ""), text,
+            )
+
+    def steer_images(self, target, images):
+        if not isinstance(target, ImageSteerTarget) or not isinstance(images, list) or not images:
+            raise ValueError("Review the images and active run before sending.")
+        if len(images) == 1:
+            selected = images.copy()
+            validate_image(selected[0])
+        else:
+            selected = validated_images(images)
+        command = {"op": "steer_images", "text": target.draft, "images": selected}
+        with self.lock, self.db:
+            if self.image_steer_target(target.run_id, target.draft) != target:
+                raise ValueError("The selected run changed. Review the images again.")
+            self._queue_steer(self.turns[target.run_id], target.run_id, command)
+
     def steer(self, run_id, text):
         validate_text(text, 4096)
         with self.lock, self.db:
-            run = self.run(run_id)
-            if run["source"] == "review" or run["status"] != "running" or "steer" not in self._provider(run["provider"]).capabilities:
-                raise ValueError("Cannot steer this run.")
-            turn = self.turns.get(run_id)
-            if not turn or self.storage_failure:
-                raise ValueError("Cannot steer this run.")
-            self._flush_control_rejection(run_id)
-            self.append(run_id, "user", text)
-            self.append(run_id, "system", "Steering requested. Delivery unconfirmed.")
-            self.db.commit()
-            try:
-                turn.control({"op": "steer", "text": text})
-            except ValueError:
-                self._save_control_rejection(run_id, "Steering could not be queued.")
-                raise
+            turn, _ = self._steering_turn(self.run(run_id))
+            self._queue_steer(turn, run_id, {"op": "steer", "text": text})
+
+    def _queue_steer(self, turn, run_id, command):
+        self._flush_control_rejection(run_id)
+        self.append(run_id, "user", command["text"])
+        notice = "Steering requested. Delivery unconfirmed."
+        if "images" in command:
+            count = len(command["images"])
+            notice += f" Attached images ({count}) are not saved in local history."
+        self.append(run_id, "system", notice)
+        self.db.commit()
+        try:
+            turn.control(command)
+        except ValueError:
+            self._save_control_rejection(run_id, "Steering could not be queued.")
+            raise
 
     def cancel(self, run_id):
         with self._process_lock:

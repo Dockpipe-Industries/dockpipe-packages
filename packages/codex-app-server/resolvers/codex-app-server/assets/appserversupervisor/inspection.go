@@ -31,6 +31,7 @@ const (
 	InspectPlugins               InspectionSection = "plugins"
 	InspectThreads               InspectionSection = "threads"
 	InspectArchivedThreads       InspectionSection = "archived_threads"
+	InspectForkPoints            InspectionSection = "fork_points"
 	InspectThreadMessages        InspectionSection = "thread_messages"
 	InspectSearchThreads         InspectionSection = "search_threads"
 	InspectSearchArchivedThreads InspectionSection = "search_archived_threads"
@@ -49,7 +50,7 @@ var (
 func (s InspectionSection) Supported() bool {
 	switch s {
 	case InspectModels, InspectAccount, InspectUsage, InspectSkills, InspectSkillChoices, InspectMCP, InspectPlugins,
-		InspectThreads, InspectArchivedThreads, InspectThreadMessages,
+		InspectThreads, InspectArchivedThreads, InspectThreadMessages, InspectForkPoints,
 		InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages, InspectWorkspaceFiles:
 		return true
 	default:
@@ -59,7 +60,7 @@ func (s InspectionSection) Supported() bool {
 
 func (s InspectionSection) supportsPages() bool {
 	switch s {
-	case InspectThreads, InspectArchivedThreads, InspectThreadMessages,
+	case InspectThreads, InspectArchivedThreads, InspectThreadMessages, InspectForkPoints,
 		InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages:
 		return true
 	default:
@@ -100,7 +101,7 @@ func (request InspectionRequest) Validate() error {
 		if request.Thread != "" || strings.TrimSpace(request.Search) == "" {
 			return errInspectionResponse
 		}
-	case InspectThreadMessages:
+	case InspectThreadMessages, InspectForkPoints:
 		if !validID(request.Thread) || request.Search != "" {
 			return errInspectionResponse
 		}
@@ -156,6 +157,13 @@ func InspectPageWithRequest(parent context.Context,
 		return InspectionPage{}, ErrInspectionCursor
 	}
 	var historyCursor inspectionHistoryCursor
+	if request.Section == InspectForkPoints && cursor != "" {
+		var err error
+		historyCursor, err = decodeInspectionHistoryCursor(cursor, cleanWorkspace, request.Thread, forkPointScope)
+		if err != nil {
+			return InspectionPage{}, err
+		}
+	}
 	if cursor != "" && (request.Section == InspectThreadMessages || request.Section == InspectSearchMessages) {
 		var err error
 		historyCursor, err = decodeInspectionHistoryCursor(cursor, cleanWorkspace, request.Thread, request.Search)
@@ -258,6 +266,16 @@ func (s *Supervisor) inspect(ctx context.Context,
 	switch request.Section {
 	case InspectThreads, InspectArchivedThreads, InspectSearchThreads, InspectSearchArchivedThreads:
 		return s.inspectThreadList(ctx, client, workspace, request, cursor)
+	case InspectForkPoints:
+		raw, err := s.readInspectionThreadHistory(ctx, client, workspace, request.Thread)
+		if err != nil {
+			return InspectionPage{}, err
+		}
+		history, err := inspectForkHistory(raw, workspace, request.Thread)
+		if err != nil {
+			return InspectionPage{}, err
+		}
+		return history.page(workspace, request.Thread, historyCursor)
 	case InspectThreadMessages, InspectSearchMessages:
 		return s.inspectThreadMessages(ctx, client, workspace, request, historyCursor)
 	case InspectWorkspaceFiles:

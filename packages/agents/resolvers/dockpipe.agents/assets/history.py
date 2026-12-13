@@ -90,7 +90,14 @@ class History:
                 input INTEGER,
                 output INTEGER,
                 cached_input INTEGER,
-                reasoning_output INTEGER
+                reasoning_output INTEGER,
+                cost_usd_micros INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS pending_forks (
+                run TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
+                attempt TEXT NOT NULL UNIQUE,
+                parent_thread TEXT NOT NULL,
+                provisional TEXT
             );
             CREATE TABLE IF NOT EXISTS pending_drafts (
                 conversation TEXT PRIMARY KEY REFERENCES conversations ON DELETE CASCADE,
@@ -115,12 +122,59 @@ class History:
                 self.db.execute("UPDATE runs SET source='worker' WHERE parent!=''")
             if "read_only" not in columns:
                 self.db.execute("ALTER TABLE runs ADD COLUMN read_only INTEGER DEFAULT 1")
-            for field in ("cached_input", "reasoning_output"):
+            for field in ("cached_input", "reasoning_output", "cost_usd_micros"):
                 if field not in columns:
                     # NULL preserves unknown usage in history created before
-                    # providers supplied these included token subsets.
+                    # providers supplied these optional details.
                     self.db.execute(f"ALTER TABLE runs ADD COLUMN {field} INTEGER")
 
+            self.db.execute("""
+                CREATE INDEX IF NOT EXISTS native_fork_runs ON runs(conversation) WHERE source='fork'
+            """)
+            # Older hosts schedule a run before dispatch but do not know
+            # about provisional fork bindings. Keep the guard in the history
+            # itself so a downgrade cannot silently start a fresh thread.
+            self.db.execute("""
+                CREATE TRIGGER IF NOT EXISTS require_confirmed_fork
+                BEFORE INSERT ON runs
+                WHEN EXISTS (
+                    SELECT 1 FROM runs
+                    WHERE conversation=NEW.conversation AND source='fork' AND status!='success'
+                )
+                BEGIN
+                    SELECT RAISE(ABORT, 'Unconfirmed provider fork. Return to the original chat.');
+                END
+            """)
+            # Older writers only recognize a bound model after the child
+            # commits. A pending receipt already depends on these settings.
+            self.db.execute("""
+                CREATE TRIGGER IF NOT EXISTS preserve_pending_fork_settings
+                BEFORE UPDATE OF models,reasoning ON conversations
+                WHEN (OLD.models IS NOT NEW.models OR OLD.reasoning IS NOT NEW.reasoning)
+                    AND EXISTS (
+                        SELECT 1 FROM pending_forks p JOIN runs r ON r.id=p.run
+                        WHERE r.conversation=OLD.id
+                    )
+                BEGIN
+                    SELECT RAISE(ABORT, 'Recover the provider fork before editing its settings.');
+                END
+            """)
+            # Older Agents releases reserve each native action before starting
+            # its worker. Reject conflicting archives at that same boundary.
+            self.db.execute("""
+                CREATE TRIGGER IF NOT EXISTS preserve_pending_fork_archive
+                BEFORE INSERT ON preferences
+                WHEN NEW.key='native_thread_action'
+                    AND json_extract(NEW.value, '$.action')='archive'
+                    AND EXISTS (
+                        SELECT 1 FROM pending_forks p JOIN runs r ON r.id=p.run
+                        WHERE r.provider=json_extract(NEW.value, '$.provider')
+                          AND (p.provisional IS NULL OR p.provisional=json_extract(NEW.value, '$.thread'))
+                    )
+                BEGIN
+                    SELECT RAISE(ABORT, 'Recover the provider fork before archiving this thread.');
+                END
+            """)
             self._index_transcripts()
 
         if owner:

@@ -404,10 +404,18 @@ func (store stagedStore) Save(ctx context.Context, evidence string, data []byte)
 	return store.current.Save(ctx, evidence, data)
 }
 
+var errPredecessorCleanup = errors.New("published continuation has pending predecessor cleanup")
+
 // publishSuccessor starts only after verified idle evidence and a confirmed
 // clean shutdown. It keeps the exact consumed claim until the verified stage
 // was durably promoted, so a later owner can finish an interrupted publication.
 func publishSuccessor(path string, claim idleClaim, reservation *idleReservation) (bool, error) {
+	return publishSuccessorPrepared(path, claim, reservation, nil)
+}
+
+// publishSuccessorPrepared can persist a fork receipt before promotion. The
+// ordinary publisher and its post-publication cleanup semantics stay unchanged.
+func publishSuccessorPrepared(path string, claim idleClaim, reservation *idleReservation, prepare func(idleClaim) error) (bool, error) {
 	syncDirectory := appserversupervisor.SyncDirectory
 	if reservation == nil {
 		lock, err := acquireClaimLock(path + ".lock")
@@ -422,10 +430,18 @@ func publishSuccessor(path string, claim idleClaim, reservation *idleReservation
 	if err != nil {
 		return staged, err
 	}
+	if prepare != nil {
+		if err := prepare(successor); err != nil {
+			return staged, err
+		}
+	}
 	if err := promoteSuccessor(path, syncDirectory); err != nil {
 		return true, err
 	}
-	return true, retireClaimPredecessor(path, successor, syncDirectory)
+	if err := retireClaimPredecessor(path, successor, syncDirectory); err != nil {
+		return true, errors.Join(errPredecessorCleanup, err)
+	}
+	return true, nil
 }
 
 // stageSuccessor puts exact predecessor evidence beside the new claim. For a

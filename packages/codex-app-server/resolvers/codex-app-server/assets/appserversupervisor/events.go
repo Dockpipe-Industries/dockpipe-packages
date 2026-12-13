@@ -136,6 +136,24 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 	if containsModelReroute(raw) {
 		return DisconnectModelRerouted
 	}
+	// A history-inclusive fork may restore the copied usage before the
+	// first live turn. Consume it once, before buffering early prompt events.
+	if s.initialization.StableWire && method == "thread/tokenUsage/updated" {
+		s.mu.Lock()
+		restored := !s.lifecycle.active &&
+			params.ThreadID == s.lifecycle.threadID && s.lifecycle.copiedUsageTurns[params.TurnID]
+		if restored {
+			s.lifecycle.copiedUsageTurns = nil
+		}
+		s.mu.Unlock()
+		if restored {
+			total, valid := tokenUsageTotal(params.TokenUsage)
+			if !valid || total == 0 || total > maxSafeEventCounter {
+				return DisconnectUnsupportedEvent
+			}
+			return ""
+		}
+	}
 	if s.initialization.StableWire && params.Item.Type == "userMessage" {
 		// An echoed image can exceed the entire pre-acknowledgement queue.
 		// Keep only correlation and lifecycle fields after shape validation.

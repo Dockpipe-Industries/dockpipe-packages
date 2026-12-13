@@ -136,7 +136,6 @@ def installed_tool(name):
 
 def main():
     go = installed_tool("go")
-    codex = installed_tool("codex")
     environment = os.environ.copy()
     environment["PATH"] = os.pathsep.join(str(path) for path in trusted_path_directories())
     for key in ("GOARCH", "GOOS", "GOFLAGS", "GOTOOLDIR"):
@@ -145,7 +144,14 @@ def main():
         GOENV="off", GOWORK="off", GOTOOLCHAIN="local", GO111MODULE="on", CGO_ENABLED="0"
     )
     binary = bridge_binary(Path(__file__).resolve().parent, os.path.abspath(go), environment)
-    environment["DOCKPIPE_AGENTS_CODEX_BIN"] = codex
+    environment.pop("DOCKPIPE_AGENTS_CODEX_LOCAL_ONLY", None)
+    try:
+        environment["DOCKPIPE_AGENTS_CODEX_BIN"] = installed_tool("codex")
+    except ValueError:
+        # Receipt recovery uses the local store alone. Prevent provider
+        # operations from falling back to a second executable search.
+        environment.pop("DOCKPIPE_AGENTS_CODEX_BIN", None)
+        environment["DOCKPIPE_AGENTS_CODEX_LOCAL_ONLY"] = "1"
     os.execve(binary, [str(binary)], environment)
 
 

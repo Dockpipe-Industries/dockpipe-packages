@@ -43,6 +43,27 @@ def status_label(status):
     return STATUS_LABELS.get(status, "Unknown")
 
 
+def worker_scope(route):
+    """Describe exactly what a fresh read-only worker receives."""
+    model = route["model"] or "Provider default"
+    reasoning = route["reasoning"] or "Provider default"
+    tools = route.get("read_only_tools")
+    access = "File access is unspecified. Include any necessary excerpts in the objective."
+    if tools == "disabled":
+        access = "Tools are disabled. Include the relevant text in the objective. File paths alone are insufficient."
+    elif tools == "workspace_read":
+        access = "The worker can use read-only tools to inspect workspace files."
+    return (
+        f'Worker: {route["provider_name"]} ({route["provider"]})\n'
+        f'Model: {model} · Reasoning: {reasoning}\n'
+        f'Workspace: {route["workspace"]}\n'
+        "Access: Read-only · Result: Text reply in this chat\n"
+        "Context: Only the objective below is sent as the prompt. Agents attaches no files.\n"
+        f"{access}\n"
+        "A new provider call may be billed."
+    )
+
+
 def usage_label(run):
     """Format input and output token usage, preserving unknown values."""
     def format_count(value):
@@ -53,6 +74,15 @@ def usage_label(run):
     input_count = format_count(run.get("input"))
     output_count = format_count(run.get("output"))
     return f"{input_count} in · {output_count} out"
+
+
+def reported_cost_label(run):
+    """Show six decimal places for the provider's reported USD amount."""
+    micros = run.get("cost_usd_micros")
+    if type(micros) is not int or micros < 0:
+        return "—"
+    dollars, fraction = divmod(micros, 1_000_000)
+    return f"${dollars:,}.{fraction:06d}"
 
 
 def usage_subset_label(run):
