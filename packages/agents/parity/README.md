@@ -80,8 +80,15 @@ that neither can silently fall back to an unrelated new thread.
 Complete two parent turns with different markers. Select the first using
 **Fork through a completed turn**. Verify the child receives the first marker
 and the new prompt without the second marker. Restart and verify the same
-separation after continuing both chats. Cancel a lookup, page older results
-and check that changing the parent invalidates a reviewed choice.
+separation after continuing both chats. Cancel a lookup and verify that
+changing the parent invalidates a reviewed choice.
+
+For paging, use an isolated synthetic model to complete at least 65 short
+turns in a single parent thread within the 1 MiB inspection limit. With
+exactly 65 completed turns and no interruptions, check that the picker
+starts with turns 65 through 2. Choose **Older turns** and verify that only
+turn 1 remains, the previous selection clears and review requires a new
+selection. The Go fixture also checks paging across an interrupted turn.
 
 Simulate a failed terminal history commit after the provider publishes the
 fork. Remove Codex from `PATH` before rediscovering providers, keeping Go and
