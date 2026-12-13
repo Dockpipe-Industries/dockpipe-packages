@@ -353,10 +353,24 @@ func (s *outputStream) terminal(text string) {
 }
 
 func (s *outputStream) activitySink(freshThread bool) func(appserversupervisor.TransientActivity) {
+	// The protocol reader delivers snapshots serially for this invocation.
+	var lastCall appserversupervisor.TransientActivity
 	return func(activity appserversupervisor.TransientActivity) {
 		// Resumed and forked threads may include earlier turns in their totals.
 		if !freshThread {
 			activity.ThreadTokens = nil
+		}
+		if activity.UsageTotalOnly {
+			// Reissue the last display counts without run_tokens to revoke
+			// the previous estimate. Never invent counts for a first update.
+			if lastCall.ThreadTokens != nil {
+				lastCall.ThreadTokens = nil
+				s.activity(lastCall)
+			}
+			return
+		}
+		if activity.InputTokens != nil && activity.OutputTokens != nil {
+			lastCall = activity
 		}
 		s.activity(activity)
 	}

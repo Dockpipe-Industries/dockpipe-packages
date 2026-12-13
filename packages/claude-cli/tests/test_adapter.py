@@ -126,6 +126,51 @@ class AdapterTests(unittest.TestCase):
                 usage = [event for event in events if event["type"] == "usage"]
                 self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3, "run_tokens": 15}])
 
+    def test_usage_counts_cache_reads_and_writes_once(self):
+        emit = mock.Mock()
+        events = adapter.ClaudeEvents(emit)
+        events.accept({
+            "type": "result",
+            "usage": {
+                "input_tokens": 2,
+                "output_tokens": 4,
+                "cache_read_input_tokens": 16016,
+                "cache_creation_input_tokens": 9952,
+                "cache_creation": {"ephemeral_5m_input_tokens": 9952},
+            },
+        })
+        emit.assert_called_once_with("usage", input=25970, output=4, cached_input=16016, run_tokens=25974)
+
+    def test_cache_counts_preserve_zero_and_storage_limits(self):
+        emit = mock.Mock()
+        events = adapter.ClaudeEvents(emit)
+        usage = {
+            "input_tokens": 1,
+            "output_tokens": 1,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 2**63 - 2,
+        }
+        events.accept({"type": "result", "usage": usage})
+        emit.assert_called_once_with("usage", input=2**63 - 1, output=1, cached_input=0)
+
+        emit.reset_mock()
+        events = adapter.ClaudeEvents(emit)
+        usage["cache_creation_input_tokens"] += 1
+        with self.assertRaises(adapter.AdapterError):
+            events.accept({"type": "result", "usage": usage})
+        emit.assert_not_called()
+
+    def test_rejects_invalid_cache_counts(self):
+        for field in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            for invalid in (False, -1, None, "1", 1.5, 2**63):
+                with self.subTest(field=field, invalid=invalid):
+                    emit = mock.Mock()
+                    events = adapter.ClaudeEvents(emit)
+                    usage = {"input_tokens": 1, "output_tokens": 2, field: invalid}
+                    with self.assertRaises(adapter.AdapterError):
+                        events.accept({"type": "result", "usage": usage})
+                    emit.assert_not_called()
+
     def test_cost_handles_zero_precision_and_signed_storage_limit(self):
         for amount, expected in (
             (0, 0),

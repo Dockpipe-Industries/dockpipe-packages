@@ -420,6 +420,7 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			return DisconnectEventOrdering
 		}
 		s.lifecycle.tokenTotal = total
+		activity.UsageTotalOnly = params.TokenUsage.TotalTokens != nil
 		activity.InputTokens = params.TokenUsage.Last.InputTokens
 		activity.OutputTokens = params.TokenUsage.Last.OutputTokens
 		activity.CachedInputTokens = params.TokenUsage.Last.CachedInputTokens
