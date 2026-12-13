@@ -162,7 +162,7 @@ func TestForkAdoptsChildAndPersistsSeparateIdleContinuation(t *testing.T) {
 	// A real fork can copy a rollout beyond the ordinary frame limit. Only
 	// the exact outstanding stable fork reply receives the history budget.
 	childMetadata := reply["thread"].(map[string]any)
-	childMetadata["turns"] = []map[string]string{{"private": strings.Repeat("s", maxFrameBytes+8)}}
+	childMetadata["turns"] = []map[string]string{{"id": "copied", "private": strings.Repeat("s", maxFrameBytes+8)}}
 	writeForkReply(t, f.child, 5, reply)
 	outcome := awaitRecoveryResult(t, f.child, result)
 	if outcome.err != nil || outcome.reference.Session.SessionID != childID || outcome.reference.Correlation.ProcessIncarnationID != "process-new" {
@@ -178,6 +178,7 @@ func TestForkAdoptsChildAndPersistsSeparateIdleContinuation(t *testing.T) {
 	if turnRequest["threadId"] != childID || turnRequest["effort"] != f.policy.ReasoningEffort {
 		t.Fatalf("a follow-up prompt did not use the forked child: %#v", turnRequest)
 	}
+	sendNotification(t, f.child, "thread/tokenUsage/updated", `{"threadId":"forked-child-thread","turnId":"copied","tokenUsage":{"totalTokens":12}}`)
 	writeForkReply(t, f.child, 6, map[string]any{"turn": map[string]any{"id": "child-turn", "status": "inProgress"}})
 	if outcome := awaitRecoveryResult(t, f.child, turnStarted); outcome.err != nil {
 		t.Fatal(outcome.err)

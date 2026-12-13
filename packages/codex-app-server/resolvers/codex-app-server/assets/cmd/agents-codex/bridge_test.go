@@ -838,8 +838,12 @@ func runFakeCodex() error {
 			if forked {
 				thread["forkedFromId"] = params.ThreadID
 				thread["ephemeral"] = false
+				thread["turns"] = []map[string]string{{"id": "parent-turn"}}
 			}
 			response(map[string]any{"thread": thread, "cwd": params.Cwd, "approvalPolicy": params.Approval, "approvalsReviewer": params.Reviewer, "sandbox": sandbox, "model": params.Model, "modelProvider": params.Provider})
+			if forked {
+				noticeUsage(notice, threadID, "parent-turn")
+			}
 		case "skills/list":
 			choices, err := fixtureSkillReply(request)
 			if err != nil {

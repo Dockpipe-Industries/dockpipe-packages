@@ -897,12 +897,14 @@ class Backend(History):
                     provider = self.providers.get(fork["provider"])
                     conversation["native_fork_recoverable"] = bool(
                         fork["pending"] and fork["status"] == "unknown" and not conversation["archived"]
-                        and conversation["lead"] == fork["provider"] and provider and not provider.error
-                        and {"fork_recovery", "thread_fork", "resume"}.issubset(provider.capabilities)
+                        and conversation["lead"] == fork["provider"] and provider and provider.can_recover_fork
                     )
                     conversation["native_fork_mode"] = "read_only" if fork["read_only"] else "write"
                     conversation["native_fork_provider"] = fork["provider"]
-                conversation["bound_models"] = ["codex"] if conversation["id"] in pinned else []
+                bound = ["codex"] if conversation["id"] in pinned else []
+                if fork and fork["pending"] and fork["provider"] not in bound:
+                    bound.append(fork["provider"])
+                conversation["bound_models"] = bound
                 conversation["models"] = json.loads(conversation["models"])
                 conversation["reasoning"] = json.loads(conversation["reasoning"])
             return {
@@ -929,6 +931,13 @@ class Backend(History):
             """, (cid, "New conversation", time.time(), self._default()))
             return cid
 
+    def _pending_fork_provider(self, cid):
+        row = self.db.execute("""
+            SELECT r.provider FROM runs r JOIN pending_forks p ON p.run=r.id
+            WHERE r.conversation=? AND r.source='fork'
+        """, (cid,)).fetchone()
+        return row["provider"] if row else None
+
     def edit(self, cid, **changes):
         with self.lock, self.db:
             chat = self.conversation(cid)
@@ -945,6 +954,9 @@ class Backend(History):
                     if not isinstance(value, dict) or len(value) > 32:
                         raise ValueError("Invalid model selection.")
                     previous = json.loads(chat[field])
+                    pending = self._pending_fork_provider(cid)
+                    if pending and previous.get(pending, "") != value.get(pending, ""):
+                        raise ValueError("Recover the provider fork before changing its model or reasoning.")
                     if previous.get("codex", "") != value.get("codex", "") and self.db.execute(
                         "SELECT 1 FROM threads WHERE conversation=? AND provider='codex'", (cid,)
                     ).fetchone():
@@ -984,6 +996,8 @@ class Backend(History):
             provider = self._provider(provider_id)
             if provider_id != chat["lead"] and (not chat["both"] or "read_only" not in provider.capabilities):
                 raise ValueError("This provider is no longer a destination for this chat.")
+            if self._pending_fork_provider(cid) == provider_id:
+                raise ValueError("Recover the provider fork before resetting its settings.")
             if provider_id == "codex" and self.db.execute(
                 "SELECT 1 FROM threads WHERE conversation=? AND provider='codex'", (cid,)
             ).fetchone():

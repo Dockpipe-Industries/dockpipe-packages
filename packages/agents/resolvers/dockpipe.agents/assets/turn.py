@@ -302,7 +302,10 @@ def session_drained(leader):
 class Turn:
     def __init__(self, workspace: Path, provider, request, callback, *, inspection_deadline=None):
         self.workspace = workspace
-        self.command = provider.command()
+        if request.get("op") == "recover_fork":
+            self.command = provider.command(recover_fork=True)
+        else:
+            self.command = provider.command()
         if sys.platform == "linux" and request.get("op") == "thread_action":
             guard = Path(__file__).resolve().with_name("action_guard.py")
             self.command = [sys.executable, "-I", "-B", str(guard), str(provider.adapter)]

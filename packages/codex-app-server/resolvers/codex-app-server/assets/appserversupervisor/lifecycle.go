@@ -113,6 +113,7 @@ func (g *lifecycleSlot) Unlock() {
 type lifecycleState struct {
 	threadID               string
 	lastFinishedTurn       string
+	copiedUsageTurn        string
 	turnID                 string
 	itemID                 string
 	itemType               string
@@ -796,6 +797,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	}
 	s.lifecycle.deferredIdle = false
 	s.lifecycle.lastFinishedTurn = ""
+	s.lifecycle.copiedUsageTurn = ""
 	s.completedTurnText = ""
 	s.completedTurnTextRef = providersession.Correlation{}
 	s.lifecycle.turnID, s.lifecycle.itemID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.startPending = turnID, "", true, steerable, false

@@ -33,8 +33,8 @@ class ForkRecovery:
         """, (self.conversation,)).fetchone()
         if not row or row["run"] in host._reaping_turns or host.live(self.conversation):
             raise ValueError("No interrupted fork is ready for recovery in this chat.")
-        provider = host._provider(row["provider"])
-        if not {"thread_fork", "fork_recovery", "resume"}.issubset(provider.capabilities):
+        provider = host.providers.get(row["provider"])
+        if not provider or not provider.can_recover_fork:
             raise ValueError("This provider cannot recover interrupted forks.")
         return row
 
@@ -48,7 +48,7 @@ class ForkRecovery:
             turn.request.get("fork_attempt") == token for turn in host.inspections.values()
         ):
             raise ValueError("Wait for the current provider lookup to finish.")
-        provider = host._provider(self.record["provider"])
+        provider = host.providers[self.record["provider"]]
         directory = host.state / ("provider-" + provider.id)
         if directory.is_symlink() or not directory.is_dir():
             raise ValueError("The original provider state is unavailable.")

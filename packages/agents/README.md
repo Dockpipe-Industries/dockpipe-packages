@@ -526,6 +526,11 @@ must stay reusable. A missing, conflicting or already bound identity cannot
 establish a new link. A history trigger blocks new runs on unconfirmed forks
 even if an older Agents host opens the same database after a downgrade.
 
+A resolver may declare `fork_recovery_requires` as a subset of `requires`
+for local receipt lookup. When omitted, lookup requires all normal dependencies.
+Missing provider tools still prevent sends. A pending fork keeps its model
+and reasoning settings pinned until the receipt is confirmed.
+
 For resolvers advertising `fork_recovery`, the host saves a random 64-character
 lowercase hex `fork_attempt` with the pending run before dispatch. A local
 `recover_fork` request carries only `v`, `op`, `state_dir`, `fork_attempt`,

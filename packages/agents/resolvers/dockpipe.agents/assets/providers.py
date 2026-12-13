@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+from typing import Optional
 
 from turn import EFFORTS
 
@@ -46,6 +47,12 @@ class Provider:
     error: str = ""
     inspection: tuple[str, ...] = ()
     default_effort: str = ""
+    recovery_error: Optional[str] = None
+
+    @property
+    def can_recover_fork(self):
+        error = self.error if self.recovery_error is None else self.recovery_error
+        return not error and {"thread_fork", "fork_recovery", "resume"}.issubset(self.capabilities)
 
     def describe(self):
         return {
@@ -57,9 +64,14 @@ class Provider:
             "default_effort": self.default_effort,
         }
 
-    def command(self):
-        if self.error or not self.adapter.is_file():
-            raise ValueError(self.error or "The provider was removed. Reopen Agents.")
+    def command(self, *, recover_fork=False):
+        error = self.error
+        if recover_fork:
+            if not self.can_recover_fork:
+                raise ValueError(self.recovery_error or error or "This provider cannot recover interrupted forks.")
+            error = ""
+        if error or not self.adapter.is_file():
+            raise ValueError(error or "The provider was removed. Reopen Agents.")
         return [sys.executable, "-I", "-B", str(self.adapter)]
 
 
@@ -111,6 +123,10 @@ def load_provider(assets):
     if not isinstance(default_effort, str) or default_effort and default_effort not in EFFORTS:
         raise ValueError("Invalid default reasoning effort.")
 
+    recovery_tools = document.get("fork_recovery_requires", document["requires"])
+    if not isinstance(recovery_tools, list) or any(tool not in document["requires"] for tool in recovery_tools):
+        raise ValueError("Invalid fork recovery requirements.")
+
     missing = []
     for tool in document["requires"]:
         if tool == "python3":
@@ -121,9 +137,11 @@ def load_provider(assets):
         if not shutil.which(tool):
             missing.append(tool)
     error = "Missing tools: " + ", ".join(missing) if missing else ""
+    missing_recovery = [tool for tool in missing if tool in recovery_tools]
     return Provider(
         identifier, name, tuple(document["capabilities"]), adapter, error,
         inspection=tuple(sections), default_effort=default_effort,
+        recovery_error="Missing tools: " + ", ".join(missing_recovery) if missing_recovery else "",
     )
 
 

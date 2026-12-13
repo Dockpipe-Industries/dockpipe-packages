@@ -1,10 +1,13 @@
 """Check durable fork handoff when terminal delivery or local commit fails."""
 
 from dataclasses import replace
+import json
 import time
 import unittest
+from unittest.mock import patch
 
 import test_native_fork
+from providers import load_provider
 
 
 RECOVERY_FIXTURE = '''
@@ -72,6 +75,47 @@ class ForkRecoveryTests(unittest.TestCase):
         self.fixture.wait_for(child, "unknown")
         self.restart()
         return child
+
+    def test_fresh_discovery_allows_only_local_recovery_without_provider_cli(self):
+        child = self.interrupted()
+        assets = self.fixture.provider.adapter.parent
+        descriptor = {
+            "v": 1, "id": "fixture", "name": "Fixture", "command": ["python3", "adapter.py"],
+            "capabilities": self.fixture.providers["fixture"].capabilities,
+            "requires": ["python3", "go", "external-cli"],
+            "fork_recovery_requires": ["python3", "go"],
+        }
+        (assets / "agents-provider.json").write_text(json.dumps(descriptor), encoding="utf-8")
+        for available in (False, True):
+            with patch("providers.shutil.which", side_effect=lambda tool: available and tool == "go"):
+                provider = load_provider(assets)
+            self.fixture.providers["fixture"] = provider
+            self.restart()
+            with self.assertRaises(ValueError):
+                provider.command()
+            chat = next(row for row in self.host.snapshot()["conversations"] if row["id"] == child)
+            self.assertEqual(chat["native_fork_recoverable"], available)
+            if not available:
+                with self.assertRaises(ValueError):
+                    self.host.recover_fork(child)
+        self.assertTrue(self.host.recover_fork(child).result(timeout=5))
+        with self.assertRaises(ValueError):
+            self.host.send(child, "No provider available", read_only=True)
+        self.assertEqual(len(self.fixture.requests()), 3)
+
+    def test_pending_fork_keeps_model_and_reasoning_pinned(self):
+        child = self.interrupted()
+        chat = next(row for row in self.host.snapshot()["conversations"] if row["id"] == child)
+        self.assertIn("fixture", chat["bound_models"])
+        with self.assertRaises(ValueError):
+            self.host.edit(child, models={"fixture": "other"})
+        with self.assertRaises(ValueError):
+            self.host.edit(child, reasoning={"fixture": "high"})
+        with self.assertRaises(ValueError):
+            self.host.reset_unsupported_settings(child, "fixture", {})
+        self.assertTrue(self.host.recover_fork(child).result(timeout=5))
+        target = self.host.native_fork_target(child)
+        self.assertEqual((target.model, target.reasoning), ("m", "low"))
 
     def test_recovery_matches_attempt_and_provisional_thread_without_replaying_prompt(self):
         child = self.interrupted()

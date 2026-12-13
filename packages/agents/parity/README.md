@@ -78,7 +78,8 @@ read-only mode. Try an archived parent and an interrupted fork and check
 that neither can silently fall back to an unrelated new thread.
 
 Simulate a failed terminal history commit after the provider publishes the
-fork. Restart and choose **Recover provider fork…**. Assert no new model call,
+fork. Remove Codex from `PATH` before rediscovering providers, keeping Go and
+Python available. Restart and choose **Recover provider fork…**. Assert no new model call,
 a separate writer pause and exact resume. Swap the attempt, child or parent
 and require rejection. Interrupt the lookup and retry without resending.
 

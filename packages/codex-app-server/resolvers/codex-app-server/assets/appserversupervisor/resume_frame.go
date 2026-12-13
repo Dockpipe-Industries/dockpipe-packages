@@ -11,6 +11,28 @@ const (
 	maxWireFrameBytes = 16 << 20
 )
 
+// lastCopiedTurn reads only the last identity. Never retain copied items or
+// allocate a slice proportional to the number of historical turns.
+func lastCopiedTurn(history json.RawMessage) string {
+	decoder := json.NewDecoder(bytes.NewReader(history))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
+		return ""
+	}
+	var last json.RawMessage
+	for decoder.More() {
+		if decoder.Decode(&last) != nil {
+			return ""
+		}
+	}
+	var turn struct {
+		ID string `json:"id"`
+	}
+	if !uniqueJSONObjectKeys(last, "id") || json.Unmarshal(last, &turn) != nil || !validID(turn.ID) {
+		return ""
+	}
+	return turn.ID
+}
+
 // Stable resume and fork replies include saved turns. Only a reply to the
 // outstanding request can use the additional history budget. Discard the
 // history before policy checks and never replay it into conversation events.
@@ -49,9 +71,19 @@ func (c *protocolClient) projectHistory(frame []byte) ([]byte, bool) {
 	if offset < 0 || bytes.LastIndex(frame, history) != offset {
 		return nil, false
 	}
-	projected := make([]byte, 0, len(frame)-len(history)+2)
+	replacement := []byte("[]")
+	if pending.method == "thread/fork" {
+		if id := lastCopiedTurn(history); id != "" {
+			replacement, _ = json.Marshal([]map[string]string{{"id": id}})
+		}
+	}
+	size := len(frame) - len(history) + len(replacement)
+	if size >= maxFrameBytes {
+		return nil, false
+	}
+	projected := make([]byte, 0, size)
 	projected = append(projected, frame[:offset]...)
-	projected = append(projected, '[', ']')
+	projected = append(projected, replacement...)
 	projected = append(projected, frame[offset+len(history):]...)
 	return projected, true
 }
