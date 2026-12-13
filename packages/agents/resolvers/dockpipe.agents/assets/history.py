@@ -92,6 +92,12 @@ class History:
                 cached_input INTEGER,
                 reasoning_output INTEGER
             );
+            CREATE TABLE IF NOT EXISTS pending_forks (
+                run TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
+                attempt TEXT NOT NULL UNIQUE,
+                parent_thread TEXT NOT NULL,
+                provisional TEXT
+            );
             CREATE TABLE IF NOT EXISTS pending_drafts (
                 conversation TEXT PRIMARY KEY REFERENCES conversations ON DELETE CASCADE,
                 first_run TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,

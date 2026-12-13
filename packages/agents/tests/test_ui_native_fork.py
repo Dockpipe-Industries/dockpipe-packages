@@ -1,5 +1,6 @@
-"""Verify the native fork review, stale-target guards, and draft preservation."""
+"""Verify native fork review, receipt recovery, and draft preservation."""
 
+from concurrent.futures import Future
 from dataclasses import replace
 import sqlite3
 import unittest
@@ -264,3 +265,107 @@ class NativeForkTests(unittest.TestCase):
         image, _ = self.chat._image_target(self.backend.snapshot())
         self.assertFalse(image.read_only)
         self.assertFalse(self.chat._skill_send_target().read_only)
+
+    def arm_recovery(self):
+        lookup = Future()
+        self.backend.recover_fork = Mock(return_value=lookup)
+        self.backend.edit(
+            self.cid,
+            native_fork_provider="fake",
+            native_fork_recoverable=True,
+            native_fork_blocked=True,
+        )
+        self.chat.refresh()
+        return lookup
+
+    def test_recovery_review_checks_access_and_cancel_keeps_fork_blocked(self):
+        lookup = self.arm_recovery()
+        self.assertTrue(self.chat.recover_native_fork.isEnabled())
+        self.assertIn("Recover provider fork…", self.chat.setup.text())
+        self.backend.edit(self.cid, native_fork_recoverable=False)
+        self.chat.refresh()
+        self.assertFalse(self.chat.recover_native_fork.isVisible())
+        self.backend.edit(self.cid, native_fork_recoverable=True)
+        self.chat.refresh()
+        with patch.object(self.chat, "_confirm", return_value=False) as confirm:
+            self.chat.recover_native_fork.trigger()
+        self.backend.recover_fork.assert_not_called()
+        self.assertFalse(lookup.done())
+        _, description, action = confirm.call_args.args
+        self.assertIn("saved Fake provider fork receipt locally", description)
+        self.assertIn("replays no commands", description)
+        self.assertIn("transcript may be incomplete", description)
+        self.assertIn("previous writer stopped separately", description)
+        self.assertEqual(action, "Look up receipt")
+        self.assertFalse(self.chat.send.isEnabled())
+
+    def test_success_refreshes_chat_but_preserves_draft_and_writer_pause(self):
+        lookup = self.arm_recovery()
+        self.backend.state["uncertain_writer"] = "prior-writer"
+        self.chat.composer.setPlainText("Keep this draft")
+        with patch.object(self.chat, "_confirm", return_value=True):
+            self.chat.recover_native_fork.trigger()
+            self.chat._recover_provider_fork()
+        self.backend.recover_fork.assert_called_once_with(self.cid)
+        self.assertIn("Looking up the saved", self.chat.setup.text())
+        self.assertFalse(self.chat.recover_native_fork.isEnabled())
+        self.assertFalse(self.chat.send.isEnabled())
+        self.backend.edit(self.cid, native_fork_blocked=False, native_fork_recoverable=False)
+        lookup.set_result(True)
+        self.chat.refresh()
+        self.assertFalse(self.chat.recover_native_fork.isVisible())
+        self.assertIn("Provider fork recovered", self.chat.setup.text())
+        self.assertIn("Workspace writes are paused", self.chat.setup.text())
+        self.assertTrue(self.chat.confirm_writer.isEnabled())
+        self.assertFalse(self.chat.send.isEnabled())
+        self.assertEqual(self.chat.composer.draft_text(), "Keep this draft")
+        self.assertEqual(self.backend.calls, [])
+        self.backend.fork_thread.assert_not_called()
+
+    def test_completion_failure_allows_explicit_retry_in_same_chat(self):
+        lookup = self.arm_recovery()
+        with patch.object(self.chat, "_confirm", return_value=True):
+            self.chat.recover_native_fork.trigger()
+        lookup.set_exception(ValueError("The saved fork receipt is unavailable."))
+        self.chat.refresh()
+        self.assertEqual(self.chat.flash.text(), "The saved fork receipt is unavailable.")
+        self.assertTrue(self.chat.recover_native_fork.isEnabled())
+        self.assertFalse(self.chat.send.isEnabled())
+        self.backend.recover_fork.assert_called_once()
+
+    def test_navigation_during_confirmation_aborts_before_lookup(self):
+        self.arm_recovery()
+        other = self.backend.create()
+
+        def navigate(*_):
+            self.backend.focus(other)
+            return True
+
+        with patch.object(self.chat, "_confirm", side_effect=navigate):
+            self.chat.recover_native_fork.trigger()
+        self.assertEqual(self.chat.conversation_id, other)
+        self.backend.recover_fork.assert_not_called()
+
+    def test_pending_lookup_cannot_duplicate_after_switch_and_does_not_flash_on_other_chat(self):
+        lookup = self.arm_recovery()
+        self.assertTrue(lookup.set_running_or_notify_cancel())
+        other = self.backend.create()
+        with patch.object(self.chat, "_confirm", return_value=True):
+            self.chat.recover_native_fork.trigger()
+            self.chat._open_thread(other)
+            self.chat._open_thread(self.cid)
+            self.assertFalse(self.chat.recover_native_fork.isEnabled())
+            self.chat._recover_provider_fork()
+        self.chat._open_thread(other)
+        lookup.set_exception(ValueError("Error from the original chat."))
+        self.chat.refresh()
+        self.assertEqual(self.chat.conversation_id, other)
+        self.assertTrue(self.chat.flash.isHidden())
+        self.backend.recover_fork.assert_called_once()
+
+    def test_close_cancels_lookup_that_has_not_started(self):
+        lookup = self.arm_recovery()
+        with patch.object(self.chat, "_confirm", return_value=True):
+            self.chat.recover_native_fork.trigger()
+        self.chat.close()
+        self.assertTrue(lookup.cancelled())

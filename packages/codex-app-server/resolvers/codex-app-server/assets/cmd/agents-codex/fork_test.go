@@ -29,7 +29,8 @@ func scriptedFork(t *testing.T, request inputMessage) []outputMessage {
 		Model     string          `json:"model,omitempty"`
 		Reasoning string          `json:"reasoning,omitempty"`
 		Parent    json.RawMessage `json:"fork_thread"`
-	}{request.Version, request.Operation, request.Prompt, request.ReadOnly, request.StateDir, request.Model, request.Reasoning, request.ForkThread}
+		Attempt   json.RawMessage `json:"fork_attempt,omitempty"`
+	}{request.Version, request.Operation, request.Prompt, request.ReadOnly, request.StateDir, request.Model, request.Reasoning, request.ForkThread, request.ForkAttempt}
 	return scriptedTurnWithInput(t, func(writer io.Writer) error {
 		return json.NewEncoder(writer).Encode(frame)
 	}, func(outputMessage) ([]inputMessage, bool) { return nil, false })

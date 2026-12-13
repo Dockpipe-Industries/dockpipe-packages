@@ -8,6 +8,7 @@ import base64
 import binascii
 import json
 import re
+import secrets
 import sqlite3
 from pathlib import Path
 import threading
@@ -15,6 +16,7 @@ import time
 import unicodedata
 import uuid
 
+from fork_recovery import ForkRecovery
 from history import History, LIVE
 from terminal_output import TerminalOutput
 from turn import EFFORTS, MAX_INSPECTION_SECONDS, Turn
@@ -882,14 +884,22 @@ class Backend(History):
                 "SELECT DISTINCT conversation FROM threads WHERE provider='codex'"
             )}
             forks = {row["conversation"]: row for row in self.db.execute("""
-                SELECT conversation,provider,status,read_only FROM runs WHERE source='fork'
+                SELECT r.conversation,r.provider,r.status,r.read_only,p.run AS pending
+                FROM runs r LEFT JOIN pending_forks p ON p.run=r.id WHERE r.source='fork'
             """)}
             for conversation in conversations:
                 fork = forks.get(conversation["id"])
                 conversation["native_fork_blocked"] = fork is not None and fork["status"] != "success"
                 conversation["native_fork_mode"] = ""
                 conversation["native_fork_provider"] = ""
+                conversation["native_fork_recoverable"] = False
                 if fork:
+                    provider = self.providers.get(fork["provider"])
+                    conversation["native_fork_recoverable"] = bool(
+                        fork["pending"] and fork["status"] == "unknown" and not conversation["archived"]
+                        and conversation["lead"] == fork["provider"] and provider and not provider.error
+                        and {"fork_recovery", "thread_fork", "resume"}.issubset(provider.capabilities)
+                    )
                     conversation["native_fork_mode"] = "read_only" if fork["read_only"] else "write"
                     conversation["native_fork_provider"] = fork["provider"]
                 conversation["bound_models"] = ["codex"] if conversation["id"] in pinned else []
@@ -1398,16 +1408,28 @@ class Backend(History):
                 json.dumps({provider.id: current.model} if current.model else {}),
                 json.dumps({provider.id: current.reasoning} if current.reasoning else {}),
             ))
+            if "fork_recovery" in provider.capabilities:
+                request["fork_attempt"] = secrets.token_hex(32)
             rid, turn = self._schedule(cid, provider, prompt, request, source="fork")
+            if "fork_attempt" in request:
+                self.db.execute("""
+                    INSERT INTO pending_forks (run,attempt,parent_thread) VALUES (?,?,?)
+                """, (rid, request["fork_attempt"], current.thread))
             mode = "read-only" if current.read_only else "workspace write"
             self.append(rid, "system", f"Requested a native fork of chat {current.conversation[:6]} ({mode}).")
             try:
                 self._start([(rid, turn)])
             except WorkerStartError:
+                self.db.execute("DELETE FROM pending_forks WHERE run=?", (rid,))
                 # The failed run and its objective are already committed. Open
                 # that transcript instead of reporting a lost or unsent draft.
                 return cid
             return cid
+
+    def recover_fork(self, conversation_id):
+        """Verify a durable child receipt locally, without submitting a prompt."""
+        with self.lock:
+            return ForkRecovery(self, conversation_id).start()
 
     def review(self, cid, expected_lead, target, *, expected_settings=None):
         """Start one read-only native review using the lead's saved settings.
@@ -1810,6 +1832,8 @@ class Backend(History):
                         not child or event.get("thread") != child or not self._bind_thread(run, turn, child)
                     ):
                         status = "unknown"
+                    if status != "unknown":
+                        self.db.execute("DELETE FROM pending_forks WHERE run=?", (rid,))
                     if status != "success":
                         self.append(
                             rid, "system",
@@ -1858,6 +1882,7 @@ class Backend(History):
                     child = event["thread"]
                     if not THREAD_ID.fullmatch(child) or child == turn.request["fork_thread"] or turn.fork_child:
                         raise ValueError("Invalid forked provider thread.")
+                    self.db.execute("UPDATE pending_forks SET provisional=? WHERE run=?", (child, rid))
                     turn.fork_child = child
                 elif run["source"] == "review":
                     expected = turn.request.get("thread") or turn.review_thread

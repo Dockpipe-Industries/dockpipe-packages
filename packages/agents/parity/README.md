@@ -34,7 +34,7 @@ model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
 resume, cancel, model, reasoning, read_only, review, steer, approval, question, question_forms, image,
-images, skill_input, thread_fork, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
+images, skill_input, thread_fork, fork_recovery, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
@@ -76,6 +76,11 @@ native ID. Restart Agents. Continue both branches in their original access
 mode and verify the parent never receives the child's messages. Repeat in
 read-only mode. Try an archived parent and an interrupted fork and check
 that neither can silently fall back to an unrelated new thread.
+
+Simulate a failed terminal history commit after the provider publishes the
+fork. Restart and choose **Recover provider fork…**. Assert no new model call,
+a separate writer pause and exact resume. Swap the attempt, child or parent
+and require rejection. Interrupt the lookup and retry without resending.
 
 ## Repeatable offline checks
 

@@ -19,6 +19,7 @@ MAX_SECONDS = 30 * 60
 CANCEL_CONFIRM_SECONDS = 6
 # A source adapter can probe its toolchain for 10 seconds and build for 120.
 MAX_INSPECTION_SECONDS = 10 + 120 + 30
+INSPECTIONS = ("inspect", "thread_action", "recover_fork")
 TERMINAL = {"success", "failure", "cancelled", "unknown"}
 _STDOUT_CHUNK_BYTES = 16 * 1024
 _STDOUT_WAIT_SECONDS = 0.05
@@ -311,7 +312,7 @@ class Turn:
         self.received_thread = False
         self.review_thread = None
         self.fork_child = None
-        self.inspection = request.get("op") in ("inspect", "thread_action")
+        self.inspection = request.get("op") in INSPECTIONS
         self.callback = callback
         self.process = None
         self.parent_run = ""
@@ -364,9 +365,9 @@ class Turn:
             if operation == "start" and self.stopping:
                 self.cancelled_before_launch = True
                 return False
-            if operation in ("inspect", "thread_action") and self._inspection_stopped_locked():
+            if operation in INSPECTIONS and self._inspection_stopped_locked():
                 return False
-            if operation in ("start", "inspect", "thread_action"):
+            if operation == "start" or operation in INSPECTIONS:
                 self.dispatch_started = True
             return True
 

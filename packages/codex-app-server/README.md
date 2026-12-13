@@ -188,6 +188,28 @@ Bind the child only when `done` reports success with the same child ID after
 its continuation has been published. An unknown or failed attempt must not
 automatically replay the prompt or adopt the parent as the child.
 
+The `fork_recovery` capability accepts an optional `fork_attempt` on the fork
+start. Generate a new random 64-character lowercase hexadecimal token for each
+reviewed attempt. Legacy standalone starts can omit it. A token is single-use
+even when setup fails. Its private empty used marker follows the retention
+policy of stable continuation lock files.
+
+After native success and verified idle shutdown, the bridge prepares a bounded
+private receipt before promoting the child continuation. It binds the token,
+workspace, parent, access mode and child to the exact claim and supervision
+evidence. It stores no prompt, attachment or provider response. The receipt
+lives in that attempt's evidence directory and retires with the generation.
+
+If the host loses the final receipt, send `recover_fork` with exactly `v: 1`,
+`op: "recover_fork"`, `state_dir`, `fork_attempt`, `fork_thread` and `read_only`.
+This local operation starts no provider and replays no prompt. A matching
+published child returns one `done` with `status: "success"`, `id` equal to the
+attempt token and `thread` equal to the child. All other cases return failure
+without a child acknowledgment. A prepared or staged-only claim cannot recover.
+Recovery remains available while the exact published generation exists,
+including after a long offline period. Consuming or advancing that continuation
+makes the old receipt unusable.
+
 ## Provider thread changes
 
 The `thread_actions` capability adds an explicit `thread_action` request

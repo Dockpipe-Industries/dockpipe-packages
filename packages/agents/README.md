@@ -67,6 +67,14 @@ the child, further sends in that chat are blocked. Check the provider for a
 possibly created thread before retrying from the source chat. Copying selected
 text to a new draft remains available without a native fork.
 
+If an interruption prevented the host from recording the fork, reopen Agents
+and choose **Chat options → Recover provider fork…** in the affected chat.
+A compatible resolver checks its local receipt for this attempt. If the saved
+child still matches, Agents reconnects without sending a message. The local
+transcript may be incomplete. A workspace writer pause stays in place until
+you verify the previous writer stopped. Missing or mismatched receipts leave
+the chat blocked. Recovery is unavailable for forks made before receipt support.
+
 With a compatible lead, choose **Chat options → Provider catalog → Provider
 threads** to browse its indexed conversations in the current workspace.
 Search by title or switch to archived threads when available. Providers
@@ -515,6 +523,15 @@ repeat it on successful `done` only after saving the continuation. The parent
 must stay reusable. A missing, conflicting or already bound identity cannot
 establish a new link. A history trigger blocks new runs on unconfirmed forks
 even if an older Agents host opens the same database after a downgrade.
+
+For resolvers advertising `fork_recovery`, the host saves a random 64-character
+lowercase hex `fork_attempt` with the pending run before dispatch. A local
+`recover_fork` request carries only `v`, `op`, `state_dir`, `fork_attempt`,
+`fork_thread` and `read_only`. Return one successful `done` with `id` matching
+the attempt and `thread` naming its verified, published child. The adapter
+must verify the parent, workspace, access mode and current saved continuation.
+Agents checks any previously observed child ID and updates history in one
+transaction. This lookup must never launch a new provider turn.
 
 ## Verification
 

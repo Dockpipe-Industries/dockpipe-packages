@@ -1,5 +1,6 @@
 """Qt entry point for the Agents conversation and dashboard surfaces."""
 
+from concurrent.futures import CancelledError
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
@@ -83,6 +84,8 @@ class ConversationWindow(AgentsSurface):
         self._file_search_target = None
         self._skill_picker = None
         self._skill_target = None
+        self._fork_recovery = None
+        self._recovered_fork = None
         self.setWindowTitle("Agents")
         self.resize(1000, 690)
 
@@ -167,6 +170,7 @@ class ConversationWindow(AgentsSurface):
         self.find_transcript.setShortcut(QKeySequence.StandardKey.Find)
         self.fork = menu.addAction("Fork selected text into new draft…", self._fork_selection)
         self.fork_native_thread = menu.addAction("Fork provider thread…", self._fork_provider_thread)
+        self.recover_native_fork = menu.addAction("Recover provider fork…", self._recover_provider_fork)
         self.view_terminal = menu.addAction("Command output…", self._open_terminal)
         self.review_updates = menu.addAction("Review plans and diffs…", self._open_activity_previews)
         self.start_review = menu.addAction("Start code review…", self._start_code_review)
@@ -321,6 +325,10 @@ class ConversationWindow(AgentsSurface):
             self._model_dirty = False
 
         self.composer.cancel_attachment()
+        if self._fork_recovery is not None:
+            _, lookup = self._fork_recovery
+            self._fork_recovery = None
+            lookup.cancel()
         super().closeEvent(event)
 
     def hideEvent(self, event):
@@ -335,6 +343,7 @@ class ConversationWindow(AgentsSurface):
     def refresh(self, *, selected_chat=None):
         """Refresh local state before applying a chat selection or dashboard deep link."""
         modal_open = QApplication.activeModalWidget() is not None
+        recovery_ready = self._fork_recovery is not None and self._fork_recovery[1].done()
         try:
             if selected_chat is not None:
                 # Hold the observed dashboard link until the manual selection succeeds.
@@ -366,6 +375,8 @@ class ConversationWindow(AgentsSurface):
         if self.conversation_id not in self._conversations:
             self._select(self._latest_thread())
 
+        if recovery_ready:
+            self._finish_fork_recovery()
         self._render_chat(run_to_focus)
         return selected_chat is None or selected
 
@@ -522,13 +533,20 @@ class ConversationWindow(AgentsSurface):
         if self._uncertain_action():
             message = f"{message}\n{INTERRUPTED_ACTION_NOTICE}" if message else INTERRUPTED_ACTION_NOTICE
         fork_notice = ""
-        if conversation.get("native_fork_blocked"):
+        if self._fork_recovery is not None and self._fork_recovery[0] == self.conversation_id:
+            fork_notice = "Looking up the saved provider fork receipt…"
+        elif conversation.get("native_fork_blocked"):
             if self._conversation_has_live_runs(conversation):
                 fork_notice = UNCONFIRMED_FORK_NOTICE
+            elif self._can_recover_fork(conversation):
+                fork_notice = "Use Chat options → Recover provider fork… to look up the saved receipt."
             else:
                 fork_notice = "The provider did not confirm this fork. Start a new chat to send another message."
         elif self._is_read_only_fork(conversation):
             fork_notice = "Use Send read-only to continue the provider fork. Regular Send uses a separate history."
+        if self._recovered_fork is not None and self._recovered_fork == self.conversation_id:
+            recovered = "Provider fork recovered. The local transcript may be incomplete."
+            fork_notice = f"{recovered}\n{fork_notice}" if fork_notice else recovered
         if fork_notice:
             message = f"{message}\n{fork_notice}" if message else fork_notice
         recovery = self._snapshot.get("recovery_warning")
@@ -861,6 +879,9 @@ class ConversationWindow(AgentsSurface):
         provider = self._providers.get(conversation.get("lead"), {})
         self.fork_native_thread.setVisible(self._provider_supports_native_fork(provider))
         self.fork_native_thread.setEnabled(self._native_fork_target() is not None)
+        can_recover = self._can_recover_fork(conversation)
+        self.recover_native_fork.setVisible(can_recover)
+        self.recover_native_fork.setEnabled(can_recover and self._fork_recovery is None)
         supports_review = self._provider_supports_review(provider)
         self.start_review.setVisible(supports_review)
         self.start_review.setEnabled(self._code_review_context() is not None)
@@ -910,6 +931,8 @@ class ConversationWindow(AgentsSurface):
         source = self._flash_source
         if isinstance(source, tuple) and source[:2] == ("linked_run", self.conversation_id):
             self._clear_error(source)
+        self._clear_error(("fork_recovery", self.conversation_id))
+        self._recovered_fork = None
         self.conversation_id = identity
         self._linked_run = None
         self._model_dirty = False
@@ -1109,6 +1132,70 @@ class ConversationWindow(AgentsSurface):
             self.composer.setFocus()
         else:
             self._show_error("The fork chat was created. Select it from Chats when local history is available.")
+
+    def _can_recover_fork(self, conversation):
+        return (
+            bool(conversation.get("native_fork_blocked") and conversation.get("native_fork_recoverable"))
+            and not self._conversation_has_live_runs(conversation)
+            and callable(getattr(self.backend, "recover_fork", None))
+        )
+
+    def _recover_provider_fork(self):
+        identity = self.conversation_id
+        if self._fork_recovery is not None or not self._can_recover_fork(self._conversation()):
+            return
+        if not self.refresh() or identity != self.conversation_id or not self._can_recover_fork(self._conversation()):
+            return
+
+        conversation = self._conversation()
+        fork_provider = conversation.get("native_fork_provider")
+        provider = provider_name(self._providers, fork_provider)
+        title = conversation.get("title") or "New conversation"
+        description = (
+            f"Look up the saved {provider} fork receipt locally and link it to “{title}”. "
+            "Recovery sends no prompt and replays no commands. The local transcript may be incomplete.\n\n"
+            "If workspace writes are paused, confirm the previous writer stopped separately in Workspace settings."
+        )
+        if not self._confirm("Recover provider fork", description, "Look up receipt"):
+            return
+        if not self.refresh():
+            return
+        switching_chat = self._pending_focus and self._pending_focus[0] != identity
+        if (
+            identity != self.conversation_id or switching_chat or self._fork_recovery is not None
+            or not self._can_recover_fork(self._conversation())
+            or fork_provider != self._conversation().get("native_fork_provider")
+        ):
+            self._show_error("The selected fork changed. Review the recovery again.")
+            return
+
+        source = ("fork_recovery", identity)
+        try:
+            lookup = self.backend.recover_fork(identity)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error), source=source)
+            return
+        self._clear_error(source)
+        self._fork_recovery = (identity, lookup)
+        self.refresh()
+
+    def _finish_fork_recovery(self):
+        identity, lookup = self._fork_recovery
+        self._fork_recovery = None
+        if identity != self.conversation_id or identity not in self._conversations:
+            return
+        source = ("fork_recovery", identity)
+        try:
+            recovered = lookup.result()
+        except CancelledError:
+            self._show_error("Provider fork recovery was cancelled.", source=source)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error), source=source)
+        else:
+            if recovered:
+                self._recovered_fork = identity
+            else:
+                self._show_error("The provider fork could not be recovered.", source=source)
 
     def _focus_search(self):
         self.show_threads.setChecked(True)

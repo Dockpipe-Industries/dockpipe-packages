@@ -14,13 +14,16 @@ func (message inputMessage) forkParent(line []byte) (string, error) {
 	}
 	for key := range fields {
 		switch key {
-		case "v", "op", "prompt", "read_only", "model", "reasoning", "state_dir", "question_forms", "fork_thread":
+		case "v", "op", "prompt", "read_only", "model", "reasoning", "state_dir", "question_forms", "fork_thread", "fork_attempt":
 		default:
 			return "", errors.New("unexpected fork request field")
 		}
 	}
 	if message.Operation != "start" || !validText(message.Prompt) {
 		return "", errors.New("fork requires an ordinary prompt")
+	}
+	if _, err := message.forkAttemptID(); err != nil {
+		return "", err
 	}
 	return message.forkParentID()
 }

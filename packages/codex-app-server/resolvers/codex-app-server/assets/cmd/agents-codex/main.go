@@ -50,6 +50,7 @@ type adapter struct {
 	reservation     *idleReservation
 	forkReservation *idleReservation
 	forkParent      string
+	forkAttempt     string
 	state           string
 	thread          string
 	model           string
@@ -93,9 +94,14 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	var inspectionRequest appserversupervisor.InspectionRequest
 	var inspectionCursor string
 	switch request.Operation {
+	case "recover_fork":
+		// Closed local recovery frame was validated before any provider work.
 	case "thread_action":
 		// Validated separately above.
 	case "start":
+		if request.ForkAttempt != nil && request.ForkThread == nil {
+			return terminal("failure", "A fork attempt requires its native parent.")
+		}
 		if request.ForkThread != nil {
 			if _, err := request.forkParent(line); err != nil {
 				return terminal("failure", "Invalid Codex fork request.")
@@ -132,7 +138,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		request.Image = nil
 		request.Images = nil
 	case "inspect":
-		if request.ForkThread != nil || request.SkillID != nil || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
+		if request.ForkAttempt != nil || request.ForkThread != nil || request.SkillID != nil || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
 			request.Reasoning != "" || request.ReadOnly || request.ID != "" ||
 			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.Images != nil || request.TerminalOutput {
 			return terminal("failure", "Invalid Codex inspection request.")
@@ -152,6 +158,9 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	workspace, err = filepath.EvalSymlinks(workspace)
 	if err != nil {
 		return terminal("failure", "Could not resolve the current workspace.")
+	}
+	if request.Operation == "recover_fork" {
+		return recoverFork(ctx, workspace, request)
 	}
 	if !reviewWorkspaceAvailable(workspace, prompt.review) {
 		return terminal("failure", "Open a Git checkout to review a branch or commit.")
@@ -226,6 +235,10 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 		model = appserversupervisor.PinnedModel
 	}
 	claim := idleClaim{Evidence: "evidence-" + process, Directory: process, Model: model, Reasoning: appserversupervisor.PinnedReasoningEffort, ReadOnly: request.ReadOnly}
+	forkAttempt, err := request.forkAttemptID()
+	if err != nil {
+		return nil, err
+	}
 	var reservation *idleReservation
 	var forkReservation *idleReservation
 	var forkParent string
@@ -254,6 +267,18 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	policy, err := appserversupervisor.AgentLifecyclePolicy(workspace, claim.Model, claim.Reasoning, claim.ReadOnly)
 	if err != nil {
 		return nil, errors.Join(errors.New("The requested Codex workspace or model policy is invalid."), finishReservations(reservation, forkReservation))
+	}
+	keepForkAttempt := false
+	if forkAttempt != "" {
+		claim.Directory, err = allocateForkAttempt(state, workspace, forkAttempt)
+		if err != nil {
+			return nil, errors.Join(errors.New("This Codex fork attempt cannot be reused."), finishReservations(reservation, forkReservation))
+		}
+		defer func() {
+			if !keepForkAttempt {
+				discardAttempt(state, claim.Directory)
+			}
+		}()
 	}
 	deadlines := appserversupervisor.Deadlines{Startup: 15 * time.Second, Request: providerRequestDeadline, Liveness: 3 * time.Minute, Shutdown: 1500 * time.Millisecond, Kill: 2 * time.Second}
 	initialization := appserversupervisor.InitializationConfig{
@@ -289,6 +314,7 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 			return nil, errors.Join(err, finishReservations(reservation, forkReservation))
 		}
 	}
+	keepForkAttempt = true
 	return &adapter{
 		review:          request.Review != nil,
 		supervisor:      supervisor,
@@ -298,6 +324,7 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 		reservation:     reservation,
 		forkReservation: forkReservation,
 		forkParent:      forkParent,
+		forkAttempt:     forkAttempt,
 		state:           state,
 		thread:          request.Thread,
 		model:           request.Model,
@@ -835,7 +862,14 @@ func (a *adapter) finalizeContinuation(active setupResult,
 	// The caller's wait can expire independently. A failed stage leaves both
 	// evidence sets and the consumed anchor intact.
 	path := claimPath(a.state, a.policy.Workspace, active.turn.Session.SessionID)
-	_, err := publishSuccessor(path, a.claim, a.reservation)
+	var err error
+	if a.forkAttempt != "" && completed.Status == "success" {
+		_, err = publishSuccessorPrepared(path, a.claim, a.reservation, func(claim idleClaim) error {
+			return a.prepareForkProof(active.turn.Session.SessionID, claim)
+		})
+	} else {
+		_, err = publishSuccessor(path, a.claim, a.reservation)
+	}
 	if a.reservation != nil {
 		err = errors.Join(err, a.reservation.lock.Close())
 	}
