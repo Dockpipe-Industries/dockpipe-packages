@@ -1289,7 +1289,7 @@ class ConversationWindow(AgentsSurface):
         capabilities = lead.get("capabilities", ())
         supports_image = "image" in capabilities
         supports_images = supports_image and "images" in capabilities
-        lead_send_available = ready and (not writes_paused or read_only_available)
+        lead_send_available = ready and (read_only_available or not (writes_paused or read_only_fork))
         self.send_image.setText("Send images…" if supports_images else "Send image…")
         self.send_image.setVisible(supports_image)
         self.send_image.setEnabled(lead_send_available and supports_image)
@@ -1374,7 +1374,7 @@ class ConversationWindow(AgentsSurface):
         draft = self.composer.draft_text()
         writes_paused = bool(snapshot.get("active_writer") or snapshot.get("uncertain_writer"))
         if read_only is None:
-            read_only = writes_paused
+            read_only = writes_paused or self._is_read_only_fork(conversation)
         if (
             not conversation
             or snapshot.get("uncertain_action")
@@ -1455,7 +1455,7 @@ class ConversationWindow(AgentsSurface):
         draft = self.composer.draft_text()
         writes_paused = bool(self._snapshot.get("active_writer") or self._snapshot.get("uncertain_writer"))
         if read_only is None:
-            read_only = writes_paused
+            read_only = writes_paused or self._is_read_only_fork(chat)
         if (
             not chat or chat.get("archived") or self._conversation_has_live_runs(chat)
             or chat.get("native_fork_blocked")

@@ -242,3 +242,25 @@ class NativeForkTests(unittest.TestCase):
         self.chat.refresh()
         self.assertEqual(self.chat.send.text(), "Send")
         self.assertFalse(self.chat.send_read_only.isVisible())
+
+    def test_skill_and_image_follow_derived_fork_mode_without_a_busy_writer(self):
+        self.provider["capabilities"].extend(("read_only", "image", "images", "skill_input"))
+        self.backend.edit(self.cid, native_fork_provider="fake", native_fork_mode="read_only", draft="Review this")
+        self.chat.refresh()
+
+        image, _ = self.chat._image_target(self.backend.snapshot(), require_multiple=True)
+        self.assertTrue(image.read_only)
+        self.assertTrue(self.chat._skill_send_target().read_only)
+
+        self.provider["capabilities"].remove("read_only")
+        self.chat.refresh()
+        self.assertIsNone(self.chat._image_target(self.backend.snapshot())[0])
+        self.assertIsNone(self.chat._skill_send_target())
+        self.assertFalse(self.chat.send_image.isEnabled())
+        self.assertFalse(self.chat.send_skill.isEnabled())
+
+        self.backend.edit(self.cid, native_fork_provider="other")
+        self.chat.refresh()
+        image, _ = self.chat._image_target(self.backend.snapshot())
+        self.assertFalse(image.read_only)
+        self.assertFalse(self.chat._skill_send_target().read_only)

@@ -61,7 +61,8 @@ chat containing the new exchange and leaves the original draft and history intac
 The two chats still share the same workspace files.
 
 Continue with the same access mode. **Send read-only** resumes a read-only
-fork. Regular Send uses separate writable history. If the provider cannot confirm
+fork. Image and skill follow-ups also use the read-only fork when its provider
+is the lead. Regular Send uses separate writable history. If the provider cannot confirm
 the child, further sends in that chat are blocked. Check the provider for a
 possibly created thread before retrying from the source chat. Copying selected
 text to a new draft remains available without a native fork.

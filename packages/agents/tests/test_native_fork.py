@@ -82,9 +82,20 @@ class NativeForkTests(unittest.TestCase):
     def wait_for(self, cid, status):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            runs = [run for run in self.backend.snapshot()["runs"] if run["conversation"] == cid]
+            snapshot = self.backend.snapshot()
+            runs = [run for run in snapshot["runs"] if run["conversation"] == cid]
             if runs and runs[0]["status"] == status:
-                return runs[0]
+                run = runs[0]
+                if status == "success" and not run["read_only"] and snapshot["uncertain_writer"]:
+                    # The fixture exits without descendants. Hosts without
+                    # Linux session evidence require explicit confirmation.
+                    self.assertEqual(snapshot["uncertain_writer"], run["id"])
+                    cleanup = self.backend._reaping_turns.get(run["id"])
+                    if cleanup:
+                        cleanup.worker.join(timeout=2)
+                        self.assertFalse(cleanup.worker.is_alive())
+                    self.backend.confirm_writer_stopped(run["id"])
+                return run
             time.sleep(0.01)
         self.fail(f"Expected {status}, saw {runs}")
 
@@ -96,6 +107,15 @@ class NativeForkTests(unittest.TestCase):
         self.assertEqual(target.thread, "parent")
         self.assertEqual(target.read_only, read_only)
         return target
+
+    def test_fixture_can_continue_without_automatic_session_proof(self):
+        with patch("turn.session_drained", return_value=False):
+            child = self.backend.fork_thread(self.prepare(), "Fork without automatic release")
+            self.wait_for(child, "success")
+            self.assertFalse(self.backend.snapshot()["uncertain_writer"])
+            self.backend.send(child, "Continue")
+            self.wait_for(child, "success")
+            self.assertEqual(self.requests()[-1]["thread"], "child")
 
     def test_separate_children_and_exact_resume_after_restart(self):
         target = self.prepare()
