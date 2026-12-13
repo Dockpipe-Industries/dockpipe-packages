@@ -1,5 +1,6 @@
 """Portable protocol and process ownership tests using a fake installed CLI."""
 
+from contextlib import contextmanager
 import errno
 import importlib.util
 import io
@@ -24,6 +25,24 @@ spec = importlib.util.spec_from_file_location("claude_cli_adapter", ADAPTER)
 adapter = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = adapter
 spec.loader.exec_module(adapter)
+
+
+@contextmanager
+def blocked_output_pipe():
+    """Keep the read end open without draining a single provider frame."""
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb"), os.fdopen(writer, "wb", buffering=0) as output:
+        os.set_blocking(writer, False)
+        # A pipe may have space for a short terminal event even when a
+        # block-sized write would block. Fill that final gap as well.
+        for chunk in (b"x" * 4096, b"x"):
+            while True:
+                try:
+                    os.write(writer, chunk)
+                except BlockingIOError:
+                    break
+        os.set_blocking(writer, True)
+        yield output
 
 
 class AdapterTests(unittest.TestCase):
@@ -794,12 +813,12 @@ class AdapterTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX child liveness probe")
     def test_blocked_output_cannot_prevent_child_cleanup(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, blocked_output_pipe() as output:
             pid = Path(directory) / "pid"
             environment = {**os.environ, "FAKE_CLAUDE_SCENARIO": "flood", "FAKE_CLAUDE_PID": str(pid)}
             with subprocess.Popen(
                 [sys.executable, str(Path(__file__).with_name("launch_fixture.py"))],
-                env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                env=environment, stdin=subprocess.PIPE, stdout=output,
             ) as process:
                 try:
                     process.stdin.write(b'{"v":1,"op":"start","prompt":"test"}\n')
@@ -808,6 +827,8 @@ class AdapterTests(unittest.TestCase):
                         if pid.exists() and pid.stat().st_size:
                             break
                         time.sleep(0.02)
+                    else:
+                        self.fail("Claude fixture did not report its PID before cancellation")
                     process.stdin.write(b'{"op":"cancel"}\n')
                     process.stdin.flush()
                     self.assertNotEqual(process.wait(timeout=6), 0)
