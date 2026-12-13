@@ -177,14 +177,17 @@ func TestChoiceLabelsKeepTheirReferences(t *testing.T) {
 	prompt := providersession.UserInputPrompt{
 		Options: []providersession.UserInputOption{
 			{OptionRef: "one", Label: "us"},
-			{OptionRef: "two", Label: " US ", Description: "Country"},
+			{OptionRef: "two", Label: " \u200bUS ", Description: "Country"},
 			{OptionRef: "three", Label: "[2] US"},
 			{OptionRef: "four", Label: long},
 			{OptionRef: "five", Label: strings.ToLower(long)},
+			{OptionRef: "six", Label: "\u200b"},
+			{OptionRef: "seven", Label: "Option 6"},
 		},
 	}
 	options := projectField(prompt).Options
-	if options[0].Label != "us" || options[1].Label != "[3] US" || options[2].Label != "[2] US" {
+	if options[0].Label != "us" || options[1].Label != "[3] US" || options[2].Label != "[2] US" ||
+		options[5].Label != "Option 6" || options[6].Label != "[7] Option 6" {
 		t.Fatalf("unexpected display labels: %+v", options)
 	}
 	for index, option := range options {

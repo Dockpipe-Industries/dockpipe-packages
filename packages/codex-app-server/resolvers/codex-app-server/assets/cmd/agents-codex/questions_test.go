@@ -39,7 +39,7 @@ func TestBridgeRelaysBoundedQuestionsAndExactAnswers(t *testing.T) {
 		wrongChoice := "missing-choice"
 		if firstID == "" {
 			if message.Text != "Choose one option." || len(options) != 2 ||
-				options[0].Label != "Alpha" || options[1].Label != "Beta" ||
+				options[0].Label != "View details" || options[1].Label != "Beta" ||
 				options[0].Description != "" || options[1].Description != "" ||
 				options[0].ID == "" || options[1].ID == "" || options[0].ID == options[1].ID {
 				t.Fatalf("incorrect choice projection: %+v", message)
@@ -377,7 +377,7 @@ func sendFakeQuestion(encoder *json.Encoder, threadID, turnID string, requestID 
 	questionID := "native-question-choice"
 	summary := "Choose one\n  option."
 	var options any = []map[string]string{
-		{"label": " Alpha  ", "description": "native-only-description A"},
+		{"label": " View\u200b details  ", "description": "native-only-description A"},
 		{"label": "Beta", "description": "native-only-description B"},
 	}
 	if requestID == 81 {
@@ -402,7 +402,7 @@ func verifyFakeAnswer(id uint64, raw json.RawMessage, expectedID uint64) error {
 			Answers []string `json:"answers"`
 		} `json:"answers"`
 	}
-	questionID, expectedAnswer := "native-question-choice", " Alpha  "
+	questionID, expectedAnswer := "native-question-choice", " View\u200b details  "
 	if expectedID == 81 {
 		questionID, expectedAnswer = "native-question-text", fixtureAnswer
 	}

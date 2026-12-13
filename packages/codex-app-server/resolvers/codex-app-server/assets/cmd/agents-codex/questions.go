@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"dockpipe.packages/codex-app-server/providersession"
@@ -87,6 +88,19 @@ func (a *adapter) answer(ctx context.Context, response providersession.UserInput
 // Native answers use opaque option references. The UI additionally requires
 // distinct labels, even when the original choices differ only by case.
 func distinguishChoices(options []questionOption) {
+	// Normalize the entire display set before checking for collisions. The
+	// supervisor retains the original provider answer behind each option ID.
+	for index := range options {
+		words := strings.FieldsFunc(options[index].Label, func(character rune) bool {
+			return !unicode.IsPrint(character) || unicode.IsSpace(character)
+		})
+		label := strings.Join(words, " ")
+		if label == "" {
+			label = fmt.Sprintf("Option %d", index+1)
+		}
+		options[index].Label = label
+	}
+
 	for index := range options {
 		label := strings.TrimSpace(options[index].Label)
 		if !containsLabel(options[:index], label) {
