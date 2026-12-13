@@ -741,7 +741,13 @@ func (a *adapter) finishBy(active setupResult, completed outputMessage, knownIdl
 			return a.supervisor.VerifyIdleContinuation(shutdownCtx)
 		})
 	})
-	if reservationErr != nil || !finalized {
+	if !finalized {
+		return continuationLost(completed)
+	}
+	if errors.Is(reservationErr, errPredecessorCleanup) {
+		// The next reservation retries retirement before it can dispatch.
+		completed = withContinuationNotice(completed, "Codex continuation saved. Previous session cleanup is pending.")
+	} else if reservationErr != nil {
 		return continuationLost(completed)
 	}
 	// The early thread event is provisional. Confirm the exact review
@@ -791,10 +797,14 @@ func (a *adapter) finalizeContinuation(active setupResult,
 }
 
 func continuationLost(completed outputMessage) outputMessage {
+	return withContinuationNotice(completed, "Codex continuation could not be saved.")
+}
+
+func withContinuationNotice(completed outputMessage, notice string) outputMessage {
 	if completed.Text != "" {
 		completed.Text += " "
 	}
-	completed.Text += "Codex continuation could not be saved."
+	completed.Text += notice
 	return completed
 }
 

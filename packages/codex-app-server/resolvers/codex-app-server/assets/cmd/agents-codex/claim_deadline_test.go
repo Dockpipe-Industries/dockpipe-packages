@@ -209,3 +209,44 @@ func releaseGate(gate chan struct{}) {
 		close(gate)
 	}
 }
+
+func TestReviewBindingFollowsDurablePublication(t *testing.T) {
+	for _, failure := range []struct {
+		name       string
+		syncNumber int
+		published  bool
+	}{
+		{"promotion sync", 1, false},
+		{"evidence removal sync", 2, true},
+		{"predecessor removal sync", 3, true},
+	} {
+		t.Run(failure.name, func(t *testing.T) {
+			bridge, active, request := shutdownIdleContinuationFixture(t)
+			bridge.review = true
+			syncs := 0
+			bridge.reservation.syncDirectory = func(directory string) error {
+				syncs++
+				if syncs == failure.syncNumber {
+					return errors.New("injected sync failure")
+				}
+				return appserversupervisor.SyncDirectory(directory)
+			}
+			event := bridge.finish(active, terminal("success", "Reviewed."), true)
+			if syncs != failure.syncNumber || event.Status != "success" {
+				t.Fatalf("expected failure at sync %d, got %d with %+v", failure.syncNumber, syncs, event)
+			}
+			if failure.published {
+				if event.Thread != request.Thread || event.Text != "Reviewed. Codex continuation saved. Previous session cleanup is pending." {
+					t.Fatalf("missing durable review acknowledgment: %+v", event)
+				}
+			} else if event.Thread != "" || event.Text != "Reviewed. Codex continuation could not be saved." {
+				t.Fatalf("acknowledged an unsynced review: %+v", event)
+			}
+			resumed := scriptedTurn(t, request, func(outputMessage) (*inputMessage, bool) { return nil, false })
+			checkEvents(t, resumed, "success", "thread", "delta", "usage", "done")
+			if resumed[0].Thread != request.Thread {
+				t.Fatalf("resumed another thread: %+v", resumed)
+			}
+		})
+	}
+}

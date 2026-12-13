@@ -43,7 +43,10 @@ If cleanup exceeds the shutdown deadline, it reports lost continuation.
 A timeout during the write leaves delivery uncertain and closes the session.
 After dispatch, a successor claim requires a terminal event, a correlated idle
 notification, and a confirmed clean child shutdown. The bridge syncs a
-recoverable successor before retiring its consumed predecessor. If publication
+recoverable successor before retiring its consumed predecessor. If retirement
+fails after the successor sync, the terminal event retains the confirmed review
+thread and reports pending cleanup. The next reservation retries retirement
+under the thread lock before dispatch. If publication
 is interrupted after the successor is staged, the next invocation can complete
 it under the same lock and must still verify native idle state. An interruption
 before the verified successor is staged leaves a possibly dispatched claim
