@@ -68,6 +68,7 @@ class ConversationWindow(AgentsSurface):
         self._messages_conversation = None
         self._flash_source = None
         self._activity_previews = []
+        self._transcript_available = False
         self._runs = []
         self._linked_run = None
         self._pending_focus = None
@@ -392,6 +393,7 @@ class ConversationWindow(AgentsSurface):
         summary = None
         worker_options = []
         budget_reached = False
+        self._transcript_available = False
         if conversation:
             try:
                 self._messages = self.backend.messages(self.conversation_id)
@@ -399,6 +401,7 @@ class ConversationWindow(AgentsSurface):
                 self._show_lookup_error(str(error), source="transcript")
             else:
                 update_transcript = True
+                self._transcript_available = True
                 self._clear_error("transcript")
 
             try:
@@ -924,8 +927,27 @@ class ConversationWindow(AgentsSurface):
         dialog.show()
 
     def _open_activity_previews(self):
-        if self._activity_previews:
-            ActivityPreviewDialog(self._activity_previews, self).exec()
+        if not self._activity_previews:
+            return
+        target = self._quote_target()
+        draft = self.composer.draft_text()
+
+        def add_quote(preview, quoted):
+            if not self.refresh() or target != self._quote_target() or preview not in self._activity_previews:
+                raise ValueError("The conversation or update changed. Reopen the preview to quote it.")
+            if self.composer.draft_text() != draft:
+                raise ValueError("The draft changed. Reopen the preview to add a quote.")
+            self.composer.append_context(preview.title, quoted + "\n\n")
+
+        dialog = ActivityPreviewDialog(self._activity_previews, self, add_quote=add_quote if target else None)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.composer.setFocus()
+
+    def _quote_target(self):
+        conversation = self._conversation()
+        if not conversation or conversation.get("archived") or not self._transcript_available:
+            return None
+        return self._snapshot.get("workspace"), self.conversation_id, conversation.get("lead"), conversation.get("both")
 
     def _provider_supports_review(self, provider):
         return (

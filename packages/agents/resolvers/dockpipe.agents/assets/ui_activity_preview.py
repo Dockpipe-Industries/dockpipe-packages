@@ -17,8 +17,10 @@ from PySide6.QtWidgets import (
 )
 
 from ui_common import plain_label, provider_name
+from ui_composer import normalize_editor_text
 
 
+HUNK_HEADER = re.compile(r"@@ -[0-9]+(?:,([0-9]{1,10}))? \+[0-9]+(?:,([0-9]{1,10}))? @@")
 PLAN_HEADING = "Plan update v1"
 PLAN_STEP = re.compile(r"- \[(pending|inProgress|completed)\] ([^\r\n\u2028\u2029]+)")
 STEP_STATUS = {"pending": "Pending", "inProgress": "In progress", "completed": "Completed"}
@@ -114,12 +116,13 @@ class DiffHighlighter(QSyntaxHighlighter):
 class ActivityPreviewDialog(QDialog):
     """Review updates from the current conversation without filesystem access."""
 
-    def __init__(self, previews, parent):
+    def __init__(self, previews, parent, *, add_quote=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle("Plan and diff previews")
         self.resize(660, 480)
         self.previews = previews
+        self.add_quote = add_quote
 
         layout = QVBoxLayout(self)
         layout.addWidget(plain_label("Provider updates · Read-only", "muted"))
@@ -135,6 +138,11 @@ class ActivityPreviewDialog(QDialog):
         selector.addWidget(label)
         selector.addWidget(self.selector, 1)
         layout.addLayout(selector)
+
+        self.passages = QComboBox()
+        self.passages.setAccessibleName("Select a plan step or diff hunk")
+        self.passages.activated.connect(self._select_passage)
+        layout.addWidget(self.passages)
 
         self.views = QStackedWidget()
         self.plan = QTextBrowser()
@@ -153,6 +161,14 @@ class ActivityPreviewDialog(QDialog):
         layout.addWidget(self.views, 1)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        self.notice = plain_label("", "muted")
+        self.notice.setWordWrap(True)
+        layout.addWidget(self.notice)
+        self.quote_button = buttons.addButton("Quote in draft", QDialogButtonBox.ButtonRole.ActionRole)
+        self.quote_button.setAutoDefault(False)
+        self.quote_button.clicked.connect(self._quote)
+        self.plan.selectionChanged.connect(self._selection_changed)
+        self.diff.selectionChanged.connect(self._selection_changed)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
@@ -163,10 +179,19 @@ class ActivityPreviewDialog(QDialog):
         if index < 0:
             return
 
+        self.notice.setText("Select text to quote in your draft. Check the recipient before sending.")
+        self.notice.setVisible(self.add_quote is not None)
+        self.quote_button.setVisible(self.add_quote is not None)
+        self.quote_button.setEnabled(False)
+        self.passages.clear()
+        self.passages.addItem("Select a passage…")
         preview = self.previews[index]
         if preview.kind == "diff":
             self.diff.setPlainText(preview.body)
             self.views.setCurrentWidget(self.diff)
+            self._index_hunks()
+            self.passages.setVisible(self.passages.count() > 1)
+            self._selection_changed()
             return
 
         self.plan.clear()
@@ -181,7 +206,75 @@ class ActivityPreviewDialog(QDialog):
             if cursor.position():
                 cursor.insertBlock()
                 cursor.insertBlock()
-            cursor.insertText(f"Step {number} · {status}", status_style)
+            start = cursor.position()
+            title = f"Step {number} · {status}"
+            cursor.insertText(title, status_style)
             cursor.insertBlock()
             cursor.insertText(step, body_style)
+            self.passages.addItem(title, (start, cursor.position()))
         self.views.setCurrentWidget(self.plan)
+        self.passages.setVisible(bool(preview.steps))
+        self._selection_changed()
+
+    def _index_hunks(self):
+        """Index displayed ranges only. A preview can stop mid-hunk."""
+        block = self.diff.document().begin()
+        while block.isValid():
+            header = HUNK_HEADER.match(block.text())
+            if not header:
+                block = block.next()
+                continue
+
+            # Counts distinguish file headers from removed and added lines
+            # that happen to start with "--- " and "+++ ".
+            removed = int(header.group(1) or 1)
+            added = int(header.group(2) or 1)
+            start = block.position()
+            end = start + block.length() - 1
+            block = block.next()
+            while block.isValid():
+                line = block.text()
+                if line.startswith("-") and removed:
+                    removed -= 1
+                elif line.startswith("+") and added:
+                    added -= 1
+                elif line.startswith(" ") and removed and added:
+                    removed -= 1
+                    added -= 1
+                elif not line.startswith("\\ "):
+                    break
+                end = block.position() + block.length() - 1
+                block = block.next()
+            self.passages.addItem(f"Diff hunk {self.passages.count()}", (start, end))
+
+    def _select_passage(self, index):
+        viewer = self.views.currentWidget()
+        cursor = viewer.textCursor()
+        if index > 0:
+            start, end = self.passages.itemData(index)
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        else:
+            cursor.clearSelection()
+        viewer.setTextCursor(cursor)
+        viewer.setFocus()
+        viewer.ensureCursorVisible()
+
+    def _selection_changed(self):
+        cursor = self.views.currentWidget().textCursor()
+        self.quote_button.setEnabled(bool(cursor.selectedText().strip()))
+        if self.passages.currentData() != (cursor.selectionStart(), cursor.selectionEnd()):
+            self.passages.setCurrentIndex(0)
+
+    def _quote(self):
+        selected = self.views.currentWidget().textCursor().selectedText()
+        if not selected.strip() or self.add_quote is None:
+            return
+        preview = self.previews[self.selector.currentIndex()]
+        quoted = "\n".join("> " + line for line in normalize_editor_text(selected).split("\n"))
+        try:
+            self.add_quote(preview, quoted)
+        except ValueError as error:
+            self.notice.setText(str(error))
+            return
+        self.accept()

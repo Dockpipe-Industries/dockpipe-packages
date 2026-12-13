@@ -145,6 +145,10 @@ Reviews do not start workers, accept steering or use command previews.
 **Chat options → Review plans and diffs** opens the plan steps and patch
 previews already received from Codex. The viewer is read-only. A preview may
 be truncated and does not establish which changes reached disk.
+Choose a plan step or diff hunk, or select any passage by hand. **Quote in draft**
+adds the selected lines to the current draft. Type your feedback below the quote,
+check the intended recipient, then send when ready. Quoting neither applies a
+patch nor sends a message. Archived chats retain read-only previews.
 
 Send with Ctrl+Enter, search the current
 transcript page with Ctrl+F and search thread names with Ctrl+Shift+F.

@@ -1682,7 +1682,7 @@
       "ui": "Transcript plan update text preview",
       "test": "README.md native matrix: plans",
       "supported_route": "turn/plan/updated",
-      "limitation": "Bounded plan updates now appear as tool text. Interactive plan actions, rich structure and native end-to-end proof remain missing."
+      "limitation": "Structured plan steps support selection and draft quotes. Direct plan editing and complete desktop qualification remain open."
     },
     {
       "id": "desktop:review",
@@ -1722,7 +1722,7 @@
       "ui": "Transcript diff update text preview",
       "test": "README.md native matrix: files-diffs",
       "supported_route": "turn/diff/updated",
-      "limitation": "Bounded diff preview text is routed through tool activity. Full file viewer, reviewed apply/revert and native proof remain missing."
+      "limitation": "Bounded diff previews support hunk selection and draft quotes. Full file viewer, reviewed apply/revert and native proof remain missing."
     },
     {
       "id": "desktop:approvals",
@@ -1969,7 +1969,7 @@
       "operation": "turn/plan/updated",
       "ui": "Chat options > Review plans and diffs",
       "test": "README.md native matrix: plan-preview",
-      "limitation": "Bounded readonly preview only, not full interactive workflow parity. Native evidence pending.",
+      "limitation": "Read-only preview with selection and explicit draft quotes. Full native desktop qualification remains open.",
       "anchors": [
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
@@ -1989,7 +1989,7 @@
       "operation": "turn/diff/updated",
       "ui": "Chat options > Review plans and diffs",
       "test": "README.md native matrix: diff-preview",
-      "limitation": "Bounded readonly preview only, not full interactive workflow parity. Native evidence pending.",
+      "limitation": "Read-only preview with selection and explicit draft quotes. Full native desktop qualification remains open.",
       "anchors": [
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",

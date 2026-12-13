@@ -48,8 +48,9 @@ The largest current differences are:
   adapter against the provider catalog. The picker lists models and their effort options on demand.
 - Context supports reviewed UTF-8 text and up to four PNG or JPEG images for
   a capable lead. Audio and image steering remain open.
-- Command output is opt-in for one lead send, read-only and transient. Interactive terminal, diff and
-  plan actions remain open.
+- Command output is opt-in for one lead send, read-only and transient. Select a plan step,
+  diff hunk or arbitrary passage in the update viewer to quote it in a draft.
+  Interactive terminal, patch application and direct plan editing remain open.
 - Native inline reviews offer working tree, base branch, commit and
   custom targets on the lead's read-only thread. Detached delivery and
   the CLI command facade remain open. Reported token details include
@@ -244,3 +245,17 @@ provider and check that only the singular wire field is used.
    thread continuity. Stop during a blocked response and require an
    acknowledged interrupt and matching interrupted terminal event.
 4. Confirm a lead lacking either capability has no native review action.
+
+## Plan and diff feedback
+
+1. Ask an isolated Codex fixture to call `update_plan` with three steps. In
+   **Chat options → Review plans and diffs**, select the second step and
+   choose **Quote in draft**. Verify only that step and its status are quoted.
+   Confirm no new request arrives until Send. Append a comment and compare the
+   exact message received on the resumed conversation.
+2. Use a diff containing two files and multiple hunks. Choose a middle hunk,
+   then narrow the selection manually. Verify only the selected lines appear
+   after the existing draft. Check that neither file changes.
+3. Repeat with an archived conversation, a changed lead, a replaced draft,
+   an unavailable transcript and an oversized combined message. Verify the
+   draft remains intact and the provider receives no requests.
