@@ -15,7 +15,11 @@ const (
 // usage. Keep only distinct IDs, bounded separately from the wire frame.
 const maxCopiedTurnIDs = 4096
 
-func copiedTurnIDs(history json.RawMessage) (map[string]bool, bool) {
+type copiedTurn struct {
+	ID string `json:"id"`
+}
+
+func copiedTurnIDs(history json.RawMessage) ([]copiedTurn, bool) {
 	if len(history) == 0 {
 		return nil, true
 	}
@@ -23,19 +27,19 @@ func copiedTurnIDs(history json.RawMessage) (map[string]bool, bool) {
 	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
 		return nil, false
 	}
+	var turns []copiedTurn
 	ids := make(map[string]bool)
 	var raw json.RawMessage
 	for decoder.More() {
-		var turn struct {
-			ID string `json:"id"`
-		}
+		var turn copiedTurn
 		if decoder.Decode(&raw) != nil || !uniqueJSONObjectKeys(raw, "id") ||
 			json.Unmarshal(raw, &turn) != nil || !validID(turn.ID) || ids[turn.ID] || len(ids) >= maxCopiedTurnIDs {
 			return nil, false
 		}
 		ids[turn.ID] = true
+		turns = append(turns, turn)
 	}
-	return ids, true
+	return turns, true
 }
 
 // Stable resume and fork replies include saved turns. Only a reply to the
@@ -78,13 +82,9 @@ func (c *protocolClient) projectHistory(frame []byte) ([]byte, bool) {
 	}
 	replacement := []byte("[]")
 	if pending.method == "thread/fork" {
-		ids, ok := copiedTurnIDs(history)
+		turns, ok := copiedTurnIDs(history)
 		if !ok {
 			return nil, false
-		}
-		turns := make([]map[string]string, 0, len(ids))
-		for id := range ids {
-			turns = append(turns, map[string]string{"id": id})
 		}
 		replacement, _ = json.Marshal(turns)
 	}

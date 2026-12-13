@@ -133,10 +133,12 @@ THREAD_ROW_LIMITS = {
     "threads": 32,
     "archived_threads": 32,
     "thread_messages": 64,
+    "fork_points": 64,
     "search_threads": 8,
     "search_archived_threads": 8,
     "search_messages": 64,
 }
+FORK_POINT = re.compile(r"point-[0-9a-f]{64}")
 THREAD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 MESSAGE_ID = re.compile(r"(?:user|assistant)-[1-9][0-9]*")
 BIDI_CONTROLS = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
@@ -172,7 +174,7 @@ def inspection_request(section, search, thread):
     elif search is not None:
         raise ValueError("This inspection section does not accept a search query.")
 
-    if section in ("thread_messages", "search_messages"):
+    if section in ("thread_messages", "search_messages", "fork_points"):
         if not isinstance(thread, str) or not THREAD_ID.fullmatch(thread):
             raise ValueError("Select a valid native thread identity.")
         request["thread"] = thread
@@ -187,6 +189,8 @@ def thread_option(section, event, identifiers):
     text = event.get("text")
     messages = section in ("thread_messages", "search_messages")
     pattern = MESSAGE_ID if messages else THREAD_ID
+    if section == "fork_points":
+        pattern = FORK_POINT
     limit = THREAD_ROW_LIMITS[section]
     if not isinstance(identifier, str) or len(identifier) > 128 or not pattern.fullmatch(identifier):
         raise ValueError("Invalid native inspection row identity.")
@@ -560,6 +564,9 @@ class Backend(History):
             if section == "workspace_files":
                 if section not in provider.capabilities:
                     raise ValueError("This provider does not support workspace file search.")
+            elif section == "fork_points":
+                if not {"fork_points", "thread_fork", "resume"}.issubset(provider.capabilities):
+                    raise ValueError("This provider cannot list fork points.")
             elif section == "skill_choices":
                 if "skill_input" not in provider.capabilities:
                     raise ValueError("This provider does not support selected skills.")
@@ -1411,7 +1418,7 @@ class Backend(History):
                 source_run=latest["id"],
             )
 
-    def fork_thread(self, target, prompt):
+    def fork_thread(self, target, prompt, *, point=None):
         """Start a new conversation using only the reviewed native parent."""
         if not isinstance(target, NativeForkTarget):
             raise ValueError("Review a provider thread before forking.")
@@ -1428,6 +1435,10 @@ class Backend(History):
             if request.pop("thread", None) != current.thread:
                 raise ValueError("The source thread is no longer available.")
             request["fork_thread"] = current.thread
+            if point is not None:
+                if "fork_points" not in provider.capabilities or not isinstance(point, str) or not FORK_POINT.fullmatch(point):
+                    raise ValueError("Select a valid completed provider turn.")
+                request["fork_point"] = point
 
             cid = uuid.uuid4().hex
             self.db.execute("""

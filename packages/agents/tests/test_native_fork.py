@@ -109,6 +109,29 @@ class NativeForkTests(unittest.TestCase):
         self.assertEqual(target.read_only, read_only)
         return target
 
+    def test_historical_fork_requires_capability_and_valid_point(self):
+        target = self.prepare(read_only=True)
+        point = "point-" + "a" * 64
+        with self.assertRaises(ValueError):
+            self.backend.fork_thread(target, "Branch", point=point)
+        with self.assertRaises(ValueError):
+            self.backend.inspect("fixture", "fork_points", thread="parent")
+        self.providers["fixture"] = replace(self.provider, capabilities=self.provider.capabilities + ("fork_points",))
+        for invalid in ("", "turn-1", point + "0", True):
+            with self.assertRaises(ValueError):
+                self.backend.fork_thread(target, "Branch", point=invalid)
+        self.assertEqual(len(self.requests()), 1)
+        child = self.backend.fork_thread(target, "Branch", point=point)
+        self.wait_for(child, "success")
+        request = self.requests()[-1]
+        self.assertEqual(request["fork_thread"], "parent")
+        self.assertEqual(request["fork_point"], point)
+        self.assertTrue(request["read_only"])
+        self.assertNotIn(point, str(self.backend.messages(child)))
+        self.backend.send(child, "Continue", read_only=True)
+        self.wait_for(child, "success")
+        self.assertNotIn("fork_point", self.requests()[-1])
+
     def test_fixture_can_continue_without_automatic_session_proof(self):
         with patch("turn.session_drained", return_value=False):
             child = self.backend.fork_thread(self.prepare(), "Fork without automatic release")

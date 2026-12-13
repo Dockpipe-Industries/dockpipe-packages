@@ -10,7 +10,7 @@ from test_ui_surfaces import QApplication, FakeBackend, QTimer, create_window
 
 from PySide6.QtWidgets import QDialog
 
-from backend import MAX_PROMPT, NativeForkTarget
+from backend import MAX_PROMPT, NativeForkTarget, ThreadPage
 from ui_composer import editor_text
 from ui_native_fork import NativeForkDialog
 
@@ -56,6 +56,63 @@ class NativeForkTests(unittest.TestCase):
                     dialog.reject()
 
         QTimer.singleShot(0, fill_dialog)
+
+    def test_earlier_turn_requires_selection_and_inclusive_review(self):
+        self.provider["capabilities"].append("fork_points")
+        self.chat.refresh()
+        point = "point-" + "a" * 64
+        future = Future()
+        future.set_result(ThreadPage([{"id": point, "text": "Turn 2 · First attempt"}]))
+        self.backend.inspect = Mock(return_value=future)
+        self.backend.fork_thread = Mock(side_effect=lambda *args, **kwargs: self.backend.create())
+
+        def select():
+            dialog = QApplication.activeModalWidget()
+            dialog.choose_turn.setChecked(True)
+            dialog._receive_points()
+            dialog.points.setCurrentRow(0)
+
+        self.choose_prompt("Branch here", before_review=select)
+        with patch("ui_main.confirm_text", return_value=True) as confirm:
+            self.chat.fork_native_thread.trigger()
+        self.backend.inspect.assert_called_once_with("fake", "fork_points", thread=self.target.thread, cursor=None)
+        content = confirm.call_args.args[3]
+        self.assertIn("Through Turn 2 · First attempt (inclusive)", content)
+        self.assertNotIn(point, content)
+        self.backend.fork_thread.assert_called_once_with(self.target, "Branch here", point=point)
+
+    def test_paging_never_submits_a_previous_selection_or_defaults_on_failure(self):
+        first = Future()
+        first.set_result(ThreadPage([{"id": "point-" + "a" * 64, "text": "Turn 7"}], next_cursor="older"))
+        second = Future()
+        lookup = Mock(side_effect=[first, second])
+        dialog = NativeForkDialog(self.chat, "Fixture", lookup)
+        self.addCleanup(dialog.close)
+        dialog.editor.setPlainText("Prompt")
+        self.assertTrue(dialog.review_button.isEnabled())
+        dialog.choose_turn.setChecked(True)
+        dialog._receive_points()
+        self.assertFalse(dialog.review_button.isEnabled())
+        dialog.points.setCurrentRow(0)
+        self.assertTrue(dialog.review_button.isEnabled())
+        dialog.older.click()
+        lookup.assert_called_with("older")
+        self.assertFalse(dialog.review_button.isEnabled())
+        second.set_exception(ValueError("failure"))
+        dialog._receive_points()
+        self.assertFalse(dialog.review_button.isEnabled())
+        self.assertIn("Could not load", dialog.point_status.text())
+        dialog.choose_turn.setChecked(False)
+        self.assertTrue(dialog.review_button.isEnabled())
+
+    def test_closing_picker_cancels_the_lookup(self):
+        pending = Future()
+        dialog = NativeForkDialog(self.chat, "Fixture", lambda cursor: pending)
+        dialog.show()
+        dialog.choose_turn.setChecked(True)
+        dialog.reject()
+        self.assertTrue(pending.cancelled())
+        self.assertFalse(dialog.poll.isActive())
 
     def test_action_requires_backend_support_capability_and_eligible_chat(self):
         self.assertTrue(self.chat.fork_native_thread.isEnabled())

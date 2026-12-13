@@ -3,7 +3,21 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"regexp"
 )
+
+var forkPointPattern = regexp.MustCompile(`^point-[0-9a-f]{64}$`)
+
+func (message inputMessage) forkPointID() (string, error) {
+	if message.ForkPoint == nil {
+		return "", nil
+	}
+	var point string
+	if message.ForkThread == nil || json.Unmarshal(message.ForkPoint, &point) != nil || !forkPointPattern.MatchString(point) {
+		return "", errors.New("invalid fork point")
+	}
+	return point, nil
+}
 
 // forkParent accepts one ordinary text start with a native parent. Explicit
 // resume, attachments, review and command-output fields cannot widen that scope.
@@ -14,7 +28,7 @@ func (message inputMessage) forkParent(line []byte) (string, error) {
 	}
 	for key := range fields {
 		switch key {
-		case "v", "op", "prompt", "read_only", "model", "reasoning", "state_dir", "question_forms", "fork_thread", "fork_attempt":
+		case "v", "op", "prompt", "read_only", "model", "reasoning", "state_dir", "question_forms", "fork_thread", "fork_attempt", "fork_point":
 		default:
 			return "", errors.New("unexpected fork request field")
 		}
@@ -23,6 +37,9 @@ func (message inputMessage) forkParent(line []byte) (string, error) {
 		return "", errors.New("fork requires an ordinary prompt")
 	}
 	if _, err := message.forkAttemptID(); err != nil {
+		return "", err
+	}
+	if _, err := message.forkPointID(); err != nil {
 		return "", err
 	}
 	return message.forkParentID()

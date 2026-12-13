@@ -182,6 +182,16 @@ metadata and calling `thread/fork`. It releases the lock without consuming
 the parent's continuation on either success or failure. The parent remains
 available for its own later resume.
 
+To branch earlier, inspect `fork_points` for the selected parent. The
+read-only projection uses the normal 1 MiB history read limit. It exposes
+completed turns with a short text excerpt and an opaque selection bound to
+the workspace, thread and history. Supply that ID as `fork_point` with
+`fork_thread`. The bridge rechecks the idle parent and history under the
+parent lock, passes the inclusive `lastTurnId` to Codex and verifies the
+ordered child turn IDs against the exact prefix before sending a prompt.
+If the selection is stale, inspect again. Omitting `fork_point` keeps the
+original latest-history behavior.
+
 A fork reply may include up to 4,096 copied turn IDs within the existing
 frame limits. Before the first live turn, one restored usage notification
 may match any of these IDs. It does not count toward child usage. A later

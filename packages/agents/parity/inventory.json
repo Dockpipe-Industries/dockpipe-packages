@@ -725,7 +725,7 @@
           "symbol": "_fork_provider_thread"
         }
       ],
-      "limitation": "Forks the latest verified native lead thread from an idle single-provider chat. Arbitrary turn selection and import of external threads are unavailable."
+      "limitation": "Forks the latest verified native lead thread from an idle single-provider chat. Completed turns can be selected within the native history read limit. Import of external threads remains unavailable."
     },
     {
       "id": "ClientRequest:thread/goal/clear",
@@ -1628,7 +1628,7 @@
         }
       ],
       "supported_route": "Workspace thread list, archived list, title and message search and read-only transcript preview. Local conversations support selection-to-draft and verified native lead forks. The title list supports reviewed rename, archive and restore.",
-      "limitation": "The browser is limited to recent indexed threads and text previews. Forking at an earlier turn, rollback and external history import are unavailable."
+      "limitation": "The browser is limited to recent indexed threads and text previews. Earlier completed turns are available for verified lead forks. Rollback and external history import are unavailable."
     },
     {
       "id": "desktop:search",

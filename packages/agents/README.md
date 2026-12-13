@@ -63,6 +63,15 @@ copy but the connection fails before the first prompt, an unlinked copy can
 remain in provider history. Agents cannot verify or remove that copy. Check
 provider history before trying again.
 
+The default uses the entire current provider history. For providers that
+support earlier turns, check **Fork through a completed turn** to load a
+read-only list of completed turns, newest first. **Older turns** loads the
+previous page. Select the last turn to keep and review the displayed turn
+number and prompt excerpt. The selected turn is included. Later turns remain
+in the original thread only. If the history changes, reopen the dialog and
+review the selection again. No selection or a failed lookup cannot silently
+switch the request back to latest history.
+
 Continue with the same access mode. **Send read-only** resumes a read-only
 fork. Image and skill follow-ups also use the read-only fork when its provider
 is the lead. Regular Send uses separate writable history. If the provider cannot confirm
@@ -533,6 +542,15 @@ repeat it on successful `done` only after saving the continuation. The parent
 must stay reusable. A missing, conflicting or already bound identity cannot
 establish a new link. A history trigger blocks new runs on unconfirmed forks
 even if an older Agents host opens the same database after a downgrade.
+
+The optional `fork_points` capability adds an inspection section of the same
+name. It accepts a native `thread` and optional paging cursor. Each page
+returns at most 64 rows in chronological order, with a `point-` ID followed
+by 64 lowercase hex characters and a short plain-text summary. A reviewed
+start may include that opaque `fork_point` alongside `fork_thread`. The
+resolver must check that the point still belongs to the parent and that the
+child ends exactly there before sending the first prompt. Agents keeps these
+previews and identifiers out of the local transcript.
 
 A resolver may declare `fork_recovery_requires` as a subset of `requires`
 for local receipt lookup. When omitted, lookup requires all normal dependencies.

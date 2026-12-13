@@ -34,7 +34,7 @@ model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
 resume, cancel, model, reasoning, read_only, review, steer, approval, question, question_forms, image,
-images, skill_input, thread_fork, fork_recovery, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
+images, skill_input, thread_fork, fork_points, fork_recovery, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
@@ -43,8 +43,8 @@ The largest current differences are:
   Local conversations support rename, archive, message search and retention
   cleanup. A selection can become a draft after review. Title search offers
   provider rename, archive and restore after confirmation. Native fork supports
-  the latest verified lead thread. Earlier turn selection and cross-workspace
-  search remain open.
+  the latest verified lead thread and inclusive completed-turn selection.
+  Cross-workspace search remains open.
 - Model text input and capability-gated reasoning choices are validated by the
   adapter against the provider catalog. The picker lists models and their effort options on demand.
 - Context supports reviewed UTF-8 text and up to four PNG or JPEG images for
@@ -76,6 +76,12 @@ native ID. Restart Agents. Continue both branches in their original access
 mode and verify the parent never receives the child's messages. Repeat in
 read-only mode. Try an archived parent and an interrupted fork and check
 that neither can silently fall back to an unrelated new thread.
+
+Complete two parent turns with different markers. Select the first using
+**Fork through a completed turn**. Verify the child receives the first marker
+and the new prompt without the second marker. Restart and verify the same
+separation after continuing both chats. Cancel a lookup, page older results
+and check that changing the parent invalidates a reviewed choice.
 
 Simulate a failed terminal history commit after the provider publishes the
 fork. Remove Codex from `PATH` before rediscovering providers, keeping Go and

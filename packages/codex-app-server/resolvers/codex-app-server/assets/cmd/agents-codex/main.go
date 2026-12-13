@@ -49,6 +49,7 @@ type adapter struct {
 	claim           idleClaim
 	reservation     *idleReservation
 	forkReservation *idleReservation
+	forkPoint       string
 	forkParent      string
 	forkAttempt     string
 	state           string
@@ -99,7 +100,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	case "thread_action":
 		// Validated separately above.
 	case "start":
-		if request.ForkAttempt != nil && request.ForkThread == nil {
+		if (request.ForkAttempt != nil || request.ForkPoint != nil) && request.ForkThread == nil {
 			return terminal("failure", "A fork attempt requires its native parent.")
 		}
 		if request.ForkThread != nil {
@@ -138,7 +139,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		request.Image = nil
 		request.Images = nil
 	case "inspect":
-		if request.ForkAttempt != nil || request.ForkThread != nil || request.SkillID != nil || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
+		if request.ForkPoint != nil || request.ForkAttempt != nil || request.ForkThread != nil || request.SkillID != nil || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
 			request.Reasoning != "" || request.ReadOnly || request.ID != "" ||
 			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.Images != nil || request.TerminalOutput {
 			return terminal("failure", "Invalid Codex inspection request.")
@@ -238,6 +239,10 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 		model = appserversupervisor.PinnedModel
 	}
 	claim := idleClaim{Evidence: "evidence-" + process, Directory: process, Model: model, Reasoning: appserversupervisor.PinnedReasoningEffort, ReadOnly: request.ReadOnly}
+	forkPoint, err := request.forkPointID()
+	if err != nil {
+		return nil, err
+	}
 	forkAttempt, err := request.forkAttemptID()
 	if err != nil {
 		return nil, err
@@ -327,6 +332,7 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 		reservation:     reservation,
 		forkReservation: forkReservation,
 		forkParent:      forkParent,
+		forkPoint:       forkPoint,
 		forkAttempt:     forkAttempt,
 		state:           state,
 		thread:          request.Thread,
@@ -368,7 +374,7 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) (result setupRes
 				Session:          providersession.SessionRef{Provider: providerName, SessionID: a.forkParent},
 				RecoveryEvidence: a.forkReservation.claim.Evidence,
 			}
-			thread, err = a.supervisor.ForkThread(ctx, a.policy, parent)
+			thread, err = a.supervisor.ForkThreadAt(ctx, a.policy, parent, a.forkPoint)
 			err = errors.Join(err, a.releaseForkParent())
 			if err == nil && thread.Session.SessionID == a.forkParent {
 				err = errors.New("Codex returned the parent as its fork child")

@@ -306,3 +306,30 @@ func TestBridgeForkRejectsMismatchedOrUnverifiableParentBeforeNativeDispatch(t *
 		})
 	}
 }
+
+func TestForkPointOnlyAllowedOnReviewedNativeFork(t *testing.T) {
+	point := "point-" + strings.Repeat("a", 64)
+	const prefix = `{"v":1,"op":"start","prompt":"branch","fork_thread":"parent","fork_point":`
+	for _, value := range []string{`null`, `""`, `"native-1"`, `1`, `"` + point + `","fork_point":"` + point + `"`} {
+		line := []byte(prefix + value + "}")
+		message, err := decodeMessage(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := message.forkParent(line); err == nil {
+			t.Fatalf("accepted invalid selection %s", value)
+		}
+	}
+	line := []byte(prefix + `"` + point + `"}`)
+	message, err := decodeMessage(line)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := message.forkParent(line); err != nil {
+		t.Fatal(err)
+	}
+	message.ForkThread = nil
+	if _, err := message.forkPointID(); err == nil || !message.invalidControlPayload() {
+		t.Fatal("selection allowed outside a native fork")
+	}
+}

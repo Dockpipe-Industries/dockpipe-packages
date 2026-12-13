@@ -26,6 +26,12 @@ func (s *Supervisor) ForkThread(ctx context.Context,
 	policy LifecyclePolicy,
 	parent providersession.RecoveryRequest,
 ) (LifecycleReference, error) {
+	return s.ForkThreadAt(ctx, policy, parent, "")
+}
+
+// ForkThreadAt accepts a selection from InspectForkPoints. An empty selection
+// uses the latest history, without an additional transcript read.
+func (s *Supervisor) ForkThreadAt(ctx context.Context, policy LifecyclePolicy, parent providersession.RecoveryRequest, point string) (LifecycleReference, error) {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, s.deadlines.Request)
 	defer cancel()
@@ -61,6 +67,26 @@ func (s *Supervisor) ForkThread(ctx context.Context,
 	params := policy.stableThreadParams()
 	params["threadId"] = parentID
 	params["ephemeral"] = false
+	var expected []string
+	if point != "" {
+		raw, err := s.lifecycleRequest(ctx, client, "thread/read", map[string]any{
+			"threadId": parentID, "includeTurns": true,
+		})
+		if err != nil {
+			return LifecycleReference{}, errors.Join(ErrForkRejected, err)
+		}
+		thread, err := scopedInspectionThread(raw, policy.Workspace, parentID)
+		if err != nil || !inactiveThreadActionStatus(thread.Status) {
+			return LifecycleReference{}, ErrForkRejected
+		}
+		history, err := inspectForkHistory(thread.Turns, policy.Workspace, parentID)
+		index, found := history.positions[point]
+		if err != nil || !found {
+			return LifecycleReference{}, ErrForkRejected
+		}
+		expected = history.ids[:index+1]
+		params["lastTurnId"] = history.ids[index]
+	}
 	config, _ := params["config"].(map[string]any)
 	if config == nil {
 		config = make(map[string]any)
@@ -90,9 +116,16 @@ func (s *Supervisor) ForkThread(ctx context.Context,
 	if json.Unmarshal(result, &history) != nil {
 		return LifecycleReference{}, errors.Join(ErrForkRejected, s.rejectLifecycle(DisconnectMalformedEnvelope))
 	}
-	ids, ok := copiedTurnIDs(history.Thread.Turns)
-	if !ok {
+	turns, ok := copiedTurnIDs(history.Thread.Turns)
+	if !ok || (point != "" && len(turns) != len(expected)) {
 		return LifecycleReference{}, errors.Join(ErrForkRejected, s.rejectLifecycle(DisconnectUnsupportedLifecycle))
+	}
+	ids := make(map[string]bool, len(turns))
+	for index, turn := range turns {
+		if point != "" && expected[index] != turn.ID {
+			return LifecycleReference{}, errors.Join(ErrForkRejected, s.rejectLifecycle(DisconnectCorrelationMismatch))
+		}
+		ids[turn.ID] = true
 	}
 	reference, err := s.adoptStartedThread(ctx, client, resolved, childID, started)
 	if err != nil {

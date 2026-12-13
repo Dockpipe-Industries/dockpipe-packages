@@ -1094,11 +1094,18 @@ class ConversationWindow(AgentsSurface):
             return
 
         name = provider_name(self._providers, target.provider)
-        dialog = NativeForkDialog(self, name)
+        lookup = None
+        if "fork_points" in self._providers[target.provider].get("capabilities", ()):
+            def lookup(cursor):
+                return self.backend.inspect(target.provider, "fork_points", thread=target.thread, cursor=cursor)
+
+        dialog = NativeForkDialog(self, name, lookup)
         try:
             if dialog.exec() != QDialog.DialogCode.Accepted or dialog.prompt is None:
                 return
             prompt = dialog.prompt
+            point = dialog.point
+            point_label = dialog.point_label
         finally:
             dialog.deleteLater()
         if not self._check_native_fork_target(target):
@@ -1110,10 +1117,14 @@ class ConversationWindow(AgentsSurface):
         else:
             mode = "Workspace writes allowed"
             guidance = "Continue using regular Send in the new chat. Read-only messages use a separate history."
+        endpoint = "Latest history"
+        if point is not None:
+            endpoint = f"Through {point_label} (inclusive)"
         content = (
             f"Provider · {name}\n"
             f"Workspace · {target.workspace}\n"
             f"Source provider thread · {target.thread}\n"
+            f"Fork point · {endpoint}\n"
             f"Model · {target.model or 'Provider default'}\n"
             f"Reasoning · {target.reasoning or 'Provider default'}\n"
             f"Mode · {mode}\n\n"
@@ -1131,7 +1142,10 @@ class ConversationWindow(AgentsSurface):
             return
 
         try:
-            child = self.backend.fork_thread(target, prompt)
+            if point is None:
+                child = self.backend.fork_thread(target, prompt)
+            else:
+                child = self.backend.fork_thread(target, prompt, point=point)
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
