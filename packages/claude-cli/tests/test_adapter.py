@@ -118,6 +118,14 @@ class AdapterTests(unittest.TestCase):
         usage = [event for event in events if event["type"] == "usage"]
         self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3, "cost_usd_micros": 12346}])
 
+    def test_unrepresentable_cost_preserves_valid_result_and_usage(self):
+        for scenario in ("extreme_exponent", "extreme_integer"):
+            with self.subTest(scenario=scenario):
+                events, _ = self.run_adapter(scenario)
+                self.assertEqual(events[-1]["status"], "success")
+                usage = [event for event in events if event["type"] == "usage"]
+                self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3}])
+
     def test_cost_handles_zero_precision_and_signed_storage_limit(self):
         for amount, expected in (
             (0, 0),

@@ -85,7 +85,12 @@ if scenario == "permission":
 if scenario == "burst":
     for _ in range(64):
         event({"type": "assistant", "message": {"content": [{"type": "text", "text": "part"}]}})
-event(result)
+if scenario in ("extreme_exponent", "extreme_integer"):
+    # Write the numeric literal directly so the fixture cannot coerce it to infinity.
+    literal = "1e9999999999999999999" if scenario == "extreme_exponent" else "9" * 5000
+    print(json.dumps(result)[:-1] + ', "total_cost_usd": ' + literal + '}', flush=True)
+else:
+    event(result)
 if scenario == "trailing_malformed":
     # Invalid bytes after a valid result must be consumed before success.
     print("not JSON after result", flush=True)

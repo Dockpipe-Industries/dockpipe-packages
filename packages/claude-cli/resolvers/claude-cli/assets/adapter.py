@@ -463,6 +463,21 @@ def validate_cli(executable: list[str], cancelled, read_only):
         raise AdapterError("Claude CLI is signed out; use claude auth login in a terminal")
 
 
+def parse_stream_decimal(literal):
+    """Keep exact costs without letting an extreme exponent discard the result."""
+    try:
+        return Decimal(literal)
+    except InvalidOperation:
+        return Decimal("NaN")
+
+
+def parse_stream_integer(literal):
+    """Avoid unbounded integer conversion. Required token counts still reject non-integers."""
+    if len(literal) > 20:
+        return Decimal("NaN")
+    return int(literal)
+
+
 def reported_cost_micros(value):
     """Round a Claude result's USD amount once without binary floating point."""
     if type(value) not in (int, Decimal):
@@ -798,7 +813,8 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
                 if monitor.expired.is_set() or not monitor.timely_eof():
                     return "unknown", "Claude CLI stream completion could not be confirmed"
                 break
-            normalized.accept(json.loads(line, parse_float=Decimal))
+            record = json.loads(line, parse_float=parse_stream_decimal, parse_int=parse_stream_integer)
+            normalized.accept(record)
         monitor.close()
         try:
             returncode = wait_for_exit(process, cancelled, min(time.monotonic() + 2, deadline.expires))
@@ -856,10 +872,7 @@ def main(command=None):
             status, text = run_turn(command, request, cancelled, output.emit, deadline)
     except AdapterError as error:
         status, text = "failure", str(error)
-    except (
-        ValueError, InvalidOperation, RecursionError, OSError, TypeError,
-        AttributeError, RuntimeError, subprocess.TimeoutExpired,
-    ):
+    except (ValueError, RecursionError, OSError, TypeError, AttributeError, RuntimeError, subprocess.TimeoutExpired):
         status, text = "failure", "Claude CLI protocol or process failure"
     if cancelled.is_set() and status == "failure" and text.startswith("Turn cancelled"):
         status, text = "cancelled", "Turn cancelled"
