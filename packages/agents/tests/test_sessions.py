@@ -369,6 +369,39 @@ class ConversationTests(unittest.TestCase):
         self.assertFalse(previous[0].get("has_earlier"))
         self.assertEqual(previous[1]["text"] + page[0]["text"], "start" + "x" * 4000)
 
+    def test_worker_proposal_binds_the_displayed_model_and_workspace(self):
+        self.backend.edit(self.cid, both=True, models={"second": "reviewed-model"})
+        self.backend.send(self.cid, "split")
+        lead = self.wait("approval")[0]
+        route = lead["worker_route"]
+        self.assertEqual(route["workspace"], str(self.workspace.resolve()))
+        self.assertEqual(route["provider_name"], "Second")
+        self.assertEqual(route["model"], "reviewed-model")
+        self.assertEqual(route["parent"], lead["id"])
+        self.assertEqual(lead["approval_text"], "Inspect only this.")
+        self.assertNotIn(str(self.workspace), self.backend.run(lead["id"])["approval_text"])
+        route["model"] = "mutated-snapshot"
+        self.backend.decide(lead["id"], lead["approval_id"], True)
+        self.wait("success", 2)
+        self.assertEqual(self.requests("second")[0]["model"], "reviewed-model")
+
+    def test_worker_proposal_cannot_run_with_changed_settings(self):
+        self.backend.edit(self.cid, both=True, models={"second": "reviewed-model"})
+        self.backend.send(self.cid, "split")
+        lead = self.wait("approval")[0]
+        # Simulate routing drift outside the UI, which ordinarily locks edits.
+        with self.backend.db:
+            self.backend.db.execute(
+                "UPDATE conversations SET models=? WHERE id=?",
+                (json.dumps({"second": "changed-model"}), self.cid),
+            )
+        with self.assertRaisesRegex(ValueError, "Worker settings changed"):
+            self.backend.decide(lead["id"], lead["approval_id"], True)
+        self.assertFalse(self.requests("second"))
+        self.assertEqual(self.backend.run(lead["id"])["status"], "approval")
+        self.backend.decide(lead["id"], lead["approval_id"], False)
+        self.assertNotIn(lead["id"], self.backend.proposals)
+
     def test_delegate_requires_confirmation_and_guards_summary(self):
         self.backend.edit(self.cid, both=True)
         self.backend.send(self.cid, "split")

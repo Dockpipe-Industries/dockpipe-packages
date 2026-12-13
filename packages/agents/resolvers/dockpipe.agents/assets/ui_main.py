@@ -36,6 +36,7 @@ from ui_common import (
     AgentsSurface,
     plain_label,
     provider_name,
+    worker_scope,
 )
 from ui_composer import Composer, _text_dialog, confirm_text, editor_text, normalize_editor_text
 from ui_file_search import WorkspaceFileSearchDialog
@@ -2214,15 +2215,7 @@ class ConversationWindow(AgentsSurface):
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
-        name = provider_name(self._providers, provider)
-        model = route["model"] or "Provider default"
-        effort = route["reasoning"] or "Provider default"
-        workspace = self._snapshot.get("workspace")
-        description = (
-            f"Provider: {name}\nModel: {model}\nReasoning: {effort}\nWorkspace: {workspace}\n"
-            "Access: Read-only · Result: Text reply in this chat\n"
-            "A new provider call may be billed."
-        )
+        description = worker_scope(route)
         if not confirm_text(self, "Review worker task", description, objective, "Start worker"):
             return
 

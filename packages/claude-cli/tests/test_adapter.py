@@ -854,7 +854,13 @@ class AdapterTests(unittest.TestCase):
     def test_blocked_output_cannot_prevent_child_cleanup(self):
         with tempfile.TemporaryDirectory() as directory, blocked_output_pipe() as output:
             pid = Path(directory) / "pid"
-            environment = {**os.environ, "FAKE_CLAUDE_SCENARIO": "flood", "FAKE_CLAUDE_PID": str(pid)}
+            blocked = Path(directory) / "blocked-delta"
+            environment = {
+                **os.environ,
+                "FAKE_CLAUDE_SCENARIO": "flood",
+                "FAKE_CLAUDE_PID": str(pid),
+                "FAKE_CLAUDE_BLOCKED_DELTA": str(blocked),
+            }
             with subprocess.Popen(
                 [sys.executable, str(Path(__file__).with_name("launch_fixture.py"))],
                 env=environment, stdin=subprocess.PIPE, stdout=output,
@@ -863,11 +869,11 @@ class AdapterTests(unittest.TestCase):
                     process.stdin.write(b'{"v":1,"op":"start","prompt":"test"}\n')
                     process.stdin.flush()
                     for _ in range(200):
-                        if pid.exists() and pid.stat().st_size:
+                        if blocked.exists():
                             break
                         time.sleep(0.02)
                     else:
-                        self.fail("Claude fixture did not report its PID before cancellation")
+                        self.fail("No provider delta blocked on host output before cancellation")
                     process.stdin.write(b'{"op":"cancel"}\n')
                     process.stdin.flush()
                     self.assertNotEqual(process.wait(timeout=6), 0)

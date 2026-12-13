@@ -1798,7 +1798,10 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.backend.add_run(identity, status="success")
         chat = self.show_view("chat", identity)
         objective = "Read notes\u00a0file.txt"
-        route = {"model": "", "reasoning": ""}
+        route = {
+            "provider": "fake", "provider_name": "Fake provider", "workspace": "/workspaces/sample",
+            "model": "", "reasoning": "",
+        }
 
         def enter_objective():
             dialog = QApplication.activeModalWidget()

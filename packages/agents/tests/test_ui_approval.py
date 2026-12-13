@@ -102,6 +102,35 @@ class ApprovalDialogTests(unittest.TestCase):
         decisions = self.review(lambda dialog: ApprovalDialog.DENIED)
         self.assertEqual(decisions, [("decide", self.run["id"], "once", False)])
 
+    def test_proposed_worker_shows_scope_and_expires_on_route_change(self):
+        self.run.update(
+            approval_kind="delegation",
+            approval_text="Check <draft> only.",
+            denial_ends_turn=False,
+            worker_route={
+                "provider": "peer", "provider_name": "Peer provider",
+                "model": "selected-model", "reasoning": "high", "workspace": "/workspaces/sample",
+            },
+        )
+        self.chat.refresh()
+
+        def change_worker(dialog):
+            text = dialog.details.toPlainText()
+            self.assertIn("Peer provider (peer)", text)
+            self.assertIn("selected-model", text)
+            self.assertIn("Reasoning: high", text)
+            self.assertIn("/workspaces/sample", text)
+            self.assertIn("Read-only", text)
+            self.assertIn("Only the objective", text)
+            self.assertIn("Text reply in this chat", text)
+            self.assertTrue(text.endswith("Check <draft> only."))
+            self.run["worker_route"]["model"] = "new-model"
+            self.chat.refresh()
+            self.assertFalse(dialog.allow.isEnabled())
+            return ApprovalDialog.DialogCode.Accepted
+
+        self.assertEqual(self.review(change_worker), [])
+
     def test_legacy_request_keeps_literal_text_without_inventing_scope(self):
         self.run.pop("approval_kind")
         self.run.pop("denial_ends_turn")

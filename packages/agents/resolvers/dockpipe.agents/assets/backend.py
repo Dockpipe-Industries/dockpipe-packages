@@ -66,6 +66,12 @@ class PendingReceipt:
 
 
 @dataclass(frozen=True)
+class WorkerProposal:
+    route: dict
+    objective: str
+
+
+@dataclass(frozen=True)
 class PendingDraft:
     prompt: str
     run_ids: tuple[str, ...]
@@ -872,8 +878,11 @@ class Backend(History):
 
     def _include_request(self, run):
         if self.owner and run["status"] == "approval":
-            if run["id"] in self.proposals:
+            proposal = self.proposals.get(run["id"])
+            if proposal is not None:
                 run["approval_kind"] = "delegation"
+                run["worker_route"] = proposal.route.copy()
+                run["approval_text"] = proposal.objective
             else:
                 requests = self.seen_decisions.get(run["id"], {})
                 run.update(requests.get(run["approval_id"]) or {})
@@ -1605,7 +1614,10 @@ class Backend(History):
             return self._worker_route(self.conversation(cid), provider)
 
     def _worker_route(self, chat, provider):
+        worker = self._provider(provider)
         return {
+            "workspace": str(self.workspace),
+            "provider_name": worker.name,
             "parent": self._parent(chat),
             "lead": chat["lead"],
             "both": bool(chat["both"]),
@@ -1740,10 +1752,13 @@ class Backend(History):
             validate_text(objective, 8000)
             if not objective.strip():
                 return
+            route = self._worker_route(chat, provider.id)
+            if route["parent"] != run["id"]:
+                return
         except (TypeError, ValueError, RecursionError):
             return
         key = uuid.uuid4().hex
-        self.proposals[run["id"]] = (provider.id, objective)
+        self.proposals[run["id"]] = WorkerProposal(route, objective)
         self.db.execute("""
             UPDATE runs SET status='approval',approval_id=?,approval_text=? WHERE id=?
         """, (key, f"Send a separate billable, read-only task to {provider.name}?\n{objective}", run["id"]))
@@ -2114,7 +2129,10 @@ class Backend(History):
                     raise ValueError("Could not queue the decision. Requested cancellation.") from error
             if proposal and allow:
                 try:
-                    self.delegate(run["conversation"], *proposal)
+                    self.delegate(
+                        run["conversation"], proposal.route["provider"], proposal.objective,
+                        reviewed_route=proposal.route,
+                    )
                 except WorkerStartError:
                     # _start committed both the lead decision and the failed child.
                     # A validation error instead rolls back and leaves it retryable.

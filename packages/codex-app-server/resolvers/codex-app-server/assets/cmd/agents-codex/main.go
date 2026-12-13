@@ -934,9 +934,17 @@ func withContinuationNotice(completed outputMessage, notice string) outputMessag
 }
 
 func (a *adapter) control(ctx context.Context, turn appserversupervisor.LifecycleReference, message inputMessage, approval *providersession.ApprovalRequest) <-chan error {
+	if (message.Operation == "steer" || message.Operation == "steer_images") && a.supervisor.State() != providersession.StateRunning {
+		notice := "Text steering rejected. The turn is not accepting instructions."
+		if message.Operation == "steer_images" {
+			notice = "Image steering rejected. The turn is not accepting instructions."
+		}
+		a.output.write(outputMessage{Type: "tool", Text: notice})
+		return nil
+	}
 	switch message.Operation {
 	case "steer_images":
-		if message.Text == nil || a.supervisor.State() != providersession.StateRunning {
+		if message.Text == nil {
 			return nil
 		}
 		return dispatch(func() error {
@@ -951,7 +959,7 @@ func (a *adapter) control(ctx context.Context, turn appserversupervisor.Lifecycl
 			return a.supervisor.SteerPromptImagesTurn(ctx, turn, a.policy, *message.Text, images)
 		})
 	case "steer":
-		if message.Text != nil && validText(*message.Text) && a.supervisor.State() == providersession.StateRunning {
+		if message.Text != nil && validText(*message.Text) {
 			return dispatch(func() error { return a.supervisor.SteerPromptTurn(ctx, turn, a.policy, *message.Text) })
 		}
 	case "decision":

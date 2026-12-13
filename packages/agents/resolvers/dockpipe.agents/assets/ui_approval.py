@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QPlainTextEdit, QVBoxLayout
 
-from ui_common import plain_label
+from ui_common import plain_label, worker_scope
 
 
 ACTION_TITLES = {
@@ -48,6 +48,12 @@ class ApprovalDialog(QDialog):
         self.details.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         scope = run.get("approval_text") or ""
         self.has_scope = bool(scope.strip())
+        if run.get("approval_kind") == "delegation":
+            route = run.get("worker_route")
+            if route:
+                scope = f"{worker_scope(route)}\n\nObjective\n{scope}"
+            else:
+                self.has_scope = False
         self.details.setPlainText(scope if self.has_scope else "No action details are available. Approval is disabled.")
         layout.addWidget(self.details, 1)
         notice = "This decision applies only to the request shown above."
@@ -75,7 +81,7 @@ class ApprovalDialog(QDialog):
         return (
             conversation_id, run.get("id"), run.get("provider"), run.get("parent"),
             run.get("approval_id"), run.get("approval_kind"), run.get("approval_text"),
-            run.get("denial_ends_turn", False),
+            run.get("denial_ends_turn", False), dict(run.get("worker_route") or {}),
         )
 
     def matches(self, conversation_id, run):

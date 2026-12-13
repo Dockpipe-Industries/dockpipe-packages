@@ -43,6 +43,20 @@ def status_label(status):
     return STATUS_LABELS.get(status, "Unknown")
 
 
+def worker_scope(route):
+    """Describe exactly what a fresh read-only worker receives."""
+    model = route["model"] or "Provider default"
+    reasoning = route["reasoning"] or "Provider default"
+    return (
+        f'Worker: {route["provider_name"]} ({route["provider"]})\n'
+        f'Model: {model} · Reasoning: {reasoning}\n'
+        f'Workspace: {route["workspace"]}\n'
+        "Access: Read-only · Result: Text reply in this chat\n"
+        "Context: Only the objective below is sent. The worker can read workspace files.\n"
+        "A new provider call may be billed."
+    )
+
+
 def usage_label(run):
     """Format input and output token usage, preserving unknown values."""
     def format_count(value):

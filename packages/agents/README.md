@@ -324,7 +324,11 @@ expires, changes or cannot be verified, close the dialog and check Activity.
 **Activity → Delegate** starts a fresh read-only worker with just the reviewed
 objective. A lead can also propose a worker by returning a final JSON line with
 `delegate` and `objective` fields. Agents asks for a one-use decision before
-dispatch. A child cannot delegate again or inherit an approval. There are four
+dispatch. Both review paths show the worker provider and ID, model, reasoning,
+workspace, access, reply format and exact objective. Agents sends only this
+objective as the worker prompt. The worker can read workspace files. A changed
+route blocks dispatch. Deny the stale proposal and review a new task.
+A child cannot delegate again or inherit an approval. There are four
 concurrent slots and at most eight children per lead turn. Stop a worker, its
 running parent tree or all tasks in the conversation. **Summarize worker results**
 sends the reviewed reports to the lead only after checking that the preview is

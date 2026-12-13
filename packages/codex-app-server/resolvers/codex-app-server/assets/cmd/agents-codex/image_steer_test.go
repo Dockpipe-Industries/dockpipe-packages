@@ -168,3 +168,48 @@ func TestPendingImageSteerRejectsTextAndImageCorrections(t *testing.T) {
 		t.Fatal("missing busy notice for the text correction")
 	}
 }
+
+func TestBridgeRejectsSteeringDuringProviderWaits(t *testing.T) {
+	for _, prompt := range []string{"request approval", "request user input then stop"} {
+		t.Run(prompt, func(t *testing.T) {
+			_, state := fakeEnvironment(t)
+			t.Setenv(fixtureImageModalities, "text,image")
+			images, err := json.Marshal([]string{fixturePNGURL(t, 30, 30)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := inputMessage{Version: 1, Operation: "start", Prompt: prompt, StateDir: state}
+			text := "private correction"
+			var request string
+			messages := scriptedTurnWithControls(t, start, func(message outputMessage) ([]inputMessage, bool) {
+				if message.Type == "approval" || message.Type == "question" {
+					request = message.ID
+					return []inputMessage{
+						{Operation: "steer_images", Text: &text, Images: images},
+						{Operation: "steer", Text: &text},
+					}, false
+				}
+				if message.Type == "tool" && message.Text == "Text steering rejected. The turn is not accepting instructions." {
+					if prompt == "request approval" {
+						allow := true
+						return []inputMessage{{Operation: "decision", ID: request, Allow: &allow}}, false
+					}
+					return []inputMessage{{Operation: "cancel"}}, false
+				}
+				return nil, false
+			})
+			if prompt == "request approval" {
+				checkEvents(t, messages, "success", "thread", "tool", "approval", "tool", "tool", "decision_received", "done")
+			} else {
+				checkEvents(t, messages, "unknown", "thread", "question", "tool", "tool", "done")
+			}
+			for i, message := range messages {
+				if message.Type == "approval" || message.Type == "question" {
+					if messages[i+1].Text != "Image steering rejected. The turn is not accepting instructions." {
+						t.Fatal("missing explicit image refusal")
+					}
+				}
+			}
+		})
+	}
+}
