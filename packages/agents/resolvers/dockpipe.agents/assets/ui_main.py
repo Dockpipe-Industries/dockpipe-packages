@@ -624,6 +624,8 @@ class ConversationWindow(AgentsSurface):
         ]
 
     def _reset_destinations(self, conversation):
+        if conversation.get("native_fork_blocked"):
+            return []
         return [
             provider for provider in self._settings_destinations(conversation)
             if provider["id"] not in conversation.get("bound_models", ())
@@ -641,6 +643,8 @@ class ConversationWindow(AgentsSurface):
         guidance = "Use Chat options → Reset unsupported settings."
         if provider["id"] in conversation.get("bound_models", ()):
             guidance = "Start a new chat to change the bound settings."
+        if conversation.get("native_fork_blocked"):
+            guidance = self._model_settings_tooltip(conversation)
         return f"{name} no longer supports its saved {fields}. {guidance}"
 
     def _conversation_has_live_runs(self, conversation, snapshot=None):
@@ -653,10 +657,13 @@ class ConversationWindow(AgentsSurface):
     def _model_settings_editable(self, conversation, snapshot=None):
         return (
             bool(conversation) and not conversation.get("archived") and not self._model_bound(conversation)
+            and not conversation.get("native_fork_blocked")
             and not self._conversation_has_live_runs(conversation, snapshot)
         )
 
     def _model_settings_tooltip(self, conversation):
+        if conversation.get("native_fork_blocked"):
+            return "Model and reasoning settings stay locked until the provider fork is confirmed."
         if self._model_bound(conversation):
             return self._bound_model_guidance(conversation)
         if self._conversation_has_live_runs(conversation):

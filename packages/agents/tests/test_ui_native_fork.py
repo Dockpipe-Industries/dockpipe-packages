@@ -278,6 +278,26 @@ class NativeForkTests(unittest.TestCase):
         self.chat.refresh()
         return lookup
 
+    def test_pending_fork_locks_model_controls_even_after_switching_leads(self):
+        peer = self.backend.state["providers"][1]
+        peer["capabilities"].extend(["model", "reasoning"])
+        peer["inspect"] = ["models"]
+        self.arm_recovery()
+        self.backend.edit(self.cid, lead="peer", bound_models=["fake"], native_fork_recoverable=False)
+        self.chat.refresh()
+        self.assertFalse(self.chat.model.isEnabled())
+        self.assertFalse(self.chat.reasoning_menu.menuAction().isEnabled())
+        self.assertFalse(self.chat.browse_models.isEnabled())
+        self.assertIn("fork", self.chat.model.toolTip())
+        self.assertTrue(self.chat.lead.isEnabled())
+        self.chat.lead.setCurrentIndex(self.chat.lead.findData("fake"))
+        with patch.object(self.chat, "_confirm", return_value=True):
+            self.chat.lead.activated.emit(self.chat.lead.currentIndex())
+        self.assertEqual(self.chat._conversation()["lead"], "fake")
+        self.chat._create_thread()
+        self.assertNotEqual(self.chat.conversation_id, self.cid)
+        self.assertTrue(self.chat.model.isEnabled())
+
     def test_recovery_review_checks_access_and_cancel_keeps_fork_blocked(self):
         lookup = self.arm_recovery()
         self.assertTrue(self.chat.recover_native_fork.isEnabled())
