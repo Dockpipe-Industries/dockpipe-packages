@@ -119,10 +119,25 @@ else:
         self.assertIsNone(self.backend._active_thread_action)
         self.assertFalse(self.backend.inspections)
 
+    @staticmethod
+    def verified_fixture_shutdown():
+        """Supply session evidence for child-free protocol fixtures after a clean exit."""
+        from turn import Turn
+
+        original_finish = Turn._finish_process
+
+        def finish(turn):
+            code = original_finish(turn)
+            if turn.request.get("op") == "thread_action" and code == 0 and not turn.forced_kill:
+                turn.writer_stopped = True
+            return code
+
+        return patch.object(Turn, "_finish_process", finish)
+
     def test_wire_actions_are_correlated_transient_and_preserve_reviewed_name(self):
         before = "\n".join(self.backend.db.iterdump())
         for action in ("archive", "restore", "rename"):
-            with self.subTest(action=action):
+            with self.subTest(action=action), self.verified_fixture_shutdown():
                 fields = {"search": "title", "cursor": "page!cursor"}
                 arguments = {"search": " title ", "cursor": "page!cursor"}
                 if action == "archive":
@@ -232,8 +247,9 @@ else:
         with self.assertRaises(ValueError):
             self.backend.thread_action("fixture", "restore", "other", EXPECTED)
         self.assertFalse(result.done())
-        self.release.touch()
-        self.assertIsNone(result.result(timeout=4))
+        with self.verified_fixture_shutdown():
+            self.release.touch()
+            self.assertIsNone(result.result(timeout=4))
         self.wait_cleanup(turn)
         self.assertFalse(self.backend.snapshot()["runs"])
 
@@ -357,8 +373,9 @@ else:
             BEGIN SELECT RAISE(ABORT, 'cannot clear action barrier'); END
         """)
         try:
-            self.release.touch()
-            self.assertIsNone(result.result(timeout=4), "local cleanup failure changed the confirmed provider outcome")
+            with self.verified_fixture_shutdown():
+                self.release.touch()
+                self.assertIsNone(result.result(timeout=4), "local cleanup failure changed the confirmed provider outcome")
             self.wait_cleanup(turn)
             self.assertEqual(self.backend.preference("native_thread_action"), raw_reservation)
             self.assertEqual(self.backend.snapshot()["uncertain_action"], reservation)
@@ -408,7 +425,7 @@ else:
                 self.assertIsNone(self.backend._active_thread_action)
                 self.verify_pause_after_restart()
         self.configure(events=[{"type": "done", "status": "failure"}])
-        with self.assertRaisesRegex(ValueError, "before dispatch"):
+        with self.verified_fixture_shutdown(), self.assertRaisesRegex(ValueError, "before dispatch"):
             self.backend.thread_action("fixture", "archive", "native", EXPECTED, include_descendants=True).result(timeout=4)
 
         self.assertFalse(self.backend.snapshot()["uncertain_action"])
@@ -568,8 +585,11 @@ else:
         for action in ("restore", "rename"):
             arguments = {"name": "New title"} if action == "rename" else {}
             self.configure(action, **arguments)
-            result = self.backend.thread_action("fixture", action, "native", EXPECTED, include_descendants=False, **arguments)
-            self.assertIsNone(result.result(timeout=4))
+            with self.verified_fixture_shutdown():
+                result = self.backend.thread_action(
+                    "fixture", action, "native", EXPECTED, include_descendants=False, **arguments,
+                )
+                self.assertIsNone(result.result(timeout=4))
 
     @unittest.skipUnless(sys.platform == "linux", "Linux private session verification")
     def test_clean_adapter_exit_does_not_release_action_with_live_session_member(self):

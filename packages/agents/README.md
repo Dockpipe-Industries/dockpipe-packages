@@ -387,8 +387,9 @@ provider might have changed the thread without confirming the result.
 An exact success receipt followed by EOF and a nonzero exit means the
 change was confirmed but provider shutdown is uncertain. Check for a
 remaining process before continuing. Even with a zero exit code, the
-adapter must finish all provider work before exiting. Agents checks the
-private Linux process session while the leader ID is still reserved.
+adapter must finish all provider work before exiting. On Linux a dedicated
+child subreaper checks for unfinished descendants after the adapter exits.
+Agents also checks the private session while its leader ID is still reserved.
 If a process remains or the host cannot verify shutdown (including on
 macOS and Windows), the change stays paused for explicit reconciliation
 in Workspace settings. Providers must not detach work outside this session.

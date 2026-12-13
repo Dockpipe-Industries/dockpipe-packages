@@ -1,6 +1,7 @@
 """Select opaque live skill choices without persisting or replaying a skill ID."""
 
 from dataclasses import replace
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import sys
@@ -24,6 +25,48 @@ SKILL_NAME = "Review café"
 
 def choice(identifier=SKILL_ID, name=SKILL_NAME, efforts=None):
     return {"type": "option", "id": identifier, "text": name, "efforts": [] if efforts is None else efforts}
+
+
+class SkillLookupClock:
+    """Advance only after native success reaches the selected lock boundary."""
+
+    def __init__(self):
+        self.now = 1000
+        self.deadline = None
+        self.callback = None
+        self.cancelled = False
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+    def create_timer(self, seconds, callback):
+        self.deadline = self.now + seconds
+        self.callback = callback
+        return self
+
+    def start(self):
+        pass
+
+    def cancel(self):
+        self.cancelled = True
+
+    def expire(self):
+        # Retain the callback to model a timer already admitted when a racing
+        # completion cancels it. The completion claim must still prevent reuse.
+        self.now = self.deadline
+        self.callback()
+
+
+@contextmanager
+def skill_lookup_clock():
+    clock = SkillLookupClock()
+    with patch("backend.time", clock), patch("turn.time", clock), patch(
+        "backend.threading.Timer", side_effect=clock.create_timer,
+    ):
+        yield clock
 
 
 class SkillInputTests(unittest.TestCase):
@@ -150,10 +193,12 @@ else:
         release_completion = threading.Event()
         callback_entered = threading.Event()
         turns = []
+        terminal_statuses = []
 
         def create_turn(workspace, provider, request, callback, **arguments):
             def receive(event):
                 if event["type"] == "done":
+                    terminal_statuses.append(event["status"])
                     completion_ready.set()
                     if not release_completion.wait(timeout=3):
                         raise AssertionError("fixture did not release completion")
@@ -165,13 +210,18 @@ else:
             return turn
 
         self.prepare()
-        with patch("backend.Turn", side_effect=create_turn), patch("backend.MAX_INSPECTION_SECONDS", 0.2):
+        with patch("backend.Turn", side_effect=create_turn), skill_lookup_clock() as clock:
             future = self.backend.inspect("first", "skill_choices")
             try:
                 self.assertTrue(completion_ready.wait(timeout=2))
+                self.assertEqual(terminal_statuses, ["success"])
                 with self.backend.lock:
                     release_completion.set()
                     self.assertTrue(callback_entered.wait(timeout=1))
+                    self.assertFalse(future.done())
+                    self.assertFalse(future.running())
+                    self.assertFalse(clock.cancelled)
+                    clock.expire()
                     with self.assertRaisesRegex(ValueError, "lookup timed out"):
                         future.result(timeout=1)
                     self.assertNotIn("first", self.backend._skill_choices)
@@ -188,7 +238,9 @@ else:
         history_requested = threading.Event()
         history_acquired = threading.Event()
         release_history = threading.Event()
+        release_publication = threading.Event()
         callback_threads = set()
+        terminal_statuses = []
         original_lock = self.backend.lock
         turns = []
 
@@ -213,6 +265,8 @@ else:
                     history_requested.set()
                     if not history_acquired.wait(timeout=2):
                         raise AssertionError("fixture did not acquire history lock")
+                    if not release_publication.wait(timeout=3):
+                        raise AssertionError("fixture did not release publication")
 
         self.backend.lock = PublicationLock()
 
@@ -226,6 +280,7 @@ else:
         def create_turn(workspace, provider, request, callback, **arguments):
             def receive(event):
                 if event["type"] == "done":
+                    terminal_statuses.append(event["status"])
                     callback_threads.add(threading.get_ident())
                 callback(event)
 
@@ -237,11 +292,17 @@ else:
         history_worker.start()
         self.prepare()
         try:
-            with patch("backend.Turn", side_effect=create_turn), patch("backend.MAX_INSPECTION_SECONDS", 0.2):
+            with patch("backend.Turn", side_effect=create_turn), skill_lookup_clock() as clock:
                 future = self.backend.inspect("first", "skill_choices")
                 self.assertTrue(history_acquired.wait(timeout=2))
-                self.assertEqual(future.result(timeout=0.6), [{"id": SKILL_ID, "text": SKILL_NAME, "efforts": []}])
+                self.assertEqual(terminal_statuses, ["success"])
+                self.assertTrue(future.running(), "cache publication did not claim completion before releasing its lock")
+                self.assertFalse(future.done())
+                clock.expire()
+                release_publication.set()
+                self.assertEqual(future.result(timeout=2), [{"id": SKILL_ID, "text": SKILL_NAME, "efforts": []}])
         finally:
+            release_publication.set()
             release_history.set()
             history_worker.join(timeout=3)
             for turn in turns:

@@ -240,6 +240,9 @@ class Turn:
     def __init__(self, workspace: Path, provider, request, callback, *, inspection_deadline=None):
         self.workspace = workspace
         self.command = provider.command()
+        if sys.platform == "linux" and request.get("op") == "thread_action":
+            guard = Path(__file__).resolve().with_name("action_guard.py")
+            self.command = [sys.executable, "-I", "-B", str(guard), str(provider.adapter)]
         self.owns_group = os.name == "posix" and hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
         self.request = request
         self.terminal_conversation = None
