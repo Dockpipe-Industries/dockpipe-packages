@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import json
+import sqlite3
 import time
 import unittest
 from unittest.mock import patch
@@ -102,6 +103,19 @@ class ForkRecoveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.host.send(child, "No provider available", read_only=True)
         self.assertEqual(len(self.fixture.requests()), 3)
+
+    def test_older_writer_cannot_change_pending_fork_settings(self):
+        child = self.interrupted()
+        with self.assertRaises(sqlite3.IntegrityError), self.host.db:
+            self.host.db.execute("UPDATE conversations SET reasoning='{}' WHERE id=?", (child,))
+        with self.assertRaises(sqlite3.IntegrityError), self.host.db:
+            self.host.db.execute("UPDATE conversations SET models='{}' WHERE id=?", (child,))
+        self.host.edit(child, draft="Unaffected")
+        self.restart()
+        self.assertTrue(self.host.recover_fork(child).result(timeout=5))
+        target = self.host.native_fork_target(child)
+        self.assertEqual((target.model, target.reasoning), ("m", "low"))
+        self.assertEqual(self.host.conversation(child)["draft"], "Unaffected")
 
     def test_pending_fork_keeps_model_and_reasoning_pinned(self):
         child = self.interrupted()

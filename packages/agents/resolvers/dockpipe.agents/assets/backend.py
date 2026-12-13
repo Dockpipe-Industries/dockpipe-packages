@@ -752,6 +752,14 @@ class Backend(History):
             if action == "archive":
                 if "archive_descendants" not in provider.capabilities:
                     raise ValueError("This provider cannot confirm descendant archiving.")
+                unidentified = self.db.execute("""
+                    SELECT 1 FROM pending_forks p JOIN runs r ON r.id=p.run
+                    WHERE r.provider=? AND p.provisional IS NULL LIMIT 1
+                """, (provider_id,)).fetchone()
+                if unidentified:
+                    raise ValueError(
+                        "An interrupted fork has no saved child ID. Recover it before archiving provider threads."
+                    )
                 bound = self.db.execute("""
                     SELECT 1 FROM threads WHERE provider=:provider AND thread=:thread
                     UNION ALL
@@ -959,7 +967,7 @@ class Backend(History):
                         raise ValueError("Invalid model selection.")
                     previous = json.loads(chat[field])
                     pending = self._pending_fork_provider(cid)
-                    if pending and previous.get(pending, "") != value.get(pending, ""):
+                    if pending and previous != value:
                         raise ValueError("Recover the provider fork before changing its model or reasoning.")
                     if previous.get("codex", "") != value.get("codex", "") and self.db.execute(
                         "SELECT 1 FROM threads WHERE conversation=? AND provider='codex'", (cid,)
@@ -1000,7 +1008,7 @@ class Backend(History):
             provider = self._provider(provider_id)
             if provider_id != chat["lead"] and (not chat["both"] or "read_only" not in provider.capabilities):
                 raise ValueError("This provider is no longer a destination for this chat.")
-            if self._pending_fork_provider(cid) == provider_id:
+            if self._pending_fork_provider(cid):
                 raise ValueError("Recover the provider fork before resetting its settings.")
             if provider_id == "codex" and self.db.execute(
                 "SELECT 1 FROM threads WHERE conversation=? AND provider='codex'", (cid,)

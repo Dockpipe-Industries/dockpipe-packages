@@ -11,26 +11,31 @@ const (
 	maxWireFrameBytes = 16 << 20
 )
 
-// lastCopiedTurn reads only the last identity. Never retain copied items or
-// allocate a slice proportional to the number of historical turns.
-func lastCopiedTurn(history json.RawMessage) string {
+// A later cancelled turn can leave an earlier turn as the owner of restored
+// usage. Keep only distinct IDs, bounded separately from the wire frame.
+const maxCopiedTurnIDs = 4096
+
+func copiedTurnIDs(history json.RawMessage) (map[string]bool, bool) {
+	if len(history) == 0 {
+		return nil, true
+	}
 	decoder := json.NewDecoder(bytes.NewReader(history))
 	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
-		return ""
+		return nil, false
 	}
-	var last json.RawMessage
+	ids := make(map[string]bool)
+	var raw json.RawMessage
 	for decoder.More() {
-		if decoder.Decode(&last) != nil {
-			return ""
+		var turn struct {
+			ID string `json:"id"`
 		}
+		if decoder.Decode(&raw) != nil || !uniqueJSONObjectKeys(raw, "id") ||
+			json.Unmarshal(raw, &turn) != nil || !validID(turn.ID) || ids[turn.ID] || len(ids) >= maxCopiedTurnIDs {
+			return nil, false
+		}
+		ids[turn.ID] = true
 	}
-	var turn struct {
-		ID string `json:"id"`
-	}
-	if !uniqueJSONObjectKeys(last, "id") || json.Unmarshal(last, &turn) != nil || !validID(turn.ID) {
-		return ""
-	}
-	return turn.ID
+	return ids, true
 }
 
 // Stable resume and fork replies include saved turns. Only a reply to the
@@ -73,9 +78,15 @@ func (c *protocolClient) projectHistory(frame []byte) ([]byte, bool) {
 	}
 	replacement := []byte("[]")
 	if pending.method == "thread/fork" {
-		if id := lastCopiedTurn(history); id != "" {
-			replacement, _ = json.Marshal([]map[string]string{{"id": id}})
+		ids, ok := copiedTurnIDs(history)
+		if !ok {
+			return nil, false
 		}
+		turns := make([]map[string]string, 0, len(ids))
+		for id := range ids {
+			turns = append(turns, map[string]string{"id": id})
+		}
+		replacement, _ = json.Marshal(turns)
 	}
 	size := len(frame) - len(history) + len(replacement)
 	if size >= maxFrameBytes {

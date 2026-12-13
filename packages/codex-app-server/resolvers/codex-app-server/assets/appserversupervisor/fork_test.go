@@ -162,7 +162,10 @@ func TestForkAdoptsChildAndPersistsSeparateIdleContinuation(t *testing.T) {
 	// A real fork can copy a rollout beyond the ordinary frame limit. Only
 	// the exact outstanding stable fork reply receives the history budget.
 	childMetadata := reply["thread"].(map[string]any)
-	childMetadata["turns"] = []map[string]string{{"id": "copied", "private": strings.Repeat("s", maxFrameBytes+8)}}
+	childMetadata["turns"] = []map[string]string{
+		{"id": "copied", "private": strings.Repeat("s", maxFrameBytes+8)},
+		{"id": "cancelled", "status": "interrupted"},
+	}
 	writeForkReply(t, f.child, 5, reply)
 	outcome := awaitRecoveryResult(t, f.child, result)
 	if outcome.err != nil || outcome.reference.Session.SessionID != childID || outcome.reference.Correlation.ProcessIncarnationID != "process-new" {

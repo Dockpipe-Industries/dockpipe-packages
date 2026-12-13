@@ -217,6 +217,24 @@ else:
         launch.assert_not_called()
         self.assertEqual("\n".join(self.backend.db.iterdump()), before)
 
+    def test_archive_requires_resolving_unidentified_fork_for_same_provider(self):
+        with self.backend.db:
+            run = self.backend.add_run(self.cid, "fixture", "Branch", source="fork", read_only=True)
+            self.backend.db.execute("UPDATE runs SET status='unknown' WHERE id=?", (run,))
+            self.backend.db.execute("""
+                INSERT INTO pending_forks (run,attempt,parent_thread) VALUES (?,?,'parent')
+            """, (run, "b" * 64))
+        with patch("backend.Turn") as launch, self.assertRaisesRegex(ValueError, "no saved child ID"):
+            self.backend.thread_action("fixture", "archive", "native", EXPECTED, include_descendants=True)
+        launch.assert_not_called()
+
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET provider='other' WHERE id=?", (run,))
+        self.configure("archive")
+        with self.verified_fixture_shutdown():
+            result = self.backend.thread_action("fixture", "archive", "native", EXPECTED, include_descendants=True)
+            self.assertIsNone(result.result(timeout=4))
+
     def test_archive_protects_known_child_until_fork_recovery(self):
         with self.backend.db:
             run = self.backend.add_run(self.cid, "fixture", "Branch", source="fork", read_only=True)

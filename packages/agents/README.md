@@ -97,7 +97,10 @@ thread. **Chat options → Archive** still affects only the local chat.
 
 Finish running turns before making a change. You cannot select a thread
 linked to a local conversation as the archive target. This includes a known
-child ID awaiting fork recovery. Codex may archive
+child ID awaiting fork recovery. If an interrupted fork has no saved child
+ID, archiving is paused for that provider until recovery identifies the child
+or you delete the interrupted local chat and give up its recovery. Other
+providers remain available. Codex may archive
 eligible spawned descendants too, including threads in other workspaces.
 Agents checks the selected parent only. Confirm the entire scope using
 the checkbox or cancel. Restoring the parent may leave descendants archived. If the title

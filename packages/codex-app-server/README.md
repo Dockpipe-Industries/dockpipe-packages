@@ -182,6 +182,11 @@ metadata and calling `thread/fork`. It releases the lock without consuming
 the parent's continuation on either success or failure. The parent remains
 available for its own later resume.
 
+A fork reply may include up to 4,096 copied turn IDs within the existing
+frame limits. Before the first live turn, one restored usage notification
+may match any of these IDs. It does not count toward child usage. A later
+interrupted turn may have no usage of its own.
+
 The child uses fresh supervision evidence and continuation state. Its native
 ID must differ from the parent's. The initial `thread` event is provisional.
 Bind the child only when `done` reports success with the same child ID after

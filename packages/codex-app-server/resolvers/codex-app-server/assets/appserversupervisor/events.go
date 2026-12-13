@@ -136,14 +136,14 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 	if containsModelReroute(raw) {
 		return DisconnectModelRerouted
 	}
-	// A history-inclusive fork may restore the last copied usage before the
+	// A history-inclusive fork may restore the copied usage before the
 	// first live turn. Consume it once, before buffering early prompt events.
 	if s.initialization.StableWire && method == "thread/tokenUsage/updated" {
 		s.mu.Lock()
-		restored := s.lifecycle.copiedUsageTurn != "" && !s.lifecycle.active &&
-			params.ThreadID == s.lifecycle.threadID && params.TurnID == s.lifecycle.copiedUsageTurn
+		restored := !s.lifecycle.active &&
+			params.ThreadID == s.lifecycle.threadID && s.lifecycle.copiedUsageTurns[params.TurnID]
 		if restored {
-			s.lifecycle.copiedUsageTurn = ""
+			s.lifecycle.copiedUsageTurns = nil
 		}
 		s.mu.Unlock()
 		if restored {

@@ -144,6 +144,20 @@ class History:
                     SELECT RAISE(ABORT, 'Unconfirmed provider fork. Return to the original chat.');
                 END
             """)
+            # Older writers only recognize a bound model after the child
+            # commits. A pending receipt already depends on these settings.
+            self.db.execute("""
+                CREATE TRIGGER IF NOT EXISTS preserve_pending_fork_settings
+                BEFORE UPDATE OF models,reasoning ON conversations
+                WHEN (OLD.models IS NOT NEW.models OR OLD.reasoning IS NOT NEW.reasoning)
+                    AND EXISTS (
+                        SELECT 1 FROM pending_forks p JOIN runs r ON r.id=p.run
+                        WHERE r.conversation=OLD.id
+                    )
+                BEGIN
+                    SELECT RAISE(ABORT, 'Recover the provider fork before editing its settings.');
+                END
+            """)
             self._index_transcripts()
 
         if owner:

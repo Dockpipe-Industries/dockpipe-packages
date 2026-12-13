@@ -81,22 +81,26 @@ func (s *Supervisor) ForkThread(ctx context.Context,
 	if reason != "" {
 		return LifecycleReference{}, errors.Join(ErrForkRejected, s.rejectLifecycle(reason))
 	}
-	reference, err := s.adoptStartedThread(ctx, client, resolved, childID, started)
-	if err != nil {
-		return reference, err
-	}
 	// The ordered reply gate holds notifications until adoption completes.
 	var history struct {
 		Thread struct {
 			Turns json.RawMessage `json:"turns"`
 		} `json:"thread"`
 	}
-	if json.Unmarshal(result, &history) == nil {
-		id := lastCopiedTurn(history.Thread.Turns)
-		s.mu.Lock()
-		s.lifecycle.copiedUsageTurn = id
-		s.mu.Unlock()
+	if json.Unmarshal(result, &history) != nil {
+		return LifecycleReference{}, errors.Join(ErrForkRejected, s.rejectLifecycle(DisconnectMalformedEnvelope))
 	}
+	ids, ok := copiedTurnIDs(history.Thread.Turns)
+	if !ok {
+		return LifecycleReference{}, errors.Join(ErrForkRejected, s.rejectLifecycle(DisconnectUnsupportedLifecycle))
+	}
+	reference, err := s.adoptStartedThread(ctx, client, resolved, childID, started)
+	if err != nil {
+		return reference, err
+	}
+	s.mu.Lock()
+	s.lifecycle.copiedUsageTurns = ids
+	s.mu.Unlock()
 	return reference, nil
 }
 
