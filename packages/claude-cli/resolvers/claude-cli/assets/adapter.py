@@ -546,13 +546,23 @@ class ClaudeEvents:
                 raise AdapterError("Malformed Claude CLI usage")
             if "input_tokens" not in usage or "output_tokens" not in usage:
                 return
-            input_tokens = usage["input_tokens"]
+            uncached = usage["input_tokens"]
+            cache_reads = usage.get("cache_read_input_tokens", 0)
+            cache_writes = usage.get("cache_creation_input_tokens", 0)
             output_tokens = usage["output_tokens"]
-            if type(input_tokens) is not int or type(output_tokens) is not int:
-                raise AdapterError("Malformed Claude CLI token counts")
-            if input_tokens < 0 or output_tokens < 0:
+            for count in (uncached, cache_reads, cache_writes, output_tokens):
+                if type(count) is not int or not 0 <= count < 2**63:
+                    raise AdapterError("Malformed Claude CLI token counts")
+
+            # Claude reports three disjoint input categories. The nested
+            # cache_creation breakdown is already included in cache_writes.
+            input_tokens = uncached + cache_reads + cache_writes
+            if input_tokens >= 2**63:
                 raise AdapterError("Malformed Claude CLI token counts")
             counters = {"input": input_tokens, "output": output_tokens}
+            if "cache_read_input_tokens" in usage:
+                counters["cached_input"] = cache_reads
+
             # The CLI result covers the whole invocation, including tool turns.
             run_tokens = input_tokens + output_tokens
             if run_tokens < 2**63:

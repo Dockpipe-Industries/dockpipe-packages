@@ -158,6 +158,22 @@ func checkEvents(t *testing.T, messages []outputMessage, status string, types ..
 	}
 }
 
+func TestTotalOnlyUpdateInvalidatesWorkerUsage(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "total only update", StateDir: state, ReadOnly: true}
+	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) {
+		return nil, false
+	})
+	checkEvents(t, messages, "success", "thread", "delta", "usage", "usage", "done")
+	if messages[2].RunTokens == nil || *messages[2].RunTokens != 130 {
+		t.Fatal("missing initial worker count")
+	}
+	last := messages[3]
+	if last.RunTokens != nil || last.Input == nil || *last.Input != 11 || last.Output == nil || *last.Output != 2 {
+		t.Fatal("expected last call counters without a confirmed worker count")
+	}
+}
+
 func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
 	workspace, state := fakeEnvironment(t)
 	start := inputMessage{Version: 1, Operation: "start", Prompt: "stream and steer", StateDir: state, ReadOnly: true, Reasoning: "low"}
@@ -1078,7 +1094,14 @@ func runFakeCodex() error {
 			if prompt != "stream and steer" {
 				itemNotice("item/started", "agentMessage", "", "")
 			}
-			if prompt == "resume with no deltas" {
+			if prompt == "total only update" {
+				itemNotice("item/completed", "agentMessage", "", "final answer")
+				noticeUsage(notice, threadID, turnID)
+				notice("thread/tokenUsage/updated", map[string]any{
+					"threadId": threadID, "turnId": turnID, "tokenUsage": map[string]int{"totalTokens": 240},
+				})
+				terminalNotice("completed")
+			} else if prompt == "resume with no deltas" {
 				itemNotice("item/completed", "agentMessage", "", "final answer")
 				noticeUsage(notice, threadID, turnID)
 				terminalNotice("completed")
