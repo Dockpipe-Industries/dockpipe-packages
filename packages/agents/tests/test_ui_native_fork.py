@@ -1,0 +1,244 @@
+"""Verify the native fork review, stale-target guards, and draft preservation."""
+
+from dataclasses import replace
+import sqlite3
+import unittest
+from unittest.mock import Mock, patch
+
+from test_ui_surfaces import QApplication, FakeBackend, QTimer, create_window
+
+from PySide6.QtWidgets import QDialog
+
+from backend import MAX_PROMPT, NativeForkTarget
+from ui_composer import editor_text
+from ui_native_fork import NativeForkDialog
+
+
+class NativeForkTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.backend = FakeBackend()
+        self.provider = self.backend.state["providers"][0]
+        self.provider["capabilities"].append("thread_fork")
+        self.cid = self.backend.create()
+        self.target = NativeForkTarget(
+            conversation=self.cid,
+            provider="fake",
+            thread="native-source",
+            model="reviewed-model",
+            reasoning="high",
+            read_only=True,
+            workspace=self.backend.state["workspace"],
+            source_run="source-run",
+        )
+        self.backend.native_fork_target = Mock(
+            side_effect=lambda cid: self.target if cid == self.cid else None
+        )
+        self.backend.fork_thread = Mock(side_effect=lambda *_: self.backend.create())
+        self.chat = create_window(self.backend, "chat", self.cid)
+        self.chat.show()
+        self.addCleanup(self.chat.close)
+
+    def choose_prompt(self, text, *, before_review=None):
+        def fill_dialog():
+            dialog = QApplication.activeModalWidget()
+            try:
+                dialog.editor.setPlainText(text)
+                if before_review is not None:
+                    before_review()
+                dialog.review_button.click()
+            finally:
+                if QApplication.activeModalWidget() is dialog:
+                    dialog.reject()
+
+        QTimer.singleShot(0, fill_dialog)
+
+    def test_action_requires_backend_support_capability_and_eligible_chat(self):
+        self.assertTrue(self.chat.fork_native_thread.isEnabled())
+        self.assertTrue(self.chat.fork_native_thread.isVisible())
+        self.backend.edit(self.cid, both=True)
+        self.chat.refresh()
+        self.assertFalse(self.chat.fork_native_thread.isEnabled())
+        self.backend.edit(self.cid, both=False, archived=True)
+        self.chat.refresh()
+        self.assertFalse(self.chat.fork_native_thread.isEnabled())
+        self.backend.edit(self.cid, archived=False)
+        self.backend.add_run(self.cid, status="running")
+        self.chat.refresh()
+        self.assertFalse(self.chat.fork_native_thread.isEnabled())
+        self.backend.state["runs"][0]["status"] = "success"
+        self.target = None
+        self.chat.refresh()
+        self.assertFalse(self.chat.fork_native_thread.isEnabled())
+        self.provider["capabilities"].remove("thread_fork")
+        self.chat.refresh()
+        self.assertFalse(self.chat.fork_native_thread.isVisible())
+        self.provider["capabilities"].append("thread_fork")
+        del self.backend.fork_thread
+        self.chat.refresh()
+        self.assertFalse(self.chat.fork_native_thread.isVisible())
+
+    def test_prompt_validates_utf8_budget_and_preserves_exact_text(self):
+        dialog = NativeForkDialog(self.chat, "Fake provider")
+        self.addCleanup(dialog.deleteLater)
+        dialog.editor.setPlainText(" \n\u00a0")
+        self.assertFalse(dialog.review_button.isEnabled())
+        dialog.editor.setPlainText("é" * (MAX_PROMPT // 2 + 1))
+        dialog.review_button.click()
+        self.assertIsNone(dialog.prompt)
+        self.assertIn("UTF-8 bytes", dialog.status.text())
+        prompt = "  Explain notes\u00a0file.txt\nwith an example.\n"
+        dialog.editor.setPlainText(prompt)
+        self.assertEqual(editor_text(dialog.editor), prompt)
+        dialog.review_button.click()
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        self.assertEqual(dialog.prompt, prompt)
+
+    def test_confirmation_reviews_same_provider_history_mode_and_exact_prompt(self):
+        prompt = "Explain notes\u00a0file.txt\nwith an example.\n"
+        self.chat.composer.setPlainText("Keep the source draft")
+        self.choose_prompt(prompt)
+        with patch("ui_main.confirm_text", return_value=True) as confirm:
+            self.chat.fork_native_thread.trigger()
+
+        self.backend.fork_thread.assert_called_once_with(self.target, prompt)
+        self.assertEqual(self.backend.calls, [])
+        self.assertEqual(self.chat.conversation_id, "chat-2")
+        self.assertEqual(self.chat.composer.draft_text(), "")
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Keep the source draft")
+        _, _, description, content, action = confirm.call_args.args
+        self.assertEqual(action, "Fork and send")
+        self.assertIn("source thread’s history", description)
+        self.assertIn("billable", description)
+        self.assertIn("Continue using Send read-only", description)
+        self.assertIn("Fake provider", content)
+        self.assertIn("/workspaces/sample", content)
+        self.assertIn("native-source", content)
+        self.assertIn("reviewed-model", content)
+        self.assertIn("Reasoning · high", content)
+        self.assertIn("Mode · Read-only", content)
+        self.assertTrue(content.endswith(prompt))
+
+    def test_cancel_from_either_dialog_leaves_source_and_draft_alone(self):
+        self.chat.composer.setPlainText("Keep this draft")
+        QTimer.singleShot(0, lambda: QApplication.activeModalWidget().reject())
+        with patch("ui_main.confirm_text") as confirm:
+            self.chat.fork_native_thread.trigger()
+        confirm.assert_not_called()
+
+        self.choose_prompt("Follow up")
+        with patch("ui_main.confirm_text", return_value=False):
+            self.chat.fork_native_thread.trigger()
+        self.backend.fork_thread.assert_not_called()
+        self.assertEqual(self.chat.conversation_id, self.cid)
+        self.assertEqual(self.chat.composer.draft_text(), "Keep this draft")
+
+    def test_source_run_change_in_prompt_dialog_requires_review_again(self):
+        def change_source_run():
+            self.target = replace(self.target, source_run="newer-run")
+
+        self.choose_prompt("Follow up", before_review=change_source_run)
+        with patch("ui_main.confirm_text") as confirm:
+            self.chat.fork_native_thread.trigger()
+        confirm.assert_not_called()
+        self.backend.fork_thread.assert_not_called()
+        self.assertIn("native thread changed", self.chat.flash.text())
+
+    def test_dashboard_navigation_during_confirmation_blocks_dispatch(self):
+        other = self.backend.create()
+
+        def navigate(*_):
+            self.backend.focus(other)
+            return True
+
+        self.choose_prompt("Follow up")
+        with patch("ui_main.confirm_text", side_effect=navigate):
+            self.chat.fork_native_thread.trigger()
+        self.assertEqual(self.chat.conversation_id, other)
+        self.backend.fork_thread.assert_not_called()
+
+    def test_draft_save_failure_blocks_dispatch_and_keeps_editor(self):
+        self.chat.composer.setPlainText("Keep this draft")
+        self.choose_prompt("Follow up")
+        with (
+            patch("ui_main.confirm_text", return_value=True),
+            patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("database locked")),
+        ):
+            self.chat.fork_native_thread.trigger()
+        self.backend.fork_thread.assert_not_called()
+        self.assertIn("Draft could not be saved", self.chat.flash.text())
+        self.assertEqual(self.chat.composer.draft_text(), "Keep this draft")
+
+    def test_dispatch_rejection_stays_on_source_and_preserves_saved_draft(self):
+        self.target = replace(self.target, read_only=False)
+        self.chat.composer.setPlainText("Keep the source draft")
+        self.backend.fork_thread.side_effect = ValueError("Native thread is no longer available.")
+        self.choose_prompt("Follow up")
+        with patch("ui_main.confirm_text", return_value=True) as confirm:
+            self.chat.fork_native_thread.trigger()
+        self.assertIn("Workspace writes allowed", confirm.call_args.args[3])
+        self.assertIn("Continue using regular Send", confirm.call_args.args[2])
+        self.assertEqual(self.chat.conversation_id, self.cid)
+        self.assertEqual(self.chat.composer.draft_text(), "Keep the source draft")
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Keep the source draft")
+        self.assertIn("Native thread is no longer available.", self.chat.flash.text())
+
+    def test_unconfirmed_child_opens_and_keeps_provider_approval_actionable(self):
+        self.provider["capabilities"].append("read_only")
+
+        def start_unconfirmed_fork(_target, prompt):
+            child = self.backend.create()
+            self.backend.edit(child, native_fork_blocked=True, native_fork_provider="fake", native_fork_mode="read_only")
+            run = self.backend.add_run(child, source="fork", status="approval", approval_id="pending-approval")
+            self.backend.history[child] = [
+                {"role": "user", "source": "fork", "provider": "fake", "run": run["id"], "text": prompt}
+            ]
+            return child
+
+        self.backend.fork_thread.side_effect = start_unconfirmed_fork
+        self.choose_prompt("A follow-up in the child")
+        with patch("ui_main.confirm_text", return_value=True):
+            self.chat.fork_native_thread.trigger()
+        self.assertEqual(self.chat.conversation_id, "chat-2")
+        self.assertIn("A follow-up in the child", self.chat.transcript.toPlainText())
+        self.assertIn("awaiting provider confirmation", self.chat.setup.text())
+        self.chat.composer.setPlainText("Do not send yet")
+        self.assertFalse(self.chat.send.isEnabled())
+        self.assertFalse(self.chat.send_read_only.isEnabled())
+        self.chat.show_activity.setChecked(True)
+        run = self.backend.state["runs"][0]
+        self.assertTrue(self.chat.run_panel.select_run(run["id"]))
+        self.assertTrue(self.chat.run_panel.review.isVisible())
+        self.assertTrue(self.chat.run_panel.review.isEnabled())
+
+        run.update(status="failure", approval_id="")
+        self.chat.refresh()
+        self.assertIn("did not confirm this fork", self.chat.setup.text())
+        self.assertFalse(self.chat.send.isEnabled())
+        self.assertEqual(self.backend.calls, [])
+
+    def test_confirmed_read_only_child_has_explicit_mode_choices(self):
+        self.provider["capabilities"].append("read_only")
+        self.backend.edit(self.cid, native_fork_blocked=False, native_fork_provider="fake", native_fork_mode="read_only")
+        self.chat.refresh()
+        self.chat.composer.setPlainText("Continue the fork")
+        self.assertIn("Use Send read-only to continue", self.chat.setup.text())
+        self.assertIn("separate history", self.chat.send.text())
+        self.assertTrue(self.chat.send_read_only.isVisible())
+        self.assertTrue(self.chat.send_read_only.isEnabled())
+
+        with patch("ui_main.confirm_text", return_value=False) as confirm:
+            self.chat.send.click()
+        self.assertIn("workspace write access", confirm.call_args.args[2])
+        self.assertEqual(self.backend.calls, [])
+        with patch("ui_main.confirm_text", return_value=True):
+            self.chat.send_read_only.click()
+        self.assertEqual(self.backend.read_only_calls, [self.cid])
+
+        self.backend.edit(self.cid, lead="peer")
+        self.chat.refresh()
+        self.assertEqual(self.chat.send.text(), "Send")
+        self.assertFalse(self.chat.send_read_only.isVisible())

@@ -34,7 +34,7 @@ model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
 resume, cancel, model, reasoning, read_only, review, steer, approval, question, question_forms, image,
-images, skill_input, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
+images, skill_input, thread_fork, thread_pages, thread_actions, archive_descendants, thread_search, workspace_files and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
@@ -42,8 +42,9 @@ The largest current differences are:
   threads for the current workspace, title and message search and paged text previews.
   Local conversations support rename, archive, message search and retention
   cleanup. A selection can become a draft after review. Title search offers
-  provider rename, archive and restore after confirmation. Provider-native
-  fork and cross-workspace search remain open.
+  provider rename, archive and restore after confirmation. Native fork supports
+  the latest verified lead thread. Earlier turn selection and cross-workspace
+  search remain open.
 - Model text input and capability-gated reasoning choices are validated by the
   adapter against the provider catalog. The picker lists models and their effort options on demand.
 - Context supports reviewed UTF-8 text and up to four PNG or JPEG images for
@@ -63,6 +64,18 @@ The largest current differences are:
   provider-native subagent parity.
 - Account switching, skills configuration, plugin installation, MCP management, automation scheduling, remote work and
   full provider settings require dedicated capability-gated routes.
+
+## Native thread fork
+
+With an isolated Codex profile and a synthetic model, complete a lead prompt
+with a unique marker. Leave a different marker in the draft. Open **Fork
+provider thread…** and cancel at confirmation. Verify that no request ran.
+Repeat and confirm. Check that the child model input includes the parent
+prompt and the new follow-up, excludes the draft and returns a different
+native ID. Restart Agents. Continue both branches in their original access
+mode and verify the parent never receives the child's messages. Repeat in
+read-only mode. Try an archived parent and an interrupted fork and check
+that neither can silently fall back to an unrelated new thread.
 
 ## Repeatable offline checks
 

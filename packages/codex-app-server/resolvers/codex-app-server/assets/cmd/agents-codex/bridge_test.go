@@ -710,7 +710,8 @@ func runFakeCodex() error {
 	encoder := json.NewEncoder(os.Stdout)
 	response := func(result any) { _ = encoder.Encode(fakeEnvelope{ID: &request.ID, Result: result}) }
 	notice := func(method string, params any) { _ = encoder.Encode(fakeEnvelope{Method: method, Params: params}) }
-	const threadID, turnID, itemID = "thread-fixture", "turn-fixture", "item-fixture"
+	const turnID, itemID = "turn-fixture", "item-fixture"
+	threadID := "thread-fixture"
 	terminalNotice := func(status string) {
 		notice("turn/completed", map[string]any{"threadId": threadID, "turn": map[string]string{"id": turnID, "status": status}})
 		notice("thread/status/changed", map[string]any{"threadId": threadID, "status": map[string]string{"type": "idle"}})
@@ -766,8 +767,15 @@ func runFakeCodex() error {
 				model["inputModalities"] = strings.Split(modalities, ",")
 			}
 			response(map[string]any{"data": []any{model}})
-		case "thread/start", "thread/resume":
+		case "thread/list", "thread/read":
+			value, err := fixtureForkParent(request)
+			if err != nil {
+				return err
+			}
+			response(value)
+		case "thread/start", "thread/resume", "thread/fork":
 			resumed = request.Method == "thread/resume"
+			forked := request.Method == "thread/fork"
 			if marker := os.Getenv(fixtureImageThreadMarker); !resumed && marker != "" {
 				if err := os.WriteFile(marker, nil, 0o600); err != nil {
 					return err
@@ -785,8 +793,23 @@ func runFakeCodex() error {
 				Model    string `json:"model"`
 				Provider string `json:"modelProvider"`
 			}
+			if resumed && os.Getenv(fixtureForkMode) != "" {
+				if json.Unmarshal(request.Params, &params) != nil {
+					return errors.New("invalid child resume")
+				}
+				threadID = params.ThreadID
+			}
 			if json.Unmarshal(request.Params, &params) != nil || (resumed && params.ThreadID != threadID) {
 				return errors.New("incorrect thread correlation")
+			}
+			if forked {
+				if err := fixtureForkRequest(request); err != nil {
+					return err
+				}
+				threadID = "thread-child"
+				if os.Getenv(fixtureForkMode) == "same-child" {
+					threadID = params.ThreadID
+				}
 			}
 			if readOnly && (params.Sandbox != "read-only" || params.Approval != "never") {
 				return errors.New("incorrect read-only thread policy")
@@ -812,6 +835,10 @@ func runFakeCodex() error {
 				status = map[string]any{"type": "active", "activeFlags": []string{}}
 			}
 			thread := map[string]any{"id": threadID, "cwd": params.Cwd, "status": status}
+			if forked {
+				thread["forkedFromId"] = params.ThreadID
+				thread["ephemeral"] = false
+			}
 			response(map[string]any{"thread": thread, "cwd": params.Cwd, "approvalPolicy": params.Approval, "approvalsReviewer": params.Reviewer, "sandbox": sandbox, "model": params.Model, "modelProvider": params.Provider})
 		case "skills/list":
 			choices, err := fixtureSkillReply(request)
@@ -899,6 +926,11 @@ func runFakeCodex() error {
 			}
 			notice("thread/status/changed", map[string]any{"threadId": threadID, "status": map[string]string{"type": "active"}})
 			switch prompt {
+			case "fork parent", "fork child", "fork child resume":
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", prompt)
+				terminalNotice("completed")
+				continue
 			case fixtureSkillPrompt:
 				itemNotice("item/started", "agentMessage", "", "")
 				itemNotice("item/completed", "agentMessage", "", "skill received")

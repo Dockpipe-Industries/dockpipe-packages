@@ -310,6 +310,7 @@ class Turn:
         self.terminal_conversation = None
         self.received_thread = False
         self.review_thread = None
+        self.fork_child = None
         self.inspection = request.get("op") in ("inspect", "thread_action")
         self.callback = callback
         self.process = None

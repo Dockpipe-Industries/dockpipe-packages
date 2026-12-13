@@ -40,18 +40,20 @@ type turnPrompt struct {
 }
 
 type adapter struct {
-	review        bool
-	questionForms bool
-	start         promptDispatch
-	supervisor    *appserversupervisor.Supervisor
-	policy        appserversupervisor.LifecyclePolicy
-	output        *outputStream
-	claim         idleClaim
-	reservation   *idleReservation
-	state         string
-	thread        string
-	model         string
-	reasoning     string
+	review          bool
+	questionForms   bool
+	start           promptDispatch
+	supervisor      *appserversupervisor.Supervisor
+	policy          appserversupervisor.LifecyclePolicy
+	output          *outputStream
+	claim           idleClaim
+	reservation     *idleReservation
+	forkReservation *idleReservation
+	forkParent      string
+	state           string
+	thread          string
+	model           string
+	reasoning       string
 }
 
 func main() {
@@ -94,6 +96,11 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	case "thread_action":
 		// Validated separately above.
 	case "start":
+		if request.ForkThread != nil {
+			if _, err := request.forkParent(line); err != nil {
+				return terminal("failure", "Invalid Codex fork request.")
+			}
+		}
 		if request.Answers != nil || (request.QuestionForms && request.ReadOnly) ||
 			request.Section != "" || request.Choice != nil || request.Search != nil || request.Cursor != nil || !validText(request.Prompt) ||
 			(request.Model != "" && !identifier.MatchString(request.Model)) ||
@@ -125,7 +132,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		request.Image = nil
 		request.Images = nil
 	case "inspect":
-		if request.SkillID != nil || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
+		if request.ForkThread != nil || request.SkillID != nil || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
 			request.Reasoning != "" || request.ReadOnly || request.ID != "" ||
 			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.Images != nil || request.TerminalOutput {
 			return terminal("failure", "Invalid Codex inspection request.")
@@ -220,6 +227,8 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	}
 	claim := idleClaim{Evidence: "evidence-" + process, Directory: process, Model: model, Reasoning: appserversupervisor.PinnedReasoningEffort, ReadOnly: request.ReadOnly}
 	var reservation *idleReservation
+	var forkReservation *idleReservation
+	var forkParent string
 	session := providersession.SessionRef{Provider: providerName, SessionID: "session-" + process}
 	if request.Thread != "" {
 		reservation, err = reserveIdle(claimPath(state, workspace, request.Thread), process, request)
@@ -230,9 +239,21 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 		claim.Directory = process
 		session.SessionID = request.Thread
 	}
+	if request.ForkThread != nil {
+		forkParent, err = request.forkParentID()
+		if err != nil || request.Thread != "" {
+			return nil, errors.Join(errors.New("Invalid Codex fork parent."), reservation.finish(true))
+		}
+		forkReservation, err = reserveIdle(claimPath(state, workspace, forkParent), process, request)
+		if err != nil {
+			return nil, errors.New("This fork parent has no verified idle state for the requested workspace and policy.")
+		}
+		claim.Model = forkReservation.claim.Model
+		claim.Reasoning = forkReservation.claim.Reasoning
+	}
 	policy, err := appserversupervisor.AgentLifecyclePolicy(workspace, claim.Model, claim.Reasoning, claim.ReadOnly)
 	if err != nil {
-		return nil, errors.Join(errors.New("The requested Codex workspace or model policy is invalid."), reservation.finish(true))
+		return nil, errors.Join(errors.New("The requested Codex workspace or model policy is invalid."), finishReservations(reservation, forkReservation))
 	}
 	deadlines := appserversupervisor.Deadlines{Startup: 15 * time.Second, Request: providerRequestDeadline, Liveness: 3 * time.Minute, Shutdown: 1500 * time.Millisecond, Kill: 2 * time.Second}
 	initialization := appserversupervisor.InitializationConfig{
@@ -245,48 +266,61 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	current := evidenceDirectory(state, claim.Directory)
 	snapshots := stagedStore{current: appserversupervisor.FileSnapshotStore{Root: filepath.Join(current, "snapshots")}}
 	audit := stagedStore{current: appserversupervisor.FileAuditStore{Root: filepath.Join(current, "audit")}}
-	if reservation != nil {
-		prior := evidenceDirectory(state, reservation.claim.Directory)
+	priorReservation := reservation
+	if priorReservation == nil {
+		priorReservation = forkReservation
+	}
+	if priorReservation != nil {
+		prior := evidenceDirectory(state, priorReservation.claim.Directory)
 		snapshots.prior = appserversupervisor.FileSnapshotStore{Root: filepath.Join(prior, "snapshots")}
 		audit.prior = appserversupervisor.FileAuditStore{Root: filepath.Join(prior, "audit")}
 	}
 	supervisor, err := appserversupervisor.NewWithStoresAndIdentity(session, launcher, deadlines, initialization, snapshots, audit, identity)
 	if err != nil || supervisor.SetActivitySink(output.activity) != nil {
-		return nil, errors.Join(errors.New("Could not construct the Codex supervisor."), reservation.finish(true))
+		return nil, errors.Join(errors.New("Could not construct the Codex supervisor."), finishReservations(reservation, forkReservation))
 	}
 	if err := supervisor.SetTurnWrittenSink(func(threadID string) {
 		output.write(outputMessage{Type: "thread", Thread: threadID})
 	}); err != nil {
-		return nil, errors.Join(err, reservation.finish(true))
+		return nil, errors.Join(err, finishReservations(reservation, forkReservation))
 	}
 	if request.TerminalOutput {
 		if err := supervisor.SetTerminalSink(output.terminal); err != nil {
-			return nil, errors.Join(err, reservation.finish(true))
+			return nil, errors.Join(err, finishReservations(reservation, forkReservation))
 		}
 	}
 	return &adapter{
-		review:        request.Review != nil,
-		supervisor:    supervisor,
-		policy:        policy,
-		output:        output,
-		claim:         claim,
-		reservation:   reservation,
-		state:         state,
-		thread:        request.Thread,
-		model:         request.Model,
-		reasoning:     request.Reasoning,
-		questionForms: request.QuestionForms,
+		review:          request.Review != nil,
+		supervisor:      supervisor,
+		policy:          policy,
+		output:          output,
+		claim:           claim,
+		reservation:     reservation,
+		forkReservation: forkReservation,
+		forkParent:      forkParent,
+		state:           state,
+		thread:          request.Thread,
+		model:           request.Model,
+		reasoning:       request.Reasoning,
+		questionForms:   request.QuestionForms,
 	}, nil
 }
 
-func (a *adapter) setup(ctx context.Context, prompt turnPrompt) setupResult {
+func (a *adapter) setup(ctx context.Context, prompt turnPrompt) (result setupResult) {
+	defer func() {
+		result.err = errors.Join(result.err, a.releaseForkParent())
+	}()
 	var thread appserversupervisor.LifecycleReference
 	var err error
 	if a.thread == "" {
 		if err := a.supervisor.Start(ctx); err != nil {
 			return setupResult{err: err}
 		}
-		model, reasoning, selectionErr := a.supervisor.PreferredModelReasoning(ctx, a.model, a.reasoning)
+		selectedModel, selectedReasoning := a.model, a.reasoning
+		if a.forkParent != "" {
+			selectedModel, selectedReasoning = a.claim.Model, a.claim.Reasoning
+		}
+		model, reasoning, selectionErr := a.supervisor.PreferredModelReasoning(ctx, selectedModel, selectedReasoning)
 		if selectionErr != nil {
 			return setupResult{err: selectionErr}
 		}
@@ -299,7 +333,19 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) setupResult {
 		if _, err := a.supervisor.SelectAgentPolicy(ctx, a.policy); err != nil {
 			return setupResult{err: err}
 		}
-		thread, err = a.supervisor.StartThreadForAttachments(ctx, a.policy, prompt.images)
+		if a.forkParent != "" {
+			parent := providersession.RecoveryRequest{
+				Session:          providersession.SessionRef{Provider: providerName, SessionID: a.forkParent},
+				RecoveryEvidence: a.forkReservation.claim.Evidence,
+			}
+			thread, err = a.supervisor.ForkThread(ctx, a.policy, parent)
+			err = errors.Join(err, a.releaseForkParent())
+			if err == nil && thread.Session.SessionID == a.forkParent {
+				err = errors.New("Codex returned the parent as its fork child")
+			}
+		} else {
+			thread, err = a.supervisor.StartThreadForAttachments(ctx, a.policy, prompt.images)
+		}
 	} else {
 		request := providersession.RecoveryRequest{
 			Session: providersession.SessionRef{Provider: providerName, SessionID: a.thread}, RecoveryEvidence: a.claim.Evidence,
@@ -750,9 +796,9 @@ func (a *adapter) finishBy(active setupResult, completed outputMessage, knownIdl
 	} else if reservationErr != nil {
 		return continuationLost(completed)
 	}
-	// The early thread event is provisional. Confirm the exact review
+	// The early thread event is provisional. Confirm the exact review or fork
 	// binding only after the verified successor has been published.
-	if a.review && active.attempted && completed.Status == "success" {
+	if (a.review || a.forkParent != "") && active.attempted && completed.Status == "success" {
 		completed.Thread = active.turn.Session.SessionID
 	}
 	return completed

@@ -121,6 +121,9 @@ class History:
                     # providers supplied these included token subsets.
                     self.db.execute(f"ALTER TABLE runs ADD COLUMN {field} INTEGER")
 
+            self.db.execute("""
+                CREATE INDEX IF NOT EXISTS native_fork_runs ON runs(conversation) WHERE source='fork'
+            """)
             self._index_transcripts()
 
         if owner:

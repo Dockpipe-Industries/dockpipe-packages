@@ -166,6 +166,28 @@ Plan previews use a `Plan update v1` heading and one line per step. An optional
 unversioned updates are displayed literally. The model catalog advertises
 `high` as the adapter's default effort through `agents-provider.json`.
 
+## Native thread forks
+
+The `thread_fork` capability accepts `fork_thread` on an ordinary lead text
+start. Its value is the native parent ID. The request cannot also contain
+`thread`, skill, image, review or terminal-output fields. Workers cannot use
+this operation. A fork sends the supplied prompt once to a new native child.
+Failure never falls back to starting or resuming another thread.
+
+The parent must have a verified idle continuation in the same workspace and
+the same access mode. Explicit model and reasoning selections must match its
+saved policy. The bridge holds the parent's continuation lock while checking
+the durable evidence and active provider catalog, reading bounded parent
+metadata and calling `thread/fork`. It releases the lock without consuming
+the parent's continuation on either success or failure. The parent remains
+available for its own later resume.
+
+The child uses fresh supervision evidence and continuation state. Its native
+ID must differ from the parent's. The initial `thread` event is provisional.
+Bind the child only when `done` reports success with the same child ID after
+its continuation has been published. An unknown or failed attempt must not
+automatically replay the prompt or adopt the parent as the child.
+
 ## Provider thread changes
 
 The `thread_actions` capability adds an explicit `thread_action` request

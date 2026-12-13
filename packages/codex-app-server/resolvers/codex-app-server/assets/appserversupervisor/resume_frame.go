@@ -11,9 +11,13 @@ const (
 	maxWireFrameBytes = 16 << 20
 )
 
-// Stable thread/resume includes the saved turns. Only a reply to the
+// Stable resume and fork replies include saved turns. Only a reply to the
 // outstanding request can use the additional history budget. Discard the
 // history before policy checks and never replay it into conversation events.
+func carriesThreadHistory(method string) bool {
+	return method == "thread/resume" || method == "thread/fork"
+}
+
 func (c *protocolClient) projectHistory(frame []byte) ([]byte, bool) {
 	var envelope struct {
 		ID     uint64          `json:"id"`
@@ -25,7 +29,7 @@ func (c *protocolClient) projectHistory(frame []byte) ([]byte, bool) {
 	c.mu.Lock()
 	pending := c.pending[envelope.ID]
 	c.mu.Unlock()
-	if pending.method != "thread/resume" || len(envelope.Result) == 0 {
+	if !carriesThreadHistory(pending.method) || len(envelope.Result) == 0 {
 		return nil, false
 	}
 
@@ -85,7 +89,7 @@ func (c *protocolClient) frameSplitter() bufio.SplitFunc {
 			return 0, nil, nil
 		}
 		for _, request := range c.pending {
-			if c.stableWire && request.method == "thread/resume" {
+			if c.stableWire && carriesThreadHistory(request.method) {
 				return 0, nil, nil
 			}
 		}

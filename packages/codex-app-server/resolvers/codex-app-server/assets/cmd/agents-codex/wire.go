@@ -38,6 +38,7 @@ type inputMessage struct {
 	Model          string          `json:"model"`
 	Reasoning      string          `json:"reasoning"`
 	Thread         string          `json:"thread"`
+	ForkThread     json.RawMessage `json:"fork_thread,omitempty"`
 	Search         json.RawMessage `json:"search,omitempty"`
 	Cursor         json.RawMessage `json:"cursor,omitempty"`
 	ReadOnly       bool            `json:"read_only"`
@@ -68,7 +69,7 @@ func decodeMessage(line []byte) (inputMessage, error) {
 }
 
 func (message inputMessage) invalidControlPayload() bool {
-	return message.SkillID != nil || message.Review != nil || message.Image != nil || message.Images != nil || message.TerminalOutput ||
+	return message.ForkThread != nil || message.SkillID != nil || message.Review != nil || message.Image != nil || message.Images != nil || message.TerminalOutput ||
 		message.Search != nil || message.Cursor != nil || message.Thread != "" ||
 		message.QuestionForms || (message.Answers != nil && message.Operation != "answer")
 }

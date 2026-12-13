@@ -52,6 +52,20 @@ and loads the current instructions. Edits to the skill body can change its
 behavior without changing the displayed metadata. Use the provider to
 install, enable or disable skills.
 
+To branch a completed conversation, choose **Chat options → Fork provider
+thread…**. Use an unarchived, single-provider chat whose latest lead message
+completed successfully. Enter the first follow-up and review the workspace,
+source thread, access mode, model, reasoning and prompt. **Fork and send** starts
+a provider call. The provider copies its own thread history. Agents opens a new
+chat containing the new exchange and leaves the original draft and history intact.
+The two chats still share the same workspace files.
+
+Continue with the same access mode. **Send read-only** resumes a read-only
+fork. Regular Send uses separate writable history. If the provider cannot confirm
+the child, further sends in that chat are blocked. Check the provider for a
+possibly created thread before retrying from the source chat. Copying selected
+text to a new draft remains available without a native fork.
+
 With a compatible lead, choose **Chat options → Provider catalog → Provider
 threads** to browse its indexed conversations in the current workspace.
 Search by title or switch to archived threads when available. Providers
@@ -491,6 +505,14 @@ even when there is only one field. The same 4096-byte text limit applies.
   ]
 }
 ```
+
+A resolver advertising both `thread_fork` and `resume` may accept a single
+text start with `fork_thread` instead of `thread`. The value identifies the
+native parent in the current workspace and access mode. No transcript or draft
+is attached. The adapter must emit the new child ID in a `thread` event, then
+repeat it on successful `done` only after saving the continuation. The parent
+must stay reusable. A missing, conflicting or already bound identity cannot
+establish a new link.
 
 ## Verification
 

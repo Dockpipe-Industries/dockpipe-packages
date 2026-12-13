@@ -212,6 +212,10 @@
       "sha256": "72eda7e776a6a30f52bc161cd25703e1fd4fb60ed92969b9ddb3978bbae4ae21",
       "methods": []
     },
+    "v2/ThreadForkResponse.json": {
+      "sha256": "1d104081eb91648e7509904a40691a9fd0462955e346d41ab76948897f7b990b",
+      "methods": []
+    },
     "FuzzyFileSearchResponse.json": {
       "sha256": "73021c084fd72fb832e097c92797ec5ec2cbbd80b14e063d4770a22d9356632a",
       "methods": []
@@ -703,7 +707,25 @@
     {
       "id": "ClientRequest:thread/fork",
       "schema_file": "ClientRequest.json",
-      "operation": "thread/fork"
+      "operation": "thread/fork",
+      "status": "implemented",
+      "ui": "Chat options > Fork provider thread",
+      "test": "tests/test_native_fork.py, tests/test_ui_native_fork.py and parity/README.md native thread fork",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/fork.go",
+          "literal": "\"thread/fork\""
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
+          "symbol": "fork_thread"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_fork_provider_thread"
+        }
+      ],
+      "limitation": "Forks the latest verified native lead thread from an idle single-provider chat. Arbitrary turn selection and import of external threads are unavailable."
     },
     {
       "id": "ClientRequest:thread/goal/clear",
@@ -1605,8 +1627,8 @@
           "symbol": "ProviderThreadsDialog"
         }
       ],
-      "supported_route": "Workspace thread list, archived list, title and message search and read-only transcript preview. Local conversations support a selection-to-draft fork. The title list supports reviewed rename, archive and restore.",
-      "limitation": "The browser is limited to recent indexed threads and text previews. Native fork, rollback and history import are unavailable."
+      "supported_route": "Workspace thread list, archived list, title and message search and read-only transcript preview. Local conversations support selection-to-draft and verified native lead forks. The title list supports reviewed rename, archive and restore.",
+      "limitation": "The browser is limited to recent indexed threads and text previews. Forking at an earlier turn, rollback and external history import are unavailable."
     },
     {
       "id": "desktop:search",

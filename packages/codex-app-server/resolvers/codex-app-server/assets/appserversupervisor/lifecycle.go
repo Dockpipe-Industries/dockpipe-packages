@@ -433,8 +433,20 @@ func (s *Supervisor) StartThreadForAttachments(ctx context.Context, policy Lifec
 	if reason != "" {
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
+	return s.adoptStartedThread(ctx, client, resolved, threadID, started)
+}
+
+// adoptStartedThread installs a validated newly created native thread and
+// records its local lifecycle start before releasing the ordered RPC reader.
+func (s *Supervisor) adoptStartedThread(ctx context.Context,
+	client *protocolClient,
+	resolved resolvedLifecyclePolicy,
+	threadID string,
+	started time.Time,
+) (LifecycleReference, error) {
+	policy := resolved.policy
 	s.mu.Lock()
-	if !s.ownsLifecycleClientLocked(client) {
+	if !s.ownsLifecycleClientLocked(client) || s.lifecycle.threadID != "" {
 		s.mu.Unlock()
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}

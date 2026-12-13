@@ -70,6 +70,18 @@ class PendingDraft:
 
 
 @dataclass(frozen=True)
+class NativeForkTarget:
+    conversation: str
+    provider: str
+    thread: str
+    model: str
+    reasoning: str
+    read_only: bool
+    workspace: str
+    source_run: str = ""
+
+
+@dataclass(frozen=True)
 class SummaryAvailability:
     read_only: bool
     blocked_reason: str = ""
@@ -869,7 +881,17 @@ class Backend(History):
             pinned = {row[0] for row in self.db.execute(
                 "SELECT DISTINCT conversation FROM threads WHERE provider='codex'"
             )}
+            forks = {row["conversation"]: row for row in self.db.execute("""
+                SELECT conversation,provider,status,read_only FROM runs WHERE source='fork'
+            """)}
             for conversation in conversations:
+                fork = forks.get(conversation["id"])
+                conversation["native_fork_blocked"] = fork is not None and fork["status"] != "success"
+                conversation["native_fork_mode"] = ""
+                conversation["native_fork_provider"] = ""
+                if fork:
+                    conversation["native_fork_mode"] = "read_only" if fork["read_only"] else "write"
+                    conversation["native_fork_provider"] = fork["provider"]
                 conversation["bound_models"] = ["codex"] if conversation["id"] in pinned else []
                 conversation["models"] = json.loads(conversation["models"])
                 conversation["reasoning"] = json.loads(conversation["reasoning"])
@@ -1038,6 +1060,11 @@ class Backend(History):
         if model and "model" not in provider.capabilities:
             raise ValueError("This provider cannot select a model.")
 
+        if self.db.execute("""
+            SELECT 1 FROM runs WHERE conversation=? AND source='fork' AND status!='success' LIMIT 1
+        """, (chat["id"],)).fetchone():
+            raise ValueError("This fork was not confirmed. Return to the source chat or start a new conversation.")
+
         directory = self.state / ("provider-" + provider.id)
         if directory.is_symlink():
             raise ValueError("Linked provider state is not supported.")
@@ -1068,6 +1095,11 @@ class Backend(History):
                     raise ValueError("Start a new chat to select a different Codex model.")
                 if "resume" not in provider.capabilities:
                     raise ValueError("Provider cannot resume this session.")
+                if any(
+                    turn.request.get("fork_thread") == thread[0] and turn.request.get("state_dir") == str(directory)
+                    for turn in self.turns.values()
+                ):
+                    raise ValueError("Wait for the current fork before using this thread.")
                 request["thread"] = thread[0]
         provider.command()
         return request
@@ -1298,6 +1330,85 @@ class Backend(History):
             clear_draft_for = None if preserve_draft else cid
             self._start(scheduled, clear_draft_for=clear_draft_for, model_update=model_update)
 
+    def native_fork_target(self, conversation_id):
+        """Freeze the last successful lead route, including its access mode."""
+        with self.lock:
+            chat = self.conversation(conversation_id)
+            if (
+                not self.owner or self._closing or self.storage_failure or chat["archived"]
+                or chat["both"] or self.live(conversation_id)
+            ):
+                return None
+            provider = self.providers.get(chat["lead"])
+            if not provider or provider.error or not {"resume", "thread_fork"}.issubset(provider.capabilities):
+                return None
+            latest = self.db.execute("""
+                SELECT id,status,read_only,source FROM runs
+                WHERE conversation=? AND provider=? AND parent=''
+                ORDER BY rowid DESC LIMIT 1
+            """, (conversation_id, provider.id)).fetchone()
+            if not latest or latest["status"] != "success" or latest["source"] not in ("prompt", "summary", "fork"):
+                return None
+            read_only = bool(latest["read_only"])
+            if read_only and "read_only" not in provider.capabilities:
+                return None
+            binding = self.db.execute("""
+                SELECT thread FROM threads WHERE conversation=? AND provider=? AND read_only=?
+            """, (conversation_id, provider.id, read_only)).fetchone()
+            if not binding or not THREAD_ID.fullmatch(binding["thread"]):
+                return None
+            settings = {field: json.loads(chat[field]) for field in ("models", "reasoning")}
+            if unsupported_saved_settings(settings, provider.id, provider.capabilities):
+                return None
+            return NativeForkTarget(
+                conversation=conversation_id,
+                provider=provider.id,
+                thread=binding["thread"],
+                model=settings["models"].get(provider.id, ""),
+                reasoning=settings["reasoning"].get(provider.id, ""),
+                read_only=read_only,
+                workspace=str(self.workspace),
+                source_run=latest["id"],
+            )
+
+    def fork_thread(self, target, prompt):
+        """Start a new conversation using only the reviewed native parent."""
+        if not isinstance(target, NativeForkTarget):
+            raise ValueError("Review a provider thread before forking.")
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            current = self.native_fork_target(target.conversation)
+            if current is None or current != target:
+                raise ValueError("The source thread changed. Review the fork again.")
+            self._reserve(1)
+            provider = self._provider(current.provider)
+            request = self._request(
+                self.conversation(current.conversation), provider, prompt, current.model, read_only=current.read_only
+            )
+            if request.pop("thread", None) != current.thread:
+                raise ValueError("The source thread is no longer available.")
+            request["fork_thread"] = current.thread
+
+            cid = uuid.uuid4().hex
+            self.db.execute("""
+                INSERT INTO conversations (id,title,updated,lead,models,reasoning)
+                VALUES (?,?,?,?,?,?)
+            """, (
+                cid, "Fork " + cid[:6], time.time(), provider.id,
+                json.dumps({provider.id: current.model} if current.model else {}),
+                json.dumps({provider.id: current.reasoning} if current.reasoning else {}),
+            ))
+            rid, turn = self._schedule(cid, provider, prompt, request, source="fork")
+            mode = "read-only" if current.read_only else "workspace write"
+            self.append(rid, "system", f"Requested a native fork of chat {current.conversation[:6]} ({mode}).")
+            try:
+                self._start([(rid, turn)])
+            except WorkerStartError:
+                # The failed run and its objective are already committed. Open
+                # that transcript instead of reporting a lost or unsent draft.
+                return cid
+            return cid
+
     def review(self, cid, expected_lead, target, *, expected_settings=None):
         """Start one read-only native review using the lead's saved settings.
 
@@ -1340,6 +1451,8 @@ class Backend(History):
         """, (chat["id"], chat["lead"])).fetchone()
         if not row or row["status"] not in ("running", "success", "approval"):
             raise ValueError("Start a lead conversation before delegating.")
+        if row["source"] == "fork" and row["status"] != "success":
+            raise ValueError("Wait for the provider to confirm the fork before delegating.")
         return row["id"]
 
     def worker_options(self, cid):
@@ -1691,6 +1804,17 @@ class Backend(History):
                 elif status == "success" and run["source"] == "review" and "resume" in provider.capabilities:
                     if not self._confirm_review_thread(run, turn, event):
                         status = "unknown"
+                if run["source"] == "fork":
+                    child = turn.fork_child
+                    if status == "success" and (
+                        not child or event.get("thread") != child or not self._bind_thread(run, turn, child)
+                    ):
+                        status = "unknown"
+                    if status != "success":
+                        self.append(
+                            rid, "system",
+                            "Fork not confirmed. Check the provider before retrying from the original chat.",
+                        )
                 # Only the host can establish that the prompt never dispatched.
                 # Ordinary adapter failures and unknown outcomes may have consumed it.
                 source = run["source"]
@@ -1701,7 +1825,7 @@ class Backend(History):
                 """, (status, source, rid))
                 if event.get("text"):
                     self.append(rid, "system", event["text"])
-                if status == "success" and run["status"] == "running":
+                if status == "success" and run["status"] == "running" and source != "fork":
                     self._propose(run)
                 settled_draft = self._recover_unsent_draft(run, source)
                 if settled_draft is not None:
@@ -1730,7 +1854,12 @@ class Backend(History):
                 if "resume" not in self.providers[run["provider"]].capabilities:
                     return
                 turn = self.turns[rid]
-                if run["source"] == "review":
+                if run["source"] == "fork":
+                    child = event["thread"]
+                    if not THREAD_ID.fullmatch(child) or child == turn.request["fork_thread"] or turn.fork_child:
+                        raise ValueError("Invalid forked provider thread.")
+                    turn.fork_child = child
+                elif run["source"] == "review":
                     expected = turn.request.get("thread") or turn.review_thread
                     if expected is not None and event["thread"] != expected:
                         raise ValueError("Unexpected review thread.")
