@@ -78,7 +78,11 @@ optional `thread`, `model`, `reasoning`, `read_only`, and `state_dir`. Subsequen
 request `cancel`, `steer` with `text`, or `decision` with `id` and `allow`. Output
 uses `thread`, `delta`, `tool`, `approval`, `decision_received`, `usage`, and
 `done` messages. The decision receipt confirms that the supervisor delivered
-the correlated response. One `done` terminates every request.
+the correlated response. One `done` terminates every request. For prompts
+and reviews, the bridge announces the native thread after writing the
+complete start frame and before publishing turn output. A rejected write
+does not establish a thread binding. A write alone does not prove that
+the turn completed or the thread is safe to resume.
 
 For a native review, send `read_only: true` and exactly one `review` object
 on the start line. The required `prompt` describes the request in local
@@ -285,12 +289,14 @@ This is a fresh `skills/list` lookup for the current workspace. It accepts no
 query, thread ID or cursor. At most 256 native entries are scanned. The
 adapter returns the display name as `text` and an opaque `id` consisting of
 `skill-` followed by 64 lowercase hexadecimal digits. It skips disabled and
-ambiguous entries. The list and adapter events omit skill paths and bodies.
+ambiguous entries. If Codex reports a skill discovery error, resolve it
+before choosing a skill. An unparsed file may shadow the selected name.
+The picker omits skill paths and bodies.
 
 Supply exactly one such ID as `skill_id` on an ordinary text `start`. Images,
 review targets and terminal capture cannot accompany this selection. Before
 claiming the prompt, the adapter checks the current workspace, name, native
-path, scope and description against a fresh catalog. A stale selection fails
+path, scope, description and optional plugin identity against a fresh catalog. A stale selection fails
 without binding a new conversation or consuming a saved continuation.
 A successful lookup sends the original text and a native `skill` item in one
 `turn/start`. Codex resolves the actual instructions. The ID does not pin the

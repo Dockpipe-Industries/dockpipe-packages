@@ -121,6 +121,10 @@ func startInitialized(t *testing.T, s *Supervisor, child *fakeChild, result stri
 		expected = append(expected, turnStartedNotification)
 	}
 	expected = append(expected, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification, accountRateLimitsNotification)
+	expected = append(expected, skillsChangedNotification)
+	if s.initialization.inspectionOnly {
+		expected = append(expected, "account/updated")
+	}
 	if !slices.Equal(request.Params.Capabilities.OptOutNotificationMethods, expected) {
 		t.Fatalf("initialize notification opt-out = %+v", request.Params.Capabilities.OptOutNotificationMethods)
 	}
@@ -140,6 +144,19 @@ func startInitialized(t *testing.T, s *Supervisor, child *fakeChild, result stri
 		t.Fatalf("initialized notification = %s, err=%v", scanner.Text(), err)
 	}
 	return <-started
+}
+
+func TestInspectionInitializationOptsOutOfSkillChanges(t *testing.T) {
+	child := newFakeChild()
+	launcher := fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}
+	s, err := newInspectionSupervisor(launcher, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupLifecycleFixture(t, s, child)
+	if err := startInitialized(t, s, child, ""); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func nextEvent(t *testing.T, s *Supervisor) providersession.Event {

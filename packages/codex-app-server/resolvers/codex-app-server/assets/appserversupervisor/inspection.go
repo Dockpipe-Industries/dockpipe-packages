@@ -235,7 +235,7 @@ func inspectionNotifications() func(string, json.RawMessage) DisconnectReason {
 
 func inspectionPassiveNotice(method string, raw json.RawMessage) DisconnectReason {
 	switch method {
-	case "configWarning", "account/updated", "account/rateLimits/updated", "skills/changed":
+	case "configWarning", "account/updated", "account/rateLimits/updated", skillsChangedNotification:
 		if json.Valid(raw) {
 			return ""
 		}
