@@ -102,6 +102,11 @@ class FakeBackend:
     def worker_budget_reached(self, conversation_id):
         return conversation_id in self.exhausted_worker_budgets
 
+    def worker_budget_message(self, conversation_id):
+        if self.worker_budget_reached(conversation_id):
+            return "Worker budget reached. Start a new lead turn to delegate again."
+        return ""
+
     def can_summarize(self, conversation_id):
         return any(
             run["conversation"] == conversation_id and run.get("parent") and run["status"] == "success"
@@ -1824,6 +1829,20 @@ class AgentsSurfaceTests(unittest.TestCase):
             chat._delegate()
         self.assertEqual(confirm.call_args.args[3], objective)
         delegate.assert_called_once_with(identity, "fake", objective, reviewed_route=route)
+
+    def test_workspace_worker_threshold_requires_confirmation(self):
+        chat = self.show_view("chat", self.backend.create())
+        with (
+            patch.object(self.backend, "worker_token_threshold", return_value=100, create=True),
+            patch.object(self.backend, "set_worker_token_threshold", create=True) as save,
+            patch("ui_main.QInputDialog.getInt", side_effect=[(0, False), (150, True)]) as ask,
+        ):
+            chat._set_worker_token_threshold()
+            save.assert_not_called()
+            self.assertIn("single call can exceed", ask.call_args.args[2])
+            self.assertEqual(ask.call_args.args[3], 100)
+            chat._set_worker_token_threshold()
+            save.assert_called_once_with(150)
 
     def test_delegate_uses_backend_options_and_explains_worker_budget(self):
         conversation_id = self.backend.create()

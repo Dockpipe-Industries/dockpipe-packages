@@ -56,7 +56,7 @@ class RunPanel(QWidget):
         self.delegate_button.clicked.connect(self.delegate.emit)
         heading.addWidget(self.delegate_button)
         layout.addLayout(heading)
-        self.worker_status = plain_label("Worker limit reached. Start a new lead turn to delegate again.", "muted")
+        self.worker_status = plain_label("", "muted")
         self.worker_status.setWordWrap(True)
         self.worker_status.hide()
         layout.addWidget(self.worker_status)
@@ -95,7 +95,7 @@ class RunPanel(QWidget):
         providers,
         can_delegate,
         worker_options,
-        budget_reached,
+        budget_message,
     ):
         """Refresh available actions and return whether a new request arrived."""
         self.review.setEnabled(True)
@@ -125,8 +125,9 @@ class RunPanel(QWidget):
                 item.setToolTip(3, "No cost reported for this run.")
             else:
                 item.setToolTip(3, "Provider estimate for this run, rounded to the nearest millionth of a US dollar. Actual charges may differ.")
-        self.delegate_button.setEnabled(can_delegate and bool(worker_options) and not budget_reached)
-        self.worker_status.setVisible(budget_reached)
+        self.delegate_button.setEnabled(can_delegate and bool(worker_options) and not budget_message)
+        self.worker_status.setText(budget_message or "")
+        self.worker_status.setVisible(bool(budget_message))
         self._update_actions()
 
         requests = []

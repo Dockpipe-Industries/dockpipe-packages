@@ -332,7 +332,19 @@ so include the necessary text in the objective. Provider configuration and
 ambient context still apply. A changed
 route blocks dispatch. Deny the stale proposal and review a new task.
 A child cannot delegate again or inherit an approval. There are four
-concurrent slots and at most eight children per lead turn. Stop a worker, its
+concurrent slots and at most eight children per lead turn.
+
+**Workspace settings → Worker token threshold** optionally checks reported
+input plus output across all workers of each lead turn before starting another.
+Zero keeps parallel delegation enabled. A positive threshold allows one worker
+at a time per lead turn. Missing counts, an unknown outcome or reaching the
+threshold blocks the next worker. The review shows usage so far. Changing the
+threshold applies to existing chats and invalidates pending reviews with a
+different threshold. It leaves running work alone. A single call can exceed
+the threshold. Lead calls, summaries and other lead turns have separate usage.
+This setting cannot cap provider charges.
+
+Stop a worker, its
 running parent tree or all tasks in the conversation. **Summarize worker results**
 sends the reviewed reports to the lead only after checking that the preview is
 current. After a confirmed cancellation or an explicit summary failure,
