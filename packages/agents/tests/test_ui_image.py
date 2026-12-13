@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -21,6 +21,7 @@ except ModuleNotFoundError as error:
         raise
     raise unittest.SkipTest("PySide6 is required for Qt surface tests.") from error
 
+from backend import ImageSteerTarget
 from test_ui_surfaces import FakeBackend
 from ui_image import ImagePreview, ImageSendTarget, MAX_IMAGE_BYTES, PNG_SIGNATURE, confirm_image, confirm_images, load_image, load_images
 from ui_main import ConversationWindow
@@ -132,6 +133,31 @@ class ImageInputTests(unittest.TestCase):
         self.addCleanup(chat.close)
         chat.show()
         return chat, backend, cid
+
+    def test_image_steer_reviews_exact_worker_and_sends_only_prepared_bytes(self):
+        chat, backend, cid = self.make_chat()
+        chat.composer.setPlainText("Keep the draft")
+        target = ImageSteerTarget("worker-id", cid, "peer", "Peer", True, True, "model", "high", "Look")
+        backend.image_steer_target = Mock(return_value=target)
+        backend.steer_images = Mock()
+        prepared = load_image(self.path)
+
+        def review(parent, attachments, destination, name):
+            self.assertEqual(name, "Peer")
+            self.assertEqual(destination, target)
+            self.assertEqual(attachments, (prepared,))
+            self.path.write_bytes(b"changed after review")
+            return True
+
+        with patch("ui_main.QFileDialog.getOpenFileNames", return_value=([str(self.path)], "")):
+            with patch("ui_main.confirm_images", return_value=False):
+                chat._run_action("steer_images", ("worker-id", "Look"))
+            backend.steer_images.assert_not_called()
+            with patch("ui_main.confirm_images", side_effect=review):
+                chat._run_action("steer_images", ("worker-id", "Look"))
+        backend.steer_images.assert_called_once_with(target, [prepared.data_url])
+        self.assertEqual(chat.composer.toPlainText(), "Keep the draft")
+        self.assertEqual(backend.calls, [])
 
     def test_only_image_capable_lead_offers_action_for_nonempty_draft(self):
         chat, _, _ = self.make_chat(image=False)

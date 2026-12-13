@@ -78,12 +78,19 @@ result = {
     "type": "result", "subtype": "success", "session_id": "native-session-123",
     "is_error": scenario == "revoked", "usage": {"input_tokens": 12, "output_tokens": 3},
 }
+if scenario == "cost":
+    result["total_cost_usd"] = 0.0123455
 if scenario == "permission":
     result["permission_denials"] = [{"tool_name": "Bash"}]
 if scenario == "burst":
     for _ in range(64):
         event({"type": "assistant", "message": {"content": [{"type": "text", "text": "part"}]}})
-event(result)
+if scenario in ("extreme_exponent", "extreme_integer"):
+    # Write the numeric literal directly so the fixture cannot coerce it to infinity.
+    literal = "1e9999999999999999999" if scenario == "extreme_exponent" else "9" * 5000
+    print(json.dumps(result)[:-1] + ', "total_cost_usd": ' + literal + '}', flush=True)
+else:
+    event(result)
 if scenario == "trailing_malformed":
     # Invalid bytes after a valid result must be consumed before success.
     print("not JSON after result", flush=True)

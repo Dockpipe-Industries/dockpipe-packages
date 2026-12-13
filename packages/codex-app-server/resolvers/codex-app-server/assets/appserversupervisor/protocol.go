@@ -161,6 +161,9 @@ func (c *protocolClient) initialize(parent context.Context, deadline time.Durati
 
 const maxRetiredInterrupts = 64
 
+// ErrSteerRejected indicates that Codex declined only the steering request.
+var ErrSteerRejected = errors.New("provider rejected steering input")
+
 var errInterruptRejected = errors.New("provider rejected interruption")
 
 type pendingRPC struct {
@@ -220,6 +223,9 @@ func (c *protocolClient) requestWithReplyPolicy(ctx context.Context, method stri
 	case result := <-response:
 		if keepReply || ctx.Err() == nil {
 			if result == nil {
+				if method == "turn/steer" {
+					return nil, ErrSteerRejected
+				}
 				return nil, errInterruptRejected
 			}
 			return result, nil
@@ -417,6 +423,28 @@ type rpcEnvelope struct {
 	Error   json.RawMessage  `json:"error"`
 }
 
+// Only standard pre-execution refusals qualify. Extended error data can
+// describe a policy or identity failure, so never infer safety from its text.
+func definitiveSteerRefusal(frame []byte) bool {
+	envelope, ok := objectFields(frame, "jsonrpc", "id", "error")
+	if !ok {
+		return false
+	}
+	fields, ok := objectFields(envelope["error"], "code", "message", "data")
+	if !ok || (fields["data"] != nil && string(fields["data"]) != "null") {
+		return false
+	}
+	var message string
+	if json.Unmarshal(fields["message"], &message) != nil || strings.TrimSpace(message) == "" {
+		return false
+	}
+	var code int
+	if json.Unmarshal(fields["code"], &code) != nil {
+		return false
+	}
+	return code == -32601 || code == -32602
+}
+
 func (c *protocolClient) handle(frame []byte) bool {
 	var envelope rpcEnvelope
 	// Native Codex stdio also omits the version on requests and
@@ -475,8 +503,10 @@ func (c *protocolClient) handle(frame []byte) bool {
 		delete(c.pending, id)
 		c.mu.Unlock()
 		if len(envelope.Error) != 0 && response.method != "turn/interrupt" {
-			c.fail(DisconnectProviderError)
-			return false
+			if !found || !c.stableWire || response.method != "turn/steer" || !definitiveSteerRefusal(frame) {
+				c.fail(DisconnectProviderError)
+				return false
+			}
 		}
 		if !found {
 			c.fail(DisconnectCorrelationMismatch)

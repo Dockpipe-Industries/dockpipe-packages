@@ -131,7 +131,11 @@ func scriptedTurnWithInput(t *testing.T, writeStart func(io.Writer) error, contr
 		messages = append(messages, message)
 		next, closeInput := controls(message)
 		for _, control := range next {
-			if err := encoder.Encode(control); err != nil {
+			var frame any = control
+			if control.Operation == "steer_images" {
+				frame = map[string]any{"op": control.Operation, "text": control.Text, "images": control.Images}
+			}
+			if err := encoder.Encode(frame); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -283,6 +287,24 @@ func TestBridgeRestoresClaimAfterCancelledCommitWithNoWrite(t *testing.T) {
 	}
 }
 
+func TestBridgeClassifiesWorkspaceApprovalAndPreservesPatch(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "request patch", StateDir: state}
+	messages := scriptedTurn(t, start, func(message outputMessage) (*inputMessage, bool) {
+		if message.Type == "approval" {
+			allow := true
+			return &inputMessage{Operation: "decision", ID: message.ID, Allow: &allow}, false
+		}
+		return nil, false
+	})
+	checkEvents(t, messages, "success", "thread", "tool", "approval", "decision_received", "done")
+	request := messages[2]
+	if request.ApprovalKind != "workspace_change" || !request.DenialEndsTurn ||
+		!strings.HasSuffix(request.Text, "example.txt\n+sample\n") || request.ID != messages[3].ID {
+		t.Fatal("expected a correlated workspace change with complete patch")
+	}
+}
+
 func TestBridgeForwardsApprovalAndCancelsOnEOF(t *testing.T) {
 	_, state := fakeEnvironment(t)
 	start := inputMessage{Version: 1, Operation: "start", Prompt: "request approval", StateDir: state}
@@ -296,6 +318,9 @@ func TestBridgeForwardsApprovalAndCancelsOnEOF(t *testing.T) {
 	checkEvents(t, approval, "success", "thread", "tool", "approval", "decision_received", "done")
 	if approval[3].ID != approval[2].ID || approval[4].Text != "" {
 		t.Fatalf("approval receipt or idle continuation was lost: %+v", approval)
+	}
+	if approval[2].ApprovalKind != "command_execution" || !approval[2].DenialEndsTurn {
+		t.Fatal("missing native command classification")
 	}
 	if !strings.HasSuffix(approval[2].Text, "\n\npwd") {
 		t.Fatalf("approval did not include the exact command: %+v", approval[2])
@@ -618,6 +643,12 @@ func TestBridgeDoesNotInferCancellationWithoutInterruptConfirmation(t *testing.T
 
 func checkUnansweredSteer(t *testing.T, prompt, expectedStatus string) {
 	t.Helper()
+	text := "Wait for confirmation."
+	checkPendingSteer(t, prompt, expectedStatus, inputMessage{Operation: "steer", Text: &text})
+}
+
+func checkPendingSteer(t *testing.T, prompt, expectedStatus string, control any) {
+	t.Helper()
 	_, state := fakeEnvironment(t)
 	marker := filepath.Join(t.TempDir(), "steer-started")
 	t.Setenv("AGENTS_CODEX_FIXTURE_STEER_MARKER", marker)
@@ -634,8 +665,7 @@ func checkUnansweredSteer(t *testing.T, prompt, expectedStatus string) {
 	if err := encoder.Encode(inputMessage{Version: 1, Operation: "start", Prompt: prompt, StateDir: state}); err != nil {
 		t.Fatal(err)
 	}
-	text := "Wait for confirmation."
-	if err := encoder.Encode(inputMessage{Operation: "steer", Text: &text}); err != nil {
+	if err := encoder.Encode(control); err != nil {
 		t.Fatal(err)
 	}
 	if err := waitForFixtureMarker(marker); err != nil {
@@ -710,7 +740,8 @@ func runFakeCodex() error {
 	encoder := json.NewEncoder(os.Stdout)
 	response := func(result any) { _ = encoder.Encode(fakeEnvelope{ID: &request.ID, Result: result}) }
 	notice := func(method string, params any) { _ = encoder.Encode(fakeEnvelope{Method: method, Params: params}) }
-	const threadID, turnID, itemID = "thread-fixture", "turn-fixture", "item-fixture"
+	const turnID, itemID = "turn-fixture", "item-fixture"
+	threadID := "thread-fixture"
 	terminalNotice := func(status string) {
 		notice("turn/completed", map[string]any{"threadId": threadID, "turn": map[string]string{"id": turnID, "status": status}})
 		notice("thread/status/changed", map[string]any{"threadId": threadID, "status": map[string]string{"type": "idle"}})
@@ -766,8 +797,15 @@ func runFakeCodex() error {
 				model["inputModalities"] = strings.Split(modalities, ",")
 			}
 			response(map[string]any{"data": []any{model}})
-		case "thread/start", "thread/resume":
+		case "thread/list", "thread/read":
+			value, err := fixtureForkParent(request)
+			if err != nil {
+				return err
+			}
+			response(value)
+		case "thread/start", "thread/resume", "thread/fork":
 			resumed = request.Method == "thread/resume"
+			forked := request.Method == "thread/fork"
 			if marker := os.Getenv(fixtureImageThreadMarker); !resumed && marker != "" {
 				if err := os.WriteFile(marker, nil, 0o600); err != nil {
 					return err
@@ -785,8 +823,23 @@ func runFakeCodex() error {
 				Model    string `json:"model"`
 				Provider string `json:"modelProvider"`
 			}
+			if resumed && os.Getenv(fixtureForkMode) != "" {
+				if json.Unmarshal(request.Params, &params) != nil {
+					return errors.New("invalid child resume")
+				}
+				threadID = params.ThreadID
+			}
 			if json.Unmarshal(request.Params, &params) != nil || (resumed && params.ThreadID != threadID) {
 				return errors.New("incorrect thread correlation")
+			}
+			if forked {
+				if err := fixtureForkRequest(request); err != nil {
+					return err
+				}
+				threadID = "thread-child"
+				if os.Getenv(fixtureForkMode) == "same-child" {
+					threadID = params.ThreadID
+				}
 			}
 			if readOnly && (params.Sandbox != "read-only" || params.Approval != "never") {
 				return errors.New("incorrect read-only thread policy")
@@ -812,7 +865,18 @@ func runFakeCodex() error {
 				status = map[string]any{"type": "active", "activeFlags": []string{}}
 			}
 			thread := map[string]any{"id": threadID, "cwd": params.Cwd, "status": status}
+			if forked {
+				thread["forkedFromId"] = params.ThreadID
+				thread["ephemeral"] = false
+				thread["turns"] = []map[string]string{
+					{"id": "parent-turn", "status": "completed"},
+					{"id": "aborted", "status": "interrupted"},
+				}
+			}
 			response(map[string]any{"thread": thread, "cwd": params.Cwd, "approvalPolicy": params.Approval, "approvalsReviewer": params.Reviewer, "sandbox": sandbox, "model": params.Model, "modelProvider": params.Provider})
+			if forked {
+				noticeUsage(notice, threadID, "parent-turn")
+			}
 		case "skills/list":
 			choices, err := fixtureSkillReply(request)
 			if err != nil {
@@ -899,6 +963,11 @@ func runFakeCodex() error {
 			}
 			notice("thread/status/changed", map[string]any{"threadId": threadID, "status": map[string]string{"type": "active"}})
 			switch prompt {
+			case "fork parent", "fork child", "fork child resume":
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", prompt)
+				terminalNotice("completed")
+				continue
 			case fixtureSkillPrompt:
 				itemNotice("item/started", "agentMessage", "", "")
 				itemNotice("item/completed", "agentMessage", "", "skill received")
@@ -954,6 +1023,21 @@ func runFakeCodex() error {
 				}
 				continue
 			}
+			if prompt == "request patch" {
+				change := map[string]any{
+					"path": filepath.Join(workspace, "example.txt"),
+					"kind": map[string]string{"type": "add"},
+					"diff": "+sample\n",
+				}
+				item := map[string]any{"id": itemID, "type": "fileChange", "status": "inProgress", "changes": []any{change}}
+				notice("item/started", map[string]any{"threadId": threadID, "turnId": turnID, "item": item})
+				id := uint64(0)
+				params := map[string]string{"threadId": threadID, "turnId": turnID, "itemId": itemID}
+				if err := encoder.Encode(fakeEnvelope{ID: &id, Method: "item/fileChange/requestApproval", Params: params}); err != nil {
+					return err
+				}
+				continue
+			}
 			if prompt == "request approval" || prompt == "request approval then interrupt" || prompt == "restricted approval" {
 				itemNotice("item/started", "commandExecution", "inProgress", "")
 				id := uint64(0)
@@ -997,10 +1081,33 @@ func runFakeCodex() error {
 			}
 		case "turn/steer":
 			var params struct {
-				ExpectedTurnID string `json:"expectedTurnId"`
+				ExpectedTurnID string             `json:"expectedTurnId"`
+				ThreadID       string             `json:"threadId"`
+				Input          []fixtureTurnInput `json:"input"`
 			}
-			if json.Unmarshal(request.Params, &params) != nil || params.ExpectedTurnID != turnID {
+			if json.Unmarshal(request.Params, &params) != nil || params.ExpectedTurnID != turnID || params.ThreadID != threadID {
 				return errors.New("incorrect steering correlation")
+			}
+			if prompt == "reject image steer" && len(params.Input) > 1 {
+				if err := verifyFixtureImageInput(params.Input); err != nil {
+					return err
+				}
+				refusal := map[string]any{
+					"id":    request.ID,
+					"error": map[string]any{"code": -32602, "message": "private input details"},
+				}
+				if err := encoder.Encode(refusal); err != nil {
+					return err
+				}
+				continue
+			}
+			if prompt == "reject image steer" && (len(params.Input) != 1 || params.Input[0].Text != "continue original") {
+				return errors.New("unexpected fallback after refused image steering")
+			}
+			if prompt == "image steer" {
+				if err := verifyFixtureImageInput(params.Input); err != nil {
+					return err
+				}
 			}
 			if prompt == "approval before steer reply" {
 				id := request.ID
@@ -1013,6 +1120,16 @@ func runFakeCodex() error {
 					"command": "pwd", "cwd": workspace, "startedAtMs": 10,
 				}
 				_ = encoder.Encode(fakeEnvelope{ID: &approvalID, Method: "item/commandExecution/requestApproval", Params: params})
+				continue
+			}
+			if prompt == "busy image steer" {
+				if len(params.Input) != 2 || params.Input[0].Text != "Inspect this" || params.Input[1].Type != "image" {
+					return errors.New("busy correction reached the provider")
+				}
+				marker := os.Getenv("AGENTS_CODEX_FIXTURE_STEER_MARKER")
+				if err := os.WriteFile(marker, nil, 0o600); err != nil {
+					return err
+				}
 				continue
 			}
 			if prompt == "hold steer" || prompt == "hold steer and interrupt" || prompt == fixtureSteerStopPrompt || prompt == fixtureLateInterrupt {
@@ -1113,6 +1230,12 @@ func runFakeCodex() error {
 			}
 			if request.ID != 0 || json.Unmarshal(request.Result, &result) != nil {
 				return errors.New("uncorrelated approval decision")
+			}
+			if prompt == "request patch" && result.Decision == "accept" {
+				notice("serverRequest/resolved", map[string]any{"threadId": threadID, "requestId": request.ID})
+				itemNotice("item/completed", "fileChange", "completed", "")
+				terminalNotice("completed")
+				continue
 			}
 			if prompt == "restricted approval" && result.Decision == "decline" {
 				continue

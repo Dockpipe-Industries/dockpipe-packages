@@ -18,6 +18,10 @@ func decodeInitialFrame(line []byte) (inputMessage, appserversupervisor.ThreadAc
 		Operation string `json:"op"`
 	}
 	var action appserversupervisor.ThreadActionRequest
+	if json.Unmarshal(line, &header) == nil && header.Operation == "recover_fork" {
+		request, err := decodeForkRecovery(line)
+		return request, action, err
+	}
 	if len(line) <= maxThreadActionBytes && json.Unmarshal(line, &header) == nil && header.Operation == "thread_action" {
 		validated, ok := decodeThreadAction(line)
 		if !ok {

@@ -1,5 +1,7 @@
 """Portable protocol and process ownership tests using a fake installed CLI."""
 
+from contextlib import contextmanager
+from decimal import Decimal
 import errno
 import importlib.util
 import io
@@ -24,6 +26,24 @@ spec = importlib.util.spec_from_file_location("claude_cli_adapter", ADAPTER)
 adapter = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = adapter
 spec.loader.exec_module(adapter)
+
+
+@contextmanager
+def blocked_output_pipe():
+    """Keep the read end open without draining a single provider frame."""
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb"), os.fdopen(writer, "wb", buffering=0) as output:
+        os.set_blocking(writer, False)
+        # A pipe may have space for a short terminal event even when a
+        # block-sized write would block. Fill that final gap as well.
+        for chunk in (b"x" * 4096, b"x"):
+            while True:
+                try:
+                    os.write(writer, chunk)
+                except BlockingIOError:
+                    break
+        os.set_blocking(writer, True)
+        yield output
 
 
 class AdapterTests(unittest.TestCase):
@@ -91,6 +111,44 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(arguments[arguments.index("--permission-mode") + 1], "default")
         self.assertNotIn(captured["prompt"], arguments)
         self.assertNotIn("--dangerously-skip-permissions", arguments)
+
+    def test_result_carries_rounded_usd_micros_with_token_counts(self):
+        events, _ = self.run_adapter("cost")
+        self.assertEqual(events[-1]["status"], "success")
+        usage = [event for event in events if event["type"] == "usage"]
+        self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3, "cost_usd_micros": 12346}])
+
+    def test_unrepresentable_cost_preserves_valid_result_and_usage(self):
+        for scenario in ("extreme_exponent", "extreme_integer"):
+            with self.subTest(scenario=scenario):
+                events, _ = self.run_adapter(scenario)
+                self.assertEqual(events[-1]["status"], "success")
+                usage = [event for event in events if event["type"] == "usage"]
+                self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3}])
+
+    def test_cost_handles_zero_precision_and_signed_storage_limit(self):
+        for amount, expected in (
+            (0, 0),
+            (1, 1_000_000),
+            (Decimal("1.23456749"), 1_234_567),
+            (Decimal("0.0000005"), 1),
+            (Decimal("9223372036854.775807"), 2**63 - 1),
+            (Decimal("9223372036854.7758075"), None),
+        ):
+            with self.subTest(amount=amount):
+                self.assertEqual(adapter.reported_cost_micros(amount), expected)
+
+    def test_unusable_optional_cost_preserves_usage_without_guessing(self):
+        for amount in (None, False, "1", [], {}, -1, Decimal("NaN"), Decimal("Infinity"), Decimal("1e999999")):
+            with self.subTest(amount=amount):
+                emit = mock.Mock()
+                events = adapter.ClaudeEvents(emit)
+                events.accept({
+                    "type": "result",
+                    "usage": {"input_tokens": 3, "output_tokens": 1},
+                    "total_cost_usd": amount,
+                })
+                emit.assert_called_once_with("usage", input=3, output=1)
 
     def test_refuses_a_different_session_and_preserves_unknown_usage(self):
         emit = mock.Mock()
@@ -794,20 +852,28 @@ class AdapterTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX child liveness probe")
     def test_blocked_output_cannot_prevent_child_cleanup(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, blocked_output_pipe() as output:
             pid = Path(directory) / "pid"
-            environment = {**os.environ, "FAKE_CLAUDE_SCENARIO": "flood", "FAKE_CLAUDE_PID": str(pid)}
+            blocked = Path(directory) / "blocked-delta"
+            environment = {
+                **os.environ,
+                "FAKE_CLAUDE_SCENARIO": "flood",
+                "FAKE_CLAUDE_PID": str(pid),
+                "FAKE_CLAUDE_BLOCKED_DELTA": str(blocked),
+            }
             with subprocess.Popen(
                 [sys.executable, str(Path(__file__).with_name("launch_fixture.py"))],
-                env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                env=environment, stdin=subprocess.PIPE, stdout=output,
             ) as process:
                 try:
                     process.stdin.write(b'{"v":1,"op":"start","prompt":"test"}\n')
                     process.stdin.flush()
                     for _ in range(200):
-                        if pid.exists() and pid.stat().st_size:
+                        if blocked.exists():
                             break
                         time.sleep(0.02)
+                    else:
+                        self.fail("No provider delta blocked on host output before cancellation")
                     process.stdin.write(b'{"op":"cancel"}\n')
                     process.stdin.flush()
                     self.assertNotEqual(process.wait(timeout=6), 0)

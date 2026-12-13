@@ -2,20 +2,22 @@
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
-    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from ui_activity import ActivityList, ITEM_DATA
+from ui_approval import ApprovalDialog
 from ui_common import (
     STOPPABLE_STATUSES,
     plain_label,
     provider_name,
+    reported_cost_label,
     status_label,
     usage_label,
     usage_subset_label,
@@ -39,6 +41,7 @@ class RunPanel(QWidget):
         self._runs = {}
         self._conversation = None
         self._request_keys = set()
+        self._approval_dialog = None
         self._question_dialog = None
         self._question_key = None
         self._title = ""
@@ -58,7 +61,7 @@ class RunPanel(QWidget):
         self.worker_status.hide()
         layout.addWidget(self.worker_status)
 
-        self.runs = ActivityList(("Agent", "Status", "Tokens"))
+        self.runs = ActivityList(("Agent", "Status", "Tokens", "Cost (USD)"))
         self.runs.setAccessibleName("Conversation runs")
         self.runs.setMinimumHeight(74)
         self.runs.setMaximumHeight(124)
@@ -95,6 +98,7 @@ class RunPanel(QWidget):
         budget_reached,
     ):
         """Refresh available actions and return whether a new request arrived."""
+        self.review.setEnabled(True)
         self._conversation = conversation.get("id")
         self._title = conversation.get("title", "")
         self._providers = providers
@@ -109,6 +113,7 @@ class RunPanel(QWidget):
                 f"{name} · {kind}",
                 status_label(run.get("status")),
                 usage_label(run),
+                reported_cost_label(run),
             )
             rows.append((run["id"], values))
         self.runs.replace_rows(rows)
@@ -116,6 +121,10 @@ class RunPanel(QWidget):
             item = self.runs.topLevelItem(index)
             run = self._runs.get(item.data(0, ITEM_DATA), {})
             item.setToolTip(2, usage_tooltip(run))
+            if item.text(3) == "—":
+                item.setToolTip(3, "No cost reported for this run.")
+            else:
+                item.setToolTip(3, "Provider estimate for this run, rounded to the nearest millionth of a US dollar. Actual charges may differ.")
         self.delegate_button.setEnabled(can_delegate and bool(worker_options) and not budget_reached)
         self.worker_status.setVisible(budget_reached)
         self._update_actions()
@@ -131,6 +140,10 @@ class RunPanel(QWidget):
                 requests.append(("question", run["id"], question_id))
         new_request = next((key for key in requests if key not in self._request_keys), None)
         self._request_keys = set(requests)
+        if self._approval_dialog is not None:
+            reviewed = self._runs.get(self._approval_dialog.run_id, {})
+            if not self._approval_dialog.matches(self._conversation, reviewed):
+                self._approval_dialog.expire()
         if self._question_dialog is not None and self._question_key not in self._request_keys:
             self._question_dialog.expire()
         if new_request:
@@ -178,40 +191,34 @@ class RunPanel(QWidget):
         self.token_details.setToolTip(usage_tooltip(run))
         self.token_details.setVisible(bool(subsets))
 
+    def expire_approval(self):
+        """Prevent decisions when a live snapshot cannot be verified."""
+        if self._approval_dialog is not None:
+            self._approval_dialog.expire()
+        self.review.setEnabled(False)
+
     def _review(self):
         run = self._selected_run()
-        approval_id = run.get("approval_id")
-        if not approval_id or run.get("status") != "approval":
+        if self._approval_dialog is not None or run.get("status") != "approval":
+            return
+        if not run.get("approval_id") or not self.review.isEnabled():
             return
 
         name = provider_name(self._providers, run.get("provider"))
-        dialog = QDialog(self)
-        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        dialog.setWindowTitle("Review agent request")
-        dialog.resize(550, 400)
-        layout = QVBoxLayout(dialog)
-        layout.addWidget(plain_label(f"{name} · {self._title}", "threadTitle"))
-        origin = plain_label(f"Conversation {self._conversation} · Run {run['id']} · Request {approval_id}")
-        origin.setWordWrap(True)
-        layout.addWidget(origin)
-        details = QPlainTextEdit(run.get("approval_text") or "This provider requested approval.")
-        details.setAccessibleName("Approval action and scope")
-        details.setReadOnly(True)
-        layout.addWidget(details, 1)
-        buttons = QDialogButtonBox()
-        allow = buttons.addButton("Allow once", QDialogButtonBox.ButtonRole.AcceptRole)
-        deny = buttons.addButton("Deny", QDialogButtonBox.ButtonRole.DestructiveRole)
-        later = buttons.addButton("Review later", QDialogButtonBox.ButtonRole.RejectRole)
-        allow.setAutoDefault(False)
-        deny.setAutoDefault(False)
-        later.setDefault(True)
-        allow.clicked.connect(dialog.accept)
-        deny.clicked.connect(lambda: dialog.done(2))
-        later.clicked.connect(dialog.reject)
-        layout.addWidget(buttons)
-        decision = dialog.exec()
-        if decision:
-            self.execute.emit("decide", (run["id"], approval_id, decision == QDialog.DialogCode.Accepted))
+        dialog = ApprovalDialog(name, self._conversation, self._title, run, self)
+        self._approval_dialog = dialog
+        try:
+            decision = dialog.exec()
+            if decision not in (QDialog.DialogCode.Accepted, ApprovalDialog.DENIED):
+                return
+            if dialog.matches(self._conversation, self._runs.get(dialog.run_id, {})):
+                allow = decision == QDialog.DialogCode.Accepted
+                if allow and not dialog.has_scope:
+                    return
+                self.execute.emit("decide", (dialog.run_id, dialog.request_id, allow))
+        finally:
+            self._approval_dialog = None
+            dialog.deleteLater()
 
     def _answer_question(self):
         run = self._selected_run()
@@ -281,14 +288,29 @@ class RunPanel(QWidget):
         dialog, editor = _text_dialog(
             self, "Steer agent", "Send additional instructions to this run.", "", "Send instructions", read_only=False,
         )
+        provider = self._providers.get(run["provider"], {})
+        attachments = None
+        if "image_steer" in provider.get("capabilities", ()):
+            attachments = QCheckBox("Include images with these instructions")
+            dialog.layout().insertWidget(dialog.layout().count() - 1, attachments)
+            buttons = dialog.findChild(QDialogButtonBox)
+            send = next(
+                button for button in buttons.buttons()
+                if buttons.buttonRole(button) == QDialogButtonBox.ButtonRole.AcceptRole
+            )
+            attachments.toggled.connect(
+                lambda enabled: send.setText("Choose images…" if enabled else "Send instructions")
+            )
         try:
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             text = editor_text(editor)
+            with_images = attachments is not None and attachments.isChecked()
         finally:
             dialog.deleteLater()
         if text.strip():
-            self.execute.emit("steer", (run["id"], text))
+            operation = "steer_images" if with_images else "steer"
+            self.execute.emit(operation, (run["id"], text))
 
     def _stop(self):
         run = self._selected_run()

@@ -110,3 +110,72 @@ class ActivityPreviewTests(unittest.TestCase):
         self.assertEqual(chat.composer.toPlainText(), "")
         self.assertEqual(backend.calls, [])
         self.assertEqual(backend.inspections, [])
+
+    def test_hunk_selection_uses_document_positions_and_stops_at_file_boundaries(self):
+        patch = (
+            "diff --git a/a b/a\n@@ -1 +1 @@\n-🌱\n+🌲\n"
+            "@@ -8,2 +8,2 @@\n 中\n--- é\n+++ 中\n"
+            "diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -2 +2 @@\n-old\n+new"
+        )
+        previews = activity_previews([{"role": "tool", "provider": "codex", "text": "Diff update\n" + patch}], {})
+        dialog = ActivityPreviewDialog(previews, None)
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.passages.count(), 4)
+        for index, expected in enumerate((
+            "@@ -1 +1 @@\n-🌱\n+🌲",
+            "@@ -8,2 +8,2 @@\n 中\n--- é\n+++ 中",
+            "@@ -2 +2 @@\n-old\n+new",
+        ), 1):
+            dialog.passages.setCurrentIndex(index)
+            dialog.passages.activated.emit(index)
+            self.assertEqual(dialog.diff.textCursor().selectedText().replace("\u2029", "\n"), expected)
+
+    def test_plan_quote_rechecks_target_and_draft_before_editing(self):
+        for change in ("archived", "lead", "draft", "oversized", "removed", "unavailable"):
+            with self.subTest(change=change):
+                backend = FakeBackend()
+                identity = backend.create()
+                draft = "é" * 50000 if change == "oversized" else "Keep me"
+                backend.edit(identity, draft=draft)
+                backend.history[identity] = [{
+                    "role": "tool", "provider": "codex",
+                    "text": "Plan update v1\n- [completed] 🌱\n- [pending] Next",
+                }]
+                chat = create_window(backend, "chat", identity)
+                self.addCleanup(chat.close)
+                chat.show()
+                self.app.processEvents()
+                results = {}
+
+                def try_quote():
+                    dialog = QApplication.activeModalWidget()
+                    try:
+                        dialog.passages.setCurrentIndex(2)
+                        dialog.passages.activated.emit(2)
+                        results["selection"] = dialog.plan.textCursor().selectedText()
+                        if change == "archived":
+                            backend.edit(identity, archived=True)
+                        elif change == "lead":
+                            backend.edit(identity, lead="peer")
+                        elif change == "draft":
+                            chat.composer.setPlainText("Edited")
+                        elif change == "removed":
+                            backend.history[identity] = []
+                        elif change == "unavailable":
+                            def unavailable(conversation):
+                                raise ValueError("Transcript unavailable")
+                            backend.messages = unavailable
+
+                        dialog.quote_button.click()
+                        results["visible"] = dialog.isVisible()
+                        results["notice"] = dialog.notice.text()
+                    finally:
+                        dialog.reject()
+
+                QTimer.singleShot(0, try_quote)
+                chat.review_updates.trigger()
+                self.assertEqual(results["selection"], "Step 2 · Pending\u2029Next")
+                self.assertTrue(results["visible"])
+                self.assertNotIn("Select text", results["notice"])
+                self.assertEqual(chat.composer.draft_text(), "Edited" if change == "draft" else draft)
+                chat.close()

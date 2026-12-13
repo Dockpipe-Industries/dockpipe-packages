@@ -52,6 +52,42 @@ and loads the current instructions. Edits to the skill body can change its
 behavior without changing the displayed metadata. Use the provider to
 install, enable or disable skills.
 
+To branch a completed conversation, choose **Chat options → Fork provider
+thread…**. Use an unarchived, single-provider chat whose latest lead message
+completed successfully. Enter the first follow-up and review the workspace,
+source thread, access mode, model, reasoning and prompt. **Fork and send** starts
+a provider call. The provider copies its own thread history. Agents opens a new
+chat containing the new exchange and leaves the original draft and history intact.
+The two chats still share the same workspace files. If the provider creates a
+copy but the connection fails before the first prompt, an unlinked copy can
+remain in provider history. Agents cannot verify or remove that copy. Check
+provider history before trying again.
+
+The default uses the entire current provider history. For providers that
+support earlier turns, check **Fork through a completed turn** to load a
+read-only list of completed turns, newest first. **Older turns** loads the
+previous page. Select the last turn to keep and review the displayed turn
+number and prompt excerpt. The selected turn is included. Later turns remain
+in the original thread only. If the history changes, reopen the dialog and
+review the selection again. No selection or a failed lookup cannot silently
+switch the request back to latest history.
+
+Continue with the same access mode. **Send read-only** resumes a read-only
+fork. Image and skill follow-ups also use the read-only fork when its provider
+is the lead. Regular Send uses separate writable history. If the provider cannot confirm
+the child, further sends in that chat are blocked. Check the provider for a
+possibly created thread before retrying from the source chat. Copying selected
+text to a new draft remains available without a native fork.
+
+If an interruption prevented the host from recording the fork, reopen Agents
+and choose **Chat options → Recover provider fork…** in the affected chat.
+A compatible resolver checks its local receipt for this attempt. If the saved
+child still matches, Agents restores the local link without sending a message.
+It cannot detect a thread archived or removed outside Agents. The local
+transcript may be incomplete. A workspace writer pause stays in place until
+you verify the previous writer stopped. Missing or mismatched receipts leave
+the chat blocked. Recovery is unavailable for forks made before receipt support.
+
 With a compatible lead, choose **Chat options → Provider catalog → Provider
 threads** to browse its indexed conversations in the current workspace.
 Search by title or switch to archived threads when available. Providers
@@ -73,7 +109,11 @@ other applications may share. Close any external session using that
 thread. **Chat options → Archive** still affects only the local chat.
 
 Finish running turns before making a change. You cannot select a thread
-linked to a local conversation as the archive target. Codex may archive
+linked to a local conversation as the archive target. This includes a known
+child ID awaiting fork recovery. If an interrupted fork has no saved child
+ID, archiving is paused for that provider until recovery identifies the child
+or you delete the interrupted local chat and give up its recovery. Other
+providers remain available. Codex may archive
 eligible spawned descendants too, including threads in other workspaces.
 Agents checks the selected parent only. Confirm the entire scope using
 the checkbox or cancel. Restoring the parent may leave descendants archived. If the title
@@ -119,6 +159,14 @@ the lead receives the attachments. Local history retains the text prompt and
 an attachment notice. Restoring the prompt restores text alone. The provider
 may retain the images as part of its native thread.
 
+To send images to an active turn or worker, select it in **Activity** and
+choose **Steer…**. Enter instructions, check **Include images with these
+instructions** and choose **Choose images…**. Check the provider, run ID,
+access mode, images and message before choosing **Steer selected run**.
+Only the selected run receives this instruction. The chat draft stays intact.
+The same file limits apply. The provider may retain the images. A completed
+run cannot be steered. An unconfirmed delivery is never retried automatically.
+
 Command output collection is off by default. For a capable lead, select
 **Collect the lead’s command output for this send** below the draft. This
 applies to one submission, including only the lead when sending to both.
@@ -148,6 +196,10 @@ Reviews do not start workers, accept steering or use command previews.
 **Chat options → Review plans and diffs** opens the plan steps and patch
 previews already received from Codex. The viewer is read-only. A preview may
 be truncated and does not establish which changes reached disk.
+Choose a plan step or diff hunk, or select any passage by hand. **Quote in draft**
+adds the selected lines to the current draft. Type your feedback below the quote,
+check the intended recipient, then send when ready. Quoting neither applies a
+patch nor sends a message. Archived chats retain read-only previews.
 
 Send with Ctrl+Enter, search the current
 transcript page with Ctrl+F and search thread names with Ctrl+Shift+F.
@@ -258,10 +310,31 @@ has a separate read-only thread so it cannot inherit a writable conversation.
 A missing provider never causes automatic failover. A thread that cannot be
 verified may require a fresh conversation. An unknown outcome is never replayed.
 
+Open **Activity** to compare each run's token counts and estimated cost in USD.
+Claude supplies an estimate when its final result includes usage and a cost.
+A dash means the provider did not report a usable amount. For example, Codex
+token counters alone give no dollar amount. Estimates are stored with the run
+and rounded to six decimal places. Actual charges may differ.
+
+Use **Activity → Review decision…** to check the provider, role, conversation,
+run and request. Codex labels the exact command and working directory or the
+workspace patch. **Allow once** applies to this request only. **Deny** ends
+the supervised Codex turn and can prevent resuming its thread. **Review later**
+leaves the request pending until the provider deadline. A separate worker
+proposal shows the proposed objective and billing scope. If the request
+expires, changes or cannot be verified, close the dialog and check Activity.
+
 **Activity → Delegate** starts a fresh read-only worker with just the reviewed
 objective. A lead can also propose a worker by returning a final JSON line with
 `delegate` and `objective` fields. Agents asks for a one-use decision before
-dispatch. A child cannot delegate again or inherit an approval. There are four
+dispatch. Both review paths show the worker provider and ID, model, reasoning,
+workspace, access, reply format and exact objective. Agents sends only this
+objective as the worker prompt and attaches no files. Codex workers can use
+read-only tools to inspect workspace files. Claude workers have tools disabled,
+so include the necessary text in the objective. Provider configuration and
+ambient context still apply. A changed
+route blocks dispatch. Deny the stale proposal and review a new task.
+A child cannot delegate again or inherit an approval. There are four
 concurrent slots and at most eight children per lead turn. Stop a worker, its
 running parent tree or all tasks in the conversation. **Summarize worker results**
 sends the reviewed reports to the lead only after checking that the preview is
@@ -290,6 +363,10 @@ Dockpipe catalog discovery filters `agents.chat` resolvers. Each exports
 `name`, `requires`, `capabilities` and `command: ["python3", "adapter.py"]`.
 Agents resolves the assets through Dockpipe and runs the fixed adapter with the
 current Python interpreter. No shell command is accepted from the descriptor.
+
+Resolvers with `read_only` can declare `read_only_tools` as `disabled` or
+`workspace_read` to explain tool access during delegation review. Omit it
+when file access is unspecified. This field grants no permissions.
 
 The optional `default_effort` names the reasoning effort used when an adapter
 receives no explicit choice. For a model that excludes this effort, select an
@@ -419,10 +496,19 @@ A resolver advertising `resume` must emit a `thread` event with the native
 thread ID in the `thread` field (1–1024 characters) before each successful
 `done`, including on resumed turns. The ID must match any supplied `thread`.
 Missing confirmation leaves the outcome unknown.
-Controls use `op` values `cancel`, `steer` with `text`, or `decision` with
+When a resolver advertises both `steer` and `image_steer`, an active turn can
+receive a separate control containing exactly `op` set to `steer_images`,
+`text` (nonblank, up to 4096 UTF-8 bytes) and `images` (an ordered array of
+one to four prepared PNG or JPEG data URLs). The combined decoded budget
+is 512 KiB. A rejected image control must never become a text-only steer.
+
+Other controls use `op` values `cancel`, `steer` with `text`, or `decision` with
 `id` and boolean `allow`. Each event carries a `type`. Both `delta` and `tool`
 require a nonempty `text` string. An `approval` requires nonempty `text` and an
-`id` of 1–512 characters. Allow at most one pending request per turn at a
+`id` of 1–512 characters. Providers may include `approval_kind` with the
+value `command_execution` or `workspace_change` and a boolean
+`denial_ends_turn`. The complete action and scope must remain in `text` for
+older clients. Only the host can label a delegation. Allow at most one pending request per turn at a
 time, whether it is an approval or a question. Use a unique ID for every
 request across both kinds for the entire turn, even after an answer or denial.
 An optional `decision_received` receipt with the same `id` confirms that the
@@ -446,7 +532,10 @@ can emit `terminal` events with a nonempty `text` field. A `usage` event require
 token counts `input` and `output`. It may include `cached_input` and
 `reasoning_output` as details of those counts. Every supplied count must be an
 integer `n` with `0 <= n < 2**63`. Omit optional counts when unavailable.
-Agents does not add these to the totals.
+Agents does not add these to the totals. An optional `cost_usd_micros` field
+gives the provider's estimate for this run in millionths of a US dollar, with
+the same nonnegative integer range. Each usage event replaces the previous
+snapshot for its run. Omitted fields revert to unknown.
 
 A writable provider advertising `question` can ask a non-secret question. Codex CLI 0.144.1 lists `default_mode_request_user_input` as under
 development and disabled by default. Agents respects the native configuration.
@@ -494,6 +583,40 @@ even when there is only one field. The same 4096-byte text limit applies.
   ]
 }
 ```
+
+A resolver advertising both `thread_fork` and `resume` may accept a single
+text start with `fork_thread` instead of `thread`. The value identifies the
+native parent in the current workspace and access mode. No transcript or draft
+is attached. The adapter must release the parent before emitting the new child
+ID in a `thread` event. Agents can then resume the parent while the child runs,
+subject to the usual workspace writer restriction. The adapter must
+repeat it on successful `done` only after saving the continuation. The parent
+must stay reusable. A missing, conflicting or already bound identity cannot
+establish a new link. A history trigger blocks new runs on unconfirmed forks
+even if an older Agents host opens the same database after a downgrade.
+
+The optional `fork_points` capability adds an inspection section of the same
+name. It accepts a native `thread` and optional paging cursor. Each page
+returns at most 64 rows in chronological order, with a `point-` ID followed
+by 64 lowercase hex characters and a short plain-text summary. A reviewed
+start may include that opaque `fork_point` alongside `fork_thread`. The
+resolver must check that the point still belongs to the parent and that the
+child ends exactly there before sending the first prompt. Agents keeps these
+previews and identifiers out of the local transcript.
+
+A resolver may declare `fork_recovery_requires` as a subset of `requires`
+for local receipt lookup. When omitted, lookup requires all normal dependencies.
+Missing provider tools still prevent sends. A pending fork keeps its model
+and reasoning settings pinned until the receipt is confirmed.
+
+For resolvers advertising `fork_recovery`, the host saves a random 64-character
+lowercase hex `fork_attempt` with the pending run before dispatch. A local
+`recover_fork` request carries only `v`, `op`, `state_dir`, `fork_attempt`,
+`fork_thread` and `read_only`. Return one successful `done` with `id` matching
+the attempt and `thread` naming its verified, published child. The adapter
+must verify the parent, workspace, access mode and current saved continuation.
+Agents checks any previously observed child ID and updates history in one
+transaction. This lookup must never launch a new provider turn.
 
 ## Verification
 

@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
 sys.path.insert(0, str(ASSETS))
 
-from backend import Backend, MAX_WORKERS
+from backend import Backend, MAX_WORKERS, WorkerProposal
 from providers import Provider
 from turn import Turn
 from test_chat_spawn import PendingSpawn
@@ -214,7 +214,8 @@ print(json.dumps({"type": "done", "status": "cancelled"}), flush=True)
         with self.backend.lock, self.backend.db:
             rid = self.backend.add_run(self.cid, "fixture", "lead")
             self.backend.db.execute("UPDATE runs SET status='approval',approval_id='proposal' WHERE id=?", (rid,))
-            self.backend.proposals[rid] = ("fixture", "worker objective")
+            route = self.backend.worker_route(self.cid, "fixture")
+            self.backend.proposals[rid] = WorkerProposal(route, "worker objective")
         return rid
 
     def test_stop_retains_proposal_until_nonblocking_commit_succeeds(self):

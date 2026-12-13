@@ -43,7 +43,10 @@ If cleanup exceeds the shutdown deadline, it reports lost continuation.
 A timeout during the write leaves delivery uncertain and closes the session.
 After dispatch, a successor claim requires a terminal event, a correlated idle
 notification, and a confirmed clean child shutdown. The bridge syncs a
-recoverable successor before retiring its consumed predecessor. If publication
+recoverable successor before retiring its consumed predecessor. If retirement
+fails after the successor sync, the terminal event retains the confirmed review
+thread and reports pending cleanup. The next reservation retries retirement
+under the thread lock before dispatch. If publication
 is interrupted after the successor is staged, the next invocation can complete
 it under the same lock and must still verify native idle state. An interruption
 before the verified successor is staged leaves a possibly dispatched claim
@@ -65,7 +68,9 @@ confirm that its native child stopped, even if it reports a confirmed turn resul
 Interactive turns use Codex's workspace-write sandbox with network disabled,
 user-reviewed approvals, and the workspace as the writable root. The approval
 control shows the exact command and working directory or the complete bounded
-patch. When Codex also offers to save a matching rule, the bridge discards
+patch. The bridge sends the validated request reason as `approval_kind`
+and sets `denial_ends_turn` to true. Declining ends this supervised turn and
+can prevent saving a continuation. When Codex also offers to save a matching rule, the bridge discards
 that alternative and can return only a one-time decision. Missing scope and permission-profile requests are automatically declined. Read-only
 turns require Codex CLI 0.144.1. The adapter checks effective configuration and
 native thread policy before dispatch. It requests a read-only sandbox, disables
@@ -113,6 +118,15 @@ Detached delivery is unsupported. Review launches request `turn/started`
 to correlate Codex's separate interrupt ID. An early Stop waits within
 the cancellation deadline for this ID. Only an acknowledged interruption
 and the original review turn's interrupted event confirm cancellation.
+
+For an active turn, `image_steer` supports a JSONL control containing exactly
+`op` set to `steer_images`, nonblank `text` up to 4096 UTF-8 bytes and an
+`images` array of one to four data URLs. The entire control must fit in
+1 MiB. The bridge applies the same decoded image limits and model checks as
+the initial prompt. It requests `turn/steer` with the current thread ID and
+expected turn ID. A rejected image instruction is never resent as text.
+The host records unconfirmed delivery and no attachment bytes. Codex can
+retain the images in its own history.
 
 A start request with the required text prompt may include one `image` or an
 `images` array of two to four attachments. Send only one of those fields.
@@ -162,6 +176,66 @@ Plan previews use a `Plan update v1` heading and one line per step. An optional
 `Explanation` line separates the steps from the remaining literal text. Older
 unversioned updates are displayed literally. The model catalog advertises
 `high` as the adapter's default effort through `agents-provider.json`.
+
+## Native thread forks
+
+The `thread_fork` capability accepts `fork_thread` on an ordinary lead text
+start. Its value is the native parent ID. The request cannot also contain
+`thread`, skill, image, review or terminal-output fields. Workers cannot use
+this operation. A fork sends the supplied prompt once to a new native child.
+Failure never falls back to starting or resuming another thread.
+
+The parent must have a verified idle continuation in the same workspace and
+the same access mode. Explicit model and reasoning selections must match its
+saved policy. The bridge holds the parent's continuation lock while checking
+the durable evidence and active provider catalog, reading bounded parent
+metadata and calling `thread/fork`. It releases the lock without consuming
+the parent's continuation on either success or failure. The parent remains
+available for its own later resume.
+
+To branch earlier, inspect `fork_points` for the selected parent. The
+read-only projection uses the normal 1 MiB history read limit. It exposes
+completed turns with a short text excerpt and an opaque selection bound to
+the workspace, thread and history. Supply that ID as `fork_point` with
+`fork_thread`. The bridge rechecks the idle parent and history under the
+parent lock, passes the inclusive `lastTurnId` to Codex and verifies the
+ordered child turn IDs against the exact prefix before sending a prompt.
+If the selection is stale, inspect again. Omitting `fork_point` keeps the
+original latest-history behavior.
+
+A fork reply may include up to 4,096 copied turn IDs within the existing
+frame limits. Before the first live turn, one restored usage notification
+may match any of these IDs. It does not count toward child usage. A later
+interrupted turn may have no usage of its own.
+
+The child uses fresh supervision evidence and continuation state. Its native
+ID must differ from the parent's. The initial `thread` event is provisional.
+Bind the child only when `done` reports success with the same child ID after
+its continuation has been published. An unknown or failed attempt must not
+automatically replay the prompt or adopt the parent as the child.
+
+The `fork_recovery` capability accepts an optional `fork_attempt` on the fork
+start. Generate a new random 64-character lowercase hexadecimal token for each
+reviewed attempt. Legacy standalone starts can omit it. A token is single-use
+even when setup fails. Its private empty used marker follows the retention
+policy of stable continuation lock files.
+
+After native success and verified idle shutdown, the bridge prepares a bounded
+private receipt before promoting the child continuation. It binds the token,
+workspace, parent, access mode and child to the exact claim and supervision
+evidence. It stores no prompt, attachment or provider response. The receipt
+lives in that attempt's evidence directory and retires with the generation.
+
+If the host loses the final receipt, send `recover_fork` with exactly `v: 1`,
+`op: "recover_fork"`, `state_dir`, `fork_attempt`, `fork_thread` and `read_only`.
+This local operation starts no provider and replays no prompt. It requires
+Python and Go but works with the Codex CLI absent from `PATH`. A matching
+published child returns one `done` with `status: "success"`, `id` equal to the
+attempt token and `thread` equal to the child. All other cases return failure
+without a child acknowledgment. A prepared or staged-only claim cannot recover.
+Recovery remains available while the exact published generation exists,
+including after a long offline period. Consuming or advancing that continuation
+makes the old receipt unusable.
 
 ## Provider thread changes
 

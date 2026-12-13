@@ -11,9 +11,44 @@ const (
 	maxWireFrameBytes = 16 << 20
 )
 
-// Stable thread/resume includes the saved turns. Only a reply to the
+// A later cancelled turn can leave an earlier turn as the owner of restored
+// usage. Keep only distinct IDs, bounded separately from the wire frame.
+const maxCopiedTurnIDs = 4096
+
+type copiedTurn struct {
+	ID string `json:"id"`
+}
+
+func copiedTurnIDs(history json.RawMessage) ([]copiedTurn, bool) {
+	if len(history) == 0 {
+		return nil, true
+	}
+	decoder := json.NewDecoder(bytes.NewReader(history))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
+		return nil, false
+	}
+	var turns []copiedTurn
+	ids := make(map[string]bool)
+	var raw json.RawMessage
+	for decoder.More() {
+		var turn copiedTurn
+		if decoder.Decode(&raw) != nil || !uniqueJSONObjectKeys(raw, "id") ||
+			json.Unmarshal(raw, &turn) != nil || !validID(turn.ID) || ids[turn.ID] || len(ids) >= maxCopiedTurnIDs {
+			return nil, false
+		}
+		ids[turn.ID] = true
+		turns = append(turns, turn)
+	}
+	return turns, true
+}
+
+// Stable resume and fork replies include saved turns. Only a reply to the
 // outstanding request can use the additional history budget. Discard the
 // history before policy checks and never replay it into conversation events.
+func carriesThreadHistory(method string) bool {
+	return method == "thread/resume" || method == "thread/fork"
+}
+
 func (c *protocolClient) projectHistory(frame []byte) ([]byte, bool) {
 	var envelope struct {
 		ID     uint64          `json:"id"`
@@ -25,7 +60,7 @@ func (c *protocolClient) projectHistory(frame []byte) ([]byte, bool) {
 	c.mu.Lock()
 	pending := c.pending[envelope.ID]
 	c.mu.Unlock()
-	if pending.method != "thread/resume" || len(envelope.Result) == 0 {
+	if !carriesThreadHistory(pending.method) || len(envelope.Result) == 0 {
 		return nil, false
 	}
 
@@ -45,9 +80,21 @@ func (c *protocolClient) projectHistory(frame []byte) ([]byte, bool) {
 	if offset < 0 || bytes.LastIndex(frame, history) != offset {
 		return nil, false
 	}
-	projected := make([]byte, 0, len(frame)-len(history)+2)
+	replacement := []byte("[]")
+	if pending.method == "thread/fork" {
+		turns, ok := copiedTurnIDs(history)
+		if !ok {
+			return nil, false
+		}
+		replacement, _ = json.Marshal(turns)
+	}
+	size := len(frame) - len(history) + len(replacement)
+	if size >= maxFrameBytes {
+		return nil, false
+	}
+	projected := make([]byte, 0, size)
 	projected = append(projected, frame[:offset]...)
-	projected = append(projected, '[', ']')
+	projected = append(projected, replacement...)
 	projected = append(projected, frame[offset+len(history):]...)
 	return projected, true
 }
@@ -85,7 +132,7 @@ func (c *protocolClient) frameSplitter() bufio.SplitFunc {
 			return 0, nil, nil
 		}
 		for _, request := range c.pending {
-			if c.stableWire && request.method == "thread/resume" {
+			if c.stableWire && carriesThreadHistory(request.method) {
 				return 0, nil, nil
 			}
 		}
