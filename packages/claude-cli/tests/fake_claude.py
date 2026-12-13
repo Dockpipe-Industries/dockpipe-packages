@@ -78,6 +78,8 @@ result = {
     "type": "result", "subtype": "success", "session_id": "native-session-123",
     "is_error": scenario == "revoked", "usage": {"input_tokens": 12, "output_tokens": 3},
 }
+if scenario == "cost":
+    result["total_cost_usd"] = 0.0123455
 if scenario == "permission":
     result["permission_denials"] = [{"tool_name": "Bash"}]
 if scenario == "burst":

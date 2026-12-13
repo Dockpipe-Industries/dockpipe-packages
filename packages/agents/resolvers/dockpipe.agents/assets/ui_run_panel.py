@@ -17,6 +17,7 @@ from ui_common import (
     STOPPABLE_STATUSES,
     plain_label,
     provider_name,
+    reported_cost_label,
     status_label,
     usage_label,
     usage_subset_label,
@@ -59,7 +60,7 @@ class RunPanel(QWidget):
         self.worker_status.hide()
         layout.addWidget(self.worker_status)
 
-        self.runs = ActivityList(("Agent", "Status", "Tokens"))
+        self.runs = ActivityList(("Agent", "Status", "Tokens", "Cost (USD)"))
         self.runs.setAccessibleName("Conversation runs")
         self.runs.setMinimumHeight(74)
         self.runs.setMaximumHeight(124)
@@ -110,6 +111,7 @@ class RunPanel(QWidget):
                 f"{name} · {kind}",
                 status_label(run.get("status")),
                 usage_label(run),
+                reported_cost_label(run),
             )
             rows.append((run["id"], values))
         self.runs.replace_rows(rows)
@@ -117,6 +119,10 @@ class RunPanel(QWidget):
             item = self.runs.topLevelItem(index)
             run = self._runs.get(item.data(0, ITEM_DATA), {})
             item.setToolTip(2, usage_tooltip(run))
+            if item.text(3) == "—":
+                item.setToolTip(3, "No cost reported for this run.")
+            else:
+                item.setToolTip(3, "Provider estimate for this run, rounded to the nearest millionth of a US dollar. Actual charges may differ.")
         self.delegate_button.setEnabled(can_delegate and bool(worker_options) and not budget_reached)
         self.worker_status.setVisible(budget_reached)
         self._update_actions()

@@ -1840,7 +1840,7 @@
         }
       ],
       "supported_route": "thread/tokenUsage/updated and on-demand account rate limits",
-      "limitation": "Input, output, cached input and reasoning token counts when reported. No calculated cost or complete billing history."
+      "limitation": "Input, output, cached input and reasoning token counts when reported. Activity also shows reported USD estimates from Claude. Codex cost and complete billing history remain unavailable."
     },
     {
       "id": "desktop:settings",

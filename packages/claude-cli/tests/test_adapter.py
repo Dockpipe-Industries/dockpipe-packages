@@ -1,6 +1,7 @@
 """Portable protocol and process ownership tests using a fake installed CLI."""
 
 from contextlib import contextmanager
+from decimal import Decimal
 import errno
 import importlib.util
 import io
@@ -110,6 +111,36 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(arguments[arguments.index("--permission-mode") + 1], "default")
         self.assertNotIn(captured["prompt"], arguments)
         self.assertNotIn("--dangerously-skip-permissions", arguments)
+
+    def test_result_carries_rounded_usd_micros_with_token_counts(self):
+        events, _ = self.run_adapter("cost")
+        self.assertEqual(events[-1]["status"], "success")
+        usage = [event for event in events if event["type"] == "usage"]
+        self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3, "cost_usd_micros": 12346}])
+
+    def test_cost_handles_zero_precision_and_signed_storage_limit(self):
+        for amount, expected in (
+            (0, 0),
+            (1, 1_000_000),
+            (Decimal("1.23456749"), 1_234_567),
+            (Decimal("0.0000005"), 1),
+            (Decimal("9223372036854.775807"), 2**63 - 1),
+            (Decimal("9223372036854.7758075"), None),
+        ):
+            with self.subTest(amount=amount):
+                self.assertEqual(adapter.reported_cost_micros(amount), expected)
+
+    def test_unusable_optional_cost_preserves_usage_without_guessing(self):
+        for amount in (None, False, "1", [], {}, -1, Decimal("NaN"), Decimal("Infinity"), Decimal("1e999999")):
+            with self.subTest(amount=amount):
+                emit = mock.Mock()
+                events = adapter.ClaudeEvents(emit)
+                events.accept({
+                    "type": "result",
+                    "usage": {"input_tokens": 3, "output_tokens": 1},
+                    "total_cost_usd": amount,
+                })
+                emit.assert_called_once_with("usage", input=3, output=1)
 
     def test_refuses_a_different_session_and_preserves_unknown_usage(self):
         emit = mock.Mock()

@@ -55,6 +55,15 @@ def usage_label(run):
     return f"{input_count} in · {output_count} out"
 
 
+def reported_cost_label(run):
+    """Show six decimal places for the provider's reported USD amount."""
+    micros = run.get("cost_usd_micros")
+    if type(micros) is not int or micros < 0:
+        return "—"
+    dollars, fraction = divmod(micros, 1_000_000)
+    return f"${dollars:,}.{fraction:06d}"
+
+
 def usage_subset_label(run):
     """Label known subsets without adding them to the main token counters."""
     parts = []

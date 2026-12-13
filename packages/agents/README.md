@@ -303,6 +303,12 @@ has a separate read-only thread so it cannot inherit a writable conversation.
 A missing provider never causes automatic failover. A thread that cannot be
 verified may require a fresh conversation. An unknown outcome is never replayed.
 
+Open **Activity** to compare each run's token counts and estimated cost in USD.
+Claude supplies an estimate when its final result includes usage and a cost.
+A dash means the provider did not report a usable amount. For example, Codex
+token counters alone give no dollar amount. Estimates are stored with the run
+and rounded to six decimal places. Actual charges may differ.
+
 **Activity → Delegate** starts a fresh read-only worker with just the reviewed
 objective. A lead can also propose a worker by returning a final JSON line with
 `delegate` and `objective` fields. Agents asks for a one-use decision before
@@ -497,7 +503,10 @@ can emit `terminal` events with a nonempty `text` field. A `usage` event require
 token counts `input` and `output`. It may include `cached_input` and
 `reasoning_output` as details of those counts. Every supplied count must be an
 integer `n` with `0 <= n < 2**63`. Omit optional counts when unavailable.
-Agents does not add these to the totals.
+Agents does not add these to the totals. An optional `cost_usd_micros` field
+gives the provider's estimate for this run in millionths of a US dollar, with
+the same nonnegative integer range. Each usage event replaces the previous
+snapshot for its run. Omitted fields revert to unknown.
 
 A writable provider advertising `question` can ask a non-secret question. Codex CLI 0.144.1 lists `default_mode_request_user_input` as under
 development and disabled by default. Agents respects the native configuration.

@@ -55,7 +55,8 @@ The largest current differences are:
 - Native inline reviews offer working tree, base branch, commit and
   custom targets on the lead's read-only thread. Detached delivery and
   the CLI command facade remain open. Reported token details include
-  cached input and reasoning output when available. Cost reporting is absent.
+  cached input and reasoning output when available. Activity displays provider-reported USD estimates
+  when available from Claude. Codex cost reporting remains open.
   Rate limits are available for supported accounts.
 - Approval decisions have a source route, but complete action/scope rendering,
   richer permission requests and MCP elicitation need work. A writable turn

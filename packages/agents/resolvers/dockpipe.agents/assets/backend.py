@@ -1956,10 +1956,14 @@ class Backend(History):
                 self.append(rid, "tool", event["text"])
             elif kind == "usage":
                 # Usage replaces the latest reported call; omitted optional
-                # subsets become unknown instead of retaining an earlier value.
+                # details become unknown instead of retaining an earlier value.
                 self.db.execute("""
-                    UPDATE runs SET input=?,output=?,cached_input=?,reasoning_output=? WHERE id=?
-                """, (event["input"], event["output"], event.get("cached_input"), event.get("reasoning_output"), rid))
+                    UPDATE runs SET input=?, output=?, cached_input=?,
+                        reasoning_output=?, cost_usd_micros=? WHERE id=?
+                """, (
+                    event["input"], event["output"], event.get("cached_input"),
+                    event.get("reasoning_output"), event.get("cost_usd_micros"), rid,
+                ))
             elif kind in ("approval", "question"):
                 seen = self.seen_decisions.setdefault(rid, set())
                 if event["id"] in seen or run["status"] != "running":
