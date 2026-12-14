@@ -1,6 +1,7 @@
 """Read-only conversation transcript with incremental streaming updates."""
 
 from bisect import bisect_left, bisect_right
+import json
 
 from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor
@@ -25,7 +26,7 @@ class Transcript(QTextBrowser):
         self._fold_diffs = fold_diffs
         self._preview_links = {}
         self._body_starts = []
-        self._large_diffs = set()
+        self._folded_messages = set()
         self._searching = False
         self._prompt_ranges = []
         self._next_link = 0
@@ -91,6 +92,40 @@ class Transcript(QTextBrowser):
             and message.get("source") in ("summary", "unsent_summary")
             and bool(message.get("run"))
         )
+
+    def _proposal_text(self, message, providers):
+        if not self._open_run or not message.get("worker_proposal") or not message.get("run"):
+            return None
+        if message.get("role") != "assistant" or message.get("has_earlier"):
+            return None
+
+        text = message["text"].rstrip()
+        start = max(text.rfind("\n"), text.rfind("\r")) + 1
+        try:
+            proposal = json.loads(text[start:])
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(proposal, dict):
+            return None
+        provider = proposal.get("delegate")
+        objective = proposal.get("objective")
+        if not isinstance(provider, str) or not isinstance(objective, str):
+            return None
+
+        name = provider_name(providers, provider)
+        access = "Workspace write" if proposal.get("access") == "workspace_write" else "Read-only"
+        return f"{text[:start]}Proposed worker · {name} · {access}\n{objective}"
+
+    def _insert_run_link(self, cursor, run, label):
+        self._next_link += 1
+        link = f"request:{self._next_link}"
+        self._request_links[link] = run
+        anchor = self._body_format()
+        anchor.setAnchor(True)
+        anchor.setAnchorHref(link)
+        anchor.setFontUnderline(True)
+        anchor.setForeground(self.palette().color(QPalette.ColorRole.Link))
+        cursor.insertText(label, anchor)
 
     def paintEvent(self, event):
         self._replies.paint_samples(self)
@@ -186,19 +221,19 @@ class Transcript(QTextBrowser):
         return True
 
     def set_searching(self, searching):
-        """Expose recorded patch text to Find and return to compact chat on close."""
+        """Expose recorded patch and proposal text to Find and return to compact chat on close."""
         if self._searching == searching:
             return
         self._searching = searching
-        if not self._large_diffs:
+        if not self._folded_messages:
             return
 
-        # Anchor the viewport to the same message while earlier patches change height.
+        # Anchor the viewport to the same message while earlier messages change height.
         follow = self.following_replies()
         top = self.cursorForPosition(self.viewport().rect().topLeft())
         index = max(0, bisect_right(self._body_starts, top.position()) - 1)
         offset = top.position() - self._body_starts[index]
-        if index in self._large_diffs:
+        if index in self._folded_messages:
             offset = 0
 
         # Preserve manual selections only when their entire text remains unchanged.
@@ -209,7 +244,7 @@ class Transcript(QTextBrowser):
         keep_selection = (
             selection.hasSelection()
             and selected_index >= 0
-            and selected_index not in self._large_diffs
+            and selected_index not in self._folded_messages
             and selected_index == bisect_right(self._body_starts, end - 1) - 1
         )
         selected_rect = self.cursorRect(selection)
@@ -254,6 +289,8 @@ class Transcript(QTextBrowser):
             if last_message == previous:
                 self._append_messages(cursor, messages[count:], providers)
                 appended = True
+            elif previous.get("worker_proposal") or last_message.get("worker_proposal"):
+                self._rebuild(messages, providers)
             elif self._open_preview and (activity_heading(previous) or activity_heading(last_message)):
                 # A replaced update must expire its old anchor, even at the same position.
                 self._rebuild(messages, providers)
@@ -278,7 +315,7 @@ class Transcript(QTextBrowser):
         self._request_links.clear()
         self._preview_links.clear()
         self._body_starts.clear()
-        self._large_diffs.clear()
+        self._folded_messages.clear()
         self._prompt_ranges.clear()
         self.clear()
         cursor = QTextCursor(self.document())
@@ -343,6 +380,13 @@ class Transcript(QTextBrowser):
             self._last_text_start = cursor.position()
             self._body_starts.append(self._last_text_start)
             heading = activity_heading(message) if self._open_preview else ""
+            proposal = self._proposal_text(message, providers)
+            if proposal is not None:
+                self._folded_messages.add(index)
+                if not self._searching:
+                    cursor.insertText(proposal + "\n", body)
+                    self._insert_run_link(cursor, message["run"], "View original proposal")
+                    continue
             if heading:
                 self._next_link += 1
                 link = f"preview:{self._next_link}"
@@ -358,7 +402,7 @@ class Transcript(QTextBrowser):
                     patch = content[1:]
                     lines = len(patch.splitlines())
                     if lines > 8 or len(patch) > 480:
-                        self._large_diffs.add(index)
+                        self._folded_messages.add(index)
                         if not self._searching:
                             unit = "line" if lines == 1 else "lines"
                             cursor.insertText(f"Diff update · Review patch ({lines} {unit})", anchor)
@@ -366,14 +410,7 @@ class Transcript(QTextBrowser):
                 cursor.insertText(heading, anchor)
                 cursor.insertText(content, body)
             elif self._has_request_link(message):
-                self._next_link += 1
-                link = f"request:{self._next_link}"
-                self._request_links[link] = message["run"]
-                body.setAnchor(True)
-                body.setAnchorHref(link)
-                body.setFontUnderline(True)
-                body.setForeground(self.palette().color(QPalette.ColorRole.Link))
-                cursor.insertText("View synthesis request", body)
+                self._insert_run_link(cursor, message["run"], "View synthesis request")
             else:
                 cursor.insertText(message.get("text", ""), body)
                 if prompt:

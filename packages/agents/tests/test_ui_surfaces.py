@@ -4189,6 +4189,49 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertFalse(dialog.isVisible())
         self.assertEqual(dialog.result(), 0)
 
+    def test_chat_formats_only_confirmed_worker_proposals(self):
+        from PySide6.QtCore import QUrl
+        from ui_transcript import Transcript
+
+        opened = []
+        chat = Transcript(open_run=opened.append)
+        self.addCleanup(chat.close)
+        raw = 'Checking the sample.\n{"delegate":"other","objective":"Count the steps."}'
+        message = dict(role="assistant", run="lead", provider="demo", text=raw)
+        providers = {"other": {"name": "Other"}}
+        chat.update_messages("chat", [message], providers, set())
+        self.assertIn(raw, chat.toPlainText())
+        message["worker_proposal"] = True
+        chat.update_messages("chat", [message], providers, set())
+        self.assertIn("Checking the sample.", chat.toPlainText())
+        self.assertIn("Proposed worker · Other · Read-only", chat.toPlainText())
+        self.assertIn("Count the steps.", chat.toPlainText())
+        self.assertNotIn('"delegate"', chat.toPlainText())
+        link = chat.document().find("View original proposal").charFormat().anchorHref()
+        self.assertTrue(link)
+        chat.anchorClicked.emit(QUrl(link))
+        self.assertEqual(opened, ["lead"])
+
+        chat.set_searching(True)
+        self.assertIn(raw, chat.toPlainText())
+        chat.set_searching(False)
+        self.assertNotIn('"delegate"', chat.toPlainText())
+        chat.anchorClicked.emit(QUrl(link))
+        self.assertEqual(opened, ["lead"])
+
+        message["text"] = '{"delegate":"other","objective":"Edit","access":"workspace_write"}'
+        chat.update_messages("chat", [message], providers, set())
+        self.assertIn("Proposed worker · Other · Workspace write", chat.toPlainText())
+        original = Transcript()
+        self.addCleanup(original.close)
+        original.update_messages("chat", [message], providers, set())
+        self.assertIn(message["text"], original.toPlainText())
+
+        for partial in (dict(message, has_earlier=True), dict(message, text='{"delegate":')):
+            chat.update_messages("chat", [partial], providers, set())
+            self.assertIn(partial["text"], chat.toPlainText())
+            self.assertNotIn("View original proposal", chat.toPlainText())
+
     def test_synthesis_request_opens_only_its_run_without_repeating_the_prompt_in_chat(self):
         cid = self.backend.create(draft="Keep my draft")
         run = self.backend.add_run(cid, source="summary", status="running")

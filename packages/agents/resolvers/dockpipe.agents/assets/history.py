@@ -178,6 +178,9 @@ class History:
                     UPDATE runs SET status_revision=OLD.status_revision+1 WHERE id=NEW.id;
                 END
             """)
+            if "worker_proposal_end" not in columns:
+                # Only the host can identify a proposal. Leave older replies untouched.
+                self.db.execute("ALTER TABLE runs ADD COLUMN worker_proposal_end INTEGER")
             if "detached_review" not in columns:
                 # Keep source='fork' so older writers still enforce the receipt guard.
                 self.db.execute("ALTER TABLE runs ADD COLUMN detached_review INTEGER NOT NULL DEFAULT 0")
@@ -566,6 +569,7 @@ class History:
             index = "run_messages" if run_id is not None else "transcript_page"
             query = f"""
                 SELECT sequence, role, provider, text, run, parent, read_only, {WORKER_NUMBER},
+                       r.worker_proposal_end,
                        CASE WHEN detached_review=1 THEN 'review' ELSE source END AS source
                 FROM messages INDEXED BY {index} CROSS JOIN runs AS r ON r.id=messages.run
                 WHERE transcript=? AND r.conversation=messages.transcript
@@ -588,6 +592,8 @@ class History:
                     result[-1]["has_earlier"] = True
                     break
                 message = dict(row)
+                if message.pop("worker_proposal_end") == message["sequence"]:
+                    message["worker_proposal"] = True
                 message["first_sequence"] = message.pop("sequence")
                 message["last_sequence"] = message["first_sequence"]
                 result.append(message)
@@ -601,6 +607,8 @@ class History:
                 parts = list(parts)
                 if parts:
                     first["last_sequence"] = parts[-1]["last_sequence"]
+                    if parts[-1].get("worker_proposal"):
+                        first["worker_proposal"] = True
                     first["text"] = "".join([first["text"], *(part["text"] for part in parts)])
                 grouped.append(first)
             return grouped

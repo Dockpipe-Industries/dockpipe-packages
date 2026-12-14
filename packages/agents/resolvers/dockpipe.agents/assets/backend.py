@@ -2637,7 +2637,11 @@ class Backend(History):
         access = "writable" if writable else "read-only"
         self.proposals[run["id"]] = WorkerProposal(route, objective)
         self.db.execute("""
-            UPDATE runs SET status='approval',approval_id=?,approval_text=? WHERE id=?
+            UPDATE runs SET status='approval',approval_id=?,approval_text=?,
+                worker_proposal_end=(
+                    SELECT MAX(sequence) FROM messages WHERE run=runs.id AND role='assistant'
+                )
+            WHERE id=?
         """, (key, f"Send a separate billable, {access} task to {provider.name}?\n{objective}", run["id"]))
 
     def _recover_unsent_draft(self, run, source):

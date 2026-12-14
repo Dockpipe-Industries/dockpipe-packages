@@ -943,7 +943,11 @@ the worker and can appear in the synthesis preview.
 
 A lead can also propose a worker by returning a final JSON line with
 `delegate` and `objective` fields. Agents asks for a one-use decision before
-dispatch. Both review paths show the worker provider and ID, model, reasoning,
+dispatch. Chat shows the proposed worker, access and objective only when
+Agents recognized a request. **View original proposal** opens its run without
+starting a worker. Find in transcript also shows the original JSON. Older
+history without a recorded proposal marker keeps the original reply.
+Both review paths show the worker provider and ID, model, reasoning,
 workspace, access, reply format and exact objective. Agents sends only this
 objective as the worker prompt and attaches no files. Read-only Codex workers can use
 tools to inspect workspace files. Read-only Claude workers have tools disabled,

@@ -1042,6 +1042,23 @@ class ConversationTests(unittest.TestCase):
         self.wait("failure")
         self.assertFalse(self.backend.snapshot()["active_writer"])
 
+    def test_worker_proposal_marker_survives_denial_and_restart(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "split")
+        lead = self.wait("approval")[0]
+        messages = self.backend.messages(self.cid)
+        marked = [message for message in messages if message.get("worker_proposal")]
+        self.assertEqual(len(marked), 1)
+        self.assertEqual(marked[0]["role"], "assistant")
+        self.assertIn("Inspect only this.", marked[0]["text"])
+        self.backend.decide(lead["id"], lead["approval_id"], False)
+        self.backend.close()
+        self.backend.wait_closed()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        restored = self.backend.messages(self.cid)
+        self.assertEqual([row for row in restored if row.get("worker_proposal")], marked)
+        self.assertFalse(self.requests("second"))
+
     def test_worker_proposal_binds_the_displayed_model_and_workspace(self):
         self.backend.edit(self.cid, both=True, models={"second": "reviewed-model"})
         self.backend.send(self.cid, "split")
