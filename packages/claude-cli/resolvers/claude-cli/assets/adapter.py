@@ -473,7 +473,9 @@ def validate_cli(executable: list[str], cancelled, read_only, reasoning=None):
         "--resume", "--model", "--permission-mode", "--tools", "--input-format",
     )
     if read_only:
-        required_flags += ("--strict-mcp-config", "--disallowedTools", "--safe-mode")
+        required_flags += ("--strict-mcp-config", "--safe-mode")
+    if not re.search(r"(?<!\S)--disallowedTools(?=\s|,|$)", help_text):
+        raise AdapterError("Claude CLI cannot disable native delegation tools")
     if any(flag not in help_text for flag in required_flags):
         raise AdapterError("Claude CLI lacks required structured streaming capabilities")
     if reasoning and not supports_effort(help_text, reasoning):
@@ -833,9 +835,12 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
         *executable, "--print", "--input-format", "text", "--output-format", "stream-json",
         "--verbose", "--include-partial-messages", "--permission-mode", "default",
     ]
+    # Nested provider agents would bypass the per-worker review in Agents.
+    denied_tools = ["Agent", "Task", "TeamCreate", "TeamDelete", "SendMessage", "Workflow"]
     if request.read_only:
         arguments.extend(["--safe-mode", "--tools", "", "--strict-mcp-config"])
-        arguments.extend(["--disallowedTools", "mcp__*"])
+        denied_tools.append("mcp__*")
+    arguments.extend(["--disallowedTools", ",".join(denied_tools)])
     if request.model:
         arguments.extend(["--model", request.model])
     if request.reasoning:

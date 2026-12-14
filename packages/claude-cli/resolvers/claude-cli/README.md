@@ -112,7 +112,12 @@ before any probe or turn process starts.
 
 Permissions remain in Claude Code. The adapter explicitly uses `--permission-mode
 default`, without bypass flags or auto-approved tool lists. Existing provider and
-managed permission rules still apply. Permission requests cannot be approved by
+managed permission rules still apply. Every turn requires `--disallowedTools`
+and excludes Agent, Task, TeamCreate, TeamDelete, SendMessage and Workflow
+so provider-native delegation cannot bypass Agents worker review. This
+restriction applies to the named tools, including on resume. It does not
+isolate shell commands or third-party extensions.
+Permission requests cannot be approved by
 this JSONL protocol; use the provider terminal to resolve a denied request and
 retry. With `read_only:true`, the adapter requires safe mode, disables built-in
 tools, restricts MCP configuration to an empty selection and explicitly denies

@@ -690,6 +690,66 @@ class ConversationTests(unittest.TestCase):
         self.assertFalse(previous[0].get("has_earlier"))
         self.assertEqual(previous[1]["text"] + page[0]["text"], "start" + "x" * 4000)
 
+    def test_writable_worker_binds_objective_and_expires_after_one_dispatch(self):
+        self.backend.send(self.cid, "lead")
+        lead, = self.wait("success")
+        self.release_fixture_writer()
+        route = self.backend.worker_route(self.cid, "first", write_objective="edit fixture")
+        with self.assertRaisesRegex(ValueError, "settings changed"):
+            self.backend.delegate(self.cid, "first", "other task", reviewed_route=route)
+        self.backend.delegate(self.cid, "first", "edit fixture", reviewed_route=route)
+        completed = self.wait("success", 2)
+        self.release_fixture_writer()
+        worker, = [run for run in completed if run["parent"] == lead["id"]]
+        self.assertFalse(worker["read_only"])
+        self.assertEqual((self.workspace / "worker-note.txt").read_text(), "Edited by worker")
+        request, = [call for call in self.requests("first") if call["prompt"] == "edit fixture"]
+        self.assertNotIn("thread", request)
+        self.assertFalse(request["read_only"])
+        with self.assertRaisesRegex(ValueError, "settings changed"):
+            self.backend.delegate(self.cid, "first", "edit fixture", reviewed_route=route)
+        self.assertIn("Updated worker-note.txt", self.backend.preview_summary(self.cid).prompt)
+
+    def test_read_only_lead_cannot_authorize_workspace_edits(self):
+        self.backend.send(self.cid, "lead", read_only=True)
+        self.wait("success")
+        with self.assertRaisesRegex(ValueError, "writable lead"):
+            self.backend.worker_route(self.cid, "first", write_objective="edit fixture")
+        self.backend.delegate(self.cid, "first", "edit fixture")
+        self.wait("success", 2)
+        self.assertFalse((self.workspace / "worker-note.txt").exists())
+
+    def test_writable_review_expires_after_another_chat_writes(self):
+        self.backend.send(self.cid, "lead")
+        self.wait("success")
+        self.release_fixture_writer()
+        route = self.backend.worker_route(self.cid, "first", write_objective="edit fixture")
+        self.backend.send(self.backend.create(), "unrelated")
+        self.wait("success", 2)
+        self.release_fixture_writer()
+        with self.assertRaisesRegex(ValueError, "settings changed"):
+            self.backend.delegate(self.cid, "first", "edit fixture", reviewed_route=route)
+        self.assertFalse((self.workspace / "worker-note.txt").exists())
+
+    @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "WNOWAIT"), "Verified writer shutdown required")
+    def test_proposed_writable_worker_needs_its_own_decision_and_holds_workspace(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "request edits")
+        lead, = self.wait("approval")
+        self.assertTrue(lead["worker_route"]["workspace_write"])
+        self.assertFalse(self.requests("second"))
+        self.backend.decide(lead["id"], lead["approval_id"], True)
+        child, = self.wait("approval")
+        self.assertEqual(child["parent"], lead["id"])
+        self.assertFalse(child["read_only"])
+        with self.assertRaisesRegex(ValueError, "workspace"):
+            self.backend.send(self.backend.create(), "conflict")
+        with self.assertRaisesRegex(ValueError, "workspace"):
+            self.backend.worker_route(self.cid, "first", write_objective="edit fixture")
+        self.backend.decide(child["id"], child["approval_id"], False)
+        self.wait("failure")
+        self.assertFalse(self.backend.snapshot()["active_writer"])
+
     def test_worker_proposal_binds_the_displayed_model_and_workspace(self):
         self.backend.edit(self.cid, both=True, models={"second": "reviewed-model"})
         self.backend.send(self.cid, "split")
@@ -1387,7 +1447,8 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(snapshot(self.state), result)
         self.assertEqual(set(self.state.iterdir()), before)
         surface = json.loads((ASSETS / "ui/surface.json").read_text(encoding="utf-8"))
-        action = next(item for item in surface["actions"] if item["id"] == "chat")
+        action = surface["actions"][0]
+        self.assertEqual(action["id"], "open-on-navigation.chat")
         self.assertEqual(action["scope"], "surface")
         self.assertEqual(action["workflow_id"], "agents.chat")
         self.assertTrue(result["resources"][0]["title"].endswith(action["title"]))
@@ -1398,7 +1459,16 @@ class ConversationTests(unittest.TestCase):
                 resources = snapshot(self.state)["resources"]
                 self.assertEqual([row["id"] for row in resources], ["chat"])
                 self.assertEqual(resources[0]["display"]["kind"], "native-window")
+                self.assertNotIn("dashboard_widget", resources[0])
         self.assertEqual([row["id"] for row in snapshot(self.state)["resources"]], ["chat-guide"])
+
+    def test_only_activity_views_offer_a_reusable_dashboard_slot(self):
+        with patch("windows.process_token", return_value="boot:42"):
+            for view in ("active", "attention", "recent"):
+                with self.subTest(view=view), register(self.state, view, "xcb"):
+                    resource, = snapshot(self.state)["resources"]
+                    self.assertEqual(resource["id"], view)
+                    self.assertIs(resource["dashboard_widget"], True)
 
     def test_dashboard_registration_validates_process_and_launch_id(self):
         idle = snapshot(self.state)["resources"]

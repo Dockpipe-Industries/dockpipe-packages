@@ -100,6 +100,34 @@ class TranscriptIndexTests(unittest.TestCase):
             )
             self.assertEqual(reopened.db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
+    def test_run_pages_seek_past_other_workers_and_require_the_conversation(self):
+        history = History(self.state, owner=False)
+        self.addCleanup(history.db.close)
+        with history.db:
+            history.db.execute("INSERT INTO conversations (id,title,updated,lead) VALUES ('c','Chat',0,'fake')")
+            lead = history.add_run("c", "fake", "lead")
+            worker = history.add_run("c", "peer", "worker", parent=lead, source="worker", read_only=True)
+            sibling = history.add_run("c", "peer", "private", parent=lead, source="worker", read_only=True)
+            for index in range(4001):
+                history.append(worker, "tool", str(index))
+                history.append(sibling, "assistant", "private")
+        self.assertEqual(history.messages("other", run_id=worker), [])
+        queries = []
+        history.db.set_trace_callback(queries.append)
+        latest = history.messages("c", run_id=worker)
+        earlier = history.messages("c", before=latest[0]["first_sequence"], run_id=worker)
+        history.db.set_trace_callback(None)
+        self.assertEqual(len(latest), 4000)
+        self.assertTrue(latest[0]["has_earlier"])
+        self.assertEqual([row["text"] for row in earlier], ["worker", "0"])
+        self.assertEqual(latest[-1]["text"], "4000")
+        self.assertEqual({row["run"] for row in latest + earlier}, {worker})
+        self.assertEqual(len(queries), 2)
+        for query in queries:
+            plan = [row["detail"] for row in history.db.execute("EXPLAIN QUERY PLAN " + query)]
+            self.assertIn("run_messages", plan[0])
+            self.assertNotIn("TEMP B-TREE", " ".join(plan))
+
     def test_refresh_and_deep_cursor_seek_without_sorting_the_conversation(self):
         history = History(self.state, owner=False)
         self.addCleanup(history.db.close)

@@ -146,22 +146,25 @@ func (l HostLauncher) Start(ctx context.Context) (Child, error) {
 		return nil, err
 	}
 	args := append([]string(nil), l.Args...)
+	var disabledFeatures []string
 	if l.StableWire {
+		disabledFeatures = delegationFeatures
 		args = append(args, "--strict-config", "-c", `sandbox_workspace_write.exclude_slash_tmp=true`, "-c", `sandbox_workspace_write.exclude_tmpdir_env_var=true`)
 	}
 	if l.ReadOnly || l.inspectionOnly {
+		disabledFeatures = readOnlyDisabledFeatures
 		args = append(args, readOnlyLaunchOptions...)
 		if l.ReadOnly && !l.inspectionOnly {
 			args = append(args, "-c", `mcp_servers={}`, "-c", `plugins={}`)
 		}
-		for _, feature := range readOnlyDisabledFeatures {
-			// Inherit the matching metadata setting without enabling it.
-			// A read-only worker always gets every restriction.
-			if l.inspectionOnly && !l.ReadOnly && l.inspectSection.inheritsFeature(feature) {
-				continue
-			}
-			args = append(args, "-c", "features."+feature+"=false")
+	}
+	for _, feature := range disabledFeatures {
+		// Inherit the matching metadata setting without enabling it.
+		// A read-only worker always gets every restriction.
+		if l.inspectionOnly && !l.ReadOnly && l.inspectSection.inheritsFeature(feature) {
+			continue
 		}
+		args = append(args, "-c", "features."+feature+"=false")
 	}
 	if l.detachedReview != nil {
 		args = append(args, detachedReviewOptions(*l.detachedReview)...)

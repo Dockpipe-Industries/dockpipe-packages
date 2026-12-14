@@ -123,6 +123,26 @@ class AdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(adapter.AdapterError, "Invalid Claude reasoning"):
                 adapter.StartRequest.parse(json.dumps({**request, "reasoning": invalid}))
 
+    def test_writable_turns_exclude_native_delegation_on_start_and_resume(self):
+        for thread in ("", "native-session-123"):
+            with self.subTest(thread=thread):
+                request = {"v": 1, "op": "start", "prompt": "Hello"}
+                if thread:
+                    request["thread"] = thread
+                events, captured = self.run_adapter(request=request)
+                self.assertEqual(events[-1]["status"], "success")
+                arguments = captured["arguments"]
+                self.assertEqual(arguments.count("--disallowedTools"), 1)
+                denied = arguments[arguments.index("--disallowedTools") + 1].split(",")
+                self.assertCountEqual(denied, ["Agent", "Task", "TeamCreate", "TeamDelete", "SendMessage", "Workflow"])
+                self.assertNotIn("--tools", arguments)
+
+    def test_missing_native_delegation_filter_blocks_dispatch(self):
+        events, captured = self.run_adapter("no_tool_filter")
+        self.assertIsNone(captured)
+        self.assertEqual(events[-1]["status"], "failure")
+        self.assertIn("native delegation", events[-1]["text"])
+
     def test_stream_resume_usage_and_safe_arguments(self):
         events, captured = self.run_adapter(request={
             "v": 1, "op": "start", "prompt": "--dangerously-skip-permissions $(touch /tmp/no)",
@@ -136,7 +156,9 @@ class AdapterTests(unittest.TestCase):
         arguments = captured["arguments"]
         self.assertEqual(arguments[arguments.index("--resume") + 1], "native-session-123")
         self.assertEqual(arguments[arguments.index("--tools") + 1], "")
-        self.assertEqual(arguments[arguments.index("--disallowedTools") + 1], "mcp__*")
+        denied = arguments[arguments.index("--disallowedTools") + 1].split(",")
+        self.assertIn("mcp__*", denied)
+        self.assertIn("Agent", denied)
         self.assertIn("--strict-mcp-config", arguments)
         self.assertIn("--safe-mode", arguments)
         self.assertEqual(arguments[arguments.index("--permission-mode") + 1], "default")

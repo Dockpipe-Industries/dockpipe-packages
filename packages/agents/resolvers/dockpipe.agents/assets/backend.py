@@ -17,6 +17,7 @@ import time
 import unicodedata
 import uuid
 
+from diff_edit import DiffReview, prepare_edit, publish_edit
 from fork_recovery import ForkRecovery
 from history import History, LIVE
 from providers import Provider, check_setup
@@ -534,6 +535,7 @@ class Backend(History):
         self._skill_lookup_tokens = {}
         self._active_thread_action = None
         self._closing_worker = None
+        self._file_writer = None
         self._closing = False
         self.proposals = {}
         self.owner = owner
@@ -1153,9 +1155,59 @@ class Backend(History):
 
     def _uncertain_writer(self):
         writer = self.preference("workspace_writer")
-        if not self.owner or writer in self.turns:
+        if not self.owner or writer in self.turns or self._file_writer is not None:
             return ""
         return writer
+
+    def _check_diff(self, cid, rid, body):
+        if self._closing or not self.owner:
+            raise ValueError("Only the active chat owner can change the workspace.")
+        self._reserve(0)
+        if self.preference("workspace_writer"):
+            raise ValueError("Another task may still be editing this workspace.")
+        run = self.run(rid)
+        if (
+            self.conversation(cid)["archived"] or run["conversation"] != cid
+            or run["provider"] != "codex" or run["read_only"] or run["status"] != "success"
+        ):
+            raise ValueError("Choose a completed writable Codex turn in an active conversation.")
+        latest = self.db.execute("""
+            SELECT text FROM messages WHERE run=? AND role='tool' AND text LIKE 'Diff update' || char(10) || '%'
+            ORDER BY sequence DESC LIMIT 1
+        """, (rid,)).fetchone()
+        if not latest or latest[0] != "Diff update\n" + body:
+            raise ValueError("Choose the last diff from this turn and review it again.")
+        return self.preference("writer_generation")
+
+    def review_diff(self, cid, rid, body, number, reverse, *, hunk=None):
+        with self.lock:
+            generation = self._check_diff(cid, rid, body)
+        edit = prepare_edit(self.workspace, body, number, reverse, hunk=hunk)
+        return DiffReview(edit, generation, cid, rid, number, hunk)
+
+    def save_diff(self, cid, rid, body, review):
+        if review.conversation != cid or review.run != rid:
+            raise ValueError("The reviewed turn changed.")
+        with self.lock:
+            if self._check_diff(cid, rid, body) != review.generation:
+                raise ValueError("Workspace activity changed. Review the file again.")
+            token = uuid.uuid4().hex
+            with self.db:
+                self._reserve_writer(rid)
+                self.set_preference("workspace_writer", token)
+            finished = threading.Event()
+            self._file_writer = finished
+        try:
+            current = prepare_edit(self.workspace, body, review.section, review.edit.reverse, hunk=review.hunk)
+            if current != review.edit:
+                raise ValueError("The file changed. Review the new contents before saving.")
+            publish_edit(self.workspace, current)
+        finally:
+            with self.lock:
+                self._file_writer = None
+                finished.set()
+                with self.db:
+                    self._release_writer(token)
 
     def _release_writer(self, run_id):
         if run_id == self.preference("workspace_writer"):
@@ -1262,7 +1314,8 @@ class Backend(History):
                 "provider_change_active": self._active_thread_action is not None,
                 "uncertain_writer": self._uncertain_writer(),
                 "active_writer": next(
-                    (rid for rid, turn in self.turns.items() if not turn.request["read_only"]), ""
+                    (rid for rid, turn in self.turns.items() if not turn.request["read_only"]),
+                    self.preference("workspace_writer") if self._file_writer is not None else "",
                 ),
                 "writer_details": json.loads(self.preference("writer_details") or "{}"),
                 "default_lead": self._default(),
@@ -1509,6 +1562,7 @@ class Backend(History):
             )
         run = self.run(rid)
         self.set_preference("workspace_writer", rid)
+        self.set_preference("writer_generation", uuid.uuid4().hex)
         self.set_preference("writer_details", json.dumps({
             "provider": run["provider"],
             "conversation": run["conversation"],
@@ -1763,6 +1817,7 @@ class Backend(History):
                             "\n\n[Agents] Optional: to request one separate read-only worker, "
                             "end with a single line of JSON in this format: "
                             '{"delegate":"provider-id","objective":"self-contained task"}. '
+                            'For workspace edits, add "access":"workspace_write" to that object. '
                             "The user must approve before dispatch. Available IDs: "
                             + ", ".join(workers)
                         )
@@ -2140,17 +2195,35 @@ class Backend(History):
                 return False
             return not self._worker_budget(parent).blocked_reason and bool(self.worker_options(cid))
 
-    def worker_route(self, cid, provider):
+    def worker_route(self, cid, provider, *, write_objective=None):
         with self.lock:
-            return self._worker_route(self.conversation(cid), provider)
+            return self._worker_route(self.conversation(cid), provider, write_objective)
 
-    def _worker_route(self, chat, provider):
+    def _worker_route(self, chat, provider, write_objective=None):
         worker = self._provider(provider)
         parent = self._parent(chat)
         budget = self._worker_budget(parent)
         if budget.blocked_reason:
             raise ValueError(budget.blocked_reason)
+        write_scope = {}
+        if write_objective is not None:
+            validate_text(write_objective, 8000)
+            if not write_objective.strip():
+                raise ValueError("Enter an objective for the writable worker.")
+            lead = self.run(parent)
+            if lead["read_only"] or lead["status"] != "success":
+                raise ValueError("Finish a writable lead turn before delegating workspace edits.")
+            if self.preference("workspace_writer"):
+                raise ValueError("Another task may still be editing this workspace.")
+            # A completed intervening write also invalidates the review, even
+            # if the workspace is idle again when the user confirms.
+            write_scope = {
+                "workspace_write": True,
+                "write_objective": write_objective,
+                "writer_generation": self.preference("writer_generation"),
+            }
         return {
+            **write_scope,
             "workspace": str(self.workspace),
             "_worker": worker,
             "provider_name": worker.name,
@@ -2170,7 +2243,8 @@ class Backend(History):
             if self._live_review(cid):
                 raise ValueError("Native reviews cannot delegate worker tasks.")
             chat = self.conversation(cid)
-            route = self._worker_route(chat, provider)
+            writable = reviewed_route is not None and reviewed_route.get("workspace_write") is True
+            route = self._worker_route(chat, provider, objective if writable else None)
             if reviewed_route is not None and reviewed_route != route:
                 raise ValueError("Worker settings changed. Review the task again.")
             parent = route["parent"]
@@ -2178,7 +2252,7 @@ class Backend(History):
             if worker.id not in self.worker_options(cid):
                 raise ValueError("Enable this provider before delegating.")
             self._reserve(1)
-            request = self._request(chat, worker, objective, route["model"], child=True, read_only=True)
+            request = self._request(chat, worker, objective, route["model"], child=True, read_only=not writable)
             self._start([self._schedule(cid, worker, objective, request, parent, "worker")])
 
     def preview_summary(self, cid):
@@ -2306,7 +2380,13 @@ class Backend(History):
             return
         try:
             proposal = json.loads(answer)
-            if not isinstance(proposal, dict) or set(proposal) != {"delegate", "objective"}:
+            if not isinstance(proposal, dict):
+                return
+            writable = proposal.get("access") == "workspace_write"
+            fields = {"delegate", "objective"}
+            if writable:
+                fields.add("access")
+            if set(proposal) != fields:
                 return
             provider = self._provider(proposal["delegate"])
             if provider.id not in self.worker_options(chat["id"]):
@@ -2315,16 +2395,17 @@ class Backend(History):
             validate_text(objective, 8000)
             if not objective.strip():
                 return
-            route = self._worker_route(chat, provider.id)
+            route = self._worker_route(chat, provider.id, objective if writable else None)
             if route["parent"] != run["id"]:
                 return
         except (TypeError, ValueError, RecursionError):
             return
         key = uuid.uuid4().hex
+        access = "writable" if writable else "read-only"
         self.proposals[run["id"]] = WorkerProposal(route, objective)
         self.db.execute("""
             UPDATE runs SET status='approval',approval_id=?,approval_text=? WHERE id=?
-        """, (key, f"Send a separate billable, read-only task to {provider.name}?\n{objective}", run["id"]))
+        """, (key, f"Send a separate billable, {access} task to {provider.name}?\n{objective}", run["id"]))
 
     def _recover_unsent_draft(self, run, source):
         """Restore a wholly undispatched send and return the batch to retire on commit."""
@@ -2493,6 +2574,8 @@ class Backend(History):
                 """, (status, source, rid))
                 if event.get("text"):
                     self.append(rid, "system", event["text"])
+                elif status == "cancelled" and turn.dispatch_started:
+                    self.append(rid, "system", "Turn cancelled")
                 if status == "success" and run["status"] == "running" and source not in ("fork", "compact"):
                     self._propose(run)
                 settled_draft = self._recover_unsent_draft(run, source)
@@ -2880,7 +2963,7 @@ class Backend(History):
         action_workers = [turn for _, turn in inspections if turn.request.get("op") in PROVIDER_CHANGES]
         owned_workers.extend(action_workers)
         pending = [turn for turn in owned_workers if turn.worker.is_alive()]
-        if not pending:
+        if not pending and self._file_writer is None:
             self._finish_close([])
             return
 
@@ -2895,6 +2978,9 @@ class Backend(History):
             self._closing_worker = cleanup
 
     def _finish_close(self, pending):
+        writer = self._file_writer
+        if writer is not None:
+            writer.wait()
         for turn in pending:
             turn.kill()
         for turn in pending:

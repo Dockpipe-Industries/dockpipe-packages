@@ -1,5 +1,7 @@
 """Shared Qt controls and presentation for the Agents surfaces."""
 
+import os
+import re
 import sqlite3
 
 from PySide6.QtCore import Qt
@@ -22,6 +24,14 @@ STATUS_LABELS = {
     "success": "Completed",
     "unknown": "Interrupted",
 }
+
+
+def request_host_focus():
+    """Request a focus change for this launch without sending keys or chat data."""
+    launch = os.environ.get("DOCKPIPE_SURFACE_LAUNCH_ID", "")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", launch):
+        return
+    print(f"::dockpipe-focus::{launch}", flush=True)
 
 
 def plain_label(text="", name=""):
@@ -49,12 +59,19 @@ def worker_label(record):
 
 
 def worker_scope(route):
-    """Describe exactly what a fresh read-only worker receives."""
+    """Describe exactly what a fresh worker receives."""
     model = route["model"] or "Provider default"
     reasoning = route["reasoning"] or "Provider default"
     tools = route.get("read_only_tools")
     access = "File access is unspecified. Include any necessary excerpts in the objective."
-    if tools == "disabled":
+    mode = "Read-only"
+    if route.get("workspace_write"):
+        mode = "Workspace write"
+        access = (
+            "This worker can edit the shared workspace and run tools under its provider's permissions. "
+            "Existing provider rules apply. It inherits no lead approvals."
+        )
+    elif tools == "disabled":
         access = "Tools are disabled. Include the relevant text in the objective. File paths alone are insufficient."
     elif tools == "workspace_read":
         access = "The worker can use read-only tools to inspect workspace files."
@@ -68,7 +85,7 @@ def worker_scope(route):
         f'Worker: {route["provider_name"]} ({route["provider"]})\n'
         f'Model: {model} · Reasoning: {reasoning}\n'
         f'Workspace: {route["workspace"]}\n'
-        "Access: Read-only · Result: Text reply in this chat\n"
+        f"Access: {mode} · Result: Text reply in this chat\n"
         "Context: Only the objective below is sent as the prompt. Agents attaches no files.\n"
         f"{access}\n"
         f"{budget}"

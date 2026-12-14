@@ -73,6 +73,9 @@ class CatalogTests(unittest.TestCase):
             return
         self.assertEqual(len(pages), 1)
         self.assertEqual(pages[0]["title"], "Agents")
+        primary = pages[0]["actions"][0]
+        self.assertEqual(primary["id"], "open-on-navigation.chat")
+        self.assertEqual(primary["workflow_id"], "agents.chat")
         self.assertEqual({action["workflow_id"] for action in pages[0]["actions"]}, VIEWS)
         self.assertTrue(Path(pages[0]["snapshot"]).is_file())
         for name in expected:

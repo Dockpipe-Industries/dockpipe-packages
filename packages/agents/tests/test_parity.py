@@ -54,6 +54,21 @@ class ParityTests(unittest.TestCase):
             if row["status"] == "implemented":
                 self.assertTrue(row["anchors"], row["id"])
 
+    def test_partial_workflows_preserve_local_test_evidence_and_open_gaps(self):
+        inventory = parity.load_inventory()
+        workflows = {row["id"]: row for row in inventory["workflows"]}
+        for name in ("desktop:tools-terminal", "desktop:files-diffs", "desktop:subagents", "cli:diff-apply"):
+            with self.subTest(workflow=name):
+                row = workflows[name]
+                self.assertTrue(row["supported_route"])
+                self.assertEqual(row["status"], "missing")
+                self.assertTrue(row["follow_up"])
+                self.assertTrue(any(
+                    anchor["path"].startswith("packages/agents/tests/")
+                    and anchor.get("symbol", "").startswith("test_")
+                    for anchor in row["anchors"]
+                ))
+
     def test_report_separates_declarations_from_native_evidence(self):
         inventory = parity.load_inventory()
         report = parity.qualification_report(inventory, schema_checked=False)

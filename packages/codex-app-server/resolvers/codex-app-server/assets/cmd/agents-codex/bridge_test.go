@@ -1223,9 +1223,14 @@ func runFakeCodex() error {
 	itemNotice := func(method, itemType, status, text string) {
 		notice(method, map[string]any{"threadId": threadID, "turnId": turnID, "item": map[string]string{"id": itemID, "type": itemType, "status": status, "text": text}})
 	}
+	for _, flag := range []string{"features.multi_agent=false", "features.multi_agent_v2=false"} {
+		if !slices.Contains(os.Args, flag) {
+			return errors.New("missing native delegation restriction")
+		}
+	}
 	readOnly := slices.Contains(os.Args, `sandbox_mode="read-only"`)
 	if readOnly {
-		for _, override := range []string{`approval_policy="never"`, `mcp_servers={}`, `plugins={}`, `features.apps=false`, `features.hooks=false`, `features.multi_agent=false`, `features.goals=false`, `web_search="disabled"`} {
+		for _, override := range []string{`approval_policy="never"`, `mcp_servers={}`, `plugins={}`, `features.apps=false`, `features.hooks=false`, `features.goals=false`, `web_search="disabled"`} {
 			if !slices.Contains(os.Args, override) {
 				return errors.New("read-only startup override was missing")
 			}

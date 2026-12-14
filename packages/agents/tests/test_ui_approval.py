@@ -117,6 +117,27 @@ class ApprovalDialogTests(unittest.TestCase):
         self.assertIn("Include the relevant text", description)
         self.assertNotIn("inspect workspace files", description)
 
+    def test_writable_proposal_shows_workspace_access_even_for_a_tool_free_read_only_mode(self):
+        self.run.update(
+            approval_kind="delegation",
+            approval_text="Update the notes.",
+            worker_route={
+                "provider": "peer", "provider_name": "Peer provider", "model": "", "reasoning": "",
+                "workspace": "/workspaces/sample", "read_only_tools": "disabled", "workspace_write": True,
+            },
+        )
+        self.chat.refresh()
+
+        def check_scope(dialog):
+            self.assertIn("workspace write", dialog.heading.text())
+            text = dialog.details.toPlainText()
+            self.assertIn("edit the shared workspace", text)
+            self.assertIn("inherits no lead approvals", text)
+            self.assertNotIn("Tools are disabled", text)
+            return ApprovalDialog.DialogCode.Rejected
+
+        self.assertEqual(self.review(check_scope), [])
+
     def test_proposed_worker_shows_scope_and_expires_on_route_change(self):
         self.run.update(
             approval_kind="delegation",

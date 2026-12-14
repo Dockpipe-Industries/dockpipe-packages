@@ -174,6 +174,10 @@ Only changes within an active turn are shown. A matching
 notifications do not create transcript entries. Neither event contributes
 to usage, confirms turn completion or enables the native goals feature.
 
+The Agents launcher disables `multi_agent` and `multi_agent_v2` for both
+read-only and writable sessions, including resumed threads. Delegate through
+Agents so each worker has a separate access decision and usage record.
+
 Interactive turns use Codex's workspace-write sandbox with network disabled,
 user-reviewed approvals, and the workspace as the writable root. The approval
 control shows the exact command and working directory or the complete bounded

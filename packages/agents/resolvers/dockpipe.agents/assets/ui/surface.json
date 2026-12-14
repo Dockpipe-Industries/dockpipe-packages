@@ -5,7 +5,7 @@
   "snapshot": "assets/ui/snapshot/config.yml",
   "actions": [
     {
-      "id": "chat",
+      "id": "open-on-navigation.chat",
       "title": "Open chat",
       "scope": "surface",
       "workflow_id": "agents.chat"

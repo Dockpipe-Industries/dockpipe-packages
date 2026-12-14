@@ -28,6 +28,8 @@ class ApprovalDialog(QDialog):
         self.resize(640, 460)
         layout = QVBoxLayout(self)
         action = ACTION_TITLES.get(run.get("approval_kind"), "Review a one-time request")
+        if run.get("approval_kind") == "delegation" and (run.get("worker_route") or {}).get("workspace_write"):
+            action = "Start a billable worker with workspace write access"
         self.heading = plain_label(action, "threadTitle")
         layout.addWidget(self.heading)
         role = worker_label(run) if run.get("parent") else "Lead"

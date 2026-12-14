@@ -20,7 +20,8 @@ if arguments == ["--help"]:
         print("--print")
     else:
         print("--print --input-format --output-format --include-partial-messages "
-              "--verbose --resume --model --permission-mode --tools --safe-mode --strict-mcp-config --disallowedTools")
+              "--verbose --resume --model --permission-mode --tools --safe-mode --strict-mcp-config")
+        print("--disallowedToolsLegacy" if scenario == "no_tool_filter" else "--disallowedTools")
         if scenario == "limited_effort":
             print("  --effort <level>   Effort (low, medium, high)")
             print("  --other <option>   Another flag (max, xhigh)")

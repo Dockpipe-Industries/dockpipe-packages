@@ -9,6 +9,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from ui_activity_preview import ActivityPreviewDialog, activity_previews
+from diff_edit import DiffReview, plan_edit, selected_section
+from ui_diff_edit import DiffEditDialog
 from ui_diff_file import comparison_path
 from ui_main import create_window
 from workspace_files import WorkspacePage
@@ -175,6 +177,103 @@ class ActivityPreviewTests(unittest.TestCase):
         self.assertTrue(dialog.files.isHidden())
         self.assertEqual(dialog.files.count(), 1)
         self.assertFalse(dialog.quote_button.isEnabled())
+
+    def test_file_lifecycle_consent_names_actual_operation_in_both_directions(self):
+        body = "diff --git a/a b/a\nnew file mode 100644\n--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+x\n"
+        for reverse, content, label in ((False, b"", "Create"), (True, b"x\n", "Delete")):
+            edit = plan_edit(selected_section(body, 1), content, reverse, hunk=1)
+            review = DiffReview(edit, "", "chat", "run", 1, 1)
+            written = []
+            dialog = DiffEditDialog(None, reverse, lambda _: review, lambda: written.append)
+            self.addCleanup(dialog.close)
+            dialog.show()
+            for _ in range(100):
+                if dialog.consent.isEnabled():
+                    break
+                QTest.qWait(10)
+            self.assertTrue(dialog.consent.isEnabled())
+            self.assertIn(label, dialog.consent.text())
+            self.assertEqual(dialog.commit.text(), label + " file")
+            self.assertIn(label + " a ", dialog.status.text())
+            self.assertFalse(dialog.commit.isEnabled())
+            dialog.reject()
+            self.assertFalse(written)
+
+    def test_workspace_edit_requires_checked_consent_and_uses_reviewed_bytes(self):
+        body = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y"
+        review = DiffReview(plan_edit(selected_section(body, 1), b"x\n", False), "", "chat", "run", 1)
+        written = []
+        dialog = DiffEditDialog(None, False, lambda _: review, lambda: written.append)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        for _ in range(100):
+            if dialog.consent.isEnabled():
+                break
+            QTest.qWait(10)
+        self.assertTrue(dialog.consent.isEnabled())
+        self.assertIn("-x\n+y", dialog.diff.toPlainText())
+        self.assertFalse(dialog.commit.isEnabled())
+        self.assertFalse(written)
+        dialog.consent.click()
+        dialog.commit.click()
+        for _ in range(100):
+            if not dialog.isVisible():
+                break
+            QTest.qWait(10)
+        self.assertEqual(dialog.result(), dialog.DialogCode.Accepted)
+        self.assertEqual(written, [review])
+
+    def test_read_only_run_cannot_offer_editing(self):
+        messages = [
+            {"role": "tool", "provider": "codex", "text": "Diff update\ndiff --git a/x b/x\n",
+             "read_only": mode, "run": "fixture"}
+            for mode in (True, False)
+        ]
+        dialog = ActivityPreviewDialog(activity_previews(messages, {}), None, edit_file=lambda *_: None)
+        self.addCleanup(dialog.close)
+        dialog.files.setCurrentIndex(1)
+        self.assertFalse(dialog.apply_file.isHidden())
+        self.assertFalse(dialog.revert_file.isHidden())
+        dialog.selector.setCurrentIndex(1)
+        dialog.files.setCurrentIndex(1)
+        self.assertTrue(dialog.apply_file.isHidden())
+        self.assertTrue(dialog.revert_file.isHidden())
+
+    def test_hunk_edit_tracks_file_and_resets_on_manual_selection(self):
+        body = (
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n"
+            "@@ -3 +3 @@\n-🌱\n+🌲\n"
+            "diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-c\n+d\n"
+        )
+        messages = [{
+            "role": "tool", "provider": "codex", "text": "Diff update\n" + body,
+            "read_only": False, "run": "fixture",
+        }]
+        edits = []
+
+        def record(preview, number, reverse, hunk):
+            edits.append((number, reverse, hunk))
+            raise ValueError("Preview stopped")
+
+        dialog = ActivityPreviewDialog(activity_previews(messages, {}), None, edit_file=record)
+        self.addCleanup(dialog.close)
+        for index in (2, 3):
+            dialog.passages.setCurrentIndex(index)
+            dialog.passages.activated.emit(index)
+            self.assertFalse(dialog.apply_file.isHidden())
+            self.assertEqual(dialog.apply_file.text(), "Apply hunk…")
+            dialog.apply_file.click()
+            dialog.revert_file.click()
+        self.assertEqual(edits, [(1, False, 2), (1, True, 2), (2, False, 1), (2, True, 1)])
+        cursor = dialog.diff.textCursor()
+        cursor.clearSelection()
+        dialog.diff.setTextCursor(cursor)
+        self.assertTrue(dialog.apply_file.isHidden())
+        dialog.files.setCurrentIndex(1)
+        dialog.files.activated.emit(1)
+        self.assertEqual(dialog.apply_file.text(), "Apply file…")
+        dialog.apply_file.click()
+        self.assertEqual(edits[-1], (1, False, None))
 
     def test_current_file_requires_matching_workspace_headers(self):
         def section(path):

@@ -33,7 +33,25 @@ Opening a page does not start either provider.
 
 ## Use the desktop
 
-Select **Agents** in the sidebar and choose **Actions → Open chat**.
+Select **Agents** in the sidebar. Launchers supporting the
+`open-on-navigation.chat` action select a running chat or open one after
+the workspace refreshes. Earlier launchers require **Actions → Open chat**.
+The public workflow remains `agents.chat`. The surface action ID changed
+from `chat` to `open-on-navigation.chat`. Discovery and background refresh
+do not open chat. Opening chat does not send a message.
+
+On launchers with **Show beside**, open Dockpipe’s existing Terminal,
+Git, Web Browser, Workflows, Containers, Virtual Machines or Remote Desktop
+view next to the conversation. Drag the
+divider to resize it. In narrow panes, **Chats** opens the collapsed list.
+Choosing a chat closes the list. Widening the pane restores its previous
+visibility. **Close side view** returns the tool to its regular
+page. The shell session stays with Dockpipe. Commands you type there
+are independent of provider command output in the transcript.
+On a Linux X11 launcher with **View → Focus package window**, press F6
+in the embedded chat to move to Dockpipe’s resource selector. From there,
+use the launcher shortcuts or press F6 again to return to chat.
+
 When no conversation is open, choose **New chat** to focus the composer.
 You can draft a message before connecting a provider. **Browse archived
 chats** shows saved chats when only archived conversations remain.
@@ -494,8 +512,8 @@ revision cannot be shown completely, Agents declines the request instead
 of presenting an older patch. The notice does not mean a file was written.
 
 **Chat options → Review plans and diffs** opens the plan steps and patch
-previews already received from Codex. The viewer is read-only. A preview may
-be truncated and does not establish which changes reached disk.
+previews already received from Codex. A preview may be truncated and
+does not establish which changes reached disk.
 Choose a plan step, file section or diff hunk, or select any passage by hand.
 File sections use Git diff headers or paired unified diff headers. Selecting
 one highlights only the displayed lines and never opens the named path.
@@ -509,6 +527,50 @@ the selected page as UTF-8 text. If the file identity, size or timestamps
 change, choose **View current file** again to start over. Changing sections
 discards the snapshot. It stays out of chat history and draft quotes.
 Attachments and workspace search previews retain their 32 KiB limit.
+
+To save or reverse changes, open the last diff of a successful writable
+Codex turn. Choose a whole file for **Apply file…** or **Revert file…**.
+Choose **File N · Hunk M** in the passage list for **Apply hunk…** or
+**Revert hunk…**. Freehand selections are for quotes only.
+
+Check the file path, direction and lines in the confirmation dialog.
+An earlier change can shift the selected hunk. Agents checks the current
+lines against both sides of earlier changes that affect line counts and
+stops if the position is uncertain. Check for unsaved edits in other windows,
+then explicitly confirm the write. Dockpipe Files checks the reviewed
+revision before replacing the file. Agents reserves the workspace while
+saving. There is no Git staging, commit or provider request.
+
+This works on UTF-8 workspace files up to 1 MiB with matching
+Git headers and complete text hunks. Agents preserves Git's
+`\ No newline at end of file` markers in the review. A hunk with an
+empty side must fill an empty file or clear the entire file.
+For new or deleted regular files, a matching Git mode header (100644)
+and either a complete content hunk with `/dev/null` or an empty Git blob
+index for a zero-byte file are required. Even with a hunk
+selected, confirmation covers the entire file. **Create file** refuses
+existing destinations and uses Dockpipe Files permissions (0600 on the
+tested Linux host). Recreating a file restores its bytes only. **Delete
+file** bypasses the trash and requires matching bytes and revision.
+Select the entire file for an unchanged-content Git rename (100% similarity).
+**Rename file** moves the current file using Dockpipe Files. Review both
+paths, the byte count and the SHA-256 revision. The diff does not identify
+the original bytes. Reverting swaps the paths. Both directions require an
+existing parent directory and refuse an occupied destination.
+
+Codex 0.144.1 omits pure renames from turn diffs. For a move with edits,
+choose the whole file and review **Move and edit**. Agents checks the
+original and resulting bytes against both complete Git blob IDs in the
+Codex diff. Dockpipe Files first moves the file without overwriting a
+destination, then checks the revision again before writing. These are
+two separate operations. If the write is unconfirmed, inspect the
+destination in Files. Agents leaves the file there to avoid moving an
+external edit back to the old path.
+
+Moves with abbreviated blob IDs, links, mode changes, malformed newline markers
+and incomplete hunks are refused. If the file changed or saving was not
+confirmed, inspect it before reviewing again. The revision check cannot
+exclude an external write racing the final filesystem replacement.
 
 **Quote in draft** adds the selected lines to the current draft. Type your feedback below the quote,
 check the intended recipient, then send when ready. Quoting neither applies a
@@ -582,8 +644,18 @@ or **Recent conversations**. The package
 reports a process ID and boot/start token only for an XCB display. The host
 verifies window ownership. Other platforms use standalone Qt windows. A dashboard
 selection queues the exact conversation and run for chat to pick up when visible.
+On supported launchers, **Open conversation** in a dashboard widget returns
+to the running chat in the same workspace. Otherwise select **Agents** to
+follow the queued link. Only the widget launch ID goes to the host.
 One instance of each view is allowed per workspace. Chat titles are hidden in
 dashboard lists by default.
+
+Launchers that support saved package widgets keep the placement of **Active
+agents**, **Needs attention** and **Recent conversations** in your custom
+dashboard. Only the public widget reference is saved with its layout. When
+a widget is unavailable, open it from **Agents → Actions** in the current
+workspace and choose **Refresh widget** if needed. Restoring the layout
+does not start a provider or reuse a saved process ID.
 
 **Active agents** and **Needs attention** show the latest reported input
 and output tokens. Hover over **Tokens** or a compact row for the separate
@@ -637,6 +709,10 @@ Closing before the correction is saved can leave delivery unconfirmed.
 If the final history save also fails, Agents displays a storage error and
 discards the pending correction even if the window stays open. The transcript
 can still show **Delivery unconfirmed** for that rejected instruction.
+
+After a dispatched turn confirms cancellation, its transcript keeps the
+provider’s status message or shows **Turn cancelled** if none was supplied.
+Reopening the conversation does not retry the prompt.
 
 If you choose Stop while an adapter is starting, Agents records the request
 without waiting for the operating system to finish launching it. A process
@@ -732,19 +808,39 @@ leaves the request pending until the provider deadline. A separate worker
 proposal shows the proposed objective and billing scope. If the request
 expires, changes or cannot be verified, close the dialog and check Activity.
 
-**Activity → Delegate** starts a fresh read-only worker with just the reviewed
-objective. A lead can also propose a worker by returning a final JSON line with
+**Activity → Delegate** starts a fresh worker with just the reviewed
+objective. Workers default to read-only. A lead can also propose a worker by returning a final JSON line with
 `delegate` and `objective` fields. Agents asks for a one-use decision before
 dispatch. Both review paths show the worker provider and ID, model, reasoning,
 workspace, access, reply format and exact objective. Agents sends only this
-objective as the worker prompt and attaches no files. Codex workers can use
-read-only tools to inspect workspace files. Claude workers have tools disabled,
+objective as the worker prompt and attaches no files. Read-only Codex workers can use
+tools to inspect workspace files. Read-only Claude workers have tools disabled,
 so include the necessary text in the objective. Provider configuration and
 ambient context still apply. Agents rechecks the worker descriptor and
 route before dispatch, including the adapter path and default effort.
 If the settings changed, deny the stale proposal and review a new task.
-A child cannot delegate again or inherit an approval. There are four
-concurrent slots and at most eight children per lead turn.
+A child cannot delegate again or inherit an approval. Both adapters
+disable built-in provider delegation tools for leads and workers, including
+writable turns. This keeps delegation in the reviewed Agents flow. It does
+not prevent an independently authorized shell command or external tool from
+starting other processes. There are four concurrent slots and at most eight
+children per lead turn.
+
+For edits, finish a writable lead turn and select **Request workspace write
+access for this worker** in the objective dialog. Review the workspace,
+provider and exact task (up to 8,000 UTF-8 bytes) before confirming. A lead
+can also propose an edit with a final line such as
+`{"delegate":"provider-id","objective":"Update the example","access":"workspace_write"}`.
+Use the enabled provider ID. Review the proposal in Activity. Neither path
+starts a writable worker without a separate decision.
+
+A writable worker can edit the shared workspace and run tools under its own
+provider permissions. Existing provider rules apply. Claude cannot approve
+new permission requests through chat. A worker uses a fresh thread, keeps
+the lead thread intact and holds the same workspace reservation as a writable
+lead. Another writer invalidates an outstanding review even after it finishes.
+If shutdown is uncertain, verify the previous writer stopped before clearing
+the reservation in Workspace settings. Stopping a worker does not undo edits.
 
 **Workspace settings → Worker token threshold** optionally checks reported
 input plus output across all workers of each lead turn before starting another.
@@ -758,7 +854,21 @@ different threshold. It leaves running work alone. A single call can exceed
 the threshold. Lead calls, summaries and other lead turns have separate usage.
 This setting cannot cap provider charges.
 
-In **Activity**, select a worker and choose **Stop selected** to stop just
+In **Activity**, double-click a run or select it and press Enter to follow
+its local transcript in a separate window. You can also use **Chat options
+→ View selected run…**. It shows that run’s objective, messages and tool
+updates, including earlier pages. The window stays with the same run when
+another worker asks for input. Switch conversations to close it. Opening
+the transcript does not send a message or answer a request.
+
+In a narrow chat, **Activity** scrolls a new question or approval into
+view without moving keyboard focus. You can scroll back to the transcript
+while the request waits. **Next request** cycles through pending questions
+and approvals in the conversation. With only one pending item, **Find
+request** returns to it from any run. Selecting a request sends no decision.
+Choose **Review decision…** or **Answer question…** to inspect it.
+
+In **Activity**, select a worker and choose **Stop run** to stop just
 that worker. **Stop tree** stops a lead turn and all its running workers.
 Select the lead even if it already finished, or select a running worker
 when its lead or a sibling is still active. Other lead turns are unaffected.

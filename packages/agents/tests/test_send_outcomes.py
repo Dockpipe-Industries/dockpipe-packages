@@ -49,6 +49,34 @@ class SendOutcomeTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail("fixture did not settle its provider turns")
 
+    def test_cancelled_turn_has_one_attributed_status_after_restart(self):
+        adapter = self.root / "cancelled.py"
+        adapter.write_text('''import json
+import sys
+
+request = json.loads(sys.stdin.readline())
+print(json.dumps({"type": "thread", "thread": "fixture"}))
+event = {"type": "done", "status": "cancelled"}
+if request["prompt"].splitlines()[0] == "with detail":
+    event["text"] = "Stopped during review"
+print(json.dumps(event))
+''', encoding="utf-8")
+        self.providers["codex"] = Provider("codex", "Codex", ("model", "resume", "read_only"), adapter)
+
+        for prompt in ("without detail", "with detail"):
+            self.backend.send(self.cid, prompt)
+            self.wait_settled()
+
+        self.backend.close()
+        self.backend.wait_closed()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        statuses = [
+            (message["provider"], message["text"])
+            for message in self.backend.messages(self.cid)
+            if message["role"] == "system"
+        ]
+        self.assertEqual(statuses, [("codex", "Turn cancelled"), ("codex", "Stopped during review")])
+
     def test_zero_started_workers_keep_saved_model_and_failed_attempt(self):
         requests = []
 
