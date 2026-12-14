@@ -27,6 +27,7 @@ var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 var skillIdentifier = regexp.MustCompile(`^skill-[0-9a-f]{64}$`)
 
 type inputMessage struct {
+	skillSetting   *appserversupervisor.SkillSettingRequest
 	SkillID        json.RawMessage `json:"skill_id,omitempty"`
 	Review         json.RawMessage `json:"review,omitempty"`
 	Version        int             `json:"v"`

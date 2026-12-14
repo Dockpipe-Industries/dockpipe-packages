@@ -22,6 +22,7 @@ from ui_common import (
     plain_label,
     provider_name,
     status_label,
+    worker_label,
     usage_label,
 )
 
@@ -207,7 +208,7 @@ class DashboardWidget(AgentsSurface):
 
             title = self._chat_title(conversation)
             if run.get("parent"):
-                title = f"{title} · Worker"
+                title = f"{title} · {worker_label(run)}"
             values = (
                 title,
                 provider_name(providers, run.get("provider")),

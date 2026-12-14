@@ -34,7 +34,7 @@ model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
 resume, cancel, model, reasoning, read_only, review, detached_review, steer, image_steer, approval, question, question_forms, image,
-images, skill_input, thread_fork, fork_points, fork_recovery, thread_pages, thread_actions, archive_descendants, thread_search, thread_goal, workspace_files, account_tokens, model_provider_capabilities, config_requirements, permission_profiles, feature_flags, hooks, rate_limit_alert and terminal_output. These capabilities cover part of the inventory.
+images, skill_input, thread_fork, fork_points, fork_recovery, thread_pages, thread_actions, archive_descendants, thread_search, thread_goal, workspace_files, account_tokens, model_provider_capabilities, config_requirements, permission_profiles, feature_flags, hooks, mcp_status, rate_limit_alert and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 

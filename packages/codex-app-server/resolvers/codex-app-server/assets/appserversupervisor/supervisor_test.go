@@ -120,8 +120,18 @@ func startInitialized(t *testing.T, s *Supervisor, child *fakeChild, result stri
 	if !s.initialization.Review {
 		expected = append(expected, turnStartedNotification)
 	}
-	expected = append(expected, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification, accountRateLimitsNotification)
-	expected = append(expected, skillsChangedNotification)
+	expected = append(expected, threadSettingsNotification)
+	if !s.initialization.ToolProgress {
+		expected = append(expected, mcpStartupNotification)
+	}
+	expected = append(expected, mcpOAuthNotification)
+	if !s.initialization.ToolProgress {
+		expected = append(expected, globalWarningNotification)
+	}
+	expected = append(expected, accountRateLimitsNotification)
+	if !s.initialization.StableWire || !s.initialization.ToolProgress || s.initialization.inspectionOnly {
+		expected = append(expected, skillsChangedNotification)
+	}
 	if s.initialization.inspectionOnly {
 		expected = append(expected, "account/updated")
 	}

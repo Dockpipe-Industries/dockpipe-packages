@@ -3,7 +3,7 @@
 from collections import deque
 from concurrent.futures import Future
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 import base64
 import binascii
@@ -21,7 +21,7 @@ from fork_recovery import ForkRecovery
 from history import History, LIVE
 from providers import Provider, check_setup
 from terminal_output import TerminalOutput
-from turn import EFFORTS, MAX_INSPECTION_SECONDS, Turn
+from turn import EFFORTS, MAX_INSPECTION_SECONDS, PROVIDER_CHANGES, Turn, confirms_provider_change
 from unsent import UnsentJournal
 from worker_budget import MAX_CHILDREN, MAX_TOKEN_THRESHOLD, WorkerBudget
 from workspace_files import file_option, read_workspace_page, read_workspace_text
@@ -124,6 +124,15 @@ class SummaryAvailability:
 
 
 @dataclass(frozen=True, repr=False)
+class WorkerReport:
+    worker: int
+    provider: str
+    status: str
+    objective: str
+    answer: str
+
+
+@dataclass(frozen=True, repr=False)
 class SummaryReview:
     """Local authorization context. Only prompt is sent as the summary text."""
 
@@ -131,6 +140,8 @@ class SummaryReview:
     workspace: Path
     parent: str
     workers: tuple[str, ...]
+    reports: tuple[WorkerReport, ...]
+    retry_notice: str
     lead: Provider
     model: str
     reasoning: str
@@ -281,6 +292,18 @@ def skill_option(event, identifiers, names):
     identifiers.add(identifier)
     names.add(name.strip().casefold())
     return {"id": identifier, "text": name, "efforts": []}
+
+
+def skill_setting_state(identifier, label):
+    if not isinstance(identifier, str) or not re.fullmatch(r"setting-[0-9a-f]{64}", identifier):
+        raise ValueError("Invalid skill setting identity.")
+    parts = label.rsplit(" · ", 2) if isinstance(label, str) else []
+    if (
+        len(parts) != 3 or not skill_name_valid(parts[0])
+        or parts[1] not in ("user", "repo") or parts[2] not in ("Enabled", "Disabled")
+    ):
+        raise ValueError("Invalid skill setting label.")
+    return parts[2] == "Enabled"
 
 
 def validate_image(image):
@@ -519,7 +542,22 @@ class Backend(History):
             raise ValueError("Open chat to preview workspace files.")
         return read_workspace_text(self.workspace, relative_path)
 
-    def inspect(self, provider_id, section, *, search=None, thread=None, cursor=None):
+    def mcp_status_target(self, provider_id):
+        """Bind a status check to this resolver before reviewing server startup."""
+        with self.lock:
+            provider = self._provider(provider_id)
+            if "mcp_status" not in provider.capabilities:
+                raise ValueError("This provider cannot check MCP status.")
+            return provider
+
+    def skill_settings_target(self, provider_id):
+        with self.lock:
+            provider = self._provider(provider_id)
+            if "skill_settings" not in provider.capabilities:
+                raise ValueError("This provider cannot change skill settings.")
+            return provider
+
+    def inspect(self, provider_id, section, *, search=None, thread=None, cursor=None, reviewed_provider=None):
         """Read provider information transiently, without adopting a native thread.
 
         Thread lists accept an optional 256-byte UTF-8 search. Workspace file
@@ -597,6 +635,13 @@ class Backend(History):
                         event = file_option(event, identifiers)
                     elif section == "skill_choices":
                         event = skill_option(event, identifiers, skill_names)
+                    elif section == "skill_settings":
+                        skill_setting_state(event["id"], event["text"])
+                        name = event["text"].rsplit(" · ", 2)[0].strip().casefold()
+                        if event["efforts"] or event["id"] in identifiers or name in skill_names or len(options) >= 64:
+                            raise ValueError("Ambiguous skill settings.")
+                        identifiers.add(event["id"])
+                        skill_names.add(name)
                     options.append(event)
                 return
             if section == "skill_choices" and event["status"] == "success":
@@ -632,10 +677,15 @@ class Backend(History):
 
         with self.lock:
             provider = self._provider(provider_id)
+            if reviewed_provider is not None and section not in ("mcp_status", "skill_settings"):
+                raise ValueError("Unexpected MCP status confirmation.")
             base_section = THREAD_SEARCH_SECTIONS.get(section, section)
             if section == "workspace_files":
                 if section not in provider.capabilities:
                     raise ValueError("This provider does not support workspace file search.")
+            elif section == "mcp_status":
+                if "mcp_status" not in provider.capabilities or reviewed_provider != provider:
+                    raise ValueError("Review the current provider before checking MCP status.")
             elif section == "hooks":
                 if section not in provider.capabilities:
                     raise ValueError("This provider cannot list hooks.")
@@ -664,6 +714,9 @@ class Backend(History):
             elif section == "fork_points":
                 if not {"fork_points", "thread_fork", "resume"}.issubset(provider.capabilities):
                     raise ValueError("This provider cannot list fork points.")
+            elif section == "skill_settings":
+                if "skill_settings" not in provider.capabilities or provider != reviewed_provider:
+                    raise ValueError("Reopen skill settings for this provider.")
             elif section == "skill_choices":
                 if "skill_input" not in provider.capabilities:
                     raise ValueError("This provider does not support selected skills.")
@@ -709,12 +762,17 @@ class Backend(History):
         value = self.preference("native_thread_action")
         return json.loads(value) if value else {}
 
+    def _pending_change_notice(self):
+        if self._uncertain_action().get("action") == "skill_setting":
+            return "Verify the previous skill change in Skill settings, then confirm shutdown in Workspace settings."
+        return "Verify the previous native thread change in Workspace settings."
+
     def confirm_action_stopped(self, action_id):
         """Release only the interrupted change whose provider the user checked."""
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             if not action_id or self._uncertain_action().get("id") != action_id:
-                raise ValueError("The previous native thread change is still active or has changed.")
+                raise ValueError("The previous provider change is still active or has changed.")
             self.db.execute("DELETE FROM preferences WHERE key='native_thread_action'")
 
     def _finish_thread_action(self, future, reservation, *, settled):
@@ -734,6 +792,20 @@ class Backend(History):
             # Keep the durable barrier visible in Workspace settings. The
             # provider outcome is independent of this local cleanup failure.
             pass
+
+    def local_thread_link(self, provider_id, thread):
+        """Look up existing workspace history without adopting a provider continuation."""
+        if not isinstance(thread, str) or not THREAD_ID.fullmatch(thread):
+            raise ValueError("Select a valid provider thread.")
+        with self.lock:
+            self._provider(provider_id)
+            row = self.db.execute(
+                "SELECT conversation, read_only FROM threads WHERE provider=? AND thread=?",
+                (provider_id, thread),
+            ).fetchone()
+            if row is None:
+                return None
+            return row[0], bool(row[1])
 
     def thread_action(self,
         provider_id,
@@ -771,6 +843,34 @@ class Backend(History):
         if cursor is not None:
             validate_thread_cursor(cursor)
 
+        request = {
+            "v": 1, "op": "thread_action", "action": action, "thread": thread, "expected": expected,
+        }
+        if action == "archive":
+            request["include_descendants"] = True
+        if name is not None:
+            request["name"] = name
+        if search:
+            request["search"] = search
+        if cursor is not None:
+            request["cursor"] = cursor
+        return self._provider_change(provider_id, request)
+
+    def change_skill_setting(self, provider_id, identifier, expected, *, enabled, reviewed_provider, confirm_profile):
+        if confirm_profile is not True or type(enabled) is not bool:
+            raise ValueError("Confirm the profile-wide skill change first.")
+        if skill_setting_state(identifier, expected) == enabled:
+            raise ValueError("Choose a different skill state.")
+        request = {
+            "v": 1, "op": "skill_setting", "id": identifier, "expected": expected,
+            "enabled": enabled, "confirm_profile": True,
+        }
+        return self._provider_change(provider_id, request, reviewed_provider)
+
+    def _provider_change(self, provider_id, request, reviewed_provider=None):
+        skill_change = request["op"] == "skill_setting"
+        action = request.get("action", "skill_setting")
+        thread = request.get("thread", "")
         future = Future()
         completion_lock = threading.Lock()
         completion_claimed = False
@@ -786,7 +886,7 @@ class Backend(History):
         def expire():
             if claim_completion():
                 try:
-                    future.set_exception(ValueError("Thread change timed out. Refresh before making another change."))
+                    future.set_exception(ValueError("Provider change timed out. Refresh before making another change."))
                 finally:
                     turn.cancel()
 
@@ -797,13 +897,8 @@ class Backend(History):
 
         def receive(event):
             if event["type"] != "done":
-                raise ValueError("Unexpected native thread action response.")
-            confirmed = (
-                turn.dispatch_started
-                and event["status"] == "success"
-                and event.get("thread") == thread
-                and event.get("id") == action
-            )
+                raise ValueError("Unexpected provider change response.")
+            confirmed = turn.dispatch_started and confirms_provider_change(request, event)
             # Failure denotes a provider rejection before native dispatch.
             # Cancellation or adapter exit alone cannot establish that a
             # native mutation has settled.
@@ -820,37 +915,41 @@ class Backend(History):
             if not claim_completion():
                 return
             if turn.dispatch_started and turn.confirmed_action_shutdown:
+                subject = "Skill" if skill_change else "Thread"
                 future.set_exception(ConfirmedThreadActionShutdownError(
-                    "Thread change was confirmed, but provider shutdown is unconfirmed. Refresh before making another change."
+                    f"{subject} change was confirmed, but provider shutdown is unconfirmed. Refresh before making another change."
                 ))
                 return
             if confirmed and settled:
                 future.set_result(None)
             elif rejected and settled:
-                future.set_exception(ValueError("Provider rejected the thread change before dispatch."))
+                future.set_exception(ValueError("Provider rejected the change before dispatch."))
             else:
                 future.set_exception(ValueError(
-                    "Thread change or shutdown was not confirmed. Refresh and verify the provider in Workspace settings."
+                    "Provider change or shutdown was not confirmed. Refresh and verify the provider in Workspace settings."
                 ))
 
         with self.lock:
             provider = self._provider(provider_id)
-            if (
+            if skill_change:
+                if "skill_settings" not in provider.capabilities or provider != reviewed_provider:
+                    raise ValueError("Reopen skill settings for this provider.")
+            elif (
                 "thread_actions" not in provider.capabilities
                 or not {"threads", "archived_threads"}.issubset(provider.inspection)
             ):
                 raise ValueError("This provider does not support native thread actions.")
             if not self.owner or self._closing or self.storage_failure:
-                raise ValueError("Open an available chat owner before changing native threads.")
+                raise ValueError("Open an available chat owner before changing provider settings.")
             busy = self.db.execute("""
                 SELECT 1 FROM runs
                 WHERE status IN ('running','approval','question','cancelling') LIMIT 1
             """).fetchone()
             self._prune_reaping_turns()
             if self.turns or self._reaping_turns or busy or self._uncertain_writer() or self._active_thread_action is not None:
-                raise ValueError("Wait for current work and native cleanup before changing a thread.")
+                raise ValueError("Wait for current work and native cleanup before changing provider settings.")
             if self.preference("native_thread_action"):
-                raise ValueError("Verify the previous native thread change in Workspace settings.")
+                raise ValueError(self._pending_change_notice())
             if len(self.inspections) >= 4:
                 raise ValueError("No free metadata operation slots.")
             if action == "archive":
@@ -873,21 +972,6 @@ class Backend(History):
                 """, {"provider": provider_id, "thread": thread}).fetchone()
                 if bound:
                     raise ValueError("A local conversation uses this native thread. Preserve its continuation.")
-            request = {
-                "v": 1,
-                "op": "thread_action",
-                "action": action,
-                "thread": thread,
-                "expected": expected,
-            }
-            if action == "archive":
-                request["include_descendants"] = True
-            if name is not None:
-                request["name"] = name
-            if search:
-                request["search"] = search
-            if cursor is not None:
-                request["cursor"] = cursor
             deadline = time.monotonic() + MAX_INSPECTION_SECONDS
             turn = Turn(self.workspace, provider, request, receive, inspection_deadline=deadline)
             timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
@@ -899,7 +983,7 @@ class Backend(History):
                 "provider": provider_id,
                 "thread": thread,
                 "action": action,
-                "include_descendants": include_descendants,
+                "include_descendants": request.get("include_descendants", False),
                 "started": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
             })
             with self.db:
@@ -907,7 +991,7 @@ class Backend(History):
                     INSERT OR IGNORE INTO preferences(key,value) VALUES ('native_thread_action',?)
                 """, (reservation,))
                 if not inserted.rowcount:
-                    raise ValueError("Verify the previous native thread change in Workspace settings.")
+                    raise ValueError(self._pending_change_notice())
             self.inspections[future] = turn
             self._active_thread_action = future
             future.add_done_callback(cancel_action)
@@ -919,9 +1003,9 @@ class Backend(History):
                 turn.cancel()
                 if turn.worker.ident is None:
                     self._finish_thread_action(future, reservation, settled=True)
-                    raise ValueError("Could not start the native thread change.") from error
+                    raise ValueError("Could not start the provider change.") from error
                 if claim_completion():
-                    future.set_exception(ValueError("Thread change startup was not confirmed. Refresh before making another change."))
+                    future.set_exception(ValueError("Provider change startup was not confirmed. Refresh before making another change."))
             return future
 
     def _default(self):
@@ -959,7 +1043,10 @@ class Backend(History):
             proposal = self.proposals.get(run["id"])
             if proposal is not None:
                 run["approval_kind"] = "delegation"
-                run["worker_route"] = proposal.route.copy()
+                # Keep the frozen provider descriptor local to dispatch.
+                run["worker_route"] = {
+                    key: value for key, value in proposal.route.items() if key != "_worker"
+                }
                 run["approval_text"] = proposal.objective
             else:
                 requests = self.seen_decisions.get(run["id"], {})
@@ -1038,6 +1125,7 @@ class Backend(History):
                 "workspace": str(self.workspace),
                 "recovery_warning": warning,
                 "uncertain_action": self._uncertain_action(),
+                "provider_change_active": self._active_thread_action is not None,
                 "uncertain_writer": self._uncertain_writer(),
                 "active_writer": next(
                     (rid for rid, turn in self.turns.items() if not turn.request["read_only"]), ""
@@ -1194,9 +1282,12 @@ class Backend(History):
     def _reserve(self, count):
         self._prune_reaping_turns()
         if self._active_thread_action is not None:
+            pending = json.loads(self.preference("native_thread_action") or "{}")
+            if pending.get("action") == "skill_setting":
+                raise ValueError("Wait for the skill change and cleanup before starting a turn.")
             raise ValueError("Wait for the native thread change and cleanup before starting a turn.")
         if self.preference("native_thread_action"):
-            raise ValueError("Verify the previous native thread change in Workspace settings.")
+            raise ValueError(self._pending_change_notice())
         if self.storage_failure:
             raise ValueError(self.storage_failure)
         if not self.owner or len(self.turns) + len(self._reaping_turns) + count > MAX_WORKERS:
@@ -1778,6 +1869,7 @@ class Backend(History):
             raise ValueError(budget.blocked_reason)
         return {
             "workspace": str(self.workspace),
+            "_worker": worker,
             "provider_name": worker.name,
             "read_only_tools": worker.read_only_tools,
             "parent": parent,
@@ -1799,7 +1891,7 @@ class Backend(History):
             if reviewed_route is not None and reviewed_route != route:
                 raise ValueError("Worker settings changed. Review the task again.")
             parent = route["parent"]
-            worker = self._provider(provider)
+            worker = route["_worker"]
             if worker.id not in self.worker_options(cid):
                 raise ValueError("Enable this provider before delegating.")
             self._reserve(1)
@@ -1831,13 +1923,13 @@ class Backend(History):
                     if size > 5500:
                         break
                 answer = "".join(parts)
-                results.append({
-                    "worker": number,
-                    "provider": task["provider"],
-                    "status": task["status"],
-                    "objective": report_excerpt(task["objective"]),
-                    "answer": report_excerpt(answer),
-                })
+                results.append(WorkerReport(
+                    worker=number,
+                    provider=task["provider"],
+                    status=task["status"],
+                    objective=report_excerpt(task["objective"]),
+                    answer=report_excerpt(answer),
+                ))
             if not results:
                 raise ValueError("There are no worker results for this lead turn.")
             attempts = dict(self.db.execute("""
@@ -1855,13 +1947,15 @@ class Backend(History):
                 "Attribute each finding by worker number and provider. "
                 "Identify incomplete or failed work and distinguish it from successful findings.\n"
             )
+            retry_notice = ""
             if failures:
                 # Change each regenerated preview without exposing local IDs.
                 # A previously reviewed send cannot authorize another attempt.
-                prompt += f"Previous failed summary attempts for these reports: {failures}. Review before sending again.\n"
+                retry_notice += f"Previous failed summary attempts for these reports: {failures}. Review before sending again.\n"
             if cancellations:
-                prompt += f"Previous cancelled summary attempts for these reports: {cancellations}. Review before sending again.\n"
-            prompt += json.dumps(results, ensure_ascii=False)
+                retry_notice += f"Previous cancelled summary attempts for these reports: {cancellations}. Review before sending again.\n"
+            prompt += retry_notice
+            prompt += json.dumps([asdict(report) for report in results], ensure_ascii=False)
 
             validate_text(prompt)
             return SummaryReview(
@@ -1869,6 +1963,8 @@ class Backend(History):
                 workspace=self.workspace,
                 parent=parent,
                 workers=tuple(workers),
+                reports=tuple(results),
+                retry_notice=retry_notice.strip(),
                 lead=lead,
                 model=json.loads(chat["models"]).get(lead.id, ""),
                 reasoning=json.loads(chat["reasoning"]).get(lead.id, ""),
@@ -2482,7 +2578,7 @@ class Backend(History):
         owned_workers.extend(reaping)
         for turn in owned_workers:
             turn.worker.join(timeout=max(0, chat_deadline - time.monotonic()))
-        action_workers = [turn for _, turn in inspections if turn.request.get("op") == "thread_action"]
+        action_workers = [turn for _, turn in inspections if turn.request.get("op") in PROVIDER_CHANGES]
         owned_workers.extend(action_workers)
         pending = [turn for turn in owned_workers if turn.worker.is_alive()]
         if not pending:

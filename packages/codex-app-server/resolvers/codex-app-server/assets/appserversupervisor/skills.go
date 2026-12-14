@@ -64,10 +64,15 @@ func (s *Supervisor) StartSkillTurnWithClaim(ctx context.Context,
 }
 
 func validSkillID(id string) bool {
-	if !strings.HasPrefix(id, skillIDPrefix) || len(id) != len(skillIDPrefix)+2*sha256.Size {
+	digest, ok := strings.CutPrefix(id, skillIDPrefix)
+	return ok && validSkillDigest(digest)
+}
+
+func validSkillDigest(digest string) bool {
+	if len(digest) != 2*sha256.Size {
 		return false
 	}
-	for _, value := range id[len(skillIDPrefix):] {
+	for _, value := range digest {
 		if !('0' <= value && value <= '9') && !('a' <= value && value <= 'f') {
 			return false
 		}
@@ -101,7 +106,7 @@ func (s *Supervisor) selectCurrentSkill(ctx context.Context, client *protocolCli
 	return nativeSkillInput{}, ErrSkillUnavailable
 }
 
-func projectSkillChoices(raw json.RawMessage, workspace string) ([]selectableSkill, error) {
+func skillCatalogRows(raw json.RawMessage, workspace string) ([]json.RawMessage, error) {
 	if !utf8.Valid(raw) {
 		return nil, errInspectionResponse
 	}
@@ -124,6 +129,14 @@ func projectSkillChoices(raw json.RawMessage, workspace string) ([]selectableSki
 		}
 	}
 
+	return rows, nil
+}
+
+func projectSkillChoices(raw json.RawMessage, workspace string) ([]selectableSkill, error) {
+	rows, err := skillCatalogRows(raw, workspace)
+	if err != nil {
+		return nil, err
+	}
 	enabled := make([]nativeSkillMetadata, 0, len(rows))
 	names := make([]string, 0, len(rows))
 	pathCounts := make(map[string]int, len(rows))

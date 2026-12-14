@@ -33,9 +33,14 @@ Opening a page does not start either provider.
 
 ## Use the desktop
 
-The **Agents** entry uses the existing package surface. Choose **Actions → Open chat**,
-then **New**. Under **Workspace settings → Provider setup**, review the
-detected resolvers and the required tools for Codex and Claude.
+Select **Agents** in the sidebar, choose **Actions → Open chat**, then **New**.
+On Linux/X11, leaving Agents can move chat into a separate window where
+the transcript and draft remain visible. Select **Agents** again in the
+same workspace to return to the open chat.
+
+When no provider is ready, choose **Provider setup** above the transcript.
+You can also open **Workspace settings → Provider setup** at any time
+to review the detected resolvers and required tools for Codex and Claude.
 **Check local setup** compares the current Dockpipe catalog and declared
 tool availability with the providers loaded at startup. It leaves leads,
 drafts and running work unchanged. Local checks have a six-second budget
@@ -60,6 +65,38 @@ Once a Codex thread is bound, start
 a new conversation to change its model or effort. Account, rate limit, skill and
 configured plugin and MCP views are read-only. Each lookup launches the selected
 provider on request and can contact its service. Results are transient.
+
+Under **Chat options → Provider catalog**, filter **Skills** and **Plugins**
+by name or status without repeating the provider lookup. Codex groups
+plugins by marketplace number within the current snapshot. Numbers can
+change on refresh. A plugin's enabled setting does not confirm installation.
+The plugin view reads configuration only. It does not list remote plugins,
+start bundle synchronization, change settings or install packages.
+
+If Codex reports a local skill change during chat, the transcript shows
+**Skills changed · Reopen Skills to refresh** once per app-server process.
+Reopen **Skills** for a fresh list. The notice leaves the open snapshot
+and draft unchanged and never selects or runs a skill.
+
+**Chat options → Provider catalog → MCP servers** lists configuration.
+For a separate live snapshot, choose **Check MCP server status…** when
+the lead supports `mcp_status`. Review the provider and workspace first.
+Confirm only if you trust all configured servers. Codex may start local
+processes, contact remote services and use existing sign-in information,
+including for servers configured outside this workspace. Cancel before
+confirming to avoid the lookup. Closing the view after confirmation
+cannot undo connections already made.
+
+During a Codex turn, **MCP startup** shows counts for the active provider
+thread. A server can fail while the chat succeeds. **Awaiting sign-in**
+reports that a server needs authentication. It does not start sign-in.
+Startup entries omit server names and raw diagnostics. Counts may be
+partial if many servers start. Reopen the separate status check for
+a fresh snapshot.
+
+The snapshot shows server names, reported authentication and tool counts.
+An empty list or zero tools does not establish connection health. Agents
+does not call tools, start OAuth or include server details in chat history.
 
 Choose **Chat options → Provider catalog → Permission profiles** to see
 profile names and whether the provider permits selecting each one for
@@ -117,8 +154,18 @@ instructions in conversation context.
 
 Only choose skills you trust. Codex checks the catalog again before dispatch
 and loads the current instructions. Edits to the skill body can change its
-behavior without changing the displayed metadata. Use the provider to
-install, enable or disable skills.
+behavior without changing the displayed metadata.
+
+For a supporting lead, open **Chat options → Provider catalog → Skill settings**.
+Select a skill, review the current state and confirm the profile change.
+The setting can affect other workspaces and future skills at that path.
+Closing the window after confirming cannot undo the write. Refresh to
+see the latest list. A change can be verified even if the provider
+process has not confirmed shutdown. During recovery, you can refresh
+the list while further changes are paused. Check the profile and verify
+the process has stopped before clearing the warning in Workspace settings.
+Codex offers up to 64 unambiguous user or repository skills here. Use
+the provider for installation, managed skills and name-based rules.
 
 To branch a completed conversation, choose **Chat options → Fork provider
 thread…**. Use an unarchived, single-provider chat whose latest lead message
@@ -169,6 +216,15 @@ Text can be truncated, and oversized histories may be unavailable. These preview
 can contain sensitive text. Agents keeps them out of local history and
 doesn't send them to a model or attach them to your current chat.
 
+Choose **Open linked chat** to return to a saved conversation from a
+title or message result. The button shows whether the matched thread
+uses read-only or writable access. Agents checks the provider and thread
+ID again before switching. If your draft cannot be saved, the current
+chat stays open. Opening a link preserves the saved lead and settings.
+It does not send a message, import the preview or resume a provider.
+Use the matching provider and access mode for a follow-up.
+Threads without a local link remain available for preview only.
+
 Select a provider thread and choose **View goal** when supported. The
 read-only snapshot requires native goal support to be enabled. It shows
 the objective, status, token usage and budget,
@@ -187,6 +243,13 @@ turn. For example, **Hook · Prompt submission · Failed** describes one
 hook. The reply can still finish successfully. Hook output and paths stay
 out of these labels. Thread-only notices and late asynchronous completions
 from earlier turns do not appear in the current transcript.
+
+**Codex session warning** and **Codex thread warning** flag provider
+notices. Agents omits the raw messages. A provider error can appear before
+the final reply. **Codex will retry** means the provider reported another
+attempt. Repeated error labels appear once until the category or retry
+status changes. Wait for the turn result before deciding whether to send again.
+Agents does not resubmit the prompt.
 
 **Compacting context** and **Context compacted** show when Codex shortens
 the context it uses for the conversation. The local transcript stays in
@@ -519,8 +582,9 @@ workspace, access, reply format and exact objective. Agents sends only this
 objective as the worker prompt and attaches no files. Codex workers can use
 read-only tools to inspect workspace files. Claude workers have tools disabled,
 so include the necessary text in the objective. Provider configuration and
-ambient context still apply. A changed
-route blocks dispatch. Deny the stale proposal and review a new task.
+ambient context still apply. Agents rechecks the worker descriptor and
+route before dispatch, including the adapter path and default effort.
+If the settings changed, deny the stale proposal and review a new task.
 A child cannot delegate again or inherit an approval. There are four
 concurrent slots and at most eight children per lead turn.
 
@@ -539,10 +603,14 @@ This setting cannot cap provider charges.
 Stop a worker, its
 running parent tree or all tasks in the conversation. **Summarize worker results**
 sends the reviewed reports to the lead only after checking the exact worker
-batch, lead settings, access mode and provider thread again. The review
+batch, lead settings, access mode and provider thread again. Use **Worker reports**
+to inspect each objective, status and response. **Exact prompt** shows the
+complete message including any retry notice. Selecting a worker changes
+only the preview. The lead receives all displayed reports. The review
 shows the model, reasoning effort, workspace and whether the lead thread
-will resume. Reports are numbered in dispatch order so two workers from
-the same provider can be cited separately. Agents includes the number,
+will resume. The transcript, Activity, dashboard and reports use the same
+worker numbers in dispatch order, even when replies arrive out of order.
+Numbering restarts for each lead turn. Agents includes the number,
 provider, status, objective and answer for each worker. It keeps local run
 IDs out of the prompt. After a confirmed cancellation or an explicit summary failure,
 review the reports again before retrying. An unknown outcome blocks a retry.
@@ -606,6 +674,15 @@ below. If supplied, `efforts` must be a list containing only `none`, `minimal`,
 `low`, `medium`, `high`, `xhigh`, `max` or `ultra`. The same values apply to
 `default_effort`. Lookups are limited to 160 seconds including adapter startup,
 1 MiB and 1,000 rows.
+
+The `skill_settings` capability adds a nonpaged `skill_settings`
+inspection. Each option has a `setting-` ID with 64 lowercase hexadecimal
+digits and a label such as `Example · user · Enabled`. Scope is `user`
+or `repo`. After review, the `skill_setting` operation sends version 1,
+the selected `id`, its exact label in `expected`, the new boolean
+`enabled` and `confirm_profile: true`. Success requires a matching
+receipt ID, `enabled` or `disabled` in `text` and verified shutdown.
+The workspace reserves the same provider change slot as thread actions.
 
 The `skill_input` capability adds the nonpaged `skill_choices` lookup without
 changing the legacy `inspect` list. Accept no parameters and return up to 64

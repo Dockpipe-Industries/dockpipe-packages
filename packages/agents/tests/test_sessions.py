@@ -68,6 +68,20 @@ class ConversationTests(unittest.TestCase):
         self.assertFalse(self.backend.snapshot()["runs"])
         self.assertFalse(self.requests("first"))
 
+    def test_local_thread_link_is_scoped_by_provider_and_access_mode(self):
+        other = self.backend.create()
+        with self.backend.lock, self.backend.db:
+            self.backend.db.executemany(
+                "INSERT INTO threads (conversation, provider, read_only, thread) VALUES (?, ?, ?, ?)",
+                [(self.cid, "first", 1, "same-id"), (other, "second", 0, "same-id")],
+            )
+        self.assertEqual(self.backend.local_thread_link("first", "same-id"), (self.cid, True))
+        self.assertEqual(self.backend.local_thread_link("second", "same-id"), (other, False))
+        self.assertIsNone(self.backend.local_thread_link("first", "other-id"))
+        with self.assertRaises(ValueError):
+            self.backend.local_thread_link("first", "bad id")
+        self.assertFalse(self.backend.snapshot()["runs"])
+
     def test_correlated_thread_survives_cancellation(self):
         self.backend.send(self.cid, "thread after cancel")
         run = self.wait("running")[0]
@@ -263,6 +277,37 @@ class ConversationTests(unittest.TestCase):
         self.backend.close()
         self.backend = Backend(self.workspace, self.state, self.providers)
         self.assertEqual(self.backend.run(lead["id"])["status"], "success")
+
+    def test_worker_numbers_follow_dispatch_across_pages_and_filtered_activity(self):
+        with self.backend.db:
+            parent = self.backend.add_run(self.cid, "first", "lead")
+            first = self.backend.add_run(self.cid, "first", "one", parent, "worker")
+            second = self.backend.add_run(self.cid, "first", "two", parent, "worker")
+            self.backend.append(second, "assistant", "early")
+            self.backend.append(first, "assistant", "late")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id!=?", (second,))
+        activity = self.backend.dashboard_snapshot(recent=False, show_titles=False)["runs"]
+        self.assertEqual([(run["id"], run["worker_number"]) for run in activity], [(second, 2)])
+        self.assertNotIn("objective", activity[0])
+
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (second,))
+        rows = self.backend.messages(self.cid)
+        self.assertEqual([row["worker_number"] for row in rows], [None, 1, 2, 2, 1])
+        previous = self.backend.messages(self.cid, before=rows[-1]["first_sequence"])
+        self.assertEqual(previous[-1]["worker_number"], 2)
+        reports = json.loads(self.backend.preview_summary(self.cid).prompt.splitlines()[-1])
+        self.assertEqual([(r["worker"], r["answer"]) for r in reports], [(1, "late"), (2, "early")])
+
+        with self.backend.db:
+            for _ in range(101):
+                parent = self.backend.add_run(self.cid, "first", "next turn")
+            fresh = self.backend.add_run(self.cid, "first", "one", parent, "worker")
+            self.backend.db.execute("UPDATE runs SET status='success'")
+        recent = {row["id"]: row for row in self.backend.snapshot()["runs"]}
+        self.assertNotIn(second, recent)
+        self.assertEqual(recent[fresh]["worker_number"], 1)
+        self.assertEqual(self.backend.selected_run(self.cid, second)["worker_number"], 2)
 
     def test_worker_threshold_sums_across_providers_and_survives_restart(self):
         self.backend.edit(self.cid, both=True)
@@ -553,6 +598,37 @@ class ConversationTests(unittest.TestCase):
         self.backend.decide(lead["id"], lead["approval_id"], True)
         self.wait("success", 2)
         self.assertEqual(self.requests("second")[0]["model"], "reviewed-model")
+
+    def test_manual_review_rejects_worker_replacement_with_the_same_public_name(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "lead")
+        self.wait("success")
+        route = self.backend.worker_route(self.cid, "second")
+        original = self.providers["second"]
+        replacement = self.state / "other.py"
+        replacement.write_bytes(original.adapter.read_bytes())
+        self.providers["second"] = replace(original, adapter=replacement)
+        with patch.object(self.backend, "_start") as start:
+            with self.assertRaisesRegex(ValueError, "Worker settings changed"):
+                self.backend.delegate(self.cid, "second", "reviewed objective", reviewed_route=route)
+            start.assert_not_called()
+        self.assertEqual(len(self.backend.snapshot()["runs"]), 1)
+        self.assertFalse(self.requests("second"))
+
+    def test_proposal_rejects_provider_drift_without_exposing_the_adapter(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "split")
+        lead = self.wait("approval")[0]
+        original = self.providers["second"]
+        self.assertNotIn(str(original.adapter), json.dumps(lead["worker_route"]))
+        self.providers["second"] = replace(original, default_effort="high")
+        with patch.object(self.backend, "_start") as start:
+            with self.assertRaisesRegex(ValueError, "Worker settings changed"):
+                self.backend.decide(lead["id"], lead["approval_id"], True)
+            start.assert_not_called()
+        self.assertEqual(self.backend.run(lead["id"])["status"], "approval")
+        self.backend.decide(lead["id"], lead["approval_id"], False)
+        self.assertFalse(self.requests("second"))
 
     def test_worker_proposal_cannot_run_with_changed_settings(self):
         self.backend.edit(self.cid, both=True, models={"second": "reviewed-model"})

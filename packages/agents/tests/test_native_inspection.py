@@ -58,6 +58,24 @@ else:
             "fixture", "Fixture", ("thread_pages",), self.adapter, inspection=SECTIONS,
         )
 
+    def test_mcp_status_requires_the_reviewed_provider_and_stays_transient(self):
+        with self.assertRaisesRegex(ValueError, "MCP status"):
+            self.backend.mcp_status_target("fixture")
+        self.backend.providers["fixture"] = Provider("fixture", "Fixture", ("mcp_status",), self.adapter)
+        target = self.backend.mcp_status_target("fixture")
+        with self.assertRaisesRegex(ValueError, "Review"):
+            self.backend.inspect("fixture", "mcp_status")
+        self.backend.providers["fixture"] = Provider("fixture", "Fixture", ("mcp_status",), self.adapter.parent)
+        with self.assertRaisesRegex(ValueError, "Review"):
+            self.backend.inspect("fixture", "mcp_status", reviewed_provider=target)
+        self.backend.providers["fixture"] = target
+        before = list(self.backend.db.iterdump())
+        text = "example · OAuth · Tools: 1"
+        self.prepare("mcp_status", [{"type": "option", "id": "example", "text": text}])
+        future = self.backend.inspect("fixture", "mcp_status", reviewed_provider=target)
+        self.assertEqual([row["text"] for row in future.result(timeout=4)], [text])
+        self.assertEqual(list(self.backend.db.iterdump()), before)
+
     def test_hook_inspection_is_workspace_only_and_ephemeral(self):
         with self.assertRaisesRegex(ValueError, "hooks"):
             self.backend.inspect("fixture", "hooks")

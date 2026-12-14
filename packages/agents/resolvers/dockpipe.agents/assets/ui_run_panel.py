@@ -23,6 +23,7 @@ from ui_common import (
     usage_label,
     usage_subset_label,
     usage_tooltip,
+    worker_label,
 )
 from ui_composer import _text_dialog, editor_text
 from ui_question import QuestionDialog
@@ -108,11 +109,15 @@ class RunPanel(QWidget):
         rows = []
         for run in runs:
             name = provider_name(providers, run["provider"])
-            kind = "Worker" if run.get("parent") else "Turn"
+            kind = worker_label(run) if run.get("parent") else "Turn"
             if run.get("detached_review"):
                 kind = "Detached review"
             elif run.get("source") == "review":
                 kind = "Read-only review"
+            elif run.get("source") == "summary":
+                kind = "Worker synthesis"
+            elif run.get("source") == "unsent_summary":
+                kind = "Unsent synthesis"
             values = (
                 f"{name} · {kind}",
                 status_label(run.get("status")),

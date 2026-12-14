@@ -5,7 +5,7 @@ from copy import deepcopy
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QPlainTextEdit, QScrollArea, QStackedWidget, QVBoxLayout, QWidget
 
-from ui_common import plain_label
+from ui_common import plain_label, worker_label
 from ui_question_field import QuestionField
 
 
@@ -43,7 +43,7 @@ class QuestionDialog(QDialog):
         layout.addWidget(heading)
         source = f"Conversation {run['conversation']}\nRun {run['id']} · Request {run['question_id']}"
         if run.get("parent"):
-            source += f"\nParent run {run['parent']}"
+            source += f"\n{worker_label(run)} · Parent run {run['parent']}"
         origin = plain_label(source, "muted")
         origin.setWordWrap(True)
         layout.addWidget(origin)

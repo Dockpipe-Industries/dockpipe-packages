@@ -133,6 +133,7 @@ type lifecycleState struct {
 	threadStatus           string
 	warningNotified        bool
 	errorCount             uint8
+	lastErrorLabel         string
 	tokenTotal             uint64
 	policyKey              [sha256.Size]byte
 	selectedPolicyKey      [sha256.Size]byte
@@ -839,6 +840,7 @@ func (s *Supervisor) dispatchTurn(ctx context.Context, client *protocolClient, t
 	s.completedTurnTextRef = providersession.Correlation{}
 	s.lifecycle.turnID, s.lifecycle.itemID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.startPending = turnID, "", true, steerable, false
 	s.lifecycle.turnNotified, s.lifecycle.warningNotified, s.lifecycle.errorCount, s.lifecycle.tokenTotal = false, false, 0, 0
+	s.lifecycle.lastErrorLabel = ""
 	if input.review != nil {
 		s.lifecycle.review = reviewPending
 		s.lifecycle.reviewInterruptReady = make(chan struct{})

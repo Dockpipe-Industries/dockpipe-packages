@@ -24,6 +24,10 @@ func TestInspectProjectsOnlyAllowedMetadata(t *testing.T) {
 		labels  []string
 	}{
 		{section: "models", labels: []string{"fixture-model · Provider default\nInputs · Text and images"}},
+		{section: "mcp_status", labels: []string{
+			"local-example · Authentication unsupported · Tools: 1",
+			"remote-example · Not signed in · Tools: 0",
+		}},
 		{section: "hooks", labels: []string{
 			"Hooks: 1 · Warnings: 1 · Errors: 0",
 			"stop · command · user\nEnabled · Trust: untrusted · Timeout: 600 s",
@@ -50,7 +54,11 @@ func TestInspectProjectsOnlyAllowedMetadata(t *testing.T) {
 		}},
 		{section: "skills", labels: []string{"Fixture Skill · Enabled", qualifiedSkillName + " · Enabled"}},
 		{section: "mcp", labels: []string{"-fixture-server · Enabled", "_fixture-unavailable · Disabled"}},
-		{section: "plugins", labels: []string{"-leading · Disabled", "_fixture-plugin · Enabled"}},
+		{section: "plugins", labels: []string{
+			"-leading · Disabled · Marketplace 1",
+			"_fixture-plugin · Enabled · Marketplace 2",
+			"_fixture-plugin · Disabled · Marketplace 1",
+		}},
 	}
 	for _, test := range cases {
 		t.Run(test.section, func(t *testing.T) {
@@ -196,6 +204,7 @@ func runFakeInspection() error {
 		return runFakeThreadAction(strings.TrimPrefix(mode, "thread-action-"))
 	}
 	wantMethods := map[string][]string{
+		"mcp_status":                  {"mcpServerStatus/list"},
 		"hooks":                       {"hooks/list"},
 		"feature_flags":               {"experimentalFeature/list"},
 		"permission_profiles":         {"permissionProfile/list"},
@@ -276,6 +285,23 @@ func fakeInspectionReply(request fakeRequest, mode, privateMarker string) (any, 
 		return fakeGoalReply(request, mode, privateMarker)
 	}
 	switch request.Method {
+	case "mcpServerStatus/list":
+		var params map[string]any
+		if json.Unmarshal(request.Params, &params) != nil || len(params) != 2 ||
+			params["detail"] != "toolsAndAuthOnly" || params["limit"] != float64(64) {
+			return nil, errors.New("unexpected MCP status request")
+		}
+		return map[string]any{"data": []any{
+			map[string]any{
+				"name": "local-example", "authStatus": "unsupported",
+				"tools":     map[string]any{privateMarker: map[string]string{"description": privateMarker}},
+				"resources": []any{}, "resourceTemplates": []any{}, "serverInfo": map[string]string{"name": privateMarker},
+			},
+			map[string]any{
+				"name": "remote-example", "authStatus": "notLoggedIn",
+				"tools": map[string]any{}, "resources": []any{}, "resourceTemplates": []any{},
+			},
+		}}, nil
 	case "hooks/list":
 		workspace, err := os.Getwd()
 		var params map[string][]string
@@ -447,6 +473,7 @@ func fakeInspectionReply(request fakeRequest, mode, privateMarker string) (any, 
 			"plugins": map[string]any{
 				"_fixture-plugin@-fixture-private-marketplace": map[string]any{"enabled": true, "path": privateMarker},
 				"-leading@_fixture-private-marketplace":        map[string]any{"enabled": false},
+				"_fixture-plugin@_fixture-private-marketplace": map[string]any{"enabled": false},
 			},
 		}}, nil
 	default:

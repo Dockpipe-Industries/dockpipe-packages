@@ -586,7 +586,21 @@
     {
       "id": "ClientRequest:mcpServerStatus/list",
       "schema_file": "ClientRequest.json",
-      "operation": "mcpServerStatus/list"
+      "operation": "mcpServerStatus/list",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Check MCP server status",
+      "test": "packages/agents/tests/test_ui_surfaces.py test_mcp_status_needs_explicit_consent_and_a_stable_chat",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "mcpServerStatus/list"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_check_mcp_status"
+        }
+      ],
+      "limitation": "Explicit toolsAndAuthOnly snapshot of up to 64 servers. No connection health guarantee or resource inventory."
     },
     {
       "id": "ClientRequest:model/list",
@@ -737,7 +751,21 @@
     {
       "id": "ClientRequest:skills/config/write",
       "schema_file": "ClientRequest.json",
-      "operation": "skills/config/write"
+      "operation": "skills/config/write",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Skill settings",
+      "test": "packages/agents/tests/test_thread_actions.py",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/skill_settings.go",
+          "literal": "skills/config/write"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_skill_settings.py",
+          "symbol": "SkillSettingsDialog"
+        }
+      ],
+      "limitation": "Reviewed path settings for unambiguous user and repository skills. No atomic check for concurrent replacements."
     },
     {
       "id": "ClientRequest:skills/extraRoots/set",
@@ -1226,17 +1254,55 @@
     {
       "id": "ServerNotification:configWarning",
       "schema_file": "ServerNotification.json",
-      "operation": "configWarning"
+      "operation": "configWarning",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Codex configuration warning",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestConfigurationNoticesAreBoundedAndPrivate",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "configWarning"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/configuration_notices.go",
+          "literal": "Codex configuration warning · Check local settings"
+        }
+      ],
+      "limitation": "Fixed reminder once per process during an accepted turn. Diagnostics and paths stay private. Inspections consume these notices silently."
     },
     {
       "id": "ServerNotification:deprecationNotice",
       "schema_file": "ServerNotification.json",
-      "operation": "deprecationNotice"
+      "operation": "deprecationNotice",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Codex deprecation notice",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestConfigurationNoticesAreBoundedAndPrivate",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "deprecationNotice"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/configuration_notices.go",
+          "literal": "Codex deprecation notice · Check local settings"
+        }
+      ],
+      "limitation": "Fixed reminder once per process during an accepted turn. Diagnostics and paths stay private. Inspections consume these notices silently."
     },
     {
       "id": "ServerNotification:error",
       "schema_file": "ServerNotification.json",
-      "operation": "error"
+      "operation": "error",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Codex will retry",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestProviderWarningsAndErrorsKeepTheirScope",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/provider_notices.go",
+          "literal": "Codex will retry"
+        }
+      ],
+      "limitation": "Bounded error categories and provider-reported retries only. The turn outcome is determined separately. Signed-in qualification pending."
     },
     {
       "id": "ServerNotification:externalAgentConfig/import/completed",
@@ -1422,17 +1488,59 @@
     {
       "id": "ServerNotification:item/reasoning/summaryPartAdded",
       "schema_file": "ServerNotification.json",
-      "operation": "item/reasoning/summaryPartAdded"
+      "operation": "item/reasoning/summaryPartAdded",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Reasoning in progress",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestReasoningProgressKeepsTextPrivate",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "item/reasoning/summaryPartAdded"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "Reasoning in progress"
+        }
+      ],
+      "limitation": "One fixed progress marker per correlated reasoning item. Content and summary text remain private. Signed-in qualification pending."
     },
     {
       "id": "ServerNotification:item/reasoning/summaryTextDelta",
       "schema_file": "ServerNotification.json",
-      "operation": "item/reasoning/summaryTextDelta"
+      "operation": "item/reasoning/summaryTextDelta",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Reasoning in progress",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestReasoningProgressKeepsTextPrivate",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "item/reasoning/summaryTextDelta"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "Reasoning in progress"
+        }
+      ],
+      "limitation": "One fixed progress marker per correlated reasoning item. Content and summary text remain private. Signed-in qualification pending."
     },
     {
       "id": "ServerNotification:item/reasoning/textDelta",
       "schema_file": "ServerNotification.json",
-      "operation": "item/reasoning/textDelta"
+      "operation": "item/reasoning/textDelta",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Reasoning in progress",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestReasoningProgressKeepsTextPrivate",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "item/reasoning/textDelta"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "Reasoning in progress"
+        }
+      ],
+      "limitation": "One fixed progress marker per correlated reasoning item. Content and summary text remain private. Signed-in qualification pending."
     },
     {
       "id": "ServerNotification:item/started",
@@ -1456,7 +1564,21 @@
     {
       "id": "ServerNotification:mcpServer/startupStatus/updated",
       "schema_file": "ServerNotification.json",
-      "operation": "mcpServer/startupStatus/updated"
+      "operation": "mcpServer/startupStatus/updated",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > MCP startup",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestMCPStartupSummarizesOnlyMatchingServers",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/mcp_startup.go",
+          "literal": "MCP startup"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "s.handleMCPStartup(raw)"
+        }
+      ],
+      "limitation": "Up to 64 server and thread pairs and 16 changing summaries per process. Only targeted startup counts are shown. OAuth remains separate."
     },
     {
       "id": "ServerNotification:model/rerouted",
@@ -1509,7 +1631,17 @@
     {
       "id": "ServerNotification:skills/changed",
       "schema_file": "ServerNotification.json",
-      "operation": "skills/changed"
+      "operation": "skills/changed",
+      "status": "implemented",
+      "ui": "Transcript and Chat options > Provider catalog > Skills",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/configuration_notices_test.go",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/configuration_notices.go",
+          "literal": "Skills changed · Reopen Skills to refresh"
+        }
+      ],
+      "limitation": "One reminder per app-server process. Reopen the catalog to refresh the snapshot."
     },
     {
       "id": "ServerNotification:thread/archived",
@@ -1798,7 +1930,17 @@
     {
       "id": "ServerNotification:warning",
       "schema_file": "ServerNotification.json",
-      "operation": "warning"
+      "operation": "warning",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Codex thread warning",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestProviderWarningsAndErrorsKeepTheirScope",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/provider_notices.go",
+          "literal": "Codex thread warning"
+        }
+      ],
+      "limitation": "Fixed labels for global and active thread warnings. Raw messages stay private. Signed-in qualification pending."
     },
     {
       "id": "ServerNotification:windows/worldWritableWarning",
@@ -1879,7 +2021,7 @@
           "symbol": "ProviderThreadsDialog"
         }
       ],
-      "supported_route": "Workspace thread list, archived list, title and message search and read-only transcript preview. Local conversations support selection-to-draft and verified native lead forks. The title list supports reviewed rename, archive and restore.",
+      "supported_route": "Workspace thread list, archived list, title and message search and read-only transcript preview. Title and message results can open the locally linked chat after a provider, thread and access-mode recheck. Local conversations support selection-to-draft and verified native lead forks. The title list supports reviewed rename, archive and restore.",
       "limitation": "The browser is limited to recent indexed threads and text previews. Earlier completed turns are available for verified lead forks. Rollback and external history import are unavailable."
     },
     {
@@ -2017,24 +2159,24 @@
       "operation": "skills/list + skills/config/write",
       "ui": "Provider catalog > Skills and Context > Send with skill",
       "test": "README.md native matrix: skills",
-      "supported_route": "skills/list and explicit skill input on turn/start",
-      "limitation": "One enabled skill per lead text turn. No installation, configuration changes or content pinning."
+      "supported_route": "Filter skills/list, review profile changes in Skill settings and send an explicit skill on turn/start",
+      "limitation": "One enabled skill per lead text turn. No installation, name-based changes or content pinning."
     },
     {
       "id": "desktop:plugins",
       "operation": "plugin/list + plugin/install + marketplace/add",
-      "ui": "Configured names and status only",
+      "ui": "Chat options > Provider catalog > Plugins",
       "test": "README.md native matrix: plugins",
-      "supported_route": "Configured plugin names and status",
-      "limitation": "No install, marketplace or removal actions."
+      "supported_route": "Filter configured plugin names, enabled states and snapshot-local marketplace numbers.",
+      "limitation": "Configuration only. In 0.144.1, plugin/installed and plugin/list can start background bundle synchronization. Installed inventory, marketplace operations and removal remain open."
     },
     {
       "id": "desktop:mcp",
       "operation": "mcpServerStatus/list + mcpServer/oauth/login",
-      "ui": "Configured names and status only",
+      "ui": "Provider catalog > MCP servers or Check MCP server status",
       "test": "README.md native matrix: mcp",
-      "supported_route": "Configured MCP names and status",
-      "limitation": "No authentication or elicitation controls."
+      "supported_route": "Configured names and enabled state, a separately confirmed snapshot of authentication and tool counts, and startup counts for the active thread.",
+      "limitation": "No OAuth login, resource browsing, tool invocation or elicitation controls."
     },
     {
       "id": "desktop:automations",

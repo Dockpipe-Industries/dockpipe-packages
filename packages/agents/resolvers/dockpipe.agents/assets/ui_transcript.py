@@ -3,7 +3,7 @@
 from PySide6.QtGui import QFont, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QTextBrowser, QVBoxLayout
 
-from ui_common import BACKEND_ERRORS, plain_label, provider_name
+from ui_common import BACKEND_ERRORS, plain_label, provider_name, worker_label
 
 
 class Transcript(QTextBrowser):
@@ -169,7 +169,7 @@ class Transcript(QTextBrowser):
 
     @staticmethod
     def _same_message(first, second):
-        fields = ("role", "provider", "run", "parent", "source", "first_sequence", "has_earlier")
+        fields = ("role", "provider", "run", "parent", "worker_number", "source", "first_sequence", "has_earlier")
         return all(first.get(field) == second.get(field) for field in fields)
 
     def _sender(self, message, providers):
@@ -180,16 +180,23 @@ class Transcript(QTextBrowser):
         if message.get("source") == "review" and role in ("user", "assistant"):
             sender = "You" if role == "user" else name
             return f"{sender} · Read-only review"
+        if message.get("source") in ("summary", "unsent_summary"):
+            if role == "user":
+                if message["source"] == "unsent_summary":
+                    return f"Unsent synthesis request · {name}"
+                return f"Synthesis request · To {name}"
+            if role == "assistant":
+                return f"{name} · Worker synthesis"
         if role == "user":
             if is_worker:
-                return f"Worker objective · {name}"
+                return f"{worker_label(message)} objective · {name}"
             return f"You · To {name}" if provider_id else "You"
+        if is_worker:
+            name = f"{name} · {worker_label(message)}"
         if role == "system":
             return f"{name} · Status" if provider_id else "Agents"
         if role == "tool":
             return f"{name} · Tool"
-        if is_worker:
-            return f"{name} · Worker"
         return name
 
     def _body_format(self):

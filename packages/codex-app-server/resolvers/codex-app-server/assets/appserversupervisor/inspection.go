@@ -34,7 +34,9 @@ const (
 	InspectThreadGoal            InspectionSection = "thread_goal"
 	InspectSkills                InspectionSection = "skills"
 	InspectSkillChoices          InspectionSection = "skill_choices"
+	InspectSkillSettings         InspectionSection = "skill_settings"
 	InspectMCP                   InspectionSection = "mcp"
+	InspectMCPStatus             InspectionSection = "mcp_status"
 	InspectPlugins               InspectionSection = "plugins"
 	InspectThreads               InspectionSection = "threads"
 	InspectArchivedThreads       InspectionSection = "archived_threads"
@@ -58,7 +60,7 @@ func (s InspectionSection) Supported() bool {
 	switch s {
 	case InspectModels, InspectModelProvider, InspectConfigRequirements, InspectPermissionProfiles, InspectFeatureFlags, InspectHooks,
 		InspectAccount, InspectUsage, InspectAccountTokens, InspectThreadGoal,
-		InspectSkills, InspectSkillChoices, InspectMCP, InspectPlugins,
+		InspectSkills, InspectSkillChoices, InspectSkillSettings, InspectMCP, InspectMCPStatus, InspectPlugins,
 		InspectThreads, InspectArchivedThreads, InspectThreadMessages, InspectForkPoints,
 		InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages, InspectWorkspaceFiles:
 		return true
@@ -259,7 +261,9 @@ func inspectionNotifications() func(string, json.RawMessage) DisconnectReason {
 
 func inspectionPassiveNotice(method string, raw json.RawMessage) DisconnectReason {
 	switch method {
-	case "configWarning", "account/updated", "account/rateLimits/updated", skillsChangedNotification:
+	case "configWarning", "deprecationNotice", skillsChangedNotification:
+		return validateConfigurationNotice(method, raw)
+	case "account/updated", "account/rateLimits/updated":
 		if json.Valid(raw) {
 			return ""
 		}
@@ -377,6 +381,16 @@ func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient
 			return nil, err
 		}
 		return projectInspectionSkills(result, workspace)
+	case InspectSkillSettings:
+		settings, err := s.currentSkillSettings(ctx, client, workspace)
+		if err != nil {
+			return nil, err
+		}
+		options := make([]InspectionOption, 0, len(settings))
+		for _, setting := range settings {
+			options = append(options, setting.option())
+		}
+		return options, nil
 	case InspectSkillChoices:
 		skills, err := s.currentSkillChoices(ctx, client, workspace)
 		if err != nil {
@@ -387,6 +401,15 @@ func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient
 			options = append(options, InspectionOption{ID: skill.id, Text: skill.input.Name})
 		}
 		return options, nil
+	case InspectMCPStatus:
+		result, err := s.lifecycleRequest(ctx, client, "mcpServerStatus/list", map[string]any{
+			"limit":  maxInspectionRows,
+			"detail": "toolsAndAuthOnly",
+		})
+		if err != nil {
+			return nil, err
+		}
+		return projectMCPStatus(result)
 	case InspectMCP, InspectPlugins:
 		result, err := s.lifecycleRequest(ctx, client, "config/read", map[string]any{"cwd": workspace, "includeLayers": false})
 		if err != nil {

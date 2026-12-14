@@ -84,6 +84,39 @@ turn acknowledgement. Thread-only notices and late asynchronous completions
 do not produce labels. A hook outcome cannot close an item or a turn.
 The supervisor omits run IDs, source paths and output entries from the labels.
 
+With `ToolProgress`, `mcpServer/startupStatus/updated` produces counts
+only for the accepted thread. Early updates replace a server’s last state
+before the first display. The process tracks up to 64 thread and server
+pairs using server name hashes. It emits at most 16 changing snapshots
+and marks partial or suppressed results. Untargeted notifications are
+ignored. Startup failures and authentication notices cannot initiate
+sign-in, invoke tools or determine the turn outcome.
+
+With stable `ToolProgress`, chat also subscribes to `skills/changed`.
+The empty object signals stale catalog data. The client shows one
+refresh reminder per process on an accepted turn. Inspection clients
+opt out. The notice does not trigger a lookup or run a skill.
+
+With `ToolProgress`, the stable client subscribes to `warning`. A session
+warning waits for the first accepted turn. A targeted warning requires
+the active thread. The bridge shows at most one of each per process.
+An `error` needs the active thread and turn. Only fixed categories and
+a positive provider retry indication appear in chat. Repeated identical
+labels in a turn are suppressed. All events still count against the
+existing error limit and pass through the audit path. The supervisor
+does not start another request or infer the outcome from a notice.
+
+On the stable wire, `configWarning` and `deprecationNotice` are passive
+process notices. With `ToolProgress`, the first notice of each kind shows
+a fixed reminder to check local settings. Startup notices wait for the
+first accepted turn. The supervisor retains no summary, details, file path
+or location. Inspections and thread actions validate these notices silently.
+
+For a matching reasoning item, the first nonempty content or summary delta
+or a summary part announcement produces one `Reasoning in progress` label
+with `ToolProgress`. The bridge omits private content and summary text.
+The label does not represent an assistant reply or count toward usage.
+
 The same projection labels `contextCompaction` item start and completion.
 The deprecated `thread/compacted` notice requires the matching active thread
 and turn. It provides a fallback completion label once per turn when no
@@ -363,7 +396,8 @@ untouched.
 | `skills` | Skill names and enabled state for the current workspace |
 | `skill_choices` | Up to 64 enabled, unambiguous choices for a single prompt |
 | `mcp` | Configured server names and enabled state from Codex configuration |
-| `plugins` | Configured plugin names and enabled state from Codex configuration |
+| `mcp_status` | Explicit `mcpServerStatus/list` with `toolsAndAuthOnly`. This may start configured processes or contact services with existing sign-in information. Request only after confirmation. Returns up to 64 server names, reported authentication and tool counts. Rejects incomplete pages. |
+| `plugins` | Configured plugin names and enabled state. Marketplace numbers distinguish same-named plugins within a snapshot. Marketplace names and paths stay private. |
 | `threads` | Up to 32 current threads in the exact workspace, newest update first |
 | `archived_threads` | Up to 32 archived threads in the exact workspace, newest update first |
 | `thread_messages` | Up to 64 recent user and assistant text messages in chronological order |
@@ -404,6 +438,13 @@ On ordinary chat starts, the optional `rate_limit_alert` flag enables
 produces at most one fieldless `rate_limit_reached` event per run.
 The bridge drops account data and never infers limits from percentages.
 
+The plugin view uses `config/read` with plugins and remote plugins disabled.
+The pinned Codex [plugin processor](https://github.com/openai/codex/blob/rust-v0.144.1/codex-rs/app-server/src/request_processors/plugins.rs)
+and [plugin manager](https://github.com/openai/codex/blob/rust-v0.144.1/codex-rs/core-plugins/src/manager.rs)
+can schedule bundle synchronization from `plugin/installed` or a local
+`plugin/list`. Neither request is part of this lookup. An enabled setting
+alone does not establish whether the plugin is installed.
+
 Inspection initializes a dedicated App Server and sends only the reads needed
 for the selected section. The bridge bounds response size, row count, and
 request time. Account reads disable proactive token refresh. Usage uses the
@@ -414,8 +455,8 @@ key order within the snapshot. Neither the bucket map nor the combined
 display may exceed 64 entries. A conflicting default mirror or invalid
 window rejects the snapshot. Missing reset times stay blank.
 Only a reported limit reason produces a notice. A rounded percentage alone
-cannot establish why a request failed. MCP connection health, tool and
-resource discovery, marketplace inventory, and interactive sign-in are outside
+cannot establish why a request failed. MCP connection health, tool execution,
+resource browsing, marketplace inventory and interactive sign-in are outside
 this inspection interface. [Codex App Server protocol](https://developers.openai.com/codex/app-server)
 
 For `threads` and `archived_threads`, an optional `search` of up to 256 UTF-8
@@ -481,6 +522,34 @@ without binding a new conversation or consuming a saved continuation.
 A successful lookup sends the original text and a native `skill` item in one
 `turn/start`. Codex resolves the actual instructions. The ID does not pin the
 file contents, so select only skills whose current instructions you trust.
+
+The optional `skill_settings` capability exposes profile-wide skill
+preferences separately from choosing a skill for one message. Request
+`{"v":1,"op":"inspect","section":"skill_settings"}` for up to 64 rows.
+In Agents, open **Chat options → Provider catalog → Skill settings**. Only unambiguous
+user and repository skills outside plugins are eligible. Review the exact
+row and intended state before applying. A path rule can affect every
+workspace using that Codex profile and future files at the same path.
+
+After explicit profile confirmation, send a separate `skill_setting`
+operation with exactly six fields. For example, substitute the returned
+ID and exact text for a currently enabled skill in this disable request.
+
+```json
+{"v":1,"op":"skill_setting","id":"<returned id>","expected":"Example · user · Enabled","enabled":false,"confirm_profile":true}
+```
+
+Success returns a `done` event containing the same `id` and a `text`
+value of `enabled` or `disabled`. Verify both and a clean adapter exit.
+An `unknown` outcome must never trigger an automatic retry.
+
+The settings key binds the profile, workspace, name, path, scope and
+description. The reviewed text also binds the previous enabled state.
+The supervisor reloads the list before writing one path rule and verifies
+the result with another reload. Codex can acknowledge an enable while a
+name rule keeps the skill disabled. Treat an unconfirmed result as a
+possible write and refresh before any new decision. The provider offers
+no atomic check against concurrent file replacement or edits to the body.
 
 The optional `workspace_files` capability enables file-path lookup with
 `section` set to `workspace_files`. Supply a nonblank, single-line `search`

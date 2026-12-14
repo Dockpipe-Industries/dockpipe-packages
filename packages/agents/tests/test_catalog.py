@@ -95,6 +95,8 @@ class CatalogTests(unittest.TestCase):
                 self.assertIn("rate_limit_alert", provider.capabilities)
                 self.assertIn("feature_flags", provider.capabilities)
                 self.assertIn("hooks", provider.capabilities)
+                self.assertIn("mcp_status", provider.capabilities)
+                self.assertIn("skill_settings", provider.capabilities)
                 self.assertTrue({"image", "images"}.issubset(provider.capabilities))
             elif name == "claude-cli":
                 self.assertEqual(provider.read_only_tools, "disabled")
@@ -108,6 +110,8 @@ class CatalogTests(unittest.TestCase):
                 self.assertNotIn("rate_limit_alert", provider.capabilities)
                 self.assertNotIn("feature_flags", provider.capabilities)
                 self.assertNotIn("hooks", provider.capabilities)
+                self.assertNotIn("mcp_status", provider.capabilities)
+                self.assertNotIn("skill_settings", provider.capabilities)
                 self.assertNotIn("images", provider.capabilities)
 
     def test_independent_archives(self):
