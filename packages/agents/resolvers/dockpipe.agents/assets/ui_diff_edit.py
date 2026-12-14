@@ -25,6 +25,7 @@ class DiffEditDialog(QDialog):
         self.resize(660, 500)
         self.save = save
         self.review = None
+        self.failure_message = ""
         self.pending = None
         self.writing = False
         self.timer = QTimer(self)
@@ -79,6 +80,7 @@ class DiffEditDialog(QDialog):
 
     def _stop(self, message):
         self.writing = False
+        self.failure_message = message
         self.status.setText(message)
         self.consent.hide()
         self.buttons.clear()

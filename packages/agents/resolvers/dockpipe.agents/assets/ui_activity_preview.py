@@ -255,10 +255,6 @@ class ActivityPreviewDialog(QDialog):
             self.add_revision is not None and preview is self.latest_plan and bool(preview.steps)
         )
         if preview.kind == "diff":
-            self.notice.setText(
-                "Double-click a file or hunk header or press Enter on it to select changes. "
-                "Only selected text goes into a quote."
-            )
             self.diff.setPlainText(preview.body)
             self.views.setCurrentWidget(self.diff)
             self._index_diff()
@@ -437,6 +433,13 @@ class ActivityPreviewDialog(QDialog):
         finally:
             prompt.deleteLater()
 
+    def _show_diff_hint(self):
+        message = self.diff.accessibleDescription()
+        if self.add_quote is not None:
+            message += " Only selected text goes into a quote."
+        self.notice.setText(message)
+        self.notice.setVisible(self.add_quote is not None or self.edit_file is not None)
+
     def _edit(self, reverse):
         preview = self.previews[self.selector.currentIndex()]
         number, hunk = self._edit_target()
@@ -444,6 +447,7 @@ class ActivityPreviewDialog(QDialog):
             return
         if self._requires_whole_file(number, hunk):
             return
+        self._show_diff_hint()
         try:
             operations = self.edit_file(preview, number, reverse, hunk)
             if operations is None:
@@ -461,6 +465,8 @@ class ActivityPreviewDialog(QDialog):
                 self._select_passage(self.files, 0)
                 self._show_edit_actions()
                 self.notice.setText("Dockpipe saved the reviewed change. Select the file again to check its contents.")
+            elif dialog.failure_message:
+                self.notice.setText(dialog.failure_message)
         finally:
             dialog.deleteLater()
 
@@ -469,6 +475,7 @@ class ActivityPreviewDialog(QDialog):
         if index <= 0:
             self.comparison.reset()
             return
+        self._show_diff_hint()
         start, end = self.files.itemData(index)
         cursor = QTextCursor(self.diff.document())
         cursor.setPosition(start)
@@ -489,6 +496,8 @@ class ActivityPreviewDialog(QDialog):
         viewer.ensureCursorVisible()
 
     def _selection_changed(self):
+        if self.views.currentWidget() is self.diff:
+            self._show_diff_hint()
         cursor = self.views.currentWidget().textCursor()
         self.quote_button.setEnabled(bool(cursor.selectedText().strip()))
         for selector in (self.files, self.passages):

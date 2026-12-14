@@ -515,6 +515,42 @@ class ActivityPreviewTests(unittest.TestCase):
         self.assertEqual(dialog.result(), dialog.DialogCode.Accepted)
         self.assertEqual(written, [review])
 
+    def test_new_diff_review_replaces_the_previous_save_notice(self):
+        body = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y"
+        messages = [{
+            "role": "tool", "provider": "codex", "text": "Diff update\n" + body,
+            "read_only": False, "run": "fixture",
+        }]
+        edit = Mock(return_value=(self.fail, self.fail))
+        preparation = patch.object(DiffEditDialog, "_start")
+        preparation.start()
+        self.addCleanup(preparation.stop)
+        dialog = ActivityPreviewDialog(activity_previews(messages, {}), None, edit_file=edit)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.files.setCurrentIndex(1)
+        with patch.object(DiffEditDialog, "exec", return_value=DiffEditDialog.DialogCode.Accepted):
+            dialog.revert_file.click()
+        self.assertIn("saved", dialog.notice.text())
+        self.assertTrue(dialog.notice.isVisible())
+
+        dialog.files.setCurrentIndex(1)
+        self.assertNotIn("saved", dialog.notice.text())
+
+        def fail_review(review):
+            review._stop("The current file changed.")
+            return DiffEditDialog.DialogCode.Rejected
+
+        with patch.object(DiffEditDialog, "exec", fail_review):
+            dialog.apply_file.click()
+        self.assertEqual(dialog.notice.text(), "The current file changed.")
+        self.assertTrue(dialog.notice.isVisible())
+
+        edit.return_value = None
+        dialog.apply_file.click()
+        self.assertNotIn("changed", dialog.notice.text())
+        self.assertNotIn("saved", dialog.notice.text())
+
     def test_workspace_path_prompt_defaults_to_cancel_and_requires_an_explicit_choice(self):
         from PySide6.QtWidgets import QMessageBox
 
