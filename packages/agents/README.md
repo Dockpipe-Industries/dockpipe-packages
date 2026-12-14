@@ -25,19 +25,77 @@ For an unrelated workspace install the compiled resolver and workflow archives
 through the Dockpipe store. Only enable trusted packages and workspaces. Resolver
 profiles and project sources can select host code, including the provider adapter.
 Reopen chat after changing installed resolvers, CLI versions or sign-in state.
+Before starting a new provider process, Agents checks that Dockpipe still
+selects the same resolver assets and provider description. If the check fails
+or times out, the request stays unsent. Removing an archive does not stop a
+process that is already running. Stop active work before uninstalling.
 Opening a page does not start either provider.
 
 ## Use the desktop
 
 The **Agents** entry uses the existing package surface. Choose **Actions → Open chat**,
-then **New**. Select a lead and optionally enter its model. Use **Chat options**
+then **New**. Under **Workspace settings → Provider setup**, review the
+detected resolvers and the required tools for Codex and Claude.
+**Check local setup** compares the current Dockpipe catalog and declared
+tool availability with the providers loaded at startup. It leaves leads,
+drafts and running work unchanged. Local checks have a six-second budget
+and allow up to three seconds per Dockpipe command. Closing the dialog
+discards the result and stops further lookups after the current one.
+
+This check runs neither provider CLI. Executable overrides, versions and
+authentication are verified separately by the providers. In a terminal,
+use `codex login status` or `claude auth status` to check sign-in. Keep
+credentials out of chat. Reopen Agents after a setup change.
+
+Select a lead and optionally enter its model. Use **Chat options**
 for reasoning effort when supported. **Browse models** lists models and their reasoning
-options when the lead advertises discovery. If the picker cannot verify the
-default model’s reasoning options, choose a listed model and a compatible
-effort to replace an explicit selection. Once a Codex thread is bound, start
+options when the lead advertises discovery. Type part of a model ID to
+filter the loaded list locally. Hiding a selection clears it in the picker.
+Choose a visible model and **Apply settings** to change the conversation.
+Codex identifies its advertised default and lists text or image inputs when
+known. When changing models with a saved reasoning effort, choose a
+compatible effort or an available provider default explicitly. If the
+default model’s reasoning options are unknown, choose a listed model.
+Once a Codex thread is bound, start
 a new conversation to change its model or effort. Account, rate limit, skill and
 configured plugin and MCP views are read-only. Each lookup launches the selected
 provider on request and can contact its service. Results are transient.
+
+Choose **Chat options → Provider catalog → Permission profiles** to see
+profile names and whether the provider permits selecting each one for
+this workspace. The optional `permission_profiles` lookup is read-only.
+It neither identifies nor changes the permissions in use by a chat.
+Profile names stay in this view and are not added to saved history.
+
+Choose **Chat options → Provider catalog → Feature flags** to compare
+each feature’s current and default settings and lifecycle stage. Providers
+advertise this read-only snapshot through the optional `feature_flags`
+capability. Codex lists up to 256 flags from a separate App Server process.
+A running thread may have different settings. Filter by name, stage or
+setting locally without another lookup. This view cannot change flags.
+
+Choose **Chat options → Provider catalog → Managed requirements** to
+inspect selected provider policies. The optional `config_requirements`
+capability shows a read-only snapshot. Additional restrictions can apply.
+Opening this view neither changes chat permissions nor saves the results.
+
+Choose **Chat options → Provider catalog → Model provider capabilities**
+to check reported support for image generation, namespaced tools and web
+search. These are provider-wide flags. Image generation is separate from
+a model's ability to accept an image. The lookup grants no tools or permissions.
+
+Choose **Chat options → Provider catalog → Usage** to read the selected
+provider's current quota snapshot when supported. Codex shows the default
+quota windows together, including UTC reset times and a recognized reason
+for reaching a limit when reported. Reopen Usage to refresh. Other metered
+buckets and billing history are outside this view.
+
+**Chat options → Provider catalog → Account token history** requests
+account-wide statistics from a supporting provider. Codex requires an
+existing ChatGPT sign-in and may contact its service. The read-only view
+shows reported lifetime and peak token counts, streaks, longest turn and
+daily totals, newest first. Missing values stay absent. These figures can
+include other workspaces and never feed worker thresholds or chat history.
 
 To use a skill, write a message and choose **Context → Send with skill…**.
 Choose an enabled skill, then review the provider, access mode, workspace,
@@ -100,6 +158,13 @@ the latest results. Repeat Preview if the thread changes while browsing.
 Text can be truncated, and oversized histories may be unavailable. These previews
 can contain sensitive text. Agents keeps them out of local history and
 doesn't send them to a model or attach them to your current chat.
+
+Select a provider thread and choose **View goal** when supported. The
+read-only snapshot requires native goal support to be enabled. It shows
+the objective, status, token usage and budget,
+elapsed seconds and last update. Select **View goal** again to refresh.
+The lookup neither resumes the thread nor changes its goal. A missing goal
+has a separate message from an unavailable preview.
 
 When the provider supports thread changes, use **Titles** to select an
 active thread and choose **Rename…** or **Archive with descendants…**. Turn on **Archived
@@ -348,8 +413,13 @@ This setting cannot cap provider charges.
 
 Stop a worker, its
 running parent tree or all tasks in the conversation. **Summarize worker results**
-sends the reviewed reports to the lead only after checking that the preview is
-current. After a confirmed cancellation or an explicit summary failure,
+sends the reviewed reports to the lead only after checking the exact worker
+batch, lead settings, access mode and provider thread again. The review
+shows the model, reasoning effort, workspace and whether the lead thread
+will resume. Reports are numbered in dispatch order so two workers from
+the same provider can be cited separately. Agents includes the number,
+provider, status, objective and answer for each worker. It keeps local run
+IDs out of the prompt. After a confirmed cancellation or an explicit summary failure,
 review the reports again before retrying. An unknown outcome blocks a retry.
 The summary inherits the lead turn's access mode. The review marks truncated
 objectives and reports. Each provider's account, context files, model billing
@@ -382,6 +452,22 @@ when file access is unspecified. This field grants no permissions.
 The optional `default_effort` names the reasoning effort used when an adapter
 receives no explicit choice. For a model that excludes this effort, select an
 advertised setting before applying it.
+
+The optional `model_provider_capabilities` capability adds a read-only
+inspection section of the same name. Agents displays the option descriptions
+together without applying settings or changing the capabilities of any turn.
+
+The `thread_goal` capability adds a non-paged inspection section of the
+same name for providers with a thread list and message previews. Pass one
+`thread` ID without a search query or cursor. A successful read returns
+one plain-text option with the same ID and up to 4,096 UTF-8 bytes, or no
+options when the thread has no goal.
+
+The optional `account_tokens` capability enables the inspection section of
+the same name without extending the legacy `inspect` list. For either an
+`account_tokens` or `usage` lookup, include the date, window or other context
+in each option's `text`. Agents displays the descriptions together as a
+read-only snapshot without the option IDs.
 
 An optional `inspect` list advertises one or more of `models`, `account`, `usage`,
 `skills`, `mcp`, `plugins`, `threads`, `archived_threads` and `thread_messages`.
@@ -558,7 +644,11 @@ the provider's display counters separately.
 A writable provider advertising `question` can ask a non-secret question. Codex CLI 0.144.1 lists `default_mode_request_user_input` as under
 development and disabled by default. Agents respects the native configuration.
 When a question arrives, choose **Answer question…**, review your answer, then choose **Send
-answer**. Leave private credentials out. Agents keeps the prompt and answer
+answer**. **First incomplete** jumps to a missing or invalid answer in a
+multi-question form. Pressing Enter on a choice leaves the form open.
+**Review later** closes the form and discards your entries. The provider
+still waits for a response. Reopen the question from Activity while it
+is pending, or stop the turn to cancel it. Leave private credentials out. Agents keeps the prompt and answer
 out of its history and dashboard. The provider receives the answer and may
 retain or repeat it in its own output.
 
@@ -573,7 +663,10 @@ The `answer` control includes the same
 request ID and either a `choice` ID or, for an empty list, nonblank `text`
 up to 4096 UTF-8 bytes. The `answer_received` receipt confirms dispatch and must include the
 same question `id` as the answer.
-An expired question cannot be answered or replayed.
+Agents checks the conversation, provider, run, request, prompts and choices
+again when sending. If the live request cannot be checked, sending pauses
+and the open dialog keeps the draft. A matching refresh restores the Send
+button without submitting. A changed or expired request clears the answers.
 
 For providers advertising both `question` and `question_forms`, Agents
 requests `question_forms: true` on writable turns. Use **Answer questions…**

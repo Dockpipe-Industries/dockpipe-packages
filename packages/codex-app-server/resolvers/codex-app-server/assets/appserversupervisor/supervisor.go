@@ -113,6 +113,7 @@ type HostLauncher struct {
 	ReadOnly       bool
 	StableWire     bool
 	inspectionOnly bool
+	inspectGoal    bool
 }
 
 func (l HostLauncher) validateLaunch() error {
@@ -146,6 +147,11 @@ func (l HostLauncher) Start(ctx context.Context) (Child, error) {
 			args = append(args, "-c", `mcp_servers={}`, "-c", `plugins={}`)
 		}
 		for _, feature := range readOnlyDisabledFeatures {
+			// Only the metadata-only goal lookup inherits the native goals
+			// setting. Never enable it or relax a read-only worker launch.
+			if feature == "goals" && l.inspectionOnly && l.inspectGoal && !l.ReadOnly {
+				continue
+			}
 			args = append(args, "-c", "features."+feature+"=false")
 		}
 	}

@@ -310,6 +310,7 @@ def session_drained(leader):
 class Turn:
     def __init__(self, workspace: Path, provider, request, callback, *, inspection_deadline=None):
         self.workspace = workspace
+        self.installation_current = getattr(provider, "installation_current", None)
         if request.get("op") == "recover_fork":
             self.command = provider.command(recover_fork=True)
         else:
@@ -751,6 +752,18 @@ class Turn:
         }
         try:
             try:
+                # Run the bounded resolver lookup off the UI thread. The launch
+                # methods recheck cancellation after the lookup returns.
+                if self.installation_current is not None and not self.installation_current():
+                    with self.lock:
+                        self.cancelled_before_launch = self.stopping
+                        self.launch_failed = not self.stopping
+                    terminal = {
+                        "type": "done",
+                        "status": "failure",
+                        "text": "Cannot verify the selected provider. Reopen Agents before retrying.",
+                    }
+                    return
                 if self.inspection:
                     if self.deadline_at is None:
                         self.deadline_at = time.monotonic() + MAX_INSPECTION_SECONDS

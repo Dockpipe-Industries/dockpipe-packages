@@ -294,7 +294,25 @@
     {
       "id": "ClientRequest:account/usage/read",
       "schema_file": "ClientRequest.json",
-      "operation": "account/usage/read"
+      "operation": "account/usage/read",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Account token history",
+      "test": "packages/agents/tests/test_native_inspection.py and packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/inspection_test.go",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "Account token history"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"account/usage/read\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"account_tokens\""
+        }
+      ],
+      "limitation": "Explicit read for an existing ChatGPT sign-in with up to 4032 daily entries. Signed-in qualification pending."
     },
     {
       "id": "ClientRequest:account/workspaceMessages/read",
@@ -366,7 +384,25 @@
     {
       "id": "ClientRequest:configRequirements/read",
       "schema_file": "ClientRequest.json",
-      "operation": "configRequirements/read"
+      "operation": "configRequirements/read",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Managed requirements",
+      "test": "packages/agents/tests/test_ui_surfaces.py and packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/inspection_test.go",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "Managed requirements"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"configRequirements/read\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"config_requirements\""
+        }
+      ],
+      "limitation": "Selected policies only. Profile names, granular details, model rules and feature maps omitted. Managed-device qualification pending."
     },
     {
       "id": "ClientRequest:experimentalFeature/enablement/set",
@@ -376,7 +412,21 @@
     {
       "id": "ClientRequest:experimentalFeature/list",
       "schema_file": "ClientRequest.json",
-      "operation": "experimentalFeature/list"
+      "operation": "experimentalFeature/list",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Feature flags",
+      "test": "packages/agents/tests/test_ui_surfaces.py and packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/inspection_test.go",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "Feature flags"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "experimentalFeature/list"
+        }
+      ],
+      "limitation": "Read-only list of up to 256 flags for a fresh server process. Thread-specific settings and mutations are outside this route."
     },
     {
       "id": "ClientRequest:externalAgentConfig/detect",
@@ -549,12 +599,48 @@
     {
       "id": "ClientRequest:modelProvider/capabilities/read",
       "schema_file": "ClientRequest.json",
-      "operation": "modelProvider/capabilities/read"
+      "operation": "modelProvider/capabilities/read",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Model provider capabilities",
+      "test": "packages/agents/tests/test_ui_surfaces.py and packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/inspection_test.go",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "Model provider capabilities"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"modelProvider/capabilities/read\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"model_provider_capabilities\""
+        }
+      ],
+      "limitation": "Read-only provider-wide capability flags. Per-turn tool access remains subject to policy and model support. Signed-in qualification pending."
     },
     {
       "id": "ClientRequest:permissionProfile/list",
       "schema_file": "ClientRequest.json",
-      "operation": "permissionProfile/list"
+      "operation": "permissionProfile/list",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Permission profiles",
+      "test": "packages/agents/tests/test_ui_surfaces.py and packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/inspection_test.go",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "Permission profiles"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"permissionProfile/list\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"permission_profiles\""
+        }
+      ],
+      "limitation": "Read-only workspace eligibility for up to 64 supported profile IDs. No active profile detection, switching or managed-device qualification."
     },
     {
       "id": "ClientRequest:plugin/install",
@@ -735,7 +821,25 @@
     {
       "id": "ClientRequest:thread/goal/get",
       "schema_file": "ClientRequest.json",
-      "operation": "thread/goal/get"
+      "operation": "thread/goal/get",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Provider threads > View goal",
+      "test": "packages/agents/tests/test_ui_provider_threads.py and packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/inspection_goal_test.go",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
+          "literal": "View goal"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection_goal.go",
+          "literal": "\"thread/goal/get\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"thread_goal\""
+        }
+      ],
+      "limitation": "Read-only workspace-scoped snapshot bounded to 4096 bytes. No goal mutation or subscription. Signed-in desktop evidence pending."
     },
     {
       "id": "ClientRequest:thread/goal/set",
@@ -1595,7 +1699,7 @@
           "symbol": "_select_reasoning"
         }
       ],
-      "supported_route": "model/list + turn/start effort",
+      "supported_route": "Model list with local ID filter, input types, provider default marker and reasoning selection. Separate provider capability lookup.",
       "limitation": "The catalog filters effort by model. Manual entry and the separate reasoning menu are checked together by the adapter before provider dispatch. Native evidence pending.",
       "status": "implemented"
     },
@@ -1759,7 +1863,7 @@
         }
       ],
       "supported_route": "item/commandExecution/requestApproval + item/fileChange/requestApproval",
-      "limitation": "One-time command and workspace scopes, origin, denial warning and expiry are shown. Permission profiles, MCP elicitation and secret questions remain gaps."
+      "limitation": "One-time command and workspace scopes, origin, denial warning and expiry are shown. Profile eligibility is visible. Profile switching, MCP elicitation and secret questions remain gaps."
     },
     {
       "id": "desktop:skills",
@@ -1830,8 +1934,8 @@
     },
     {
       "id": "desktop:usage",
-      "operation": "thread/tokenUsage/updated + account/usage/read",
-      "ui": "Activity usage summary",
+      "operation": "thread/tokenUsage/updated + account/rateLimits/read + account/usage/read",
+      "ui": "Activity usage summary and Provider catalog > Usage or Account token history",
       "test": "README.md native matrix: usage",
       "anchors": [
         {
@@ -1839,13 +1943,13 @@
           "symbol": "RunPanel"
         }
       ],
-      "supported_route": "thread/tokenUsage/updated and on-demand account rate limits",
-      "limitation": "Input, output, cached input and reasoning token counts when reported. Activity also shows reported USD estimates from Claude. Codex cost and complete billing history remain unavailable."
+      "supported_route": "Reported token usage, Claude USD estimates, Codex account token history and default quota windows with UTC resets and recognized limit reasons",
+      "limitation": "Other metered buckets, rolling updates, Codex cost and complete billing history remain unavailable."
     },
     {
       "id": "desktop:settings",
-      "operation": "config/read + config/value/write + configRequirements/read",
-      "ui": "Workspace settings > Set default lead",
+      "operation": "config/read + config/value/write + configRequirements/read + experimentalFeature/list",
+      "ui": "Workspace settings > Set default lead and Provider catalog > Managed requirements",
       "test": "README.md native matrix: settings",
       "anchors": [
         {
@@ -1853,7 +1957,7 @@
           "symbol": "_set_default_lead"
         }
       ],
-      "limitation": "Local lead/model/reasoning choices and archived-chat retention review exist; no full provider config or managed-requirement editor."
+      "limitation": "Local preferences, retention review, managed policy and feature flag snapshots are available. Full provider configuration and editing remain open."
     },
     {
       "id": "cli:resume",
@@ -1892,9 +1996,9 @@
       "id": "cli:auth-doctor",
       "surface": "cli",
       "operation": "codex login/logout/doctor",
-      "ui": "Provider terminal",
-      "test": "README.md native matrix: auth-doctor",
-      "limitation": "User-owned CLI supplies these commands; Agents lacks guided auth/health interaction."
+      "ui": "Workspace settings > Provider setup and provider terminal",
+      "test": "packages/agents/tests/test_provider_setup.py and README.md native matrix: auth-doctor",
+      "limitation": "Local resolver and declared tool checks with terminal sign-in guidance. Full CLI health, login and logout remain external."
     },
     {
       "id": "cli:diff-apply",

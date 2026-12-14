@@ -1,5 +1,7 @@
 """Temporary review and confirmation for a provider's questions."""
 
+from copy import deepcopy
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QPlainTextEdit, QScrollArea, QStackedWidget, QVBoxLayout, QWidget
 
@@ -27,6 +29,8 @@ class QuestionDialog(QDialog):
             self.resize(min(620, available.width() - 40), min(680, available.height() - 80))
         else:
             self.resize(560, 440)
+        self._identity = deepcopy(self._request_identity(run))
+        self._verified = True
         self._expired = False
         self._reviewed = None
         self._submitting = False
@@ -37,7 +41,10 @@ class QuestionDialog(QDialog):
         heading = plain_label(f"{name} · {conversation}", "threadTitle")
         heading.setWordWrap(True)
         layout.addWidget(heading)
-        origin = plain_label(f"Run {run.get('id', '')}", "muted")
+        source = f"Conversation {run['conversation']}\nRun {run['id']} · Request {run['question_id']}"
+        if run.get("parent"):
+            source += f"\nParent run {run['parent']}"
+        origin = plain_label(source, "muted")
         origin.setWordWrap(True)
         layout.addWidget(origin)
         self.pages = QStackedWidget()
@@ -70,7 +77,15 @@ class QuestionDialog(QDialog):
         self.status = plain_label("", "muted")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self.defer_notice = plain_label(
+            "Review later clears your entries and leaves the request pending.", "muted"
+        )
+        self.defer_notice.setWordWrap(True)
+        layout.addWidget(self.defer_notice)
         buttons = QDialogButtonBox()
+        self.incomplete_button = buttons.addButton("First incomplete", QDialogButtonBox.ButtonRole.ActionRole)
+        self.incomplete_button.setAccessibleName("Go to the first incomplete answer")
+        self.incomplete_button.clicked.connect(self._focus_incomplete)
         review_label = "Review answers…" if self._multiple else "Review answer…"
         self.review_button = buttons.addButton(review_label, QDialogButtonBox.ButtonRole.ActionRole)
         self.review_button.clicked.connect(self._review)
@@ -81,9 +96,10 @@ class QuestionDialog(QDialog):
         self.send_button.clicked.connect(self._submit)
         later = buttons.addButton("Review later", QDialogButtonBox.ButtonRole.RejectRole)
         later.clicked.connect(self.reject)
-        for button in (self.review_button, self.back_button, self.send_button):
+        # Return in a choice field must never submit or discard the form.
+        for button in buttons.buttons():
             button.setAutoDefault(False)
-        later.setDefault(True)
+            button.setDefault(False)
         layout.addWidget(buttons)
         self.finished.connect(self.expire)
         self._update_controls()
@@ -115,6 +131,32 @@ class QuestionDialog(QDialog):
         scroll.setWidget(widget)
         return scroll
 
+    @staticmethod
+    def _request_identity(run):
+        return (
+            run.get("conversation"), run.get("id"), run.get("provider"), run.get("parent"),
+            run.get("question_id"), run.get("question_text"), run.get("question_options"),
+            run.get("question_fields"),
+        )
+
+    def verify(self, run):
+        """A changed prompt or option invalidates even a reused question ID."""
+        if self._expired:
+            return False
+        if run.get("status") != "question" or self._identity != self._request_identity(run):
+            self.expire()
+            return False
+        if not self._verified:
+            self._verified = True
+            self._update_controls()
+        return True
+
+    def suspend(self):
+        """Keep the user's draft during a temporary loss of request state."""
+        self._verified = False
+        self._submitting = False
+        self._update_controls()
+
     def expire(self, *_):
         """Disable submission and erase all reviewed and entered answers."""
         if self._expired:
@@ -143,20 +185,33 @@ class QuestionDialog(QDialog):
     def _answer_count(self, selections):
         return sum(field.valid(*selection) for field, selection in zip(self.fields, selections))
 
+    def _focus_incomplete(self):
+        if self._expired or not self._multiple or self.pages.currentWidget() is not self.entry:
+            return
+        for field in self.fields:
+            if not field.valid(*field.selection()):
+                field.focus_input()
+                self.entry.ensureWidgetVisible(field, 12, 40)
+                return
+
     def _update_controls(self):
         reviewing = self.pages.currentWidget() is self.preview
         answered = self._answer_count(self._selections())
         valid = not self._expired and answered == len(self.fields)
+        self.defer_notice.setVisible(not self._expired and not self._submitting)
+        self.incomplete_button.setVisible(self._multiple and not reviewing and not self._expired and not valid)
         self.review_button.setVisible(not reviewing)
         self.review_button.setEnabled(valid)
         self.back_button.setVisible(reviewing)
         self.back_button.setEnabled(not self._expired and not self._submitting)
         self.send_button.setVisible(reviewing)
-        self.send_button.setEnabled(reviewing and valid and not self._submitting)
+        self.send_button.setEnabled(reviewing and valid and self._verified and not self._submitting)
 
         message = ""
         if self._expired:
             message = "This question is no longer active."
+        elif not self._verified:
+            message = "Could not verify this question. Sending is paused until it can be checked again."
         elif self._submission_failed:
             message = "The answers could not be submitted. Try sending them again." if self._multiple else (
                 "The answer could not be submitted. Try sending it again."
@@ -197,7 +252,7 @@ class QuestionDialog(QDialog):
         self.fields[0].focus_input()
 
     def _submit(self):
-        if self._expired or self._submitting or self.pages.currentWidget() is not self.preview:
+        if self._expired or not self._verified or self._submitting or self.pages.currentWidget() is not self.preview:
             return
         selections = self._selections()
         if self._reviewed != selections or self._answer_count(selections) != len(self.fields):
