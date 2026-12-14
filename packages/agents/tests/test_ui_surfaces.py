@@ -2583,6 +2583,108 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("Could not load", usage.status.text())
         self.assertNotIn("sensitive", usage.status.text())
 
+    def test_worker_headings_open_the_exact_run_without_linking_message_text(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QTextCursor
+
+        cid = self.backend.create(draft="Keep this")
+        parent = self.backend.add_run(cid, status="success")
+        first = self.backend.add_run(cid, parent=parent["id"], worker_number=1)
+        second = self.backend.add_run(cid, parent=parent["id"], worker_number=2)
+        rows = self.backend.history[cid] = [
+            dict(parent, run=parent["id"], role="user", text="Lead task"),
+            dict(first, run=first["id"], role="user", text="First objective"),
+            dict(second, run=second["id"], role="tool", text="Worker 1 objective · Fake provider"),
+            dict(second, run=second["id"], role="assistant", text="Second result"),
+            dict(first, run=first["id"], role="assistant", text="First"),
+        ]
+        chat = self.show_view("chat", cid)
+        chat.run_panel.select_run(second["id"])
+        transcript = chat.transcript
+        document = transcript.document()
+        self.assertFalse(document.find("You · To").charFormat().isAnchor())
+        objective = document.find("Worker 1 objective")
+        self.assertTrue(objective.charFormat().isAnchor())
+        self.assertFalse(document.find("Worker 1 objective", objective).charFormat().isAnchor())
+        transcript.setFocus()
+        transcript.setTextCursor(objective)
+        QTest.keyClick(transcript, Qt.Key.Key_Return)
+        self.assertEqual(chat._run_transcript.run_id, first["id"])
+        chat._close_run_transcript()
+        tool = document.find("Worker 2 · Tool")
+        self.assertTrue(tool.charFormat().isAnchor())
+        self.assertFalse(tool.charFormat().fontUnderline())
+        self.assertTrue(document.find("Worker 2").charFormat().fontUnderline())
+        transcript.anchorClicked.emit(QUrl(tool.charFormat().anchorHref()))
+        self.assertEqual(chat._run_transcript.run_id, second["id"])
+        chat._close_run_transcript()
+
+        rows[-1]["text"] += " result"
+        chat.refresh()
+        self.assertFalse(document.find("First result").charFormat().isAnchor())
+        label = document.find("Fake provider · Worker 1")
+        link = label.charFormat().anchorHref()
+        self.assertTrue(link)
+        label.setPosition(label.selectionStart() + 2, QTextCursor.MoveMode.MoveAnchor)
+        transcript.setTextCursor(label)
+        transcript.ensureCursorVisible()
+        self.app.processEvents()
+        QTest.mouseClick(transcript.viewport(), Qt.MouseButton.LeftButton, pos=transcript.cursorRect(label).center())
+        dialog = chat._run_transcript
+        self.assertEqual(dialog.run_id, first["id"])
+        self.assertIn("First result", dialog.transcript.toPlainText())
+        self.assertNotIn("Second result", dialog.transcript.toPlainText())
+        self.assertFalse(dialog.transcript.document().find("Worker 1 objective").charFormat().isAnchor())
+        self.assertEqual(chat.run_panel.selected_run_id(), second["id"])
+        chat._close_run_transcript()
+        self.assertEqual(chat.composer.toPlainText(), "Keep this")
+        self.backend.history[cid] = rows[:1]
+        chat.refresh()
+        transcript.anchorClicked.emit(QUrl(link))
+        self.assertIsNone(chat._run_transcript)
+        self.assertFalse(self.backend.calls)
+
+    def test_worker_links_on_earlier_pages_and_search_hits_keep_the_original_run(self):
+        from PySide6.QtCore import QUrl
+
+        cid = self.backend.create(draft="Unsent")
+        worker = self.backend.add_run(cid, parent="lead", worker_number=3, status="success")
+        previous = dict(worker, role="assistant", run=worker["id"], text="Earlier reply", last_sequence=21)
+        current = dict(worker, role="tool", run=worker["id"], text="Done", first_sequence=22, has_earlier=True)
+
+        def page(conversation, *, before=None, run_id=None):
+            if run_id:
+                return [previous, current]
+            return [previous] if before else [current]
+
+        self.backend.messages = page
+        chat = self.show_view("chat", cid)
+        selections = []
+
+        def open_worker():
+            dialog = QApplication.activeModalWidget()
+            try:
+                selections.append(dialog.page.textCursor().selectedText())
+                label = dialog.page.document().find("Worker 3")
+                dialog.page.anchorClicked.emit(QUrl(label.charFormat().anchorHref()))
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+
+        QTimer.singleShot(0, open_worker)
+        chat.transcript.earlier_button.click()
+        self.assertEqual(chat._run_transcript.run_id, worker["id"])
+        chat._close_run_transcript()
+        hit = SimpleNamespace(
+            conversation=cid, run=worker["id"], sequence=21, match="reply", trailing_characters=0,
+        )
+        QTimer.singleShot(0, open_worker)
+        self.assertEqual(chat._open_message_match(hit), "")
+        self.assertEqual(chat._run_transcript.run_id, worker["id"])
+        self.assertEqual(selections, ["", "reply"])
+        self.assertEqual(chat.composer.toPlainText(), "Unsent")
+        self.assertFalse(self.backend.calls)
+
     def test_same_provider_workers_keep_dispatch_numbers_when_replies_arrive_in_reverse(self):
         cid = self.backend.create()
         parent = self.backend.add_run(cid, status="success")

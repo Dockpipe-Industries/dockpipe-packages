@@ -20,10 +20,11 @@ from ui_common import (
 class Transcript(QTextBrowser):
     """Render attributed messages while keeping the reader's scroll position."""
 
-    def __init__(self, *, open_run=None, open_preview=None, fold_diffs=True):
+    def __init__(self, *, open_run=None, open_worker=None, open_preview=None, fold_diffs=True):
         super().__init__()
         self._open_run = open_run
-        self._request_links = {}
+        self._open_worker = open_worker or open_run
+        self._run_links = {}
         self._open_preview = open_preview
         self._fold_diffs = fold_diffs
         self._preview_links = {}
@@ -83,9 +84,10 @@ class Transcript(QTextBrowser):
             self._open_preview(index)
             return
 
-        run = self._request_links.get(url.toString())
-        if run and self._open_run:
-            self._open_run(run)
+        target = self._run_links.get(url.toString())
+        if target:
+            open_run, run_id = target
+            open_run(run_id)
 
     def _has_request_link(self, message):
         return (
@@ -118,16 +120,36 @@ class Transcript(QTextBrowser):
         access = "Workspace write" if proposal.get("access") == "workspace_write" else "Read-only"
         return f"{text[:start]}Proposed worker · {name} · {access}\n{objective}"
 
-    def _insert_run_link(self, cursor, run, label):
+    def _run_link(self, run_id, open_run, style):
         self._next_link += 1
         link = f"request:{self._next_link}"
-        self._request_links[link] = run
-        anchor = self._body_format()
+        self._run_links[link] = open_run, run_id
+        anchor = QTextCharFormat(style)
         anchor.setAnchor(True)
         anchor.setAnchorHref(link)
+        return anchor
+
+    def _insert_run_link(self, cursor, run, label):
+        anchor = self._run_link(run, self._open_run, self._body_format())
         anchor.setFontUnderline(True)
         anchor.setForeground(self.palette().color(QPalette.ColorRole.Link))
         cursor.insertText(label, anchor)
+
+    def _insert_worker_heading(self, cursor, message, sender, title):
+        anchor = self._run_link(message["run"], self._open_worker, title)
+        anchor.setToolTip("Open this worker’s transcript")
+        # Keep the whole heading clickable. Only underline the worker name,
+        # which precedes the provider for objectives and follows it for replies.
+        label = worker_label(message)
+        start = sender.find(label) if message.get("role") == "user" else sender.rfind(label)
+        if start < 0:
+            cursor.insertText(sender, anchor)
+            return
+        cursor.insertText(sender[:start], anchor)
+        emphasis = QTextCharFormat(anchor)
+        emphasis.setFontUnderline(True)
+        cursor.insertText(label, emphasis)
+        cursor.insertText(sender[start + len(label):], anchor)
 
     def paintEvent(self, event):
         self._replies.paint_samples(self)
@@ -188,10 +210,12 @@ class Transcript(QTextBrowser):
             return
         dialog = EarlierMessages(
             self, self._loader, self._conversation, self._messages[0]["first_sequence"],
-            self._provider_details,
+            self._provider_details, link_workers=self._open_worker is not None,
         )
         try:
             dialog.exec()
+            if dialog.worker_run and self._conversation == dialog.conversation:
+                self._open_worker(dialog.worker_run)
         finally:
             dialog.deleteLater()
 
@@ -314,7 +338,7 @@ class Transcript(QTextBrowser):
 
     def _rebuild(self, messages, providers):
         self.selection_generation += 1
-        self._request_links.clear()
+        self._run_links.clear()
         self._preview_links.clear()
         self._body_starts.clear()
         self._folded_messages.clear()
@@ -356,7 +380,11 @@ class Transcript(QTextBrowser):
                 cursor.insertBlock(title_block, title)
             else:
                 cursor.setBlockFormat(title_block)
-            cursor.insertText(sender, title)
+            run_id = message.get("run")
+            if self._open_worker and run_id and self._is_worker(message):
+                self._insert_worker_heading(cursor, message, sender, title)
+            else:
+                cursor.insertText(sender, title)
 
             body_block = QTextBlockFormat()
             body_block.setTopMargin(6)
@@ -441,11 +469,14 @@ class Transcript(QTextBrowser):
         fields = ("role", "provider", "run", "parent", "worker_number", "source", "read_only", "first_sequence", "has_earlier")
         return all(first.get(field) == second.get(field) for field in fields)
 
+    def _is_worker(self, message):
+        return bool(message.get("parent")) or message.get("run") in self._workers
+
     def _sender(self, message, providers):
         role = message.get("role")
         provider_id = message.get("provider")
         name = provider_name(providers, provider_id)
-        is_worker = bool(message.get("parent")) or message.get("run") in self._workers
+        is_worker = self._is_worker(message)
         if message.get("source") == "compact" and role == "user":
             return f"Context action · {name}"
         if message.get("source") == "review" and role in ("user", "assistant"):
@@ -658,7 +689,7 @@ class RunTranscript(QDialog):
 class EarlierMessages(QDialog):
     """Browse earlier local history without growing the live transcript."""
 
-    def __init__(self, parent, loader, conversation, before, providers, match=None):
+    def __init__(self, parent, loader, conversation, before, providers, match=None, *, link_workers=False):
         super().__init__(parent)
         self.setWindowTitle("Message match" if match else "Earlier messages")
         self.resize(720, 540)
@@ -670,7 +701,8 @@ class EarlierMessages(QDialog):
         layout = QVBoxLayout(self)
         self.status = plain_label("", "muted")
         layout.addWidget(self.status)
-        self.page = Transcript()
+        self.worker_run = None
+        self.page = Transcript(open_worker=self._choose_worker if link_workers else None)
         layout.addWidget(self.page, 1)
         controls = QHBoxLayout()
         self.older = QPushButton("Earlier")
@@ -690,6 +722,10 @@ class EarlierMessages(QDialog):
         if match and not self.open_error and not self.page.select_last_message_match(match):
             self.open_error = "The matched message is no longer available."
             self.status.setText(self.open_error)
+
+    def _choose_worker(self, run_id):
+        self.worker_run = run_id
+        self.accept()
 
     def _older(self):
         if self.next_cursor is not None:

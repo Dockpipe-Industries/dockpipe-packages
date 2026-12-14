@@ -1000,6 +1000,12 @@ different threshold. It leaves running work alone. A single call can exceed
 the threshold. Lead calls, summaries and other lead turns have separate usage.
 This setting cannot cap provider charges.
 
+Click a worker heading in chat to open that worker’s transcript. This also
+works on earlier pages and in the message preview from search. Each link
+follows the original run, even when two workers use the same provider or
+another worker needs attention. Opening the transcript leaves your draft
+and the selection in **Activity** alone.
+
 In **Activity**, double-click a run or select it and press Enter to follow
 its local transcript in a separate window. You can also use **Chat options
 → View selected run…**. It shows that run’s objective, messages and tool

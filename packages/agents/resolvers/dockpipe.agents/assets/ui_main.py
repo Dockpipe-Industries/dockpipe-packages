@@ -2177,12 +2177,15 @@ class ConversationWindow(AgentsSurface):
             return "The chat could not be opened. Your current draft and settings are still available."
 
         dialog = EarlierMessages(
-            self, self.backend.messages, hit.conversation, hit.sequence + 1, self._providers, match=hit,
+            self, self.backend.messages, hit.conversation, hit.sequence + 1, self._providers,
+            match=hit, link_workers=True,
         )
         try:
             if dialog.open_error:
                 return dialog.open_error
             dialog.exec()
+            if dialog.worker_run and self.conversation_id == dialog.conversation:
+                self._open_run_transcript(dialog.worker_run)
         finally:
             dialog.deleteLater()
         return ""
