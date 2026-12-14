@@ -557,7 +557,11 @@ a change. Patches longer than eight lines or 480 characters appear as
 a single **Review patch** link in chat. Ctrl+F expands the recorded text
 while you search. Run transcripts keep the full recorded text. Click **Diff
 update** or **Plan update** there to review only that run’s updates, even
-when the main chat has moved on. You can compare files and review eligible
+when the main chat has moved on. **Review diff…** in the run header opens
+its latest recorded patch, even when the update is on an earlier page.
+Agents looks up that patch in local history without loading the intervening
+messages or reading the workspace file. The shortcut stays hidden when
+the run has no recorded diff. You can compare files and review eligible
 changes for Apply or Revert from the same dialog. To revise the latest plan
 across all runs, use the main conversation. Worker updates show the same worker
 number as the transcript. The file confirmation repeats the selected update

@@ -119,6 +119,85 @@ class ActivityPreviewTests(unittest.TestCase):
         self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
         self.assertFalse(backend.calls)
 
+    def test_run_diff_shortcut_keeps_an_earlier_worker_patch_out_of_the_live_page(self):
+        backend = FakeBackend()
+        cid = backend.create(draft="Keep this draft")
+        worker = backend.add_run(
+            cid, provider="codex", parent="lead", worker_number=2, read_only=False, status="success",
+        )
+        row = dict(worker, role="assistant", run=worker["id"], text="Done.", has_earlier=True, first_sequence=42)
+        backend.history[cid] = [row]
+        body = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new"
+        backend.latest_run_diff = Mock(return_value=(15, body))
+        backend.review_diff = Mock()
+        backend.save_diff = Mock()
+        chat = create_window(backend, "chat", cid)
+        self.addCleanup(chat.close)
+        chat.show()
+        chat._open_run_transcript(worker["id"])
+        dialog = chat._run_transcript
+        self.assertTrue(dialog.review_diff.isVisible())
+        self.assertFalse(dialog.review_diff.autoDefault())
+        self.assertNotIn(body, dialog.transcript.toPlainText())
+        self.assertNotIn(body, chat.transcript.toPlainText())
+        self.assertEqual(chat._activity_previews, [])
+        chat.refresh()
+        backend.latest_run_diff.assert_called_once_with(cid, worker["id"])
+        opened = []
+
+        def capture(viewer):
+            opened.append(viewer)
+            return viewer.DialogCode.Rejected
+
+        with patch.object(ActivityPreviewDialog, "exec", capture):
+            dialog.review_diff.click()
+            viewer, = opened
+            self.addCleanup(viewer.close)
+            self.assertIn("Worker 2", viewer.selector.currentText())
+            self.assertEqual(viewer.diff.toPlainText(), body)
+            backend.review_diff.assert_not_called()
+            prepare, save = viewer.edit_file(viewer.previews[0], 1, True, None)
+            prepare(None)
+            backend.review_diff.assert_called_once_with(cid, worker["id"], body, 1, True, hunk=None, workspace_path=None)
+            dialog.review_diff.pressed.emit()
+            backend.history[cid].append(dict(row, role="tool", text="Diff update\n+newer", first_sequence=43))
+            chat.refresh()
+            dialog.review_diff.clicked.emit()
+            self.assertEqual(opened, [viewer])
+            with self.assertRaisesRegex(ValueError, "update changed"):
+                save()
+            dialog.review_diff.click()
+            self.assertEqual(opened[1].diff.toPlainText(), "+newer")
+            self.addCleanup(opened[1].close)
+            backend.history[cid].clear()
+            chat.refresh()
+            self.assertTrue(dialog.review_diff.isHidden())
+        backend.save_diff.assert_not_called()
+        self.assertFalse(backend.calls)
+        self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
+
+    def test_run_diff_shortcut_never_offers_a_write_for_an_earlier_read_only_patch(self):
+        backend = FakeBackend()
+        cid = backend.create()
+        run = backend.add_run(cid, provider="codex", read_only=True, status="success")
+        row = dict(run, run=run["id"], role="assistant", text="Done.", has_earlier=True, first_sequence=10)
+        backend.history[cid] = [row]
+        backend.latest_run_diff = Mock(return_value=(11, "+newer than the page"))
+        chat = create_window(backend, "chat", cid)
+        self.addCleanup(chat.close)
+        chat.show()
+        chat._open_run_transcript(run["id"])
+        dialog = chat._run_transcript
+        self.assertTrue(dialog.review_diff.isHidden())
+        backend.latest_run_diff.return_value = (5, "+earlier")
+        row["first_sequence"] = 12
+        chat.refresh()
+        self.assertTrue(dialog.review_diff.isVisible())
+        preview, = dialog.previews
+        self.assertEqual(preview.body, "+earlier")
+        self.assertFalse(preview.writable_run)
+        self.assertFalse(backend.calls)
+
     def test_run_transcript_reviews_its_own_patch_outside_the_main_chat_page(self):
         backend = FakeBackend()
         cid = backend.create(draft="Unsent")

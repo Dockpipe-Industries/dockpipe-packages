@@ -7,7 +7,7 @@ from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QPushButton, QTextBrowser, QVBoxLayout
 
-from ui_activity_preview import activity_heading, activity_previews
+from ui_activity_preview import ActivityPreview, activity_heading, activity_previews
 from ui_reply_highlight import ReplyHighlighter
 from ui_request import PendingRequest, question_label
 from ui_steering import SteerButton
@@ -538,6 +538,15 @@ class RunTranscript(QDialog):
         self.request_button.hide()
         self.request_button.pressed.connect(self._remember_request)
         self.request_button.clicked.connect(self._open_request)
+        self._latest_diff = None
+        self._pressed_diff = None
+        self.review_diff = QPushButton("Review diff…")
+        self.review_diff.setAutoDefault(False)
+        self.review_diff.setToolTip("Review the latest recorded diff from this run.")
+        self.review_diff.hide()
+        self.review_diff.pressed.connect(self._remember_diff)
+        self.review_diff.clicked.connect(self._open_diff)
+        header.addWidget(self.review_diff)
         header.addWidget(self.request_button)
         layout.addLayout(header)
         self.scope = plain_label("", "muted")
@@ -575,6 +584,41 @@ class RunTranscript(QDialog):
     def _load(self, conversation, before=None):
         return self.backend.messages(conversation, before=before, run_id=self.run_id)
 
+    def _remember_diff(self):
+        self._pressed_diff = self._latest_diff
+
+    def _open_diff(self):
+        pressed = self._pressed_diff
+        self._pressed_diff = None
+        if pressed and pressed == self._latest_diff and self.isVisible():
+            self.preview_requested.emit(pressed.message_index)
+
+    def _earlier_diff(self, run, providers, first):
+        if run["provider"] != "codex" or not first.get("has_earlier"):
+            return None
+        previous = self.backend.latest_run_diff(self.conversation, self.run_id)
+        if not previous:
+            return None
+        sequence, body = previous
+        # A newer event can arrive between the page read and this lookup.
+        if not body or sequence >= first["first_sequence"]:
+            return None
+
+        title = f"Earlier diff · {provider_name(providers, run['provider'])}"
+        if run.get("parent"):
+            title += f" · {worker_label(run)}"
+        writable = self.run_id if run.get("read_only", True) == 0 else ""
+        return ActivityPreview(title, "diff", body, writable_run=writable)
+
+    def _update_previews(self, messages, providers, run):
+        self.previews = activity_previews(messages, providers)
+        self._latest_diff = next((item for item in self.previews if item.kind == "diff"), None)
+        if self._latest_diff is None and messages:
+            self._latest_diff = self._earlier_diff(run, providers, messages[0])
+            if self._latest_diff:
+                self.previews.append(self._latest_diff)
+        self.review_diff.setVisible(self._latest_diff is not None)
+
     def _remember_request(self):
         self._pressed_request = self._request
 
@@ -608,7 +652,7 @@ class RunTranscript(QDialog):
         settings = requested_settings_label(run.get("requested_model"), run.get("requested_reasoning"))
         self.scope.setText(f"{scope}\n{settings}")
         if self.transcript.update_messages(self.conversation, messages, providers, set()):
-            self.previews = activity_previews(messages, providers)
+            self._update_previews(messages, providers, run)
 
 
 class EarlierMessages(QDialog):

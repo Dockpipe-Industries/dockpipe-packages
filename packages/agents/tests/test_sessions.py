@@ -800,6 +800,40 @@ class ConversationTests(unittest.TestCase):
             self.backend.append(rid, "assistant", "x" * 70000)
             self.assertEqual(self.backend._final_answer_line(rid), "")
 
+    def test_latest_run_diff_seeks_past_a_full_page_without_reading_sibling_output(self):
+        with self.backend.db:
+            lead = self.backend.add_run(self.cid, "first", "lead")
+            worker = self.backend.add_run(self.cid, "codex", "write", lead, "worker")
+            self.backend.append(worker, "tool", "Diff update\n+first")
+            self.backend.append(worker, "tool", "Diff update\n+last")
+            self.backend.append(worker, "assistant", "Diff update\n+not a tool")
+            for _ in range(4001):
+                self.backend.append(worker, "tool", "Progress")
+            sibling = self.backend.add_run(self.cid, "codex", "another", lead, "worker")
+            self.backend.append(sibling, "tool", "Diff update\n+sibling")
+            self.backend.append(lead, "tool", "Diff update\n+wrong provider")
+            self.backend.db.execute("UPDATE runs SET status='success'")
+
+        page = self.backend.messages(self.cid, run_id=worker)
+        self.assertTrue(page[0]["has_earlier"])
+        self.assertTrue(all(row["text"] == "Progress" for row in page))
+        other = self.backend.create()
+        self.assertIsNone(self.backend.latest_run_diff(other, worker))
+        self.assertIsNone(self.backend.latest_run_diff(self.cid, lead))
+
+        # Recreate the sparse index from a history written before this feature.
+        with self.backend.db:
+            self.backend.db.execute("DROP INDEX run_diff_updates")
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.backend.db.set_progress_handler(lambda: 1, 1000)
+        try:
+            sequence, body = self.backend.latest_run_diff(self.cid, worker)
+        finally:
+            self.backend.db.set_progress_handler(None, 0)
+        self.assertLess(sequence, page[0]["first_sequence"])
+        self.assertEqual(body, "+last")
+
     def test_transcript_pages_can_reassemble_fragmented_reply(self):
         with self.backend.db:
             rid = self.backend.add_run(self.cid, "first", "original prompt")

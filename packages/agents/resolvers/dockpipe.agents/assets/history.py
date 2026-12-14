@@ -19,6 +19,10 @@ SEARCH_ROWS = 40_000
 SEARCH_CHARACTERS = 16_000_000
 SEARCH_SECONDS = 2
 
+# Share the exact predicate with the partial index so older patches remain
+# reachable without scanning every later tool event during a UI refresh.
+RUN_DIFF_FILTER = "role='tool' AND text GLOB 'Diff update\n*'"
+
 # Match the dispatch order used by preview_summary, including siblings
 # outside the current transcript page or the recent activity window.
 WORKER_NUMBER = """
@@ -283,6 +287,10 @@ class History:
         self.db.execute("""
             CREATE INDEX IF NOT EXISTS transcript_page ON messages(transcript, sequence)
         """)
+        self.db.execute(f"""
+            CREATE INDEX IF NOT EXISTS run_diff_updates ON messages(run, sequence)
+            WHERE {RUN_DIFF_FILTER}
+        """)
         self.db.execute("""
             CREATE TRIGGER IF NOT EXISTS index_message AFTER INSERT ON messages
             WHEN NEW.transcript IS NULL
@@ -404,6 +412,20 @@ class History:
             if run["conversation"] != cid:
                 raise ValueError("The task is no longer in this conversation.")
             return dict(run)
+
+    def latest_run_diff(self, cid, run_id):
+        """Read only the most recent Codex tool patch for this conversation and run."""
+        with self.lock:
+            row = self.db.execute(f"""
+                SELECT sequence, text FROM messages INDEXED BY run_diff_updates
+                CROSS JOIN runs AS r ON r.id=messages.run
+                WHERE messages.run=? AND transcript=? AND r.conversation=messages.transcript
+                  AND r.provider='codex' AND {RUN_DIFF_FILTER}
+                ORDER BY sequence DESC LIMIT 1
+            """, (run_id, cid)).fetchone()
+        if row is None:
+            return None
+        return row["sequence"], row["text"].removeprefix("Diff update\n")
 
     def last_prompt(self, cid):
         with self.lock:
