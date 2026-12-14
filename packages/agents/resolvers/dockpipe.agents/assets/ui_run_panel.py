@@ -109,7 +109,9 @@ class RunPanel(QWidget):
         for run in runs:
             name = provider_name(providers, run["provider"])
             kind = "Worker" if run.get("parent") else "Turn"
-            if run.get("source") == "review":
+            if run.get("detached_review"):
+                kind = "Detached review"
+            elif run.get("source") == "review":
                 kind = "Read-only review"
             values = (
                 f"{name} · {kind}",
@@ -176,7 +178,8 @@ class RunPanel(QWidget):
         self.answer_button.setVisible(bool(run.get("question_id")) and status == "question")
         question_fields = run.get("question_fields") or ()
         self.answer_button.setText("Answer questions…" if len(question_fields) > 1 else "Answer question…")
-        self.steer.setVisible("steer" in capabilities and status == "running" and run.get("source") != "review")
+        review = run.get("source") == "review" or run.get("detached_review")
+        self.steer.setVisible("steer" in capabilities and status == "running" and not review)
         self.stop.setVisible(status in STOPPABLE_STATUSES)
         if status == "approval":
             details = "Review the request to see the action and its scope."

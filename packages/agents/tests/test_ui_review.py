@@ -7,6 +7,7 @@ from test_ui_surfaces import QApplication, FakeBackend, QTimer, create_window
 
 from PySide6.QtWidgets import QDialog
 
+from backend import ReviewHistory
 from ui_composer import editor_text
 from ui_review import CodeReviewDialog
 
@@ -22,6 +23,8 @@ class CodeReviewTests(unittest.TestCase):
         self.provider["capabilities"].extend(("review", "read_only"))
         self.backend.review = Mock()
         self.cid = self.backend.create()
+        self.history = ReviewHistory(self.cid, "fake", "", "")
+        self.backend.review_history = Mock(return_value=self.history)
         self.chat = create_window(self.backend, "chat", self.cid)
         self.chat.show()
         self.addCleanup(self.chat.close)
@@ -95,7 +98,7 @@ class CodeReviewTests(unittest.TestCase):
         self.assertTrue(self.chat.run_panel.delegate_button.isEnabled())
         self.chat.composer.setPlainText("Keep pending draft")
 
-        def mark_review(cid, lead, target, *, expected_settings):
+        def mark_review(cid, lead, target, *, expected_settings, expected_history):
             run = self.backend.add_run(cid, source="review")
             self.backend.history[cid] = [
                 {"role": "user", "source": "review", "provider": lead, "run": run["id"], "text": "Requested review."},
@@ -107,8 +110,10 @@ class CodeReviewTests(unittest.TestCase):
         with patch("ui_main.confirm_text", return_value=True) as confirm:
             self.chat.start_review.trigger()
         self.backend.review.assert_called_once_with(
-            self.cid, "fake", {"type": "uncommittedChanges"}, expected_settings=("", "")
+            self.cid, "fake", {"type": "uncommittedChanges"},
+            expected_settings=("", ""), expected_history=self.history,
         )
+        self.assertIn("New read-only thread", confirm.call_args.args[3])
         self.assertIn("Model · Provider default", confirm.call_args.args[3])
         self.assertIn("Fake provider", confirm.call_args.args[2])
         self.assertIn("read-only mode", confirm.call_args.args[2])
@@ -127,6 +132,53 @@ class CodeReviewTests(unittest.TestCase):
         self.assertIn("Read-only review", panel.runs.currentItem().text(0))
         self.assertFalse(panel.steer.isVisible())
         self.assertFalse(panel.delegate_button.isEnabled())
+
+    def test_review_confirmation_names_the_existing_read_only_thread(self):
+        history = ReviewHistory(self.cid, "fake", "native-123", "run-123")
+        self.backend.review_history.return_value = history
+        self.choose_uncommitted_scope()
+        with patch("ui_main.confirm_text", return_value=True) as confirm:
+            self.chat.start_review.trigger()
+        self.assertIn("Resume read-only thread · native-123", confirm.call_args.args[3])
+        self.assertEqual(self.backend.review.call_args.kwargs["expected_history"], history)
+
+    def test_detached_review_confirms_copy_before_opening_the_child_chat(self):
+        self.provider["capabilities"].extend(("detached_review", "resume", "thread_fork", "fork_recovery"))
+        history = ReviewHistory(self.cid, "fake", "readonly-parent", "lead-run")
+        self.backend.review_history.return_value = history
+        self.chat.refresh()
+        self.chat.composer.setPlainText("Keep in original")
+        self.backend.review.side_effect = lambda *args, **kwargs: self.backend.create()
+        observed = []
+
+        def choose_detached():
+            dialog = QApplication.activeModalWidget()
+            observed.append((dialog.detached.isVisible(), dialog.detached.isChecked()))
+            dialog.detached.setChecked(True)
+            dialog.scope.setCurrentIndex(dialog.scope.findData("uncommittedChanges"))
+            dialog.review_button.click()
+
+        QTimer.singleShot(0, choose_detached)
+        with patch("ui_main.confirm_text", return_value=True) as confirm:
+            self.chat.start_review.trigger()
+        self.assertEqual(observed, [(True, False)])
+        self.assertIn("Copy read-only thread · readonly-parent", confirm.call_args.args[3])
+        self.assertIn("keep the copy", confirm.call_args.args[2])
+        self.backend.review.assert_called_once_with(
+            self.cid, "fake", {"type": "uncommittedChanges"},
+            expected_settings=("", ""), expected_history=history, detached=True,
+        )
+        self.assertNotEqual(self.chat.conversation_id, self.cid)
+        source = next(row for row in self.backend.state["conversations"] if row["id"] == self.cid)
+        self.assertEqual(source["draft"], "Keep in original")
+
+    def test_review_stops_when_history_cannot_be_verified(self):
+        self.backend.review_history.side_effect = ValueError("History unavailable")
+        with patch("ui_main.confirm_text") as confirm:
+            self.chat.start_review.trigger()
+        confirm.assert_not_called()
+        self.backend.review.assert_not_called()
+        self.assertIn("History unavailable", self.chat.flash.text())
 
     def test_review_does_not_run_after_model_change_during_confirmation(self):
         self.provider["capabilities"].append("model")
@@ -181,7 +233,7 @@ class CodeReviewTests(unittest.TestCase):
         self.assertTrue(self.chat.capture_output.isVisible())
         self.chat.capture_output.setChecked(True)
 
-        def mark_review(cid, expected_lead, target, *, expected_settings=None):
+        def mark_review(cid, expected_lead, target, *, expected_settings, expected_history):
             self.backend.add_run(cid, source="review")
 
         self.backend.review.side_effect = mark_review
@@ -189,7 +241,8 @@ class CodeReviewTests(unittest.TestCase):
         with patch("ui_main.confirm_text", return_value=True):
             self.chat.start_review.trigger()
         self.backend.review.assert_called_once_with(
-            self.cid, "fake", {"type": "uncommittedChanges"}, expected_settings=("", ""),
+            self.cid, "fake", {"type": "uncommittedChanges"},
+            expected_settings=("", ""), expected_history=self.history,
         )
         self.assertTrue(self.chat.capture_output.isHidden())
         self.assertTrue(self.chat.capture_output.isChecked())

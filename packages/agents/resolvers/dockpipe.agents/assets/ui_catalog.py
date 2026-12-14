@@ -19,13 +19,14 @@ from ui_common import BACKEND_ERRORS, plain_label
 
 
 SNAPSHOT_SECTIONS = {
-    "usage", "account_tokens", "model_provider_capabilities", "config_requirements", "permission_profiles", "feature_flags",
+    "usage", "account_tokens", "model_provider_capabilities", "config_requirements", "permission_profiles", "feature_flags", "hooks",
 }
 
 CATALOG_SECTIONS = {
     "config_requirements": "Managed requirements",
     "permission_profiles": "Permission profiles",
     "feature_flags": "Feature flags",
+    "hooks": "Hooks",
     "models": "Models and reasoning",
     "model_provider_capabilities": "Model provider capabilities",
     "account": "Account",
@@ -117,6 +118,14 @@ class ProviderCatalogDialog(QDialog):
         if section in SNAPSHOT_SECTIONS:
             self.entries.hide()
             self.details.setAccessibleName("Provider usage snapshot")
+        if section == "hooks":
+            self.details.setAccessibleName("Workspace hooks")
+            scope = plain_label(
+                "Workspace hooks excluding plugins. Enabled hooks can still require trust. "
+                "Commands, paths and diagnostic messages are omitted.", "muted"
+            )
+            scope.setWordWrap(True)
+            layout.insertWidget(1, scope)
         if section == "feature_flags":
             self.details.setAccessibleName("Feature flags")
             self.flag_filter = QLineEdit()

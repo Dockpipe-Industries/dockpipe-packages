@@ -523,7 +523,21 @@
     {
       "id": "ClientRequest:hooks/list",
       "schema_file": "ClientRequest.json",
-      "operation": "hooks/list"
+      "operation": "hooks/list",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Hooks",
+      "test": "packages/agents/tests/test_ui_surfaces.py and packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/inspection_test.go",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "Workspace hooks"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "hooks/list"
+        }
+      ],
+      "limitation": "Read-only metadata for up to 63 hooks in the current workspace with plugins disabled. No commands, paths, diagnostic text, editing or trust changes."
     },
     {
       "id": "ClientRequest:initialize",
@@ -718,7 +732,7 @@
         }
       ],
       "test": "tests/test_ui_review.py test_uncommitted_review_confirms_scope_without_changing_draft",
-      "limitation": "Read-only inline review on the lead thread. No detached review, steering or interactive input."
+      "limitation": "Detached delivery requires an existing read-only parent. No steering or interactive input."
     },
     {
       "id": "ClientRequest:skills/config/write",
@@ -1098,7 +1112,22 @@
     {
       "id": "ServerRequest:item/permissions/requestApproval",
       "schema_file": "ServerRequest.json",
-      "operation": "item/permissions/requestApproval"
+      "operation": "item/permissions/requestApproval",
+      "status": "missing",
+      "ui": "Chat transcript > Codex status > automatic denial",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestBridgeExplainsAutomaticPermissionDenial",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/main.go",
+          "literal": "No permissions were granted."
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/approval.go",
+          "literal": "item/permissions/requestApproval"
+        }
+      ],
+      "supported_route": "Automatic denial with empty permissions and a fixed status message.",
+      "limitation": "The shared contract permits only denial. Interactive review and granting an explicit subset are unavailable."
     },
     {
       "id": "ServerRequest:item/tool/call",
@@ -1242,12 +1271,40 @@
     {
       "id": "ServerNotification:hook/completed",
       "schema_file": "ServerNotification.json",
-      "operation": "hook/completed"
+      "operation": "hook/completed",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Hook",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestHookProgressSurvivesEarlyDeliveryAndKeepsTheReply",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"hook/completed\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/hook_progress.go",
+          "literal": "Hook · "
+        }
+      ],
+      "limitation": "Fixed event and status labels on matching active turns only. No paths, output entries or thread-only notices. Native hook execution unqualified."
     },
     {
       "id": "ServerNotification:hook/started",
       "schema_file": "ServerNotification.json",
-      "operation": "hook/started"
+      "operation": "hook/started",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Hook",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestHookProgressSurvivesEarlyDeliveryAndKeepsTheReply",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"hook/started\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/hook_progress.go",
+          "literal": "Hook · "
+        }
+      ],
+      "limitation": "Fixed event and status labels on matching active turns only. No paths, output entries or thread-only notices. Native hook execution unqualified."
     },
     {
       "id": "ServerNotification:item/agentMessage/delta",
@@ -1309,12 +1366,32 @@
     {
       "id": "ServerNotification:item/fileChange/outputDelta",
       "schema_file": "ServerNotification.json",
-      "operation": "item/fileChange/outputDelta"
+      "operation": "item/fileChange/outputDelta",
+      "status": "version-gated",
+      "ui": "No textual output. Use the file change item and patch updates.",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestBridgeReviewsOnlyTheLatestPatch and TestLegacyFileOutputCannotAttachToAnotherTool",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"item/fileChange/outputDelta\""
+        }
+      ],
+      "limitation": "The 0.144.1 schema marks this notification deprecated and no longer emitted. Correlated legacy text is discarded."
     },
     {
       "id": "ServerNotification:item/fileChange/patchUpdated",
       "schema_file": "ServerNotification.json",
-      "operation": "item/fileChange/patchUpdated"
+      "operation": "item/fileChange/patchUpdated",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > File change and Activity > Review",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestBridgeReviewsOnlyTheLatestPatch",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"item/fileChange/patchUpdated\""
+        }
+      ],
+      "limitation": "One progress label per file item. Only the latest complete proposal can be reviewed. No proof of a write."
     },
     {
       "id": "ServerNotification:item/mcpToolCall/progress",
@@ -1677,7 +1754,7 @@
       "operation": "turn/diff/updated",
       "status": "implemented",
       "ui": "Transcript tool text preview",
-      "limitation": "Bounded readonly text preview is routed through tool activity; no interactive plan editing, diff apply/revert or native evidence.",
+      "limitation": "Bounded diff preview through tool activity. Apply, revert and full native qualification remain open.",
       "anchors": [
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
@@ -1696,7 +1773,7 @@
       "operation": "turn/plan/updated",
       "status": "implemented",
       "ui": "Transcript tool text preview",
-      "limitation": "Bounded readonly text preview is routed through tool activity; no interactive plan editing, diff apply/revert or native evidence.",
+      "limitation": "The latest structured plan supports local revisions for a follow-up. The provider owns reported progress.",
       "anchors": [
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
@@ -1879,14 +1956,14 @@
       "ui": "Transcript plan update text preview",
       "test": "README.md native matrix: plans",
       "supported_route": "turn/plan/updated",
-      "limitation": "Structured plan steps support selection and draft quotes. Direct plan editing and complete desktop qualification remain open."
+      "limitation": "Structured steps support draft quotes and editable proposals. Native mutation of provider progress and complete desktop qualification remain open."
     },
     {
       "id": "desktop:review",
       "operation": "review/start",
       "ui": "Chat options > Start code review",
       "test": "README.md native matrix: review",
-      "limitation": "Read-only inline review on the lead thread. No detached review, steering or interactive input.",
+      "limitation": "Detached reviews copy a saved read-only thread. No steering or interactive input.",
       "anchors": [
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
@@ -1897,7 +1974,7 @@
           "symbol": "review"
         }
       ],
-      "supported_route": "Review the working tree, a branch comparison, one commit or custom instructions and show the result in chat."
+      "supported_route": "Confirm an inline or detached read-only review, recheck local history and review the working tree, a branch comparison, one commit or custom instructions in chat."
     },
     {
       "id": "desktop:tools-terminal",
@@ -1916,10 +1993,10 @@
     {
       "id": "desktop:files-diffs",
       "operation": "turn/diff/updated + fs/readFile",
-      "ui": "Transcript diff update text preview",
+      "ui": "Review plans and diffs > Select a file section > View current file",
       "test": "README.md native matrix: files-diffs",
       "supported_route": "turn/diff/updated",
-      "limitation": "Bounded diff previews support hunk selection and draft quotes. Full file viewer, reviewed apply/revert and native proof remain missing."
+      "limitation": "File section and hunk quotes plus explicit paged local UTF-8 comparison for matching Git paths. Reviewed apply/revert and full native proof remain open."
     },
     {
       "id": "desktop:approvals",
@@ -2022,7 +2099,7 @@
     },
     {
       "id": "desktop:settings",
-      "operation": "config/read + config/value/write + configRequirements/read + experimentalFeature/list",
+      "operation": "config/read + config/value/write + configRequirements/read + experimentalFeature/list + hooks/list",
       "ui": "Workspace settings > Set default lead and Provider catalog > Managed requirements",
       "test": "README.md native matrix: settings",
       "anchors": [
@@ -2031,7 +2108,7 @@
           "symbol": "_set_default_lead"
         }
       ],
-      "limitation": "Local preferences, retention review, managed policy and feature flag snapshots are available. Full provider configuration and editing remain open."
+      "limitation": "Local preferences, retention review, managed policy, hook metadata and feature flag snapshots are available. Full provider configuration and editing remain open."
     },
     {
       "id": "cli:resume",
@@ -2064,7 +2141,7 @@
           "symbol": "review"
         }
       ],
-      "supported_route": "The App Server performs inline reviews from chat."
+      "supported_route": "The App Server performs inline and detached reviews from chat."
     },
     {
       "id": "cli:auth-doctor",
@@ -2170,8 +2247,12 @@
       "operation": "turn/plan/updated",
       "ui": "Chat options > Review plans and diffs",
       "test": "README.md native matrix: plan-preview",
-      "limitation": "Read-only preview with selection and explicit draft quotes. Full native desktop qualification remains open.",
+      "limitation": "Revise the latest structured plan in a draft. Sending requires a separate action. Full native desktop qualification remains open.",
       "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_plan_revision.py",
+          "literal": "class PlanRevisionDialog("
+        },
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
           "literal": "\"turn/plan/updated\""

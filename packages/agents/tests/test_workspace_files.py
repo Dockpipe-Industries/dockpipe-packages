@@ -51,6 +51,45 @@ print(json.dumps({"type": "done", "status": "success"}))
         self.assertEqual(self.backend.workspace_file_text(name), "é" * 16384)
         self.assertEqual(list(self.backend.db.iterdump()), before)
 
+    def test_comparison_pages_preserve_utf8_and_crlf_without_expanding_attachments(self):
+        path = self.folder / "text"
+        before = list(self.backend.db.iterdump())
+        for char in ("🌱", "中", "é", "\r\n"):
+            for split in range(1, len(char.encode())):
+                with self.subTest(char=char, split=split):
+                    text = "a" * (32768 - split) + char + "b" * 32768
+                    path.write_bytes(text.encode())
+                    first = self.backend.workspace_file_page("src/text", index=0, version=None)
+                    self.assertEqual(first.count, 3)
+                    self.assertEqual(first.text, "a" * (32768 - split))
+                    pages = [
+                        self.backend.workspace_file_page("src/text", index=index, version=first.version)
+                        for index in (2, 1, 0)
+                    ]
+                    self.assertEqual("".join(page.text for page in reversed(pages)), text)
+                    with self.assertRaises(ValueError):
+                        self.backend.workspace_file_text("src/text")
+        self.assertEqual(list(self.backend.db.iterdump()), before)
+
+    def test_comparison_rejects_changed_file_and_invalid_pages(self):
+        path = self.folder / "text"
+        path.write_bytes(b"x" * 32768 + b"end")
+        first = self.backend.workspace_file_page("src/text", index=0, version=None)
+        self.assertEqual(first.text, "x" * 32768)
+        for index in (-1, 2, True, 0.5):
+            with self.assertRaises(ValueError):
+                self.backend.workspace_file_page("src/text", index=index, version=first.version)
+        path.write_bytes(b"x" * 32768 + b"changed")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.workspace_file_page("src/text", index=1, version=first.version)
+        for suffix in (b"\x00", b"\xff", b"\xf0\x9f", b"\x80" * 4):
+            path.write_bytes(b"x" * 32768 + suffix)
+            with self.assertRaises(ValueError):
+                self.backend.workspace_file_page("src/text", index=1, version=None)
+        path.write_bytes(b"")
+        empty = self.backend.workspace_file_page("src/text", index=0, version=None)
+        self.assertEqual((empty.text, empty.count), ("", 1))
+
     def test_search_requires_capability_and_only_a_bounded_query(self):
         with patch("backend.Turn") as launch:
             for search in (None, "", " ", "\t", "a\nb", "é" * 129, "\u202equery"):
@@ -115,6 +154,8 @@ print(json.dumps({"type": "done", "status": "success"}))
         for name in ("src/linked", "src/directory/note"):
             with self.assertRaises(ValueError):
                 self.backend.workspace_file_text(name)
+            with self.assertRaises(ValueError):
+                self.backend.workspace_file_page(name, index=0, version=None)
 
     @unittest.skipUnless(os.name == "posix", "Uses directory-relative POSIX opens")
     def test_a_different_file_at_open_is_rejected_before_reading(self):

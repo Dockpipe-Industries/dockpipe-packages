@@ -24,6 +24,10 @@ func TestInspectProjectsOnlyAllowedMetadata(t *testing.T) {
 		labels  []string
 	}{
 		{section: "models", labels: []string{"fixture-model · Provider default\nInputs · Text and images"}},
+		{section: "hooks", labels: []string{
+			"Hooks: 1 · Warnings: 1 · Errors: 0",
+			"stop · command · user\nEnabled · Trust: untrusted · Timeout: 600 s",
+		}},
 		{section: "feature_flags", labels: []string{"fixture_feature · Beta · On (default Off)"}},
 		{section: "permission_profiles", labels: []string{":read-only · Selectable", "team-build · Restricted"}},
 		{section: "config_requirements", labels: []string{"Sandbox modes · read-only", "Remote control allowed · No"}},
@@ -151,6 +155,20 @@ func TestInspectCancelsActiveNativeRead(t *testing.T) {
 
 func runFakeInspection() error {
 	mode := os.Getenv(fixtureInspectionMode)
+	if mode == "hooks" {
+		for _, argument := range os.Args {
+			if strings.HasPrefix(argument, "features.hooks=") {
+				return errors.New("hook inspection overrode the native hook setting")
+			}
+		}
+		for _, required := range []string{`sandbox_mode="read-only"`, "features.goals=false", "features.plugins=false"} {
+			if !slices.Contains(os.Args, required) {
+				return errors.New("hook inspection lost a launch restriction")
+			}
+		}
+	} else if !slices.Contains(os.Args, "features.hooks=false") {
+		return errors.New("unrelated inspection lost the hook restriction")
+	}
 	if strings.HasPrefix(mode, "goal-") {
 		for _, argument := range os.Args {
 			if strings.HasPrefix(argument, "features.goals=") {
@@ -178,6 +196,7 @@ func runFakeInspection() error {
 		return runFakeThreadAction(strings.TrimPrefix(mode, "thread-action-"))
 	}
 	wantMethods := map[string][]string{
+		"hooks":                       {"hooks/list"},
 		"feature_flags":               {"experimentalFeature/list"},
 		"permission_profiles":         {"permissionProfile/list"},
 		"config_requirements":         {"configRequirements/read"},
@@ -257,6 +276,21 @@ func fakeInspectionReply(request fakeRequest, mode, privateMarker string) (any, 
 		return fakeGoalReply(request, mode, privateMarker)
 	}
 	switch request.Method {
+	case "hooks/list":
+		workspace, err := os.Getwd()
+		var params map[string][]string
+		if err != nil || json.Unmarshal(request.Params, &params) != nil || len(params) != 1 ||
+			!slices.Equal(params["cwds"], []string{workspace}) {
+			return nil, errors.New("unexpected hook workspace")
+		}
+		hook := map[string]any{
+			"eventName": "stop", "handlerType": "command", "source": "user", "enabled": true,
+			"trustStatus": "untrusted", "isManaged": false, "timeoutSec": 600,
+			"command": privateMarker, "sourcePath": privateMarker, "key": privateMarker,
+		}
+		return map[string]any{"data": []any{map[string]any{
+			"cwd": workspace, "hooks": []any{hook}, "warnings": []string{privateMarker}, "errors": []any{},
+		}}}, nil
 	case "experimentalFeature/list":
 		var params map[string]int
 		if json.Unmarshal(request.Params, &params) != nil || len(params) != 1 || params["limit"] != 256 {

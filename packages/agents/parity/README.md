@@ -33,8 +33,8 @@ The supervisor negotiates initialize/initialized and validates provider-backed
 model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
-resume, cancel, model, reasoning, read_only, review, steer, image_steer, approval, question, question_forms, image,
-images, skill_input, thread_fork, fork_points, fork_recovery, thread_pages, thread_actions, archive_descendants, thread_search, thread_goal, workspace_files, account_tokens, model_provider_capabilities, config_requirements, permission_profiles, feature_flags, rate_limit_alert and terminal_output. These capabilities cover part of the inventory.
+resume, cancel, model, reasoning, read_only, review, detached_review, steer, image_steer, approval, question, question_forms, image,
+images, skill_input, thread_fork, fork_points, fork_recovery, thread_pages, thread_actions, archive_descendants, thread_search, thread_goal, workspace_files, account_tokens, model_provider_capabilities, config_requirements, permission_profiles, feature_flags, hooks, rate_limit_alert and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
@@ -63,11 +63,24 @@ The largest current differences are:
   or after a compaction item never duplicate the completion. Manual
   compaction and audio remain open.
 - Command output is opt-in for one lead send, read-only and transient. Interactive terminal, diff and
-  plan editing remain open. Select a plan step, diff hunk or arbitrary passage
-  in the update viewer to quote it in a draft.
+  diff editing remain open. Select a file section with multiple hunks and check the quote excludes the
+  next file. Repeat with a truncated ending and verify no file is opened.
+  On a matching Git section, use **View current file** to compare the
+  workspace text. Page through a file over 32 KiB with a four-byte character
+  crossing a page boundary. Change the file before returning to the first
+  page and verify that the snapshot clears. Reopen it. Verify that the local
+  contents stay out of a draft quote, even after selecting the local text.
+  Switch to a provider without workspace files and check the button is absent.
+  Select a plan step, diff hunk or arbitrary passage
+  in the update viewer to quote it in a draft. Revise the latest structured
+  plan to propose an ordered list of steps. The stable protocol reports
+  plan updates and has no operation to replace provider progress directly.
 - Native inline reviews offer working tree, base branch, commit and
-  custom targets on the lead's read-only thread. Detached delivery and
-  the CLI command facade remain open. Reported token details include
+  custom targets on the lead's read-only thread. Confirm a fresh route
+  and a resumed route. Change the binding or complete another read-only
+  lead run during confirmation and check that dispatch stops. Detached
+  delivery copies an existing read-only thread into a new chat.
+  The CLI command facade remains open. Reported token details include
   cached input, reasoning output and the last input's share of the reported
   model context window. Activity displays provider-reported USD estimates
   when available from Claude. Codex cost reporting remains open.
@@ -304,7 +317,7 @@ image inputs received by the test endpoint. Confirm that no local file path
 or data URL entered Agents history. Repeat with a single image on an older
 provider and check that only the singular wire field is used.
 
-### Native inline review verification
+### Native review verification
 
 1. Select a review-capable lead, save a draft and open **Start code review**.
    Check each of the four scope forms. Cancel the confirmation and verify
@@ -318,6 +331,11 @@ provider and check that only the singular wire field is used.
    thread continuity. Stop during a blocked response and require an
    acknowledged interrupt and matching interrupted terminal event.
 4. Confirm a lead lacking either capability has no native review action.
+5. With a confirmed read-only binding and detached review support, choose
+   **Review in a new chat**. Check that the original draft remains intact
+   and only the child displays the findings. Restart and continue each
+   read-only thread separately. Verify that a mismatched receipt leaves
+   the child blocked. Check local recovery without another provider call.
 
 ## Plan and diff feedback
 
@@ -332,3 +350,10 @@ provider and check that only the singular wire field is used.
 3. Repeat with an archived conversation, a changed lead, a replaced draft,
    an unavailable transcript and an oversized combined message. Verify the
    draft remains intact and the provider receives no requests.
+4. Choose **Revise plan** on the most recent structured plan. Change the
+   second step, reorder it and add a final step. Cancel and verify the
+   original draft and plan. Repeat and choose **Add revision to draft**.
+   Confirm that only the proposed steps follow the draft and no provider
+   request was made. Send and compare the follow-up with the reviewed text.
+5. While editing, deliver a newer plan. Verify insertion is refused and that
+   the original proposal remains visible. Repeat with a changed draft.

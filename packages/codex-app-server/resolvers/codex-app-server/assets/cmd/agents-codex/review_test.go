@@ -38,6 +38,116 @@ func TestReviewRejectsAmbiguousScope(t *testing.T) {
 	}
 }
 
+func TestDetachedReviewRequiresExactForkRoute(t *testing.T) {
+	const start = `{"v":1,"op":"start","read_only":true,"prompt":"Review",`
+	const target = `"review":{"type":"uncommittedChanges","delivery":"detached"}`
+	parent := `"fork_thread":"thread-fixture","fork_attempt":"` + strings.Repeat("a", 64) + `",`
+	for _, fields := range []string{
+		target,
+		`"fork_thread":"thread-fixture",` + target,
+		parent + `"review":{"type":"uncommittedChanges"}`,
+		parent + `"review":{"type":"uncommittedChanges","delivery":"inline"}`,
+		parent + `"review":{"type":"uncommittedChanges","delivery":"inline","delivery":"detached"}`,
+		parent + `"thread":"other",` + target,
+		parent + `"thread":"",` + target,
+		parent + `"fork_point":"point",` + target,
+		parent + `"fork_thread":"other",` + target,
+		parent + `"terminal_output":true,` + target,
+	} {
+		line := []byte(start + fields + "}")
+		message, err := decodeMessage(line)
+		if err == nil {
+			if _, err := decodeReview(line, message); err == nil {
+				t.Errorf("accepted invalid detached route %s", fields)
+			}
+		}
+	}
+}
+
+func TestBridgeDetachedReviewPreservesParent(t *testing.T) {
+	for _, scenario := range []string{"success", "missing result", "busy parent"} {
+		t.Run(scenario, func(t *testing.T) {
+			workspace, state := forkEnvironment(t)
+			t.Setenv("AGENTS_CODEX_FIXTURE_REVIEW", `{"type":"uncommittedChanges"}`)
+			request := map[string]any{
+				"v": 1, "op": "start", "prompt": "Review", "read_only": true,
+				"state_dir": state, "reasoning": "low",
+				"review": map[string]string{"type": "uncommittedChanges"},
+			}
+			send := func() outputMessage {
+				messages := scriptedTurnWithInput(t, func(writer io.Writer) error {
+					return json.NewEncoder(writer).Encode(request)
+				}, func(message outputMessage) ([]inputMessage, bool) {
+					if message.Type == "thread" && message.Thread == "thread-child" {
+						lock, err := acquireClaimLock(os.Getenv(fixtureForkLock))
+						if err != nil {
+							t.Errorf("review child announced before parent release: %v", err)
+						} else {
+							lock.Close()
+						}
+					}
+					return nil, false
+				})
+				return messages[len(messages)-1]
+			}
+			first := send()
+			if first.Status != "success" || first.Thread != "thread-fixture" {
+				t.Fatalf("could not seed parent: %+v", first)
+			}
+			path := claimPath(state, workspace, first.Thread)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(fixtureForkMode, "detached")
+			t.Setenv(fixtureForkLock, path+".lock")
+			if scenario == "busy parent" {
+				t.Setenv(fixtureForkMode, "active")
+			}
+			if scenario == "missing result" {
+				t.Setenv("AGENTS_CODEX_NO_REVIEW_RESULT", "1")
+			}
+			attempt := strings.Repeat("a", 64)
+			request["fork_thread"] = first.Thread
+			request["fork_attempt"] = attempt
+			request["review"] = map[string]string{"type": "uncommittedChanges", "delivery": "detached"}
+			last := send()
+			after, err := os.ReadFile(path)
+			if err != nil || string(before) != string(after) {
+				t.Fatalf("parent changed: %v", err)
+			}
+			recovery := recoverForkFrame(t, state, attempt, first.Thread, true)
+			if scenario == "success" {
+				if last.Status != "success" || last.Thread != "thread-child" || len(recovery) != 1 ||
+					recovery[0].Status != "success" || recovery[0].Thread != last.Thread {
+					t.Fatalf("child not recoverable: %+v, %+v", last, recovery)
+				}
+				if replay := send(); replay.Status == "success" {
+					t.Fatal("attempt was reused")
+				}
+			} else if last.Status == "success" || last.Thread != "" || recovery[0].Status == "success" {
+				t.Fatalf("failed child confirmed: %+v, %+v", last, recovery)
+			}
+
+			t.Setenv(fixtureForkMode, "success")
+			t.Setenv("AGENTS_CODEX_NO_REVIEW_RESULT", "")
+			delete(request, "fork_thread")
+			delete(request, "fork_attempt")
+			request["review"] = map[string]string{"type": "uncommittedChanges"}
+			request["thread"] = first.Thread
+			if resumed := send(); resumed.Status != "success" || resumed.Thread != first.Thread {
+				t.Fatalf("parent no longer resumable: %+v", resumed)
+			}
+			if scenario == "success" {
+				request["thread"] = last.Thread
+				if resumed := send(); resumed.Status != "success" || resumed.Thread != last.Thread {
+					t.Fatalf("child no longer resumable: %+v", resumed)
+				}
+			}
+		})
+	}
+}
+
 func TestBridgeReviewStartsAndResumesInline(t *testing.T) {
 	workspace, state := fakeEnvironment(t)
 	if err := os.Mkdir(filepath.Join(workspace, ".git"), 0o700); err != nil {
@@ -89,7 +199,15 @@ func fixtureReview(request fakeRequest, threadID, turnID string, response func(a
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(request.Params)))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&params) != nil || params.Thread != threadID || params.Delivery != "inline" {
+	parent, delivery := threadID, "inline"
+	if os.Getenv(fixtureForkMode) == "detached" {
+		parent, delivery = "thread-fixture", "detached"
+		if lock, err := acquireClaimLock(os.Getenv(fixtureForkLock)); err == nil {
+			lock.Close()
+			return errors.New("review parent unlocked before dispatch")
+		}
+	}
+	if decoder.Decode(&params) != nil || params.Thread != parent || params.Delivery != delivery {
 		return errors.New("incorrect review scope")
 	}
 	encoded, err := json.Marshal(params.Target)

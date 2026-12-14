@@ -1,6 +1,7 @@
 """Qt entry point for the Agents conversation and dashboard surfaces."""
 
 from concurrent.futures import CancelledError
+from functools import partial
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
@@ -24,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from backend import PartialStartError, unsupported_saved_settings
+from backend import DETACHED_REVIEW_CAPABILITIES, PartialStartError, unsupported_saved_settings
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
 from ui_activity_preview import ActivityPreviewDialog, activity_previews
 from ui_provider_setup import ProviderSetupDialog
@@ -40,7 +41,7 @@ from ui_common import (
     provider_name,
     worker_scope,
 )
-from ui_composer import Composer, _text_dialog, confirm_text, editor_text, normalize_editor_text
+from ui_composer import Composer, _text_dialog, begin_file_read, confirm_text, editor_text, normalize_editor_text
 from ui_file_search import WorkspaceFileSearchDialog
 from ui_find import TranscriptSearch
 from ui_image import ImageSendTarget, confirm_image, confirm_images, load_image, load_images
@@ -785,7 +786,7 @@ class ConversationWindow(AgentsSurface):
         advertised = set(provider.get("inspect", ())).intersection(CATALOG_SECTIONS)
         for section in (
             "account_tokens", "model_provider_capabilities", "config_requirements",
-            "permission_profiles", "feature_flags",
+            "permission_profiles", "feature_flags", "hooks",
         ):
             if section in provider.get("capabilities", ()):
                 advertised.add(section)
@@ -1061,14 +1062,42 @@ class ConversationWindow(AgentsSurface):
         target = self._quote_target()
         draft = self.composer.draft_text()
 
-        def add_quote(preview, quoted):
+        def check_target(preview):
             if not self.refresh() or target != self._quote_target() or preview not in self._activity_previews:
-                raise ValueError("The conversation or update changed. Reopen the preview to quote it.")
+                raise ValueError("The conversation or update changed. Reopen the preview.")
             if self.composer.draft_text() != draft:
-                raise ValueError("The draft changed. Reopen the preview to add a quote.")
+                raise ValueError("The draft changed. Reopen the preview.")
+
+        def add_quote(preview, quoted):
+            check_target(preview)
             self.composer.append_context(preview.title, quoted + "\n\n")
 
-        dialog = ActivityPreviewDialog(self._activity_previews, self, add_quote=add_quote if target else None)
+        def add_revision(preview, proposal):
+            check_target(preview)
+            latest = next((item for item in self._activity_previews if item.kind == "plan"), None)
+            if latest != preview:
+                raise ValueError("A newer plan arrived. Reopen the preview to revise it.")
+            self.composer.append_context(f"Proposed revision to {preview.title}", proposal + "\n\n")
+
+        file_target = self._workspace_file_target()
+
+        def check_file(preview):
+            check_target(preview)
+            if file_target != self._workspace_file_target():
+                raise ValueError("The workspace file provider changed. Reopen the preview.")
+
+        def read_file(path, index, version):
+            reader = partial(self.backend.workspace_file_page, index=index, version=version)
+            return begin_file_read(reader, path)
+
+        dialog = ActivityPreviewDialog(
+            self._activity_previews,
+            self,
+            add_quote=add_quote if target else None,
+            add_revision=add_revision if target else None,
+            read_file=read_file if target and file_target and file_target[1] == "codex" else None,
+            check_file=check_file,
+        )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.composer.setFocus()
 
@@ -1082,6 +1111,7 @@ class ConversationWindow(AgentsSurface):
         return (
             not provider.get("error") and {"review", "read_only"}.issubset(provider.get("capabilities", ()))
             and callable(getattr(self.backend, "review", None))
+            and callable(getattr(self.backend, "review_history", None))
         )
 
     def _code_review_context(self):
@@ -1116,32 +1146,75 @@ class ConversationWindow(AgentsSurface):
         context = self._code_review_context()
         if context is None:
             return
-        dialog = CodeReviewDialog(self)
+        conversation, lead, workspace, model, reasoning = context
+        try:
+            history = self.backend.review_history(conversation, lead)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+        capabilities = self._providers[lead].get("capabilities", ())
+        allow_detached = bool(history.thread) and DETACHED_REVIEW_CAPABILITIES.issubset(capabilities)
+        dialog = CodeReviewDialog(self, allow_detached=allow_detached)
         try:
             if dialog.exec() != QDialog.DialogCode.Accepted or dialog.target is None:
                 return
             target = dialog.target
+            detached = dialog.detached.isChecked()
         finally:
             dialog.deleteLater()
 
         if not self._check_review_context(context):
             return
-        conversation, lead, workspace, model, reasoning = context
+        route = "New read-only thread"
+        if detached:
+            route = f"New chat · Copy read-only thread · {history.thread}"
+        elif history.thread:
+            route = f"Resume read-only thread · {history.thread}"
         name = provider_name(self._providers, lead)
         scope = (
             f"Workspace · {workspace}\n"
             f"Model · {model or 'Provider default'}\n"
             f"Reasoning · {reasoning or 'Provider default'}\n\n"
+            f"{route}\n\n"
             f"{review_scope_text(target)}"
         )
         description = (
             f"{name} will use its saved settings to review this scope in read-only mode. "
             "This starts a billable provider call."
         )
-        if not confirm_text(self, "Confirm code review", description, scope, "Start read-only review"):
+        action = "Start read-only review"
+        if detached:
+            action = "Review in new chat"
+            description += (
+                " The provider will copy this thread’s history and may keep the copy even if the review fails."
+                " Use Send read-only to continue the review in the new chat."
+            )
+        if not confirm_text(self, "Confirm code review", description, scope, action):
             return
-        if self._check_review_context(context):
-            self._perform(self.backend.review, conversation, lead, target, expected_settings=(model, reasoning))
+        if not self._check_review_context(context):
+            return
+        if not detached:
+            self._perform(
+                self.backend.review, conversation, lead, target,
+                expected_settings=(model, reasoning), expected_history=history,
+            )
+            return
+
+        if not self._save_draft():
+            return
+        try:
+            child = self.backend.review(
+                conversation, lead, target, expected_settings=(model, reasoning),
+                expected_history=history, detached=True,
+            )
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+        self.flash.hide()
+        if self._open_thread(child):
+            self.composer.setFocus()
+        else:
+            self._show_error("The review chat was created. Select it from Chats when local history is available.")
 
     def _focus_transcript_search(self):
         if self.conversation_id:

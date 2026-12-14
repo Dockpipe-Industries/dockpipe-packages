@@ -72,6 +72,18 @@ at most one marker per item. No server-supplied progress text, command output,
 arguments or results enter these labels. Missing completion never implies
 success. Other supervisor consumers keep the original start-only labels by default.
 
+For a matching file item, each `item/fileChange/patchUpdated` replaces
+the pending patch preview. An empty or unreviewable revision invalidates
+the previous scope. With `ToolProgress`, only the first revision produces
+a fixed progress label. Legacy `item/fileChange/outputDelta` text never
+enters the transcript or command output.
+
+With `ToolProgress`, `hook/started` and `hook/completed` produce fixed event
+and status labels only for a matching active turn. Early notices wait for
+turn acknowledgement. Thread-only notices and late asynchronous completions
+do not produce labels. A hook outcome cannot close an item or a turn.
+The supervisor omits run IDs, source paths and output entries from the labels.
+
 The same projection labels `contextCompaction` item start and completion.
 The deprecated `thread/compacted` notice requires the matching active thread
 and turn. It provides a fallback completion label once per turn when no
@@ -90,7 +102,11 @@ control shows the exact command and working directory or the complete bounded
 patch. The bridge sends the validated request reason as `approval_kind`
 and sets `denial_ends_turn` to true. Declining ends this supervised turn and
 can prevent saving a continuation. When Codex also offers to save a matching rule, the bridge discards
-that alternative and can return only a one-time decision. Missing scope and permission-profile requests are automatically declined. Read-only
+that alternative and can return only a one-time decision. Missing scope and permission-profile
+requests are automatically declined. For `item/permissions/requestApproval`
+the supervisor returns an empty permissions object. A confirmed automatic
+denial identifies the type of request without exposing the reason or paths.
+Cancellation and transport failures do not confirm a denial. Read-only
 turns require Codex CLI 0.144.1. The adapter checks effective configuration and
 native thread policy before dispatch. It requests a read-only sandbox, disables
 network access, denies escalation, and rejects any configured enabled MCP
@@ -111,7 +127,7 @@ the turn completed or the thread is safe to resume.
 For a native review, send `read_only: true` and exactly one `review` object
 on the start line. The required `prompt` describes the request in local
 history. Only the structured target is sent to `review/start`. Codex runs
-the review inline on the selected read-only thread. Thread startup and
+the review inline by default on the selected read-only thread. Thread startup and
 resume set `review_model` and `model_reasoning_effort` from the selected
 model and effort so an inherited review model cannot silently replace it.
 
@@ -127,16 +143,35 @@ a worktree marker before starting Codex. Codex resolves the requested ref
 at runtime, so a missing or changed ref can still prevent completion.
 
 Review cannot include attachments, a terminal preview, steering or
-interactive decisions. Use `cancel` to interrupt. Only a reply naming the
-selected thread is accepted. The supervisor emits the completed review
+interactive decisions. Use `cancel` to interrupt. Inline reviews accept
+only a reply naming the selected thread. The supervisor emits the completed review
 text once, ignoring the private draft and the repeated rollout message.
 The first `thread` event is provisional. A successful review repeats the ID
 on `done.thread` only after publishing a verified continuation. If the
 review fails or the confirmation is missing, do not create a new binding.
-Detached delivery is unsupported. Review launches request `turn/started`
+For detached delivery, put `"delivery": "detached"` inside `review`.
+Provide `fork_thread` with the exact read-only parent and `fork_attempt`
+with a fresh 64-character lowercase hex token. Omit `thread` and
+`fork_point`. The bridge sends the delivery mode separately from the
+target. It releases the parent reservation before announcing the child.
+Use `recover_fork` to verify an interrupted local receipt without sending
+the review again.
+
+Review launches request `turn/started`
 to correlate Codex's separate interrupt ID. An early Stop waits within
 the cancellation deadline for this ID. Only an acknowledged interruption
 and the original review turn's interrupted event confirm cancellation.
+
+At the Go supervisor boundary, `DetachedReviewLauncher` pins a fresh
+read-only process to the parent's workspace, model, provider and reasoning
+effort. Hold the verified idle parent reservation through
+`StartDetachedReviewWithClaim` and allocate separate child evidence. The
+supervisor verifies the parent's saved state, current workspace membership,
+server configuration and resumed read-only policy before dispatch. Only
+a distinct child ID from the reply reaches the thread callback. A failed
+or interrupted request can still leave a child in provider history.
+Never replace the parent binding or treat a provisional ID as a saved
+continuation.
 
 For an active turn, `image_steer` supports a JSONL control containing exactly
 `op` set to `steer_images`, nonblank `text` up to 4096 UTF-8 bytes and an
@@ -317,6 +352,7 @@ untouched.
 | Section | Projected information |
 | --- | --- |
 | `models` | Visible model IDs, default marker, input types and advertised reasoning efforts |
+| `hooks` | Read-only `hooks/list` for the exact workspace. One summary with warning and error counts and up to 63 hooks. Reports event, handler type, source, enabled and managed state, trust and timeout. Rejects oversized snapshots. Omits paths, commands, matchers, identifiers and raw diagnostics. |
 | `feature_flags` | Feature keys, stage, current and default settings from `experimentalFeature/list` without a thread ID. Requires a complete response of up to 256 flags. Omits descriptions, display names and announcements. |
 | `permission_profiles` | Workspace profile identifiers and selection eligibility from `permissionProfile/list`. Only complete lists of up to 64 profiles with supported IDs are shown. Descriptions and policy contents are omitted. |
 | `config_requirements` | Selected managed approval, sandbox, web search, hooks, remote control, appshot and residency requirements from `configRequirements/read`. Excludes profile names, model rules, feature maps and granular policy details. |
@@ -342,6 +378,10 @@ text-only or text-and-image set. Image acceptance uses the same rule at
 dispatch. A separate `modelProvider/capabilities/read` request requires
 three explicit boolean flags. These flags describe the configured provider
 and do not change the selected model, tool access or workspace policy.
+
+Only the `hooks` inspection inherits the configured hooks feature setting.
+It requests metadata without starting a thread or enabling plugins. Other
+inspections and read-only workers keep hooks disabled.
 
 The `thread_goal` inspection requires one `thread` ID and inherits the
 native goals feature setting. It cannot enable a disabled feature.

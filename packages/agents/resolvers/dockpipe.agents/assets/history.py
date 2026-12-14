@@ -93,7 +93,8 @@ class History:
                 reasoning_output INTEGER,
                 cost_usd_micros INTEGER,
                 run_tokens INTEGER,
-                context_window INTEGER
+                context_window INTEGER,
+                detached_review INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS pending_forks (
                 run TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
@@ -119,6 +120,9 @@ class History:
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             columns = {row["name"] for row in self.db.execute("PRAGMA table_info(runs)")}
+            if "detached_review" not in columns:
+                # Keep source='fork' so older writers still enforce the receipt guard.
+                self.db.execute("ALTER TABLE runs ADD COLUMN detached_review INTEGER NOT NULL DEFAULT 0")
             if "source" not in columns:
                 self.db.execute("ALTER TABLE runs ADD COLUMN source TEXT DEFAULT 'legacy'")
                 self.db.execute("UPDATE runs SET source='worker' WHERE parent!=''")
@@ -426,7 +430,8 @@ class History:
             # Seek directly to the exclusive cursor. A nullable OR predicate
             # forces SQLite to scan newer pages before reaching this one.
             query = """
-                SELECT sequence, role, provider, text, run, parent, source
+                SELECT sequence, role, provider, text, run, parent,
+                       CASE WHEN detached_review=1 THEN 'review' ELSE source END AS source
                 FROM messages INDEXED BY transcript_page CROSS JOIN runs ON runs.id=messages.run
                 WHERE transcript=? AND runs.conversation=messages.transcript
             """

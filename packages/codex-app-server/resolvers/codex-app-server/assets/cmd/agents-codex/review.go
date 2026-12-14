@@ -24,7 +24,7 @@ func decodeReview(line []byte, request inputMessage) (appserversupervisor.Review
 	}
 	for key := range fields {
 		switch key {
-		case "v", "op", "read_only", "prompt", "state_dir", "model", "reasoning", "thread", "review":
+		case "v", "op", "read_only", "prompt", "state_dir", "model", "reasoning", "thread", "review", "fork_thread", "fork_attempt":
 		default:
 			return target, errReviewRequest
 		}
@@ -32,6 +32,23 @@ func decodeReview(line []byte, request inputMessage) (appserversupervisor.Review
 	scope, err := uniqueRequestFields(request.Review)
 	if err != nil {
 		return target, err
+	}
+	// A detached review must name a verified parent and a unique recovery
+	// attempt. Reject mixed routes instead of falling back to inline review.
+	if request.ForkThread != nil {
+		var delivery string
+		if fields["thread"] != nil || json.Unmarshal(scope["delivery"], &delivery) != nil || delivery != "detached" {
+			return target, errReviewRequest
+		}
+		if _, err := request.forkParentID(); err != nil {
+			return target, errReviewRequest
+		}
+		if attempt, err := request.forkAttemptID(); err != nil || attempt == "" {
+			return target, errReviewRequest
+		}
+		delete(scope, "delivery")
+	} else if request.ForkAttempt != nil {
+		return target, errReviewRequest
 	}
 	destinations := map[string]*string{
 		"type":         &target.Type,

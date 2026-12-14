@@ -24,7 +24,7 @@ from terminal_output import TerminalOutput
 from turn import EFFORTS, MAX_INSPECTION_SECONDS, Turn
 from unsent import UnsentJournal
 from worker_budget import MAX_CHILDREN, MAX_TOKEN_THRESHOLD, WorkerBudget
-from workspace_files import file_option, read_workspace_text
+from workspace_files import file_option, read_workspace_page, read_workspace_text
 
 
 CONVERSATION_EDITS = {
@@ -90,6 +90,19 @@ class ImageSteerTarget:
     model: str
     reasoning: str
     draft: str
+
+
+DETACHED_REVIEW_CAPABILITIES = frozenset({
+    "review", "detached_review", "read_only", "resume", "thread_fork", "fork_recovery",
+})
+
+
+@dataclass(frozen=True)
+class ReviewHistory:
+    conversation: str
+    provider: str
+    thread: str
+    latest_run: str
 
 
 @dataclass(frozen=True)
@@ -494,6 +507,12 @@ class Backend(History):
             raise ValueError(f"Provider {name} is unavailable. Check its installation.")
         return provider
 
+    def workspace_file_page(self, relative_path, *, index, version):
+        """Read a selected diff comparison page without adding chat context."""
+        if not self.owner:
+            raise ValueError("Open chat to preview workspace files.")
+        return read_workspace_page(self.workspace, relative_path, index, version)
+
     def workspace_file_text(self, relative_path):
         """Preview a user-selected search result without changing chat history."""
         if not self.owner:
@@ -617,6 +636,9 @@ class Backend(History):
             if section == "workspace_files":
                 if section not in provider.capabilities:
                     raise ValueError("This provider does not support workspace file search.")
+            elif section == "hooks":
+                if section not in provider.capabilities:
+                    raise ValueError("This provider cannot list hooks.")
             elif section == "feature_flags":
                 if section not in provider.capabilities:
                     raise ValueError("This provider cannot report feature flags.")
@@ -1529,39 +1551,67 @@ class Backend(History):
                     raise ValueError("Select a valid completed provider turn.")
                 request["fork_point"] = point
 
-            cid = uuid.uuid4().hex
+            return self._start_fork_chat(current, provider, prompt, request)
+
+    def _start_fork_chat(self, current, provider, prompt, request):
+        """Create the child and its recovery receipt in the caller's transaction."""
+        cid = uuid.uuid4().hex
+        detached = "review" in request
+        title = "Review" if detached else "Fork"
+        self.db.execute("""
+            INSERT INTO conversations (id,title,updated,lead,models,reasoning)
+            VALUES (?,?,?,?,?,?)
+        """, (
+            cid, title + " " + cid[:6], time.time(), provider.id,
+            json.dumps({provider.id: current.model} if current.model else {}),
+            json.dumps({provider.id: current.reasoning} if current.reasoning else {}),
+        ))
+        if "fork_recovery" in provider.capabilities:
+            request["fork_attempt"] = secrets.token_hex(32)
+        rid, turn = self._schedule(cid, provider, prompt, request, source="fork")
+        if detached:
+            self.db.execute("UPDATE runs SET detached_review=1 WHERE id=?", (rid,))
+        if "fork_attempt" in request:
             self.db.execute("""
-                INSERT INTO conversations (id,title,updated,lead,models,reasoning)
-                VALUES (?,?,?,?,?,?)
-            """, (
-                cid, "Fork " + cid[:6], time.time(), provider.id,
-                json.dumps({provider.id: current.model} if current.model else {}),
-                json.dumps({provider.id: current.reasoning} if current.reasoning else {}),
-            ))
-            if "fork_recovery" in provider.capabilities:
-                request["fork_attempt"] = secrets.token_hex(32)
-            rid, turn = self._schedule(cid, provider, prompt, request, source="fork")
-            if "fork_attempt" in request:
-                self.db.execute("""
-                    INSERT INTO pending_forks (run,attempt,parent_thread) VALUES (?,?,?)
-                """, (rid, request["fork_attempt"], current.thread))
-            mode = "read-only" if current.read_only else "workspace write"
-            self.append(rid, "system", f"Requested a native fork of chat {current.conversation[:6]} ({mode}).")
-            try:
-                self._start([(rid, turn)])
-            except WorkerStartError:
-                self.db.execute("DELETE FROM pending_forks WHERE run=?", (rid,))
-                # The failed run and its objective are already committed. Open
-                # that transcript instead of reporting a lost or unsent draft.
-                return cid
+                INSERT INTO pending_forks (run,attempt,parent_thread) VALUES (?,?,?)
+            """, (rid, request["fork_attempt"], current.thread))
+        mode = "read-only" if current.read_only else "workspace write"
+        self.append(rid, "system", f"Requested a native fork of chat {current.conversation[:6]} ({mode}).")
+        try:
+            self._start([(rid, turn)])
+        except WorkerStartError:
+            self.db.execute("DELETE FROM pending_forks WHERE run=?", (rid,))
+            # The failed run and its objective are already committed. Open
+            # that transcript instead of reporting a lost or unsent draft.
             return cid
+        return cid
 
     def recover_fork(self, conversation_id):
         """Verify a durable child receipt locally, without submitting a prompt."""
         with self.lock:
             return ForkRecovery(self, conversation_id).start()
 
-    def review(self, cid, expected_lead, target, *, expected_settings=None):
+    def review_history(self, cid, provider):
+        """Identify the local read-only route without starting a provider."""
+        with self.lock:
+            binding = self.db.execute("""
+                SELECT thread FROM threads WHERE conversation=? AND provider=? AND read_only=1
+            """, (cid, provider)).fetchone()
+            if binding and not THREAD_ID.fullmatch(binding["thread"]):
+                raise ValueError("Cannot verify the read-only thread. Start a new chat.")
+            latest = self.db.execute("""
+                SELECT id FROM runs
+                WHERE conversation=? AND provider=? AND parent='' AND read_only=1
+                ORDER BY rowid DESC LIMIT 1
+            """, (cid, provider)).fetchone()
+            return ReviewHistory(
+                conversation=cid,
+                provider=provider,
+                thread=binding["thread"] if binding else "",
+                latest_run=latest["id"] if latest else "",
+            )
+
+    def review(self, cid, expected_lead, target, *, expected_settings=None, expected_history=None, detached=False):
         """Start one read-only native review using the lead's saved settings.
 
         The human-readable prompt is history metadata. The provider consumes
@@ -1571,6 +1621,8 @@ class Backend(History):
         target = validate_review_target(target)
         description = review_description(target)
         with self.lock, self.db:
+            if detached:
+                self.db.execute("BEGIN IMMEDIATE")
             chat = self.conversation(cid)
             if chat["lead"] != expected_lead:
                 raise ValueError("The review lead changed. Review the scope again.")
@@ -1585,19 +1637,38 @@ class Backend(History):
                 raise ValueError("The review settings changed. Review the scope again.")
             self._reserve(1)
             request = self._request(chat, provider, description, model, read_only=True)
+            if expected_history is not None and (
+                expected_history != self.review_history(cid, provider.id)
+                or expected_history.thread != request.get("thread", "")
+            ):
+                raise ValueError("The read-only history changed. Review the scope again.")
             request["review"] = target
+            if detached:
+                if not expected_history or not expected_history.thread or expected_settings is None:
+                    raise ValueError("Choose an existing read-only thread for a separate review.")
+                if not DETACHED_REVIEW_CAPABILITIES.issubset(provider.capabilities):
+                    raise ValueError("This provider cannot start reviews in a separate chat.")
+                parent = request.pop("thread")
+                request["fork_thread"] = parent
+                request["review"] = {**target, "delivery": "detached"}
+                route = NativeForkTarget(
+                    conversation=cid, provider=provider.id, thread=parent, model=model,
+                    reasoning=reasoning, read_only=True, workspace=str(self.workspace),
+                    source_run=expected_history.latest_run,
+                )
+                return self._start_fork_chat(route, provider, description, request)
             self._start([self._schedule(cid, provider, description, request, source="review")])
 
     def _live_review(self, cid):
         return self.db.execute("""
-            SELECT 1 FROM runs WHERE conversation=? AND source='review'
+            SELECT 1 FROM runs WHERE conversation=? AND (source='review' OR detached_review=1)
             AND status IN ('running','approval','question','cancelling') LIMIT 1
         """, (cid,)).fetchone() is not None
 
     def _parent(self, chat):
         row = self.db.execute("""
             SELECT * FROM runs WHERE conversation=? AND provider=? AND parent=''
-            AND source NOT IN ('unsent_prompt', 'unsent_summary', 'review')
+            AND source NOT IN ('unsent_prompt', 'unsent_summary', 'review') AND detached_review=0
             AND NOT (source='summary' AND status IN ('failure','cancelled'))
             ORDER BY rowid DESC LIMIT 1
         """, (chat["id"], chat["lead"])).fetchone()
@@ -2066,7 +2137,7 @@ class Backend(History):
                     # database status update failed. Continue recording output.
                     if turn.stopping:
                         return
-            if run["source"] == "review" and kind in ("approval", "question"):
+            if (run["source"] == "review" or run["detached_review"]) and kind in ("approval", "question"):
                 raise ValueError("Native reviews do not accept interactive requests.")
             if kind == "thread" and not run["parent"]:
                 if "resume" not in self.providers[run["provider"]].capabilities:
@@ -2264,7 +2335,7 @@ class Backend(History):
         provider = self._provider(run["provider"])
         turn = self.turns.get(run["id"])
         if (
-            run["source"] == "review" or run["status"] != "running"
+            run["source"] == "review" or run["detached_review"] or run["status"] != "running"
             or "steer" not in provider.capabilities or not turn or self.storage_failure
         ):
             raise ValueError("Cannot steer this run.")

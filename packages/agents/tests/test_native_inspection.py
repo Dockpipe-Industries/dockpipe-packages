@@ -58,6 +58,19 @@ else:
             "fixture", "Fixture", ("thread_pages",), self.adapter, inspection=SECTIONS,
         )
 
+    def test_hook_inspection_is_workspace_only_and_ephemeral(self):
+        with self.assertRaisesRegex(ValueError, "hooks"):
+            self.backend.inspect("fixture", "hooks")
+        self.backend.providers["fixture"] = Provider("fixture", "Fixture", ("hooks",), self.adapter)
+        with self.assertRaisesRegex(ValueError, "thread browsing"):
+            self.backend.inspect("fixture", "hooks", thread="private")
+        before = list(self.backend.db.iterdump())
+        summary = "Hooks: 0 · Warnings: 0 · Errors: 0"
+        self.prepare("hooks", [{"type": "option", "id": "hook-summary", "text": summary}])
+        result = self.backend.inspect("fixture", "hooks").result(timeout=4)
+        self.assertEqual([row["text"] for row in result], [summary])
+        self.assertEqual(list(self.backend.db.iterdump()), before)
+
     def test_feature_flags_require_opt_in_and_stay_out_of_history(self):
         with self.assertRaisesRegex(ValueError, "feature flags"):
             self.backend.inspect("fixture", "feature_flags")

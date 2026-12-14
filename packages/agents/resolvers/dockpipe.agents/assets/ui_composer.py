@@ -40,7 +40,7 @@ def _read_attachment(selected):
     return contents
 
 
-def _begin_attachment_read(selected):
+def begin_file_read(reader, selected):
     # A cancelled read may remain blocked in the filesystem. Keep one slot for
     # all windows until the syscall returns, without holding the Qt event loop.
     if not _ATTACHMENT_READ.acquire(blocking=False):
@@ -49,7 +49,7 @@ def _begin_attachment_read(selected):
 
     def read():
         try:
-            contents = _read_attachment(selected)
+            contents = reader(selected)
         except (OSError, ValueError) as error:
             result.set_exception(error)
         except Exception:
@@ -99,7 +99,7 @@ class Composer(QPlainTextEdit):
 
         selected = Path(path)
         try:
-            pending = _begin_attachment_read(selected)
+            pending = begin_file_read(_read_attachment, selected)
         except ValueError as error:
             QMessageBox.warning(self, "Could not attach file", str(error))
             return

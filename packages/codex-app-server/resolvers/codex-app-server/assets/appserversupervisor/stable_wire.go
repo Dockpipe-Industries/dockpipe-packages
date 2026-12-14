@@ -27,6 +27,10 @@ var readOnlyDisabledFeatures = []string{
 }
 
 func (s *Supervisor) verifyReadOnlyConfig(ctx context.Context, workspace string) error {
+	return s.checkReadOnlyConfig(ctx, workspace, nil)
+}
+
+func (s *Supervisor) checkReadOnlyConfig(ctx context.Context, workspace string, review *LifecyclePolicy) error {
 	if !s.initialization.StableWire || s.Initialization().ProviderVersion != "0.144.1" {
 		return errors.New("read-only policy requires Codex CLI 0.144.1")
 	}
@@ -50,6 +54,9 @@ func (s *Supervisor) verifyReadOnlyConfig(ctx context.Context, workspace string)
 	if json.Unmarshal(result, &response) != nil || response.Config.Approval != providerApprovalPolicyNever ||
 		response.Config.Sandbox != providerSandboxReadOnly || response.Config.Search != "disabled" {
 		return errors.New("Codex did not confirm the required read-only configuration")
+	}
+	if review != nil && !matchesDetachedReviewConfig(result, *review) {
+		return errors.New("Codex did not confirm detached review settings")
 	}
 	for _, feature := range readOnlyDisabledFeatures {
 		if enabled, found := response.Config.Features[feature]; !found || enabled == nil || *enabled {

@@ -1,6 +1,7 @@
 """Validate provider file names and read only explicitly requested workspace text."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import os
 from pathlib import PureWindowsPath
 import re
@@ -97,6 +98,68 @@ def _open_windows(workspace, parts):
         yield descriptor
     finally:
         os.close(descriptor)
+
+
+@dataclass(frozen=True)
+class WorkspacePage:
+    text: str
+    index: int
+    count: int
+    version: tuple
+
+
+def _version(descriptor):
+    info = os.fstat(descriptor)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _page_boundary(data, offset):
+    # Move the boundary to the start of the character or CRLF spanning it.
+    if data[offset - 1:offset + 1] == b"\r\n":
+        return offset - 1
+    for back in range(4):
+        if data[offset - back] & 0xC0 != 0x80:
+            return offset - back
+    raise ValueError("Choose a UTF-8 text file.")
+
+
+def read_workspace_page(workspace, relative_path, index=0, version=None):
+    """Read one local comparison page without increasing the attachment limit."""
+    parts = relative_parts(relative_path)
+    open_selected = _open_windows if os.name == "nt" else _open_posix
+    changed = "The workspace file changed. Choose View current file to restart."
+    try:
+        with open_selected(workspace, parts) as descriptor:
+            current = _version(descriptor)
+            if version is not None and current != version:
+                raise ValueError(changed)
+            size = current[2]
+            count = max(1, (size + MAX_FILE_BYTES - 1) // MAX_FILE_BYTES)
+            if type(index) is not int or not 0 <= index < count:
+                raise ValueError("Invalid workspace file page.")
+
+            start = index * MAX_FILE_BYTES
+            end = min(size, start + MAX_FILE_BYTES)
+            # Three preceding bytes cover the longest UTF-8 prefix. One
+            # following byte distinguishes a split character from an exact cut.
+            origin = max(0, start - 3)
+            length = min(size, end + 1) - origin
+            with os.fdopen(descriptor, "rb", buffering=0, closefd=False) as stream:
+                stream.seek(origin)
+                data = stream.read(length)
+            if len(data) != length or _version(descriptor) != current:
+                raise ValueError(changed)
+
+        left = _page_boundary(data, start - origin) if start else 0
+        right = _page_boundary(data, end - origin) if end < size else len(data)
+        page = data[left:right]
+        if b"\0" in page:
+            raise ValueError("Choose a UTF-8 text file.")
+        return WorkspacePage(page.decode("utf-8"), index, count, current)
+    except UnicodeDecodeError:
+        raise ValueError("Choose a UTF-8 text file.") from None
+    except (OSError, RuntimeError):
+        raise ValueError("Could not read this workspace file. Check the selection and try again.") from None
 
 
 def read_workspace_text(workspace, relative_path):

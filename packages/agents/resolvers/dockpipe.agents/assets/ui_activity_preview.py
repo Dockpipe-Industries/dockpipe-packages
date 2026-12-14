@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
 
 from ui_common import plain_label, provider_name
 from ui_composer import normalize_editor_text
+from ui_diff_file import DiffFilePreview
+from ui_plan_revision import PlanRevisionDialog
 
 
 HUNK_HEADER = re.compile(r"@@ -[0-9]+(?:,([0-9]{1,10}))? \+[0-9]+(?:,([0-9]{1,10}))? @@")
@@ -116,13 +118,15 @@ class DiffHighlighter(QSyntaxHighlighter):
 class ActivityPreviewDialog(QDialog):
     """Review updates from the current conversation without filesystem access."""
 
-    def __init__(self, previews, parent, *, add_quote=None):
+    def __init__(self, previews, parent, *, add_quote=None, add_revision=None, read_file=None, check_file=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle("Plan and diff previews")
         self.resize(660, 480)
         self.previews = previews
         self.add_quote = add_quote
+        self.add_revision = add_revision
+        self.latest_plan = next((item for item in previews if item.kind == "plan"), None)
 
         layout = QVBoxLayout(self)
         layout.addWidget(plain_label("Provider updates · Read-only", "muted"))
@@ -139,9 +143,16 @@ class ActivityPreviewDialog(QDialog):
         selector.addWidget(self.selector, 1)
         layout.addLayout(selector)
 
+        self.files = QComboBox()
+        self.files.setAccessibleName("Select a file section in the diff preview")
+        self.files.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.files.setMinimumContentsLength(20)
+        self.files.activated.connect(lambda index: self._select_passage(self.files, index))
+        layout.addWidget(self.files)
+
         self.passages = QComboBox()
         self.passages.setAccessibleName("Select a plan step or diff hunk")
-        self.passages.activated.connect(self._select_passage)
+        self.passages.activated.connect(lambda index: self._select_passage(self.passages, index))
         layout.addWidget(self.passages)
 
         self.views = QStackedWidget()
@@ -160,10 +171,21 @@ class ActivityPreviewDialog(QDialog):
         self.views.addWidget(self.diff)
         layout.addWidget(self.views, 1)
 
+        def check_current_file():
+            check_file(self.previews[self.selector.currentIndex()])
+
+        self.comparison = DiffFilePreview(read_file, check_current_file)
+        layout.addWidget(self.comparison)
+        self.finished.connect(lambda _: self.comparison.reset())
+        self.files.currentIndexChanged.connect(self._file_changed)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         self.notice = plain_label("", "muted")
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
+        self.revise_button = buttons.addButton("Revise plan…", QDialogButtonBox.ButtonRole.ActionRole)
+        self.revise_button.setAutoDefault(False)
+        self.revise_button.clicked.connect(self._revise)
         self.quote_button = buttons.addButton("Quote in draft", QDialogButtonBox.ButtonRole.ActionRole)
         self.quote_button.setAutoDefault(False)
         self.quote_button.clicked.connect(self._quote)
@@ -183,13 +205,21 @@ class ActivityPreviewDialog(QDialog):
         self.notice.setVisible(self.add_quote is not None)
         self.quote_button.setVisible(self.add_quote is not None)
         self.quote_button.setEnabled(False)
+        self.files.hide()
+        self.files.clear()
+        self.files.addItem("Select a file section…")
         self.passages.clear()
         self.passages.addItem("Select a passage…")
         preview = self.previews[index]
+        self.revise_button.setVisible(
+            self.add_revision is not None and preview is self.latest_plan and bool(preview.steps)
+        )
         if preview.kind == "diff":
+            self.notice.setText("Only the selected diff text goes into the draft. Check the recipient before sending.")
             self.diff.setPlainText(preview.body)
             self.views.setCurrentWidget(self.diff)
-            self._index_hunks()
+            self._index_diff()
+            self.files.setVisible(self.files.count() > 1)
             self.passages.setVisible(self.passages.count() > 1)
             self._selection_changed()
             return
@@ -216,11 +246,23 @@ class ActivityPreviewDialog(QDialog):
         self.passages.setVisible(bool(preview.steps))
         self._selection_changed()
 
-    def _index_hunks(self):
+    def _index_diff(self):
         """Index displayed ranges only. A preview can stop mid-hunk."""
-        block = self.diff.document().begin()
+        git_sections = []
+        unified_sections = []
+        document = self.diff.document()
+        block = document.begin()
         while block.isValid():
-            header = HUNK_HEADER.match(block.text())
+            line = block.text()
+            if line.startswith("diff --git "):
+                git_sections.append((block.position(), line.removeprefix("diff --git ")))
+            elif line.startswith("--- ") and block.next().text().startswith("+++ "):
+                destination = block.next().text()[4:].split("\t", 1)[0]
+                if destination == "/dev/null":
+                    destination = line[4:].split("\t", 1)[0]
+                unified_sections.append((block.position(), destination))
+
+            header = HUNK_HEADER.match(line)
             if not header:
                 block = block.next()
                 continue
@@ -247,11 +289,34 @@ class ActivityPreviewDialog(QDialog):
                 block = block.next()
             self.passages.addItem(f"Diff hunk {self.passages.count()}", (start, end))
 
-    def _select_passage(self, index):
+        # A Git section includes its own --- / +++ pair and may have only
+        # rename or mode metadata. Prefer its outer boundaries throughout.
+        sections = git_sections or unified_sections
+        for index, (start, name) in enumerate(sections):
+            if index + 1 < len(sections):
+                end = sections[index + 1][0] - 1
+            else:
+                end = document.characterCount() - 1
+                if document.lastBlock().text() == "":
+                    end -= 1
+            label = name if len(name) <= 100 else name[:48] + "…" + name[-48:]
+            self.files.addItem(f"File {index + 1} · {label}", (start, end))
+
+    def _file_changed(self, index):
+        if index <= 0:
+            self.comparison.reset()
+            return
+        start, end = self.files.itemData(index)
+        cursor = QTextCursor(self.diff.document())
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        self.comparison.select(cursor.selectedText().replace("\u2029", "\n"))
+
+    def _select_passage(self, selector, index):
         viewer = self.views.currentWidget()
         cursor = viewer.textCursor()
         if index > 0:
-            start, end = self.passages.itemData(index)
+            start, end = selector.itemData(index)
             cursor.setPosition(start)
             cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
         else:
@@ -263,8 +328,22 @@ class ActivityPreviewDialog(QDialog):
     def _selection_changed(self):
         cursor = self.views.currentWidget().textCursor()
         self.quote_button.setEnabled(bool(cursor.selectedText().strip()))
-        if self.passages.currentData() != (cursor.selectionStart(), cursor.selectionEnd()):
-            self.passages.setCurrentIndex(0)
+        for selector in (self.files, self.passages):
+            if selector.currentData() != (cursor.selectionStart(), cursor.selectionEnd()):
+                selector.setCurrentIndex(0)
+
+    def _revise(self):
+        preview = self.previews[self.selector.currentIndex()]
+        if self.add_revision is None or preview is not self.latest_plan or not preview.steps:
+            return
+
+        def add_revision(proposal):
+            self.add_revision(preview, proposal)
+
+        editor = PlanRevisionDialog(preview, add_revision, self)
+        if editor.exec() == QDialog.DialogCode.Accepted:
+            self.accept()
+        editor.deleteLater()
 
     def _quote(self):
         selected = self.views.currentWidget().textCursor().selectedText()

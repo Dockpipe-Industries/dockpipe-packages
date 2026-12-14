@@ -113,10 +113,15 @@ type HostLauncher struct {
 	ReadOnly       bool
 	StableWire     bool
 	inspectionOnly bool
-	inspectGoal    bool
+	inspectSection InspectionSection
+	detachedReview *LifecyclePolicy
 }
 
 func (l HostLauncher) validateLaunch() error {
+	if l.detachedReview != nil && (!l.StableWire || !l.ReadOnly || l.inspectionOnly || l.detachedReview.validate() != nil ||
+		l.detachedReview.Sandbox != providerSandboxReadOnly) {
+		return errors.New("detached review requires a read-only launch")
+	}
 	if strings.TrimSpace(l.Executable) != l.Executable || l.Executable == "" || len(l.Executable) > maxLocalPathBytes {
 		return errors.New("direct codex executable is required")
 	}
@@ -147,19 +152,25 @@ func (l HostLauncher) Start(ctx context.Context) (Child, error) {
 			args = append(args, "-c", `mcp_servers={}`, "-c", `plugins={}`)
 		}
 		for _, feature := range readOnlyDisabledFeatures {
-			// Only the metadata-only goal lookup inherits the native goals
-			// setting. Never enable it or relax a read-only worker launch.
-			if feature == "goals" && l.inspectionOnly && l.inspectGoal && !l.ReadOnly {
+			// Inherit the matching metadata setting without enabling it.
+			// A read-only worker always gets every restriction.
+			if l.inspectionOnly && !l.ReadOnly && l.inspectSection.inheritsFeature(feature) {
 				continue
 			}
 			args = append(args, "-c", "features."+feature+"=false")
 		}
+	}
+	if l.detachedReview != nil {
+		args = append(args, detachedReviewOptions(*l.detachedReview)...)
 	}
 	executable, environment, err := checkedHostLaunch(l.Executable)
 	if err != nil {
 		return nil, err
 	}
 	cmd := exec.Command(executable, args...)
+	if l.detachedReview != nil {
+		cmd.Dir = l.detachedReview.Workspace
+	}
 	cmd.Env = environment
 	// Bound Wait when a command shim exits but leaves a descendant holding the
 	// private stdio handles. This affects only post-exit pipe drainage.
