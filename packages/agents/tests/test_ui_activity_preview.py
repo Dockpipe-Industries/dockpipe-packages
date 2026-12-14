@@ -2,6 +2,7 @@
 
 from concurrent.futures import Future
 import unittest
+from unittest.mock import Mock, patch
 
 from test_ui_surfaces import FakeBackend
 from PySide6.QtCore import Qt, QTimer, QUrl
@@ -116,6 +117,74 @@ class ActivityPreviewTests(unittest.TestCase):
         chat.transcript.anchorClicked.emit(QUrl(link))
         self.assertEqual(opened, [("Diff update 1 · codex · Worker 2", "+Worker two")])
         self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
+        self.assertFalse(backend.calls)
+
+    def test_run_transcript_reviews_its_own_patch_outside_the_main_chat_page(self):
+        backend = FakeBackend()
+        cid = backend.create(draft="Unsent")
+        lead = backend.add_run(cid)
+        worker = backend.add_run(
+            cid, provider="codex", parent=lead["id"], worker_number=1, read_only=False, status="success",
+        )
+        body = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+" + "new" * 200
+        update = dict(worker, run=worker["id"], role="tool", text="Diff update\n" + body)
+        main = [dict(role="tool", provider="codex", run=lead["id"], text="Diff update\n+Lead")]
+        backend.history[cid] = main + [update]
+        backend.review_diff = Mock()
+        backend.save_diff = Mock()
+        chat = create_window(backend, "chat", cid)
+        self.addCleanup(chat.close)
+        chat.show()
+        chat._open_run_transcript(worker["id"])
+        run_dialog = chat._run_transcript
+        transcript = run_dialog.transcript
+        link = transcript.document().find("Diff update").charFormat().anchorHref()
+        self.assertTrue(link)
+        self.assertIn(body, transcript.toPlainText())
+
+        # The main page has since moved past this worker's update.
+        original = backend.messages
+
+        def messages(conversation, *, before=None, run_id=None):
+            if run_id is None:
+                return main
+            return original(conversation, before=before, run_id=run_id)
+
+        backend.messages = messages
+        chat.refresh()
+        self.assertNotIn(body, chat.transcript.toPlainText())
+        opened = []
+
+        def capture(viewer):
+            opened.append(viewer)
+            return viewer.DialogCode.Rejected
+
+        with patch.object(ActivityPreviewDialog, "exec", capture):
+            transcript.anchorClicked.emit(QUrl(link))
+            dialog, = opened
+            self.addCleanup(dialog.close)
+            self.assertEqual(dialog.selector.count(), 1)
+            self.assertIn("Worker 1", dialog.selector.currentText())
+            self.assertEqual(dialog.diff.toPlainText(), body)
+            self.assertIsNone(dialog.add_revision)
+            dialog.files.setCurrentIndex(1)
+            self.assertFalse(dialog.apply_file.isHidden())
+            self.assertFalse(dialog.revert_file.isHidden())
+            backend.review_diff.assert_not_called()
+            preview = dialog.previews[0]
+            prepare, save = dialog.edit_file(preview, 1, True, 1)
+            prepare(None)
+            backend.review_diff.assert_called_once_with(cid, worker["id"], body, 1, True, hunk=1)
+            update["text"] = "Diff update\n+Replacement"
+            with self.assertRaisesRegex(ValueError, "update changed"):
+                save()
+            backend.save_diff.assert_not_called()
+            transcript.anchorClicked.emit(QUrl(link))
+            self.assertEqual(opened, [dialog])
+            chat._close_run_transcript()
+            with self.assertRaisesRegex(ValueError, "update changed"):
+                dialog.add_quote(preview, "stale")
+        self.assertEqual(chat.composer.toPlainText(), "Unsent")
         self.assertFalse(backend.calls)
 
     def test_large_diff_collapses_in_chat_but_find_and_review_keep_the_patch(self):

@@ -545,8 +545,11 @@ that exact Codex update. **Chat options → Review plans and diffs** opens
 the most recent update. Neither action reads a workspace file or applies
 a change. Patches longer than eight lines or 480 characters appear as
 a single **Review patch** link in chat. Ctrl+F expands the recorded text
-while you search. Run transcripts and the review dialog keep the original
-preview. Worker updates show the same worker
+while you search. Run transcripts keep the full recorded text. Click **Diff
+update** or **Plan update** there to review only that run’s updates, even
+when the main chat has moved on. You can compare files and review eligible
+changes for Apply or Revert from the same dialog. To revise the latest plan
+across all runs, use the main conversation. Worker updates show the same worker
 number as the transcript. The file confirmation repeats the selected update
 and its origin before you apply or revert it. A preview may be truncated and
 does not establish which changes reached disk.

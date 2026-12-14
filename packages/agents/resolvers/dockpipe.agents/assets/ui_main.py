@@ -847,6 +847,7 @@ class ConversationWindow(AgentsSurface):
         self._close_run_transcript()
         dialog = RunTranscript(self, self.backend, self.conversation_id, run_id)
         self._run_transcript = dialog
+        dialog.preview_requested.connect(lambda index: self._open_linked_preview(index, dialog))
         dialog.stop_worker.clicked.connect(lambda: self._stop_transcript_worker(dialog))
         dialog.show_activity.clicked.connect(lambda: self._show_transcript_activity(dialog))
         dialog.finished.connect(self._run_transcript_finished)
@@ -1566,20 +1567,28 @@ class ConversationWindow(AgentsSurface):
         dialog.finished.connect(dialog.deleteLater)
         dialog.show()
 
-    def _open_linked_preview(self, message_index):
-        for index, preview in enumerate(self._activity_previews):
+    def _current_previews(self, run_dialog):
+        if run_dialog is None:
+            return self._activity_previews
+        if self._run_transcript is not run_dialog or run_dialog.conversation != self.conversation_id:
+            return []
+        return run_dialog.previews
+
+    def _open_linked_preview(self, message_index, run_dialog=None):
+        for index, preview in enumerate(self._current_previews(run_dialog)):
             if preview.message_index == message_index:
-                self._open_activity_previews(selected=index)
+                self._open_activity_previews(selected=index, run_dialog=run_dialog)
                 return
 
-    def _open_activity_previews(self, *, selected=0):
-        if not self._activity_previews:
+    def _open_activity_previews(self, *, selected=0, run_dialog=None):
+        previews = self._current_previews(run_dialog)
+        if not previews:
             return
         target = self._quote_target()
         draft = self.composer.draft_text()
 
         def check_target(preview):
-            if not self.refresh() or target != self._quote_target() or preview not in self._activity_previews:
+            if not self.refresh() or target != self._quote_target() or preview not in self._current_previews(run_dialog):
                 raise ValueError("The conversation or update changed. Reopen the preview.")
             if self.composer.draft_text() != draft:
                 raise ValueError("The draft changed. Reopen the preview.")
@@ -1621,10 +1630,11 @@ class ConversationWindow(AgentsSurface):
             return prepare, save
 
         dialog = ActivityPreviewDialog(
-            self._activity_previews,
+            previews,
             self,
             add_quote=add_quote if target else None,
-            add_revision=add_revision if target else None,
+            # Revisions require the most recent plan across the entire conversation.
+            add_revision=add_revision if target and run_dialog is None else None,
             read_file=read_file if target and file_target else None,
             check_file=check_file,
             edit_file=edit_file if target else None,

@@ -2,11 +2,11 @@
 
 from bisect import bisect_left, bisect_right
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QPushButton, QTextBrowser, QVBoxLayout
 
-from ui_activity_preview import activity_heading
+from ui_activity_preview import activity_heading, activity_previews
 from ui_reply_highlight import ReplyHighlighter
 from ui_common import (
     BACKEND_ERRORS, STOPPABLE_STATUSES, plain_label, provider_name, requested_settings_label,
@@ -17,11 +17,12 @@ from ui_common import (
 class Transcript(QTextBrowser):
     """Render attributed messages while keeping the reader's scroll position."""
 
-    def __init__(self, *, open_run=None, open_preview=None):
+    def __init__(self, *, open_run=None, open_preview=None, fold_diffs=True):
         super().__init__()
         self._open_run = open_run
         self._request_links = {}
         self._open_preview = open_preview
+        self._fold_diffs = fold_diffs
         self._preview_links = {}
         self._body_starts = []
         self._large_diffs = set()
@@ -353,7 +354,7 @@ class Transcript(QTextBrowser):
                 anchor.setFontUnderline(True)
                 anchor.setForeground(self.palette().color(QPalette.ColorRole.Link))
                 content = message["text"][len(heading):]
-                if heading == "Diff update":
+                if self._fold_diffs and heading == "Diff update":
                     patch = content[1:]
                     lines = len(patch.splitlines())
                     if lines > 8 or len(patch) > 480:
@@ -476,6 +477,8 @@ class Transcript(QTextBrowser):
 class RunTranscript(QDialog):
     """Keep one local run in view even when another worker requests attention."""
 
+    preview_requested = Signal(int)
+
     def __init__(self, parent, backend, conversation, run_id):
         super().__init__(parent)
         self.setWindowTitle("Run transcript")
@@ -490,7 +493,8 @@ class RunTranscript(QDialog):
         self.scope = plain_label("", "muted")
         self.scope.setWordWrap(True)
         layout.addWidget(self.scope)
-        self.transcript = Transcript()
+        self.previews = []
+        self.transcript = Transcript(open_preview=self.preview_requested.emit, fold_diffs=False)
         self.transcript.setAccessibleName("Selected run transcript")
         self.transcript.set_history_loader(self._load)
         layout.addWidget(self.transcript.earlier_button)
@@ -529,7 +533,8 @@ class RunTranscript(QDialog):
             scope += f"\nParent run {run['parent']}"
         settings = requested_settings_label(run.get("requested_model"), run.get("requested_reasoning"))
         self.scope.setText(f"{scope}\n{settings}")
-        self.transcript.update_messages(self.conversation, messages, providers, set())
+        if self.transcript.update_messages(self.conversation, messages, providers, set()):
+            self.previews = activity_previews(messages, providers)
 
 
 class EarlierMessages(QDialog):
