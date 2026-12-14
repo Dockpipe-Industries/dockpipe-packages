@@ -217,10 +217,10 @@
       {
         "file": "libcrypto.so.3",
         "resolved_file": "libcrypto.so.3",
-        "bytes": 4455728,
-        "sha256": "7cc817ff1841b59516d684f357bc0c3fc2cc52c3fa9b4ffb8ce8bdc215f02915",
+        "bytes": 4459824,
+        "sha256": "338c34b423a37327ae73cf312e77e8407b78c8e66f0bcdbf49a4c0e2d8986818",
         "package": "libssl3:amd64",
-        "version": "3.0.2-0ubuntu1.30",
+        "version": "3.0.2-0ubuntu1.31",
         "provided_by": "host; not bundled"
       },
       {

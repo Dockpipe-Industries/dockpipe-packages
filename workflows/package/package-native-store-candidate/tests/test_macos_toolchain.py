@@ -35,14 +35,14 @@ class MacToolchainTest(unittest.TestCase):
         self.assertEqual(self.profile['inputs'][0]['sha256'], '0b5183492292ada170f9b561a834863808dd02edba599e4ad0e89899330020b3')
         self.assertEqual(self.profile['inputs'][1]['sha256'], '330b9514f5112e5ed4fb08b8b05803b776fd9b539a6ae12927d14dcc0ee2ba8d')
 
-    def test_newer_os_or_wrong_architecture_cannot_be_relabelled_mac15_release_proof(self):
-        for version, architecture in [('27.0', 'arm64'), ('15.5', 'x86_64')]:
+    def test_wrong_os_or_architecture_cannot_be_relabelled_mac26_release_proof(self):
+        for version, architecture in [('15.5', 'arm64'), ('27.0', 'arm64'), ('26.2', 'x86_64')]:
             with self.subTest(version=version, architecture=architecture):
                 with patch.object(toolchain_inputs.platform, 'system', return_value='Darwin'), \
                         patch.object(toolchain_inputs.platform, 'mac_ver', return_value=(version, (), architecture)), \
                         patch.object(toolchain_inputs.platform, 'machine', return_value=architecture), \
                         patch.object(toolchain_inputs.toolchain_acquire, 'acquire') as acquire:
-                    with self.assertRaisesRegex(ValueError, 'arm64/macOS15'):
+                    with self.assertRaisesRegex(ValueError, 'arm64/macOS26'):
                         toolchain_inputs.prepare(self.root, self.reference, 'darwin-arm64', self.root / 'prefix',
                                                  self.root / 'cache', False, {})
                     acquire.assert_not_called()
@@ -68,18 +68,18 @@ class MacToolchainTest(unittest.TestCase):
         self.assertNotIn('linux-arm64', native_store.SUPPORTED)
 
     def test_mac_requires_job_local_xcode_and_exact_sdk_before_building(self):
-        with self.assertRaisesRegex(ValueError, 'job-local Xcode16.4'):
+        with self.assertRaisesRegex(ValueError, 'job-local Xcode26.2'):
             toolchain_inputs.prepare_macos(self.profile, self.root / 'prefix', lambda entry: self.path, {})
         with patch.object(Path, 'is_dir', return_value=True), \
                 patch.object(toolchain_inputs, 'run', side_effect=['/selected/sdk', '26.0']):
-            with self.assertRaisesRegex(ValueError, 'SDK15.5'):
+            with self.assertRaisesRegex(ValueError, 'SDK26.2'):
                 toolchain_inputs.prepare_macos(self.profile, self.root / 'prefix', lambda entry: self.path,
-                    {'DEVELOPER_DIR': '/Applications/Xcode_16.4.app/Contents/Developer'})
+                    {'DEVELOPER_DIR': '/Applications/Xcode_26.2.app/Contents/Developer'})
         self.assertFalse((self.root / 'prefix').exists())
 
     def test_mac_dispatch_retains_framework_aliases_and_builds_pkgconf_with_selected_clang(self):
         prefix = self.root / 'prefix'
-        developer = Path('/Applications/Xcode_16.4.app/Contents/Developer')
+        developer = Path('/Applications/Xcode_26.2.app/Contents/Developer')
         sdk = self.root / 'SDK with spaces'
         sdk.mkdir()
         commands = []
@@ -104,7 +104,7 @@ class MacToolchainTest(unittest.TestCase):
         def run(arguments, environment, directory=None):
             commands.append(([str(item) for item in arguments], dict(environment)))
             if arguments[:3] == ['/usr/bin/xcrun', '--sdk', 'macosx']:
-                return '15.5' if arguments[-1] == '--show-sdk-version' else str(sdk)
+                return '26.2' if arguments[-1] == '--show-sdk-version' else str(sdk)
             if arguments[:2] == ['/usr/bin/xcrun', '--find']:
                 return str(developer / 'Toolchains/XcodeDefault.xctoolchain/usr/bin' / arguments[-1])
             if arguments == ['/usr/bin/make', 'install']:
@@ -135,7 +135,7 @@ class MacToolchainTest(unittest.TestCase):
             'compiler': self.profile['compiler'], 'acquisitions': self.profile['inputs'],
             'inventory': [license_record], 'licenses': [license_record], 'system_installs_performed': False,
             'checks': ['exact-tool-versions', 'native-shared-library-consumer', 'isolated-pkgconf-metadata'],
-            'native_sdk': {'xcode_version': '16.4', 'sdk_version': '15.5', 'deployment_target': '15.0',
+            'native_sdk': {'xcode_version': '26.2', 'sdk_version': '26.2', 'deployment_target': '15.0',
                            'compilers': {'CC': 'e' * 64, 'CXX': 'f' * 64}}}
         toolchain_inputs.validate_receipt(receipt, 'darwin-arm64', self.reference)
         for key, value in [('sdk_version', '26.0'), ('xcode_version', '27.0'), ('deployment_target', '13.0')]:
