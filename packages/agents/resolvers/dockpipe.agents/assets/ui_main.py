@@ -53,6 +53,7 @@ from ui_image import confirm_image, confirm_images, load_clipboard_image, load_i
 from ui_native_fork import NativeForkDialog
 from ui_notifications import ChatNotifications
 from ui_review import CodeReviewDialog, review_scope_text
+from ui_request import PendingRequest
 from ui_run_panel import RunPanel
 from ui_search import WorkspaceSearch
 from ui_skill import SkillPicker, SkillSendTarget
@@ -430,6 +431,7 @@ class ConversationWindow(AgentsSurface):
         layout.addWidget(self.transcript, 1)
 
         self.run_panel = RunPanel()
+        self.transcript.request_selected.connect(self.run_panel.open_request)
         self.run_panel.transcript_requested.connect(self._open_run_transcript)
         self._request_scroll = QTimer(self)
         self._request_scroll.setSingleShot(True)
@@ -820,7 +822,13 @@ class ConversationWindow(AgentsSurface):
         workers = {run["id"] for run in self._runs if run.get("parent")}
         if update_transcript:
             self._messages_conversation = self.conversation_id
-            if self.transcript.update_messages(self.conversation_id, self._messages, self._providers, workers):
+            proposals = {
+                run["id"]: PendingRequest.from_run(self.conversation_id, run)
+                for run in self._runs if run.get("approval_kind") == "delegation"
+            }
+            if self.transcript.update_messages(
+                self.conversation_id, self._messages, self._providers, workers, proposals=proposals,
+            ):
                 self._activity_previews = activity_previews(self._messages, self._providers)
                 self.transcript_search.refresh_matches()
 

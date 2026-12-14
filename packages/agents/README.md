@@ -955,7 +955,9 @@ the worker and can appear in the synthesis preview.
 A lead can also propose a worker by returning a final JSON line with
 `delegate` and `objective` fields. Agents asks for a one-use decision before
 dispatch. Chat shows the proposed worker, access and objective only when
-Agents recognized a request. **View original proposal** opens its run without
+Agents recognized a request. While the proposal is pending, choose **Review
+worker…** in chat to inspect that exact request without changing the selected
+run in Activity. Opening the review sends nothing. **View original proposal** opens its run without
 starting a worker. Find in transcript also shows the original JSON. Older
 history without a recorded proposal marker keeps the original reply.
 Both review paths show the worker provider and ID, model, reasoning,

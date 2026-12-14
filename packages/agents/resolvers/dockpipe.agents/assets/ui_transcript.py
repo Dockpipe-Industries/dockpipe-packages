@@ -20,10 +20,13 @@ from ui_common import (
 class Transcript(QTextBrowser):
     """Render attributed messages while keeping the reader's scroll position."""
 
+    request_selected = Signal(object)
+
     def __init__(self, *, open_run=None, open_heading=None, open_preview=None, fold_diffs=True):
         super().__init__()
         self._open_run = open_run
         self._open_heading = open_heading or open_run
+        self._proposals = {}
         self._run_links = {}
         self._open_preview = open_preview
         self._fold_diffs = fold_diffs
@@ -86,8 +89,8 @@ class Transcript(QTextBrowser):
 
         target = self._run_links.get(url.toString())
         if target:
-            open_run, run_id = target
-            open_run(run_id)
+            callback, identity = target
+            callback(identity)
 
     def _has_request_link(self, message):
         return (
@@ -120,17 +123,17 @@ class Transcript(QTextBrowser):
         access = "Workspace write" if proposal.get("access") == "workspace_write" else "Read-only"
         return f"{text[:start]}Proposed worker · {name} · {access}\n{objective}"
 
-    def _run_link(self, run_id, open_run, style):
+    def _run_link(self, identity, callback, style):
         self._next_link += 1
         link = f"request:{self._next_link}"
-        self._run_links[link] = open_run, run_id
+        self._run_links[link] = callback, identity
         anchor = QTextCharFormat(style)
         anchor.setAnchor(True)
         anchor.setAnchorHref(link)
         return anchor
 
-    def _insert_run_link(self, cursor, run, label):
-        anchor = self._run_link(run, self._open_run, self._body_format())
+    def _insert_run_link(self, cursor, target, label, callback=None):
+        anchor = self._run_link(target, callback or self._open_run, self._body_format())
         anchor.setFontUnderline(True)
         anchor.setForeground(self.palette().color(QPalette.ColorRole.Link))
         cursor.insertText(label, anchor)
@@ -219,14 +222,17 @@ class Transcript(QTextBrowser):
         finally:
             dialog.deleteLater()
 
-    def update_messages(self, conversation, messages, providers, workers):
+    def update_messages(self, conversation, messages, providers, workers, *, proposals=None):
         """Apply streaming updates and report whether the content changed."""
         names = tuple(sorted((provider_id, provider.get("name", ""))
                              for provider_id, provider in providers.items()))
         previous_workers = self._workers
         self._workers = workers
         same_view = conversation == self._conversation and self._names == names and workers == previous_workers
-        if same_view and self._messages == messages:
+        proposals = proposals or {}
+        requests_changed = self._proposals != proposals
+        self._proposals = proposals
+        if same_view and not requests_changed and self._messages == messages:
             return False
 
         self._conversation = conversation
@@ -238,7 +244,7 @@ class Transcript(QTextBrowser):
         follow = self.following_replies()
         self.updating_messages = True
         try:
-            self._render_messages(messages, providers, same_view)
+            self._render_messages(messages, providers, same_view and not requests_changed)
         finally:
             self.updating_messages = False
         self._messages = [message.copy() for message in messages]
@@ -437,6 +443,10 @@ class Transcript(QTextBrowser):
                 self._folded_messages.add(index)
                 if not self._searching:
                     cursor.insertText(proposal + "\n", body)
+                    request = self._proposals.get(message["run"])
+                    if request and request.kind == "approval":
+                        self._insert_run_link(cursor, request, "Review worker…", self.request_selected.emit)
+                        cursor.insertText("  ·  ", body)
                     self._insert_run_link(cursor, message["run"], "View original proposal")
                     continue
             if heading:

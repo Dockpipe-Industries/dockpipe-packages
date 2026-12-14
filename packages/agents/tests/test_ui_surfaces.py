@@ -4493,6 +4493,47 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertFalse(dialog.isVisible())
         self.assertEqual(dialog.result(), 0)
 
+    def test_chat_reviews_only_the_pending_proposal_without_changing_activity(self):
+        from PySide6.QtCore import QUrl
+
+        cid = self.backend.create(draft="Keep this")
+        lead = self.backend.add_run(
+            cid, status="approval", approval_id="same", approval_kind="delegation",
+        )
+        self.backend.history[cid] = [
+            dict(
+                role="assistant", run=lead["id"], provider="fake", worker_proposal=True,
+                text='{"delegate":"fake","objective":"Edit","access":"workspace_write"}',
+            ),
+        ]
+        chat = self.show_view("chat", cid)
+        transcript = chat.transcript
+
+        def review_link():
+            return transcript.document().find("Review worker…").charFormat().anchorHref()
+
+        link = review_link()
+        self.assertTrue(link)
+        sibling = self.backend.add_run(cid, status="approval", approval_id="same")
+        chat.refresh()
+        panel = chat.run_panel
+        self.assertEqual(panel.selected_run_id(), sibling["id"])
+        with patch.object(panel, "_review") as review:
+            transcript.anchorClicked.emit(QUrl(link))
+            review.assert_called_once_with(lead)
+            self.assertEqual(panel.selected_run_id(), sibling["id"])
+            review.reset_mock()
+            lead["status_revision"] += 1
+            chat.refresh()
+            transcript.anchorClicked.emit(QUrl(link))
+            review.assert_not_called()
+            self.assertTrue(review_link())
+            lead["approval_kind"] = "command"
+            chat.refresh()
+            self.assertFalse(review_link())
+            self.assertIn("View original proposal", transcript.toPlainText())
+        self.assertFalse(self.backend.calls)
+
     def test_chat_formats_only_confirmed_worker_proposals(self):
         from PySide6.QtCore import QUrl
         from ui_transcript import Transcript
