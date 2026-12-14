@@ -326,6 +326,50 @@ print(json.dumps({"type": "done", "status": "success"}))
                 self.backend.turns.pop(rid)
         self.assertEqual(self.backend.terminal_output(self.cid), ([], None, ""))
 
+    def test_lead_without_capture_can_only_view_existing_output_for_this_chat(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ModuleNotFoundError:
+            self.skipTest("PySide6 unavailable")
+        from ui_main import create_window
+
+        app = QApplication.instance() or QApplication([])
+        adapter = self.workspace.parent / "provider.py"
+        self.providers["other"] = Provider("other", "Other", ("read_only",), adapter)
+        chat = create_window(self.backend, "chat", self.cid)
+        self.addCleanup(chat.close)
+        chat.show()
+        chat.view_terminal.trigger()
+        viewer = chat._command_output
+        self.assertIn("Capture lead command output", viewer.output.placeholderText())
+
+        self.backend.edit(self.cid, lead="other")
+        chat.refresh()
+        self.assertFalse(chat.capture_action.isVisible())
+        self.assertFalse(chat.view_terminal.isVisible())
+        self.assertNotIn("Capture lead command output", viewer.output.placeholderText())
+        viewer.close()
+
+        self.backend.edit(self.cid, lead="fixture")
+        rid = self.send()
+        self.backend.edit(self.cid, lead="other")
+        chat.refresh()
+        self.assertTrue(chat.view_terminal.isVisible())
+        chat.view_terminal.trigger()
+        viewer = chat._command_output
+        self.assertEqual(viewer.runs.currentData(), rid)
+        self.assertIn("private output", viewer.output.toPlainText())
+
+        other_chat = self.backend.create()
+        self.backend.edit(other_chat, lead="other")
+        other = create_window(self.backend, "chat", other_chat)
+        self.addCleanup(other.close)
+        other.show()
+        self.assertFalse(other.view_terminal.isVisible())
+        viewer.clear_output.click()
+        chat.refresh()
+        self.assertFalse(chat.view_terminal.isVisible())
+
     def test_command_output_view_is_read_only_and_clearable(self):
         try:
             from PySide6.QtWidgets import QApplication

@@ -45,6 +45,14 @@ class TerminalDialog(QDialog):
         self.timer.timeout.connect(self.refresh)
         self.finished.connect(self.timer.stop)
 
+    def set_capture_available(self, available):
+        if self._selected is not None:
+            return
+        if available:
+            self.output.setPlaceholderText("Before sending, choose + → Capture lead command output once.")
+        else:
+            self.output.setPlaceholderText("No command output captured for this chat.")
+
     def open_output(self):
         if self.refresh():
             self.show()
@@ -81,8 +89,6 @@ class TerminalDialog(QDialog):
             self._text = ""
             if requested:
                 self.output.setPlaceholderText("Output for this run is no longer available.")
-            else:
-                self.output.setPlaceholderText("Before sending, choose + → Capture lead command output once.")
             return True
 
         if self._selected == selected and self._text == text:

@@ -501,7 +501,10 @@ sensitive information. Open **Chat options → Command output** to view it
 by run. You can also open **Command output** directly from a run transcript
 when it has a captured preview. Selecting text holds your place during
 streaming. If the preview expires, choose another run to view its output.
-Switching chats closes the viewer. Use **Show beside → Terminal** for
+Changing to a lead without capture support keeps earlier previews available
+in this chat. Once they expire or you clear them, the command output menu
+disappears for that lead. Switching chats closes the viewer.
+Use **Show beside → Terminal** for
 an interactive Dockpipe shell.
 
 Agents holds previews in memory for up to 16 recently active runs across chats, with at most 64 KiB

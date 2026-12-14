@@ -1395,7 +1395,12 @@ class Backend(History):
                 SELECT r.conversation,r.provider,r.status,r.read_only,p.run AS pending
                 FROM runs r LEFT JOIN pending_forks p ON p.run=r.id WHERE r.source='fork'
             """)}
+            chats_with_output = set()
+            if self.owner:
+                chats_with_output = {output.conversation for output in self._terminal.runs.values()}
             for conversation in conversations:
+                if conversation["id"] in chats_with_output:
+                    conversation["has_command_output"] = True
                 fork = forks.get(conversation["id"])
                 conversation["native_fork_blocked"] = fork is not None and fork["status"] != "success"
                 conversation["native_fork_mode"] = ""

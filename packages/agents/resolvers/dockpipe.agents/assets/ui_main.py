@@ -1450,10 +1450,6 @@ class ConversationWindow(AgentsSurface):
         self.find_transcript.setEnabled(bool(conversation))
         self.find_chat.setEnabled(bool(conversation))
         self.jump_latest.setEnabled(bool(conversation))
-        self.view_terminal.setVisible(any(
-            "terminal_output" in provider.get("capabilities", ()) for provider in self._providers.values()
-        ))
-        self.view_terminal.setEnabled(bool(conversation))
         self.review_updates.setEnabled(bool(self._activity_previews))
         if not conversation:
             self.transcript_search.hide()
@@ -1507,6 +1503,9 @@ class ConversationWindow(AgentsSurface):
             self.capture_output.setChecked(False)
             self._capture_target = capture_target
         self.capture_action.setVisible(capture_target is not None and not live)
+        self.view_terminal.setVisible(capture_target is not None or bool(conversation.get("has_command_output")))
+        if self._command_output is not None:
+            self._command_output.set_capture_available(self.capture_action.isVisible())
         self.capture_output.setVisible(self.capture_action.isVisible() and self.capture_output.isChecked())
         if conversation:
             self.composer.setEnabled(editable)
@@ -1579,6 +1578,7 @@ class ConversationWindow(AgentsSurface):
         dialog = TerminalDialog(self, self.backend, conversation, self._providers, run_id=run_id)
         self._command_output = dialog
         dialog.finished.connect(self._command_output_finished)
+        dialog.set_capture_available(self.capture_action.isVisible())
         dialog.open_output()
 
     def _command_output_finished(self):
