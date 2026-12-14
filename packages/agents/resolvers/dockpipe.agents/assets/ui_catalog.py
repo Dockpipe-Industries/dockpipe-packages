@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
@@ -17,11 +18,20 @@ from PySide6.QtWidgets import (
 from ui_common import BACKEND_ERRORS, plain_label
 
 
+SNAPSHOT_SECTIONS = {
+    "usage", "account_tokens", "model_provider_capabilities", "config_requirements", "permission_profiles", "feature_flags",
+}
+
 CATALOG_SECTIONS = {
+    "config_requirements": "Managed requirements",
+    "permission_profiles": "Permission profiles",
+    "feature_flags": "Feature flags",
     "models": "Models and reasoning",
+    "model_provider_capabilities": "Model provider capabilities",
     "account": "Account",
     "threads": "Provider threads…",
     "usage": "Usage",
+    "account_tokens": "Account token history",
     "skills": "Skills",
     "plugins": "Plugins",
     "mcp": "MCP servers",
@@ -81,6 +91,20 @@ class ProviderCatalogDialog(QDialog):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 
+        if section == "models":
+            self.model_filter = QLineEdit()
+            self.model_filter.setAccessibleName("Filter models by ID")
+            self.model_filter.setPlaceholderText("Filter models by ID")
+            self.model_filter.setClearButtonEnabled(True)
+            self.model_filter.setMaxLength(256)
+            self.model_filter.setEnabled(False)
+            self.model_filter.textChanged.connect(self._filter_models)
+            layout.addWidget(self.model_filter)
+            self.no_matches = plain_label("No matching models. Clear the filter to see all models.", "muted")
+            self.no_matches.setWordWrap(True)
+            self.no_matches.hide()
+            layout.addWidget(self.no_matches)
+
         self.entries = QListWidget()
         self.entries.setAccessibleName("Provider results")
         self.entries.currentRowChanged.connect(self._select_row)
@@ -90,6 +114,52 @@ class ProviderCatalogDialog(QDialog):
         self.details.setAccessibleName("Provider result details")
         self.details.setReadOnly(True)
         layout.addWidget(self.details, 1)
+        if section in SNAPSHOT_SECTIONS:
+            self.entries.hide()
+            self.details.setAccessibleName("Provider usage snapshot")
+        if section == "feature_flags":
+            self.details.setAccessibleName("Feature flags")
+            self.flag_filter = QLineEdit()
+            self.flag_filter.setAccessibleName("Filter feature flags")
+            self.flag_filter.setPlaceholderText("Filter by name, stage or setting")
+            self.flag_filter.setClearButtonEnabled(True)
+            self.flag_filter.setMaxLength(128)
+            self.flag_filter.setEnabled(False)
+            self.flag_filter.textChanged.connect(self._filter_flags)
+            layout.insertWidget(2, self.flag_filter)
+            scope = plain_label(
+                "Current and default settings from a separate provider process. "
+                "An existing thread can use different settings.", "muted"
+            )
+            scope.setWordWrap(True)
+            layout.insertWidget(1, scope)
+        if section == "permission_profiles":
+            self.details.setAccessibleName("Permission profiles")
+            scope = plain_label(
+                "Selectable profiles are permitted by the provider for this workspace. "
+                "This list does not identify or change the active permissions for this chat.", "muted"
+            )
+            scope.setWordWrap(True)
+            layout.insertWidget(1, scope)
+        if section == "config_requirements":
+            self.details.setAccessibleName("Managed requirements")
+            scope = plain_label(
+                "Selected provider policies only. Additional restrictions can apply to this chat.", "muted"
+            )
+            scope.setWordWrap(True)
+            layout.insertWidget(1, scope)
+        if section == "model_provider_capabilities":
+            self.details.setAccessibleName("Model provider capabilities")
+            scope = plain_label(
+                "Provider support only. Your model, workspace and chat permissions can restrict these tools.", "muted"
+            )
+            scope.setWordWrap(True)
+            layout.insertWidget(1, scope)
+        if section == "account_tokens":
+            self.details.setAccessibleName("Account token history")
+            scope = plain_label("Account-wide totals and daily counts include other workspaces.", "muted")
+            scope.setWordWrap(True)
+            layout.insertWidget(1, scope)
 
         self.effort = QComboBox()
         self.effort.setAccessibleName("Reasoning effort for this model")
@@ -163,12 +233,22 @@ class ProviderCatalogDialog(QDialog):
         if not records:
             self.status.setText("The provider returned no results for this view.")
 
+        if self.section == "feature_flags" and records:
+            self.flag_filter.setEnabled(True)
+            self._filter_flags(self.flag_filter.text())
+            return
+
+        if self.section in SNAPSHOT_SECTIONS:
+            self.details.setPlainText("\n\n".join(entry.description for entry in self._entries))
+            return
+
         for entry in self._entries:
             item = QListWidgetItem(entry.identifier or "Provider default model")
             item.setToolTip(item.text())
             self.entries.addItem(item)
 
         if self.section == "models":
+            self.model_filter.setEnabled(bool(records))
             current = next(
                 (index for index, entry in enumerate(self._entries) if entry.identifier == self.current_model),
                 -1,
@@ -179,6 +259,50 @@ class ProviderCatalogDialog(QDialog):
         elif self._entries:
             self.entries.setCurrentRow(0)
 
+    def _filter_flags(self, text):
+        query = text.strip().casefold()
+        matches = [
+            line
+            for entry in self._entries
+            for line in entry.description.splitlines()
+            if line.strip() and query in line.casefold()
+        ]
+        self.details.setPlainText("\n".join(matches))
+        self.status.setText("No matching feature flags. Clear the filter to see all flags.")
+        self.status.setVisible(not matches)
+
+    def _filter_models(self, text):
+        query = text.strip().casefold()
+        matches = 0
+        with QSignalBlocker(self.entries):
+            current = self.entries.currentRow()
+            for index, entry in enumerate(self._entries):
+                visible = query in entry.identifier.casefold()
+                self.entries.item(index).setHidden(not visible)
+                if visible:
+                    matches += 1
+            if current >= 0 and self.entries.item(current).isHidden():
+                self.entries.setCurrentRow(-1)
+        if self.entries.currentRow() != current:
+            self._select_row(self.entries.currentRow())
+        self.no_matches.setVisible(matches == 0)
+
+    def _populate_efforts(self, entry, default_unavailable):
+        if not default_unavailable:
+            label = EFFORT_LABELS[""]
+            if self.default_effort and self.default_effort in CATALOG_EFFORT_LABELS:
+                label += f" ({CATALOG_EFFORT_LABELS[self.default_effort]})"
+            self.effort.addItem(label, "")
+        for value in dict.fromkeys(entry.efforts):
+            if value and value in CATALOG_EFFORT_LABELS:
+                self.effort.addItem(CATALOG_EFFORT_LABELS[value], value)
+
+        # An explicit effort belongs to the previously selected model.
+        if self.current_effort and entry.identifier != self.current_model:
+            self.effort.setCurrentIndex(-1)
+        else:
+            self.effort.setCurrentIndex(self.effort.findData(self.current_effort))
+
     def _select_row(self, index):
         entry = self._entries[index] if 0 <= index < len(self._entries) else None
         self.details.setPlainText(entry.description if entry else "")
@@ -186,31 +310,25 @@ class ProviderCatalogDialog(QDialog):
             return
 
         real_model = bool(entry and entry.identifier)
-        # The catalog does not identify which model a blank selection
-        # resolves to. Never carry a different model's effort over silently.
+        # A display label alone cannot bind the provider's future default.
         unknown_default = bool(entry and not real_model and self.reasoning_enabled and self.current_model)
-        self._effort_required = unknown_default or bool(
+        default_unavailable = bool(
             real_model and self.reasoning_enabled and self.default_effort and self.default_effort not in entry.efforts
         )
+        review_saved_effort = False
         with QSignalBlocker(self.effort):
             self.effort.clear()
             if real_model and self.reasoning_enabled:
-                if not self._effort_required:
-                    self.effort.addItem(EFFORT_LABELS[""], "")
-                for value in dict.fromkeys(entry.efforts):
-                    if value and value in CATALOG_EFFORT_LABELS:
-                        self.effort.addItem(CATALOG_EFFORT_LABELS[value], value)
-                if self._effort_required:
-                    self.effort.setCurrentIndex(-1)
-                if entry.identifier == self.current_model:
-                    selection = self.effort.findData(self.current_effort)
-                    if selection >= 0:
-                        self.effort.setCurrentIndex(selection)
+                self._populate_efforts(entry, default_unavailable)
+                review_saved_effort = bool(self.current_effort and self.effort.currentIndex() < 0)
 
+        self._effort_required = unknown_default or default_unavailable or review_saved_effort
         self.effort.setVisible(self.effort.count() > 1 or (self._effort_required and self.effort.count() > 0))
         notice = ""
         if unknown_default:
             notice = "The default model’s supported efforts are unknown. Choose a listed model and a compatible effort."
+        elif review_saved_effort and self.effort.count():
+            notice = "Choose a reasoning effort for this model before replacing your saved setting."
         elif self._effort_required:
             if self.effort.count():
                 notice = "This model lacks the provider default effort. Choose an advertised effort."
@@ -224,12 +342,13 @@ class ProviderCatalogDialog(QDialog):
 
     def _update_apply(self, *_):
         if self.apply is not None:
-            selected = self.entries.currentRow() >= 0
+            item = self.entries.currentItem()
+            selected = item is not None and not item.isHidden()
             self.apply.setEnabled(selected and (not self._effort_required or self.effort.currentIndex() >= 0))
 
     def _apply(self):
         index = self.entries.currentRow()
-        if index < 0 or not self.apply.isEnabled():
+        if index < 0 or self.entries.item(index).isHidden() or not self.apply.isEnabled():
             return
 
         model = self._entries[index].identifier

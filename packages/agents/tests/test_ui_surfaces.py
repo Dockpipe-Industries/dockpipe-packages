@@ -718,6 +718,203 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(chat.model.text(), "new-model")
         self.assertIsNone(chat._catalog)
 
+    def test_filter_models_locally_without_applying_hidden_selection(self):
+        identity = self.backend.create()
+        self.backend.state["providers"][0]["inspect"] = ["models"]
+        self.backend.edit(identity, models={"fake": "First"})
+        chat = self.show_view("chat", identity)
+        chat.browse_models.click()
+        picker = chat._catalog
+        self.assertFalse(picker.model_filter.isEnabled())
+        self.backend.inspections[-1][2].set_result([
+            {"id": "First", "text": "First · Provider default"},
+            {"id": "second", "text": "second\nInputs · Text and images"},
+        ])
+        picker.poll_result()
+        self.assertEqual(picker.entries.currentRow(), 1)
+        picker.model_filter.setText(" SEC ")
+        self.assertTrue(picker.entries.item(0).isHidden())
+        self.assertTrue(picker.entries.item(1).isHidden())
+        self.assertFalse(picker.entries.item(2).isHidden())
+        self.assertFalse(picker.apply.isEnabled())
+        self.assertEqual(picker.details.toPlainText(), "")
+        picker.entries.setCurrentRow(2)
+        self.assertIn("Text and images", picker.details.toPlainText())
+        picker.model_filter.setText("missing")
+        self.assertTrue(picker.no_matches.isVisible())
+        self.assertFalse(picker.apply.isEnabled())
+        picker.model_filter.clear()
+        self.assertTrue(picker.no_matches.isHidden())
+        self.assertFalse(picker.entries.item(0).isHidden())
+        self.assertFalse(picker.apply.isEnabled())
+        self.assertEqual(len(self.backend.inspections), 1)
+        self.assertEqual(self.backend.state["conversations"][0]["models"]["fake"], "First")
+        picker.entries.setCurrentRow(2)
+        picker.model_filter.setText("second")
+        self.assertTrue(picker.apply.isEnabled())
+        picker.apply.click()
+        self.assertEqual(self.backend.state["conversations"][0]["models"]["fake"], "second")
+
+    def test_feature_flags_are_explicit_read_only_and_close_on_capability_loss(self):
+        identity = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        chat = self.show_view("chat", identity)
+        action = chat.catalog_actions["feature_flags"]
+        self.assertFalse(action.isVisible())
+        provider["capabilities"].append("feature_flags")
+        chat.refresh()
+        self.assertTrue(action.isVisible())
+        self.assertFalse(self.backend.inspections)
+        before = self.backend.snapshot()
+        action.trigger()
+        lead, section, future = self.backend.inspections[-1]
+        self.assertEqual((lead, section), ("fake", "feature_flags"))
+        label = "alpha · Beta · On (default Off)\nbeta · Stable · On (default On)"
+        future.set_result([{"id": "flags-1", "text": label}])
+        dialog = chat._catalog
+        dialog.poll_result()
+        self.assertEqual(dialog.details.accessibleName(), "Feature flags")
+        self.assertTrue(dialog.details.isReadOnly())
+        self.assertIsNone(dialog.apply)
+        self.assertEqual(dialog.details.toPlainText(), label)
+        dialog.flag_filter.setText(" STABLE ")
+        self.assertEqual(dialog.details.toPlainText(), label.splitlines()[1])
+        dialog.flag_filter.setText("missing")
+        self.assertFalse(dialog.status.isHidden())
+        self.assertEqual(dialog.details.toPlainText(), "")
+        dialog.flag_filter.clear()
+        self.assertTrue(dialog.status.isHidden())
+        self.assertEqual(dialog.details.toPlainText(), label)
+        self.assertEqual(len(self.backend.inspections), 1)
+        self.assertEqual(self.backend.snapshot(), before)
+        provider["capabilities"].remove("feature_flags")
+        chat.refresh()
+        self.assertIsNone(chat._catalog)
+
+    def test_permission_profiles_show_eligibility_without_changing_chat_access(self):
+        identity = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["capabilities"].append("config_requirements")
+        chat = self.show_view("chat", identity)
+        action = chat.catalog_actions["permission_profiles"]
+        self.assertFalse(action.isVisible())
+        provider["capabilities"].append("permission_profiles")
+        chat.refresh()
+        self.assertTrue(action.isVisible())
+        self.assertFalse(self.backend.inspections)
+        before = self.backend.snapshot()
+        action.trigger()
+        lead, section, future = self.backend.inspections[-1]
+        self.assertEqual((lead, section), ("fake", "permission_profiles"))
+        future.set_result([
+            {"id": "profile-1", "text": ":read-only · Selectable"},
+            {"id": "profile-2", "text": "build · Restricted"},
+        ])
+        dialog = chat._catalog
+        dialog.poll_result()
+        self.assertTrue(dialog.entries.isHidden())
+        self.assertTrue(dialog.details.isReadOnly())
+        self.assertIsNone(dialog.apply)
+        self.assertEqual(dialog.details.toPlainText(), ":read-only · Selectable\n\nbuild · Restricted")
+        self.assertEqual(self.backend.snapshot(), before)
+        provider["capabilities"].remove("permission_profiles")
+        chat.refresh()
+        self.assertIsNone(chat._catalog)
+
+    def test_managed_requirements_are_read_only_and_follow_provider_capabilities(self):
+        identity = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        chat = self.show_view("chat", identity)
+        action = chat.catalog_actions["config_requirements"]
+        self.assertFalse(action.isVisible())
+        provider["capabilities"].append("config_requirements")
+        chat.refresh()
+        self.assertTrue(action.isVisible())
+        self.assertFalse(self.backend.inspections)
+        before = self.backend.snapshot()
+        action.trigger()
+        lead, section, future = self.backend.inspections[-1]
+        self.assertEqual((lead, section), ("fake", "config_requirements"))
+        future.set_result([
+            {"id": "allowedSandboxModes", "text": "Sandbox modes · read-only"},
+            {"id": "allowRemoteControl", "text": "Remote control allowed · No"},
+        ])
+        dialog = chat._catalog
+        dialog.poll_result()
+        self.assertTrue(dialog.entries.isHidden())
+        self.assertTrue(dialog.details.isReadOnly())
+        self.assertIsNone(dialog.apply)
+        self.assertEqual(dialog.details.toPlainText(), "Sandbox modes · read-only\n\nRemote control allowed · No")
+        self.assertEqual(self.backend.snapshot(), before)
+        provider["capabilities"].remove("config_requirements")
+        chat.refresh()
+        self.assertIsNone(chat._catalog)
+
+    def test_model_provider_capabilities_do_not_enable_chat_tools(self):
+        identity = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["inspect"] = ["models"]
+        chat = self.show_view("chat", identity)
+        action = chat.catalog_actions["model_provider_capabilities"]
+        self.assertFalse(action.isVisible())
+        provider["capabilities"].append("model_provider_capabilities")
+        chat.refresh()
+        self.assertTrue(action.isVisible())
+        self.assertFalse(self.backend.inspections)
+        before = self.backend.snapshot()
+        action.trigger()
+        lead, section, future = self.backend.inspections[-1]
+        self.assertEqual((lead, section), ("fake", "model_provider_capabilities"))
+        future.set_result([
+            {"id": "imageGeneration", "text": "Image generation · Supported"},
+            {"id": "webSearch", "text": "Web search · Not supported"},
+        ])
+        dialog = chat._catalog
+        dialog.poll_result()
+        self.assertTrue(dialog.entries.isHidden())
+        self.assertTrue(dialog.details.isReadOnly())
+        self.assertIsNone(dialog.apply)
+        self.assertEqual(dialog.details.toPlainText(), "Image generation · Supported\n\nWeb search · Not supported")
+        self.assertEqual(self.backend.snapshot(), before)
+        provider["capabilities"].remove("model_provider_capabilities")
+        chat.refresh()
+        self.assertIsNone(chat._catalog)
+
+    def test_model_picker_shows_default_and_requires_review_before_resetting_saved_effort(self):
+        identity = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["inspect"] = ["models"]
+        provider["capabilities"].append("reasoning")
+        provider["default_effort"] = "high"
+        chat = self.show_view("chat", identity)
+        records = [{"id": "new-model", "text": "New model", "efforts": ["medium", "high"]}]
+        chat.browse_models.click()
+        self.backend.inspections[-1][2].set_result(records)
+        picker = chat._catalog
+        picker.poll_result()
+        picker.entries.setCurrentRow(1)
+        self.assertEqual(picker.effort.currentText(), "Provider default (High)")
+        self.assertEqual(picker.effort.currentData(), "")
+        self.assertTrue(picker.apply.isEnabled())
+        picker.close()
+
+        self.backend.edit(identity, reasoning={"fake": "low"})
+        chat.refresh()
+        chat.browse_models.click()
+        self.backend.inspections[-1][2].set_result(records)
+        picker = chat._catalog
+        picker.poll_result()
+        picker.entries.setCurrentRow(1)
+        self.assertEqual(picker.effort.currentIndex(), -1)
+        self.assertFalse(picker.apply.isEnabled())
+        self.assertIn("saved setting", picker.reasoning_notice.text())
+        picker.effort.setCurrentIndex(picker.effort.findData(""))
+        self.assertTrue(picker.apply.isEnabled())
+        picker.apply.click()
+        conversation = self.backend.state["conversations"][0]
+        self.assertEqual(conversation["models"], {"fake": "new-model"})
+        self.assertEqual(conversation["reasoning"], {})
+
     def test_model_picker_requires_an_explicit_effort_when_provider_default_is_unavailable(self):
         conversation_id = self.backend.create()
         provider = self.backend.state["providers"][0]
@@ -992,6 +1189,55 @@ class AgentsSurfaceTests(unittest.TestCase):
         QTest.mouseClick(catalog.apply, Qt.MouseButton.LeftButton)
         self.assertIsNone(chat._catalog)
         self.assertEqual(self.backend.state["conversations"][0]["models"], {})
+
+    def test_account_history_is_opt_in_and_closes_when_capability_disappears(self):
+        conversation_id = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["inspect"] = ["usage"]
+        chat = self.show_view("chat", conversation_id)
+        action = chat.catalog_actions["account_tokens"]
+        self.assertFalse(action.isVisible())
+        provider["capabilities"].append("account_tokens")
+        chat.refresh()
+        self.assertTrue(action.isVisible())
+        self.assertFalse(self.backend.inspections)
+        action.trigger()
+        lead, section, future = self.backend.inspections[-1]
+        self.assertEqual((lead, section), ("fake", "account_tokens"))
+        future.set_result([
+            {"id": "summary", "text": "Lifetime tokens · 234"},
+            {"id": "daily-2026-01-02", "text": "2026-01-02 · 0 tokens\n2026-01-01 · 234 tokens"},
+        ])
+        dialog = chat._catalog
+        dialog.poll_result()
+        self.assertTrue(dialog.details.isReadOnly())
+        self.assertEqual(
+            dialog.details.toPlainText(),
+            "Lifetime tokens · 234\n\n2026-01-02 · 0 tokens\n2026-01-01 · 234 tokens",
+        )
+        provider["capabilities"].remove("account_tokens")
+        chat.refresh()
+        self.assertIsNone(chat._catalog)
+        self.assertFalse(action.isVisible())
+
+    def test_usage_shows_all_reported_windows_and_limit_notice_together(self):
+        conversation_id = self.backend.create()
+        self.backend.state["providers"][0]["inspect"] = ["usage"]
+        chat = self.show_view("chat", conversation_id)
+        chat.catalog_actions["usage"].trigger()
+        records = [
+            {"id": "limit", "text": "Rate limit reached"},
+            {"id": "primary", "text": "Primary window · 0% remaining · Reset 2030-01-01 00:00:00 UTC"},
+            {"id": "secondary", "text": "Secondary window · 9% remaining"},
+        ]
+        self.backend.inspections[-1][2].set_result(records)
+        usage = chat._catalog
+        usage.poll_result()
+        self.assertTrue(usage.entries.isHidden())
+        self.assertTrue(usage.details.isReadOnly())
+        self.assertEqual(usage.details.toPlainText(), "\n\n".join(row["text"] for row in records))
+        self.assertIsNone(usage.apply)
+        self.assertEqual(len(self.backend.inspections), 1)
 
     def test_catalog_read_only_and_errors_do_not_print_raw_diagnostics(self):
         conversation_id = self.backend.create()
@@ -1914,18 +2160,34 @@ class AgentsSurfaceTests(unittest.TestCase):
 
         chat.model.setText("corrected-model")
 
+        review = SimpleNamespace(
+            prompt="Worker report",
+            lead=SimpleNamespace(id="fake", name="Fake provider"),
+            model="corrected-model",
+            reasoning="high",
+            read_only=False,
+            workspace="/workspaces/sample",
+            thread="private-thread",
+        )
+
         def preview_saved_model(cid):
             self.assertEqual(self.backend.state["conversations"][0]["models"], {"fake": "corrected-model"})
-            return "Worker report"
+            return review
 
         with (
             patch.object(self.backend, "preview_summary", create=True, side_effect=preview_saved_model) as preview,
             patch.object(self.backend, "summarize", create=True) as dispatch,
-            patch("ui_main.confirm_text", return_value=True),
+            patch("ui_main.confirm_text", return_value=True) as confirm,
         ):
             chat.summarize.trigger()
         preview.assert_called_once_with(conversation_id)
-        dispatch.assert_called_once_with(conversation_id, expected_prompt="Worker report", expected_read_only=False)
+        description, text = confirm.call_args.args[2:4]
+        self.assertIn("corrected-model", description)
+        self.assertIn("high", description)
+        self.assertIn("Resume the lead thread", description)
+        self.assertNotIn("private-thread", description)
+        self.assertEqual(text, review.prompt)
+        dispatch.assert_called_once_with(conversation_id, review)
 
     def _chat_with_worker_reports(self):
         temporary = TemporaryDirectory()
@@ -1978,6 +2240,22 @@ class AgentsSurfaceTests(unittest.TestCase):
         send.assert_called_once()
         self.assertTrue(send.call_args.kwargs["read_only"])
 
+    def test_summary_dispatch_rejects_a_saved_model_change_during_review(self):
+        chat, _ = self._chat_with_worker_reports()
+
+        def change_model(*_):
+            self.backend.edit(chat.conversation_id, models={"fake": "different-model"})
+            return True
+
+        with (
+            patch("ui_main.confirm_text", side_effect=change_model),
+            patch.object(self.backend, "send") as send,
+        ):
+            chat.summarize.trigger()
+        send.assert_not_called()
+        self.assertIn("lead settings", chat.flash.text())
+        self.assertEqual(len(self.backend.snapshot()["runs"]), 2)
+
     def test_summary_dispatch_rechecks_reservation_and_reviewed_access_mode(self):
         chat, parent = self._chat_with_worker_reports()
         conversation_id = chat.conversation_id
@@ -1998,11 +2276,12 @@ class AgentsSurfaceTests(unittest.TestCase):
 
         with self.backend.db:
             self.backend.set_preference("workspace_writer", "")
-            self.backend.db.execute("UPDATE runs SET read_only=1 WHERE id=?", (parent,))
         preview = self.backend.preview_summary(conversation_id)
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET read_only=1 WHERE id=?", (parent,))
         with patch.object(self.backend, "send") as send:
             with self.assertRaisesRegex(ValueError, "access mode changed"):
-                self.backend.summarize(conversation_id, preview, expected_read_only=False)
+                self.backend.summarize(conversation_id, preview)
         send.assert_not_called()
 
     def test_provider_removal_keeps_lead_and_draft(self):

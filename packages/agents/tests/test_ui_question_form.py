@@ -2,10 +2,12 @@
 
 import sqlite3
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_ui_surfaces import QApplication, FakeBackend, QTimer, create_window
 
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QScrollArea
 
 from ui_composer import editor_text
@@ -110,6 +112,60 @@ class QuestionFormTests(unittest.TestCase):
         self.assertEqual(self.chat.composer.draft_text(), "")
         self.assertFalse(self.chat.run_panel.answer_button.isVisible())
 
+    def test_changed_prompt_before_poll_cannot_receive_the_original_answer(self):
+        def change(dialog, results):
+            dialog.fields[0].choices.setCurrentIndex(0)
+            dialog.fields[1].editor.setPlainText("private filename")
+            dialog.review_button.click()
+            self.fields[1]["text"] = "A different question"
+            dialog.send_button.click()
+            results["preview"] = editor_text(dialog.preview)
+            results["disabled"] = not dialog.send_button.isEnabled()
+
+        results = self.open_form(change)
+        self.backend.answer.assert_not_called()
+        self.assertEqual(results["preview"], "")
+        self.assertTrue(results["disabled"])
+
+    def test_relabelled_choice_expires_review_even_with_the_same_request_id(self):
+        def relabel(dialog, results):
+            dialog.fields[0].choices.setCurrentIndex(0)
+            dialog.fields[1].editor.setPlainText("draft.txt")
+            dialog.review_button.click()
+            self.fields[0]["options"][0]["label"] = "Different workspace"
+            self.chat.refresh()
+            results["text"] = editor_text(dialog.fields[1].editor)
+            results["disabled"] = not dialog.send_button.isEnabled()
+            dialog.send_button.click()
+
+        results = self.open_form(relabel)
+        self.backend.answer.assert_not_called()
+        self.assertTrue(results["disabled"])
+        self.assertEqual(results["text"], "")
+
+    def test_failed_refresh_holds_review_until_verified_and_never_sends_automatically(self):
+        def retry(dialog, results):
+            dialog.fields[0].choices.setCurrentIndex(0)
+            dialog.fields[1].editor.setPlainText("draft.txt")
+            dialog.review_button.click()
+            with patch.object(self.backend, "snapshot", side_effect=sqlite3.OperationalError("busy")):
+                self.chat.refresh()
+            results["paused"] = not dialog.send_button.isEnabled()
+            results["notice"] = dialog.status.text()
+            self.chat.refresh()
+            results["preview"] = editor_text(dialog.preview)
+            results["ready"] = dialog.send_button.isEnabled()
+            results["calls"] = self.backend.answer.call_count
+            dialog.send_button.click()
+
+        results = self.open_form(retry)
+        self.assertTrue(results["paused"])
+        self.assertIn("verify", results["notice"])
+        self.assertIn("draft.txt", results["preview"])
+        self.assertTrue(results["ready"])
+        self.assertEqual(results["calls"], 0)
+        self.assertEqual(self.backend.answer.call_count, 1)
+
     def test_transient_write_failure_preserves_entire_review_for_retry(self):
         def answer_after_retry(run_id, question_id, *, answers):
             if self.backend.answer.call_count == 1:
@@ -157,6 +213,56 @@ class QuestionFormTests(unittest.TestCase):
         self.assertTrue(results["send_disabled"])
         self.backend.answer.assert_not_called()
 
+    def test_enter_on_choice_keeps_the_unsubmitted_form_open(self):
+        def enter_on_choice(dialog, results):
+            choice, text = dialog.fields
+            text.editor.setPlainText("Keep this draft")
+            choice.choices.setCurrentIndex(0)
+            choice.choices.setFocus()
+            QTest.keyClick(choice.choices, Qt.Key.Key_Return)
+            results["open"] = dialog.isVisible()
+            results["text"] = editor_text(text.editor)
+            results["editing"] = dialog.pages.currentWidget() is dialog.entry
+
+        results = self.open_form(enter_on_choice)
+        self.assertTrue(results["open"])
+        self.assertTrue(results["editing"])
+        self.assertEqual(results["text"], "Keep this draft")
+        self.backend.answer.assert_not_called()
+
+    def test_first_incomplete_scrolls_to_invalid_answer_and_never_submits(self):
+        self.run["question_fields"] = [
+            {"id": f"field-{index}", "text": f"Provider question {index}", "options": []}
+            for index in range(8)
+        ]
+        self.chat.refresh()
+
+        def navigate(dialog, results):
+            for field in dialog.fields[:-1]:
+                field.editor.setPlainText("Ready")
+            dialog.fields[6].editor.setPlainText("é" * 2049)
+            dialog.incomplete_button.click()
+            results["first"] = dialog.focusWidget() is dialog.fields[6].editor
+            results["scroll"] = dialog.entry.verticalScrollBar().value()
+            dialog.fields[6].editor.setPlainText("Fixed")
+            dialog.incomplete_button.click()
+            results["second"] = dialog.focusWidget() is dialog.fields[7].editor
+            dialog.fields[7].editor.setPlainText("Done")
+            results["complete"] = dialog.incomplete_button.isHidden() and dialog.review_button.isEnabled()
+            dialog.fields[2].editor.clear()
+            results["again"] = not dialog.incomplete_button.isHidden()
+            dialog.expire()
+            results["expired"] = dialog.incomplete_button.isHidden() and dialog.defer_notice.isHidden()
+
+        results = self.open_form(navigate)
+        self.assertTrue(results["first"])
+        self.assertGreater(results["scroll"], 0)
+        self.assertTrue(results["second"])
+        self.assertTrue(results["complete"])
+        self.assertTrue(results["again"])
+        self.assertTrue(results["expired"])
+        self.backend.answer.assert_not_called()
+
     def test_eight_question_form_scrolls_and_review_later_clears_answers(self):
         self.run["question_fields"] = [
             {"id": f"field-{index}", "text": f"Provider question {index}", "options": []}
@@ -168,7 +274,8 @@ class QuestionFormTests(unittest.TestCase):
             results["scrollable"] = isinstance(dialog.entry, QScrollArea) and dialog.entry.verticalScrollBar().maximum() > 0
             headings = [label.text() for label in dialog.findChildren(QLabel)]
             results["heading"] = "Fake provider · New conversation" in headings
-            results["origin"] = f"Run {self.run['id']}" in headings
+            origin = f"Conversation {self.chat_id}\nRun {self.run['id']} · Request request-41"
+            results["origin"] = origin in headings
             for field in dialog.fields:
                 field.editor.setPlainText("Unsaved field")
             dialog.review_button.click()
@@ -258,6 +365,23 @@ class QuestionFormTests(unittest.TestCase):
         self.backend.answer.assert_called_once_with(
             self.run["id"], "request-41", answers=[{"id": "target", "choice": "other"}],
         )
+
+    def test_failed_send_time_lookup_requires_a_fresh_check_and_another_click(self):
+        def retry(dialog, results):
+            dialog.fields[0].choices.setCurrentIndex(0)
+            dialog.fields[1].editor.setPlainText("draft.txt")
+            dialog.review_button.click()
+            with patch.object(self.backend, "selected_run", side_effect=sqlite3.OperationalError("busy")):
+                dialog.send_button.click()
+            results["paused"] = not dialog.send_button.isEnabled()
+            self.chat.refresh()
+            results["count"] = self.backend.answer.call_count
+            dialog.send_button.click()
+
+        results = self.open_form(retry)
+        self.assertTrue(results["paused"])
+        self.assertEqual(results["count"], 0)
+        self.assertEqual(self.backend.answer.call_count, 1)
 
     def test_expiry_clears_custom_choice_mode_and_text(self):
         self._single_custom_field()

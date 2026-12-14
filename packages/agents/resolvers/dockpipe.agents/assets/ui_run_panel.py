@@ -99,6 +99,7 @@ class RunPanel(QWidget):
     ):
         """Refresh available actions and return whether a new request arrived."""
         self.review.setEnabled(True)
+        self.answer_button.setEnabled(True)
         self._conversation = conversation.get("id")
         self._title = conversation.get("title", "")
         self._providers = providers
@@ -145,8 +146,8 @@ class RunPanel(QWidget):
             reviewed = self._runs.get(self._approval_dialog.run_id, {})
             if not self._approval_dialog.matches(self._conversation, reviewed):
                 self._approval_dialog.expire()
-        if self._question_dialog is not None and self._question_key not in self._request_keys:
-            self._question_dialog.expire()
+        if self._question_dialog is not None:
+            self._question_dialog.verify(self._runs.get(self._question_key[1], {}))
         if new_request:
             self.select_run(new_request[1])
             return True
@@ -192,11 +193,18 @@ class RunPanel(QWidget):
         self.token_details.setToolTip(usage_tooltip(run))
         self.token_details.setVisible(bool(subsets))
 
-    def expire_approval(self):
+    def suspend_requests(self):
         """Prevent decisions when a live snapshot cannot be verified."""
         if self._approval_dialog is not None:
             self._approval_dialog.expire()
         self.review.setEnabled(False)
+        self.answer_button.setEnabled(False)
+        if self._question_dialog is not None:
+            self._question_dialog.suspend()
+
+    def verify_question(self, run):
+        dialog = self._question_dialog
+        return dialog is not None and dialog.verify(run)
 
     def _review(self):
         run = self._selected_run()
@@ -222,6 +230,8 @@ class RunPanel(QWidget):
             dialog.deleteLater()
 
     def _answer_question(self):
+        if self._question_dialog is not None or not self.answer_button.isEnabled():
+            return
         run = self._selected_run()
         question_id = run.get("question_id")
         if run.get("status") != "question" or not question_id:

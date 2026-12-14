@@ -23,8 +23,14 @@ type InspectionSection string
 
 const (
 	InspectModels                InspectionSection = "models"
+	InspectPermissionProfiles    InspectionSection = "permission_profiles"
+	InspectFeatureFlags          InspectionSection = "feature_flags"
+	InspectConfigRequirements    InspectionSection = "config_requirements"
+	InspectModelProvider         InspectionSection = "model_provider_capabilities"
 	InspectAccount               InspectionSection = "account"
 	InspectUsage                 InspectionSection = "usage"
+	InspectAccountTokens         InspectionSection = "account_tokens"
+	InspectThreadGoal            InspectionSection = "thread_goal"
 	InspectSkills                InspectionSection = "skills"
 	InspectSkillChoices          InspectionSection = "skill_choices"
 	InspectMCP                   InspectionSection = "mcp"
@@ -49,7 +55,9 @@ var (
 // Supported reports whether a section has a bounded native read projection.
 func (s InspectionSection) Supported() bool {
 	switch s {
-	case InspectModels, InspectAccount, InspectUsage, InspectSkills, InspectSkillChoices, InspectMCP, InspectPlugins,
+	case InspectModels, InspectModelProvider, InspectConfigRequirements, InspectPermissionProfiles, InspectFeatureFlags,
+		InspectAccount, InspectUsage, InspectAccountTokens, InspectThreadGoal,
+		InspectSkills, InspectSkillChoices, InspectMCP, InspectPlugins,
 		InspectThreads, InspectArchivedThreads, InspectThreadMessages, InspectForkPoints,
 		InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages, InspectWorkspaceFiles:
 		return true
@@ -101,7 +109,7 @@ func (request InspectionRequest) Validate() error {
 		if request.Thread != "" || strings.TrimSpace(request.Search) == "" {
 			return errInspectionResponse
 		}
-	case InspectThreadMessages, InspectForkPoints:
+	case InspectThreadMessages, InspectForkPoints, InspectThreadGoal:
 		if !validID(request.Thread) || request.Search != "" {
 			return errInspectionResponse
 		}
@@ -174,7 +182,9 @@ func InspectPageWithRequest(parent context.Context,
 	ctx, cancel := context.WithTimeout(parent, inspectionDeadline)
 	defer cancel()
 
-	supervisor, err := newInspectionSupervisor(inspectionLauncher(executable), nil)
+	launcher := inspectionLauncher(executable)
+	launcher.inspectGoal = request.Section == InspectThreadGoal
+	supervisor, err := newInspectionSupervisor(launcher, nil)
 	if err != nil {
 		return InspectionPage{}, err
 	}
@@ -266,6 +276,9 @@ func (s *Supervisor) inspect(ctx context.Context,
 	switch request.Section {
 	case InspectThreads, InspectArchivedThreads, InspectSearchThreads, InspectSearchArchivedThreads:
 		return s.inspectThreadList(ctx, client, workspace, request, cursor)
+	case InspectThreadGoal:
+		options, err := s.inspectThreadGoal(ctx, client, workspace, request.Thread)
+		return InspectionPage{Options: options}, err
 	case InspectForkPoints:
 		raw, err := s.readInspectionThreadHistory(ctx, client, workspace, request.Thread)
 		if err != nil {
@@ -288,13 +301,42 @@ func (s *Supervisor) inspect(ctx context.Context,
 
 func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient, workspace string, section InspectionSection) ([]InspectionOption, error) {
 	switch section {
+	case InspectFeatureFlags:
+		result, err := s.lifecycleRequest(ctx, client, "experimentalFeature/list", map[string]any{
+			"limit": maxFeatureFlags,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return projectFeatureFlags(result)
+	case InspectPermissionProfiles:
+		result, err := s.lifecycleRequest(ctx, client, "permissionProfile/list", map[string]any{
+			"cwd":   workspace,
+			"limit": maxInspectionRows,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return projectPermissionProfiles(result)
+	case InspectConfigRequirements:
+		result, err := s.lifecycleRequest(ctx, client, "configRequirements/read", nil)
+		if err != nil {
+			return nil, err
+		}
+		return projectConfigRequirements(result)
+	case InspectModelProvider:
+		result, err := s.lifecycleRequest(ctx, client, "modelProvider/capabilities/read", map[string]any{})
+		if err != nil {
+			return nil, err
+		}
+		return projectModelProviderCapabilities(result)
 	case InspectModels:
 		result, err := s.lifecycleRequest(ctx, client, "model/list", map[string]any{"limit": maxInspectionRows, "includeHidden": false})
 		if err != nil {
 			return nil, err
 		}
 		return projectInspectionModels(result)
-	case InspectAccount, InspectUsage:
+	case InspectAccount, InspectUsage, InspectAccountTokens:
 		account, err := s.inspectAccount(ctx, client)
 		if err != nil {
 			return nil, err
@@ -304,6 +346,13 @@ func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient
 		}
 		if account.Type != "chatgpt" {
 			return nil, ErrInspectionNeedsAccount
+		}
+		if section == InspectAccountTokens {
+			result, err := s.lifecycleRequest(ctx, client, "account/usage/read", nil)
+			if err != nil {
+				return nil, err
+			}
+			return projectAccountTokens(result)
 		}
 		result, err := s.lifecycleRequest(ctx, client, "account/rateLimits/read", map[string]any{})
 		if err != nil {

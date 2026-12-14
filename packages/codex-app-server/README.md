@@ -295,9 +295,14 @@ untouched.
 
 | Section | Projected information |
 | --- | --- |
-| `models` | Visible model IDs and their advertised reasoning efforts |
+| `models` | Visible model IDs, default marker, input types and advertised reasoning efforts |
+| `feature_flags` | Feature keys, stage, current and default settings from `experimentalFeature/list` without a thread ID. Requires a complete response of up to 256 flags. Omits descriptions, display names and announcements. |
+| `permission_profiles` | Workspace profile identifiers and selection eligibility from `permissionProfile/list`. Only complete lists of up to 64 profiles with supported IDs are shown. Descriptions and policy contents are omitted. |
+| `config_requirements` | Selected managed approval, sandbox, web search, hooks, remote control, appshot and residency requirements from `configRequirements/read`. Excludes profile names, model rules, feature maps and granular policy details. |
+| `model_provider_capabilities` | Provider-wide support for image generation, namespaced tools and web search |
 | `account` | Current sign-in status and a recognized ChatGPT plan |
-| `usage` | Remaining percentages for the primary and secondary ChatGPT quota windows, using an existing sign-in |
+| `usage` | Remaining percentages, reported UTC reset times and recognized limit reasons for the default ChatGPT quota, using an existing sign-in |
+| `account_tokens` | Account token totals, streaks, longest turn and daily counts from an existing ChatGPT sign-in |
 | `skills` | Skill names and enabled state for the current workspace |
 | `skill_choices` | Up to 64 enabled, unambiguous choices for a single prompt |
 | `mcp` | Configured server names and enabled state from Codex configuration |
@@ -305,15 +310,41 @@ untouched.
 | `threads` | Up to 32 current threads in the exact workspace, newest update first |
 | `archived_threads` | Up to 32 archived threads in the exact workspace, newest update first |
 | `thread_messages` | Up to 64 recent user and assistant text messages in chronological order |
+| `thread_goal` | Current objective, status, tokens, budget, elapsed seconds and last update for one verified workspace thread |
 | `search_threads` | Up to eight current thread candidates searched for matching user or assistant text |
 | `search_archived_threads` | The same bounded content search over archived thread candidates |
 | `search_messages` | Up to 64 matching user and assistant messages in one verified native thread |
 | `workspace_files` | Up to 64 ranked file paths in the exact workspace |
 
+The model picker reports unknown inputs when it cannot identify an exact
+text-only or text-and-image set. Image acceptance uses the same rule at
+dispatch. A separate `modelProvider/capabilities/read` request requires
+three explicit boolean flags. These flags describe the configured provider
+and do not change the selected model, tool access or workspace policy.
+
+The `thread_goal` inspection requires one `thread` ID and inherits the
+native goals feature setting. It cannot enable a disabled feature.
+Other inspections and read-only workers keep goals disabled. Metadata-only
+`thread/read` calls check the selected thread and exact workspace before
+and after `thread/goal/get`. A null goal produces no options. A complete
+preview must fit in one 4,096-byte option. The bridge rejects ambiguous
+or oversized replies and never loads turns, resumes work or alters goals
+during this inspection.
+
+An explicit `account_tokens` request checks sign-in with `account/read` and
+then calls `account/usage/read` without parameters. This can contact the
+account service. The bridge omits missing metrics and groups up to 4,032
+distinct daily entries into options of 64 dates each, newest first.
+Malformed, repeated or oversized histories fail as a whole. The result
+contains no account identity and has no effect on per-turn accounting.
+
 Inspection initializes a dedicated App Server and sends only the reads needed
 for the selected section. The bridge bounds response size, row count, and
 request time. Account reads disable proactive token refresh. Usage uses the
-provider's authenticated rate-limit API. MCP connection health, tool and
+provider's authenticated rate-limit API. Its snapshot excludes account identifiers,
+credit balances and other metered buckets. Missing reset times stay blank.
+Only a reported limit reason produces a notice. A rounded percentage alone
+cannot establish why a request failed. MCP connection health, tool and
 resource discovery, marketplace inventory, and interactive sign-in are outside
 this inspection interface. [Codex App Server protocol](https://developers.openai.com/codex/app-server)
 

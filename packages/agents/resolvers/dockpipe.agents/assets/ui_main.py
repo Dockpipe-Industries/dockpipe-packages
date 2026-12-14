@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 from backend import PartialStartError, unsupported_saved_settings
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
 from ui_activity_preview import ActivityPreviewDialog, activity_previews
+from ui_provider_setup import ProviderSetupDialog
 from ui_provider_threads import ProviderThreadsDialog
 from ui_catalog import CATALOG_EFFORT_LABELS, CATALOG_SECTIONS, EFFORT_LABELS, ProviderCatalogDialog
 from ui_common import (
@@ -141,6 +142,7 @@ class ConversationWindow(AgentsSurface):
         settings = QMenu(self.workspace_options)
         settings.addAction("Search workspace messages…", self._open_workspace_search)
         settings.addSeparator()
+        self.provider_setup = settings.addAction("Provider setup…", self._open_provider_setup)
         self.default_action = settings.addAction("Set default lead…", self._set_default_lead)
         settings.addAction("Worker token threshold…", self._set_worker_token_threshold)
         self.confirm_writer = settings.addAction("Confirm previous writer stopped…", self._confirm_writer_stopped)
@@ -360,7 +362,7 @@ class ConversationWindow(AgentsSurface):
                 if focus:
                     self._pending_focus = focus
         except BACKEND_ERRORS as error:
-            self.run_panel.expire_approval()
+            self.run_panel.suspend_requests()
             self._show_error(str(error))
             return False
 
@@ -504,13 +506,20 @@ class ConversationWindow(AgentsSurface):
         self._clear_error(error_source)
         return True
 
+    def _open_provider_setup(self):
+        dialog = ProviderSetupDialog(self, self._providers.values(), self.backend.check_provider_setup)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
     def _refresh_setup(self, conversation, provider):
         ready = self._ready_providers()
         message = ""
         if not self._providers:
-            message = "Install an Agents conversation provider for this workspace, then reopen Agents."
+            message = "Choose Workspace settings → Provider setup to connect Codex, Claude or both."
         elif not ready:
-            message = "No provider is ready. Check provider setup and credentials."
+            message = "No provider is ready. Open Workspace settings → Provider setup."
             for item in self._providers.values():
                 if item.get("error"):
                     message += f"\n{item.get('name', item['id'])} · {item['error']}"
@@ -699,6 +708,7 @@ class ConversationWindow(AgentsSurface):
                 or section not in advertised or (section == "models" and not settings_editable)
                 or (section == "threads" and (
                     self._catalog.sections != frozenset(provider.get("inspect", ()))
+                    or self._catalog.goal_preview != ProviderThreadsDialog.supports_goal_preview(provider)
                     or self._catalog.paging != ("thread_pages" in provider.get("capabilities", ()))
                     or self._catalog.message_search != ProviderThreadsDialog.supports_message_search(provider)
                     or self._catalog.thread_actions != (
@@ -720,6 +730,14 @@ class ConversationWindow(AgentsSurface):
             return set()
 
         advertised = set(provider.get("inspect", ())).intersection(CATALOG_SECTIONS)
+        for section in (
+            "account_tokens", "model_provider_capabilities", "config_requirements",
+            "permission_profiles", "feature_flags",
+        ):
+            if section in provider.get("capabilities", ()):
+                advertised.add(section)
+            else:
+                advertised.discard(section)
         if "archived_threads" in provider.get("inspect", ()):
             advertised.add("threads")
         if conversation.get("archived") or "model" not in provider.get("capabilities", ()):
@@ -2180,30 +2198,34 @@ class ConversationWindow(AgentsSurface):
     def _answer_questions(self, run_id, question_id, answers):
         self._submit_answer(run_id, question_id, answers=answers)
 
+    def _verify_pending_answer(self, run_id, question_id):
+        try:
+            current = self.backend.selected_run(self.conversation_id, run_id)
+        except ValueError:
+            self.run_panel.finish_answer(run_id, question_id)
+            self.refresh()
+            return False
+        except BACKEND_ERRORS as error:
+            self.run_panel.suspend_requests()
+            self._show_error(str(error))
+            return False
+        return self.run_panel.verify_question(current)
+
     def _submit_answer(self, run_id, question_id, **response):
+        if not self._verify_pending_answer(run_id, question_id):
+            return
+
         try:
             self.backend.answer(run_id, question_id, **response)
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
-            pending = self._answer_is_pending(run_id, question_id)
-            self.run_panel.finish_answer(run_id, question_id, pending=pending)
-            if not pending:
-                self.refresh()
+            if self._verify_pending_answer(run_id, question_id):
+                self.run_panel.finish_answer(run_id, question_id, pending=True)
             return
 
         self.run_panel.finish_answer(run_id, question_id, submitted=True)
         self.flash.hide()
         self.refresh()
-
-    def _answer_is_pending(self, run_id, question_id):
-        try:
-            run = self.backend.selected_run(self.conversation_id, run_id)
-        except ValueError:
-            return False
-        except BACKEND_ERRORS:
-            # The backend still checks request identity on the next attempt.
-            return True
-        return run["status"] == "question" and run.get("question_id") == question_id
 
     def _delegate(self):
         if not self._check_new_turn_allowed() or not self._save_model():
@@ -2278,15 +2300,22 @@ class ConversationWindow(AgentsSurface):
                 raise ValueError("No worker reports are available to summarize.")
             if summary.blocked_reason:
                 raise ValueError(summary.blocked_reason)
-            preview = self.backend.preview_summary(conversation_id)
+            review = self.backend.preview_summary(conversation_id)
+            if review.lead.id != lead_id or review.read_only != summary.read_only:
+                raise ValueError("The lead or access mode changed. Review the worker reports again.")
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
 
-        lead = provider_name(self._providers, lead_id)
-        mode = "in read-only mode" if summary.read_only else "with workspace write access"
-        description = f"{lead} will receive the worker reports below {mode}. This starts another provider call."
-        if not confirm_text(self, "Review worker reports", description, preview, "Ask lead to summarize"):
+        mode = "in read-only mode" if review.read_only else "with workspace write access"
+        context = "Resume the lead thread" if review.thread else "Start a new lead thread"
+        description = (
+            f"{review.lead.name} ({review.lead.id}) will receive the worker reports below {mode}.\n"
+            f"Model: {review.model or 'Provider default'} · Reasoning: {review.reasoning or 'Provider default'}\n"
+            f"Workspace: {review.workspace}\n"
+            f"{context}. This starts another provider call and may be billed."
+        )
+        if not confirm_text(self, "Review worker reports", description, review.prompt, "Ask lead to summarize"):
             return
         if not self.refresh() or not self._check_new_turn_allowed():
             return
@@ -2295,9 +2324,7 @@ class ConversationWindow(AgentsSurface):
             self._show_error("The conversation settings changed. Review the worker reports again.")
             return
 
-        self._perform(
-            self.backend.summarize, conversation_id, expected_prompt=preview, expected_read_only=summary.read_only,
-        )
+        self._perform(self.backend.summarize, conversation_id, review)
 
     def _pick_provider(self, title, providers):
         if not providers:

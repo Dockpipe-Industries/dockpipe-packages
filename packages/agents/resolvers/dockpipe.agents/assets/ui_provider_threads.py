@@ -56,6 +56,7 @@ class ProviderThreadsDialog(QDialog):
         capabilities = provider.get("capabilities", ())
         self.paging = "thread_pages" in capabilities
         self.message_search = self.supports_message_search(provider)
+        self.goal_preview = self.supports_goal_preview(provider)
         self.thread_actions = callable(thread_action) and self.supports_thread_actions(provider)
         self.archive_descendants = self.thread_actions and self.supports_archive_descendants(provider)
         self._thread_action = thread_action
@@ -128,6 +129,12 @@ class ProviderThreadsDialog(QDialog):
         self.match_button.hide()
         results.addWidget(self.match_button)
         results.addWidget(self.preview_button)
+        self.goal_button = QPushButton("View goal")
+        self.goal_button.setAutoDefault(False)
+        self.goal_button.setVisible(self.goal_preview)
+        self.goal_button.setEnabled(False)
+        self.goal_button.clicked.connect(lambda: self._open_preview("thread_goal"))
+        results.addWidget(self.goal_button)
         actions = QHBoxLayout()
         self.archive_button = QPushButton()
         self.archive_button.setAutoDefault(False)
@@ -171,6 +178,15 @@ class ProviderThreadsDialog(QDialog):
         self.search_mode.currentIndexChanged.connect(self._change_search_mode)
         self._update_search_controls()
         self.search()
+
+    @staticmethod
+    def supports_goal_preview(provider):
+        sections = frozenset(provider.get("inspect", ()))
+        return (
+            "thread_goal" in provider.get("capabilities", ())
+            and "thread_messages" in sections
+            and bool(sections.intersection({"threads", "archived_threads"}))
+        )
 
     @staticmethod
     def supports_message_search(provider):
@@ -292,6 +308,7 @@ class ProviderThreadsDialog(QDialog):
         self.message_pages.reset()
         selected = self.threads.currentItem() is not None
         self.preview_button.setEnabled(selected and "thread_messages" in self.sections)
+        self.goal_button.setEnabled(selected and self.goal_preview)
         self.match_button.setEnabled(selected and self._searching_messages())
         self._update_action_buttons()
         if self._searching_messages():
@@ -339,6 +356,8 @@ class ProviderThreadsDialog(QDialog):
     def _open_preview(self, section):
         if self._closed or self._pending_action:
             return
+        if section == "thread_goal" and not self.goal_preview:
+            return
         self.message_pages.reset()
         self._clear_preview()
         self._preview_section = section
@@ -359,13 +378,17 @@ class ProviderThreadsDialog(QDialog):
         self._cancel()
         self._direction = direction
         self._section = section
-        reading = section in ("thread_messages", "search_messages")
+        reading = section in ("thread_messages", "search_messages", "thread_goal")
         self._pages = self.message_pages if reading else self.thread_pages
         if direction:
             cursor = self._pages.cursor(direction)
             if cursor is not None:
                 arguments["cursor"] = cursor
-        self.status.setText("Loading messages…" if reading else "Searching provider threads…")
+        if section == "thread_goal":
+            self.message_pages.hide()
+            self.status.setText("Reading the provider goal…")
+        else:
+            self.status.setText("Loading messages…" if reading else "Searching provider threads…")
         try:
             self.future = self.inspect(self.provider_id, section, **arguments)
         except BACKEND_ERRORS:
@@ -465,6 +488,7 @@ class ProviderThreadsDialog(QDialog):
             control.setEnabled(enabled)
         if not enabled:
             self.preview_button.setEnabled(False)
+            self.goal_button.setEnabled(False)
             self.match_button.setEnabled(False)
         self._update_action_buttons()
 
@@ -524,6 +548,7 @@ class ProviderThreadsDialog(QDialog):
             self.status.setText(rejection or message)
 
     def _clear_preview(self):
+        self.message_pages.setVisible(self.paging)
         self.preview.setExtraSelections([])
         self.preview.clear()
 
@@ -567,7 +592,9 @@ class ProviderThreadsDialog(QDialog):
         self.preview.ensureCursorVisible()
 
     def _show_error(self):
-        if self._section == "search_messages":
+        if self._section == "thread_goal":
+            self.status.setText("Could not verify this goal. Check that provider goals are enabled or refresh the list.")
+        elif self._section == "search_messages":
             self.status.setText("Could not preview matching messages. Retry Preview matches.")
         elif self._section == "thread_messages":
             self.status.setText("Could not preview this thread. It may have changed or be too large. Retry Preview.")
@@ -604,6 +631,13 @@ class ProviderThreadsDialog(QDialog):
             return
         next_cursor = getattr(rows, "next_cursor", None) if self.paging else None
         self._pages.accept(self._direction, next_cursor)
+        if self._section == "thread_goal":
+            if rows:
+                self.preview.setPlainText(rows[0]["text"])
+                self.status.setText("Read-only provider snapshot. Choose View goal again to refresh.")
+            else:
+                self.status.setText("The provider reported no goal for this thread.")
+            return
         if self._section in ("thread_messages", "search_messages"):
             matching = self._section == "search_messages"
             self._render_preview(rows, matching)

@@ -143,6 +143,69 @@ class ConversationTests(unittest.TestCase):
         self.assertNotEqual(threads[0], threads[1])
         self.assertEqual(first["continue"]["thread"], threads[0])
 
+    def test_summary_review_binds_lead_settings_thread_and_identical_worker_batches(self):
+        def add_batch():
+            with self.backend.db:
+                parent = self.backend.add_run(self.cid, "first", "lead")
+                worker = self.backend.add_run(self.cid, "first", "inspect", parent=parent, source="worker")
+                self.backend.append(worker, "assistant", "Same report")
+                self.backend.db.execute("UPDATE runs SET status='success'")
+
+        add_batch()
+        review = self.backend.preview_summary(self.cid)
+        with patch.object(self.backend, "send") as send:
+            self.backend.edit(self.cid, models={"first": "other"})
+            with self.assertRaisesRegex(ValueError, "lead settings"):
+                self.backend.summarize(self.cid, review)
+            review = self.backend.preview_summary(self.cid)
+            self.backend.edit(self.cid, reasoning={"first": "high"})
+            with self.assertRaisesRegex(ValueError, "lead settings"):
+                self.backend.summarize(self.cid, review)
+            review = self.backend.preview_summary(self.cid)
+            with self.backend.db:
+                self.backend.db.execute(
+                    "INSERT INTO threads(conversation, provider, read_only, thread) VALUES (?, 'first', 0, 'new-thread')",
+                    (self.cid,),
+                )
+            with self.assertRaisesRegex(ValueError, "thread"):
+                self.backend.summarize(self.cid, review)
+            review = self.backend.preview_summary(self.cid)
+            add_batch()
+            replacement = self.backend.preview_summary(self.cid)
+            self.assertEqual(review.prompt, replacement.prompt)
+            self.assertNotEqual(review.workers, replacement.workers)
+            with self.assertRaisesRegex(ValueError, "worker batch"):
+                self.backend.summarize(self.cid, review)
+            send.assert_not_called()
+
+    def test_summary_prompt_numbers_same_provider_workers_and_excludes_local_references(self):
+        self.backend.edit(self.cid, both=True, draft="Private unsent draft")
+        self.backend.send(self.cid, "lead", read_only=True)
+        self.wait("success")
+        self.backend.edit(self.cid, draft="Private unsent draft")
+        self.backend.delegate(self.cid, "first", "Compare versions")
+        self.backend.delegate(self.cid, "first", "Compare versions")
+        self.backend.delegate(self.cid, "second", "hold")
+        self.wait("success", 3)
+        pending = self.wait("running")[0]
+        self.backend.cancel(pending["id"])
+        self.wait("cancelled")
+        review = self.backend.preview_summary(self.cid)
+        reports = json.loads(review.prompt.splitlines()[-1])
+        self.assertEqual(
+            [(row["worker"], row["provider"], row["status"]) for row in reports],
+            [(1, "first", "success"), (2, "first", "success"), (3, "second", "cancelled")],
+        )
+        for private in (self.cid, review.parent, review.thread, *review.workers, str(self.workspace), "Private unsent draft"):
+            self.assertNotIn(private, review.prompt)
+        self.backend.summarize(self.cid, review)
+        self.wait("success", 4)
+        summaries = [request for request in self.requests("first") if request["prompt"] == review.prompt]
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(summaries[0]["thread"], review.thread)
+        self.assertTrue(summaries[0]["read_only"])
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "Private unsent draft")
+
     def test_worker_summary_inherits_read_only_and_limits_report(self):
         self.backend.edit(self.cid, both=True)
         self.backend.send(self.cid, "compare", broadcast=True)
@@ -152,7 +215,7 @@ class ConversationTests(unittest.TestCase):
         with self.backend.db:
             self.backend.append(worker["id"], "assistant", "large" * 25000)
         preview = self.backend.preview_summary(self.cid)
-        self.assertIn("[truncated]", preview)
+        self.assertIn("[truncated]", preview.prompt)
         self.backend.summarize(self.cid, preview)
         self.wait("success", 4)
         self.assertTrue(all(request["read_only"] for request in self.requests("first")))
@@ -524,7 +587,7 @@ class ConversationTests(unittest.TestCase):
         self.assertTrue(request["read_only"])
 
         preview = self.backend.preview_summary(self.cid)
-        self.assertIn("answer from provider-second", preview)
+        self.assertIn("answer from provider-second", preview.prompt)
         with self.assertRaises(ValueError):
             self.backend.summarize(self.cid, "stale preview")
         self.release_fixture_writer()

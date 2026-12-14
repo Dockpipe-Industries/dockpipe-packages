@@ -807,11 +807,15 @@ func advertisedModelMetadata(result json.RawMessage) (string, map[string]bool) {
 			models[model.ID] = false
 			continue
 		}
-		var modalities []string
-		models[model.ID] = json.Unmarshal(model.InputModalities, &modalities) == nil &&
-			len(modalities) == 2 && slices.Contains(modalities, "text") && slices.Contains(modalities, "image")
+		models[model.ID] = model.acceptsImages()
 	}
 	return defaultModel, models
+}
+
+func (model modelCatalogEntry) acceptsImages() bool {
+	var modalities []string
+	return json.Unmarshal(model.InputModalities, &modalities) == nil &&
+		len(modalities) == 2 && slices.Contains(modalities, "text") && slices.Contains(modalities, "image")
 }
 
 type modelCatalogEffort struct {
