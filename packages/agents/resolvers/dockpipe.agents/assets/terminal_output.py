@@ -62,8 +62,10 @@ class TerminalOutput:
         ]
         if not options:
             return [], None, ""
-        if selected not in self.runs or self.runs[selected].conversation != cid:
+        if selected is None:
             selected = options[0][0]
+        elif selected not in self.runs or self.runs[selected].conversation != cid:
+            return options, None, ""
         return options, selected, self.runs[selected].display()
 
     def discard(self, conversations):

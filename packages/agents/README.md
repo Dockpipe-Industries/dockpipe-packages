@@ -498,8 +498,13 @@ notice remains visible above the model controls until you clear it or send. This
 applies to one submission, including only the lead when sending to both.
 Workers and automatic follow-ups do not inherit it. Output can include
 sensitive information. Open **Chat options → Command output** to view it
-by run. Agents holds previews
-in memory for up to 16 recently active runs across chats, with at most 64 KiB
+by run. You can also open **Command output** directly from a run transcript
+when it has a captured preview. Selecting text holds your place during
+streaming. If the preview expires, choose another run to view its output.
+Switching chats closes the viewer. Use **Show beside → Terminal** for
+an interactive Dockpipe shell.
+
+Agents holds previews in memory for up to 16 recently active runs across chats, with at most 64 KiB
 of text per run plus a truncation notice. Clear the current chat's output in
 the viewer or exit Agents to clear all previews. Clearing also discards
 later preview events from those runs. It cannot stop an already requested

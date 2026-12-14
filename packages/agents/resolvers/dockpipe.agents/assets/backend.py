@@ -1344,6 +1344,8 @@ class Backend(History):
     def selected_run(self, cid, run_id):
         with self.lock:
             run = super().selected_run(cid, run_id)
+            if self.owner and run_id in self._terminal.runs:
+                run["has_command_output"] = True
             self._include_request(run)
             return run
 

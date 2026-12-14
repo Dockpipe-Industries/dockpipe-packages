@@ -505,6 +505,11 @@ class RunTranscript(QDialog):
         self.stop_worker.setToolTip("Stop only this worker. Changes already made will remain.")
         self.stop_worker.hide()
         actions.addWidget(self.stop_worker)
+        self.command_output = QPushButton("Command output…")
+        self.command_output.setAutoDefault(False)
+        self.command_output.setToolTip("View captured output for this run. May contain sensitive text.")
+        self.command_output.hide()
+        actions.addWidget(self.command_output)
         actions.addStretch()
         self.show_activity = QPushButton("Show in Activity")
         self.show_activity.setAutoDefault(False)
@@ -529,6 +534,7 @@ class RunTranscript(QDialog):
         elif run.get("parent") and run.get("read_only") == 0:
             scope = "Workspace write · " + scope
         self.stop_worker.setVisible(bool(run.get("parent")) and run["status"] in STOPPABLE_STATUSES)
+        self.command_output.setVisible(bool(run.get("has_command_output")))
         if run.get("parent"):
             scope += f"\nParent run {run['parent']}"
         settings = requested_settings_label(run.get("requested_model"), run.get("requested_reasoning"))

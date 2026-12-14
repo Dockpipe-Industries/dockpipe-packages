@@ -192,6 +192,69 @@ print(json.dumps({"type": "done", "status": "success"}))
             chat.deleteLater()
             app.processEvents()
 
+    def test_run_output_stays_bound_during_streaming_eviction_and_chat_switch(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ModuleNotFoundError:
+            self.skipTest("PySide6 unavailable")
+        from ui_main import create_window
+
+        app = QApplication.instance() or QApplication([])
+        first = self.send()
+        run = self.backend.selected_run(self.cid, first)
+        with self.backend.lock:
+            self.backend._terminal.append(run, "\n" + "line\n" * 80 + "Selected 🌱")
+            self.backend._terminal.append(dict(run, id="other"), "Different task")
+        self.backend.edit(self.cid, draft="Keep this draft")
+        chat = create_window(self.backend, "chat", self.cid)
+        self.addCleanup(chat.close)
+        chat.show()
+        chat._open_run_transcript(first)
+        app.processEvents()
+        transcript = chat._run_transcript
+        self.assertTrue(transcript.command_output.isVisible())
+        transcript.command_output.click()
+        app.processEvents()
+        dialog = chat._command_output
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(dialog.runs.currentData(), first)
+        self.assertTrue(dialog.output.isReadOnly())
+        self.assertTrue(dialog.output.toPlainText().endswith("Selected 🌱"))
+        self.assertNotIn("private output", transcript.transcript.toPlainText())
+
+        cursor = dialog.output.document().find("Selected 🌱")
+        dialog.output.setTextCursor(cursor)
+        scroll = dialog.output.verticalScrollBar()
+        scroll.setValue(scroll.maximum())
+        position = scroll.value()
+        with self.backend.lock:
+            self.backend._terminal.append(run, "\n" + "later\n" * 40)
+        dialog.refresh()
+        self.assertEqual(dialog.output.textCursor().selectedText(), "Selected 🌱")
+        self.assertEqual(scroll.value(), position)
+        self.assertLess(position, scroll.maximum())
+
+        with self.backend.lock:
+            for index in range(MAX_TERMINAL_RUNS):
+                self.backend._terminal.append(dict(run, id=f"replacement-{index}"), "Other output")
+        dialog.refresh()
+        dialog.refresh()
+        self.assertEqual(dialog.runs.currentIndex(), -1)
+        self.assertEqual(dialog.output.toPlainText(), "")
+        self.assertIn("no longer available", dialog.output.placeholderText())
+        chat.refresh()
+        self.assertFalse(transcript.command_output.isVisible())
+        dialog.runs.setCurrentIndex(0)
+        self.assertEqual(dialog.output.toPlainText(), "Other output")
+        self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
+
+        chat._open_thread(self.backend.create())
+        self.assertIsNone(chat._command_output)
+        self.assertFalse(dialog.isVisible())
+        self.assertFalse(dialog.timer.isActive())
+        transcript.command_output.click()
+        self.assertIsNone(chat._command_output)
+
     def test_private_output_is_scoped_to_one_chat_and_never_saved(self):
         rid = self.send()
         options, selected, text = self.backend.terminal_output(self.cid)
@@ -244,6 +307,10 @@ print(json.dumps({"type": "done", "status": "success"}))
         for index in range(MAX_TERMINAL_RUNS):
             cache.append(dict(run, id=str(index)), "result")
         self.assertNotIn("original", cache.runs)
+        options, selected, text = cache.read("cid", "original")
+        self.assertTrue(options)
+        self.assertIsNone(selected)
+        self.assertEqual(text, "")
         self.assertEqual(len(cache.runs), MAX_TERMINAL_RUNS)
 
     def test_reject_empty_output_and_unrequested_events(self):

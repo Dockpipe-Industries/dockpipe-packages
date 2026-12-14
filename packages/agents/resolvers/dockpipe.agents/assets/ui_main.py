@@ -97,6 +97,7 @@ class ConversationWindow(AgentsSurface):
         self._linked_run = None
         self._pending_focus = None
         self._run_transcript = None
+        self._command_output = None
         self._last_prompt = ""
         self._draft_pending = False
         self._model_dirty = False
@@ -710,6 +711,7 @@ class ConversationWindow(AgentsSurface):
     def hideEvent(self, event):
         # A window manager may unmap a minimized chat without closing the surface.
         self._close_run_transcript()
+        self._close_command_output()
         if not event.spontaneous() or not self.notify_action.isChecked():
             self._poll.stop()
             self.notifications.disable()
@@ -739,6 +741,7 @@ class ConversationWindow(AgentsSurface):
         except BACKEND_ERRORS as error:
             self.run_panel.suspend_requests()
             self._close_run_transcript()
+            self._close_command_output()
             self._show_error(str(error))
             return False
 
@@ -849,6 +852,7 @@ class ConversationWindow(AgentsSurface):
         dialog = RunTranscript(self, self.backend, self.conversation_id, run_id)
         self._run_transcript = dialog
         dialog.preview_requested.connect(lambda index: self._open_linked_preview(index, dialog))
+        dialog.command_output.clicked.connect(lambda: self._open_terminal(run_dialog=dialog))
         dialog.stop_worker.clicked.connect(lambda: self._stop_transcript_worker(dialog))
         dialog.show_activity.clicked.connect(lambda: self._show_transcript_activity(dialog))
         dialog.finished.connect(self._run_transcript_finished)
@@ -1535,6 +1539,7 @@ class ConversationWindow(AgentsSurface):
             return False
 
         self._close_run_transcript()
+        self._close_command_output()
         self._close_catalog()
         self._close_file_search()
         self._close_skill_picker()
@@ -1560,13 +1565,31 @@ class ConversationWindow(AgentsSurface):
     def _create_thread(self):
         self._create_draft("")
 
-    def _open_terminal(self):
+    def _open_terminal(self, *, run_dialog=None):
         conversation = self._conversation()
         if not conversation:
             return
-        dialog = TerminalDialog(self, self.backend, conversation, self._providers)
-        dialog.finished.connect(dialog.deleteLater)
-        dialog.show()
+        run_id = None
+        if run_dialog is not None:
+            if run_dialog is not self._run_transcript or run_dialog.conversation != self.conversation_id:
+                return
+            run_id = run_dialog.run_id
+
+        self._close_command_output()
+        dialog = TerminalDialog(self, self.backend, conversation, self._providers, run_id=run_id)
+        self._command_output = dialog
+        dialog.finished.connect(self._command_output_finished)
+        dialog.open_output()
+
+    def _command_output_finished(self):
+        dialog = self.sender()
+        if self._command_output is dialog:
+            self._command_output = None
+        dialog.deleteLater()
+
+    def _close_command_output(self):
+        if self._command_output is not None:
+            self._command_output.reject()
 
     def _current_previews(self, run_dialog):
         if run_dialog is None:
@@ -3039,6 +3062,7 @@ class ConversationWindow(AgentsSurface):
         self._draft_pending = False
         self._model_dirty = False
         self._close_catalog()
+        self._close_command_output()
         self.composer.cancel_attachment()
         self.conversation_id = None
         self._linked_run = None
