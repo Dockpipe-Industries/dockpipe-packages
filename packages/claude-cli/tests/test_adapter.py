@@ -262,6 +262,29 @@ class AdapterTests(unittest.TestCase):
         events.accept({"type": "result", "subtype": "success"})
         emit.assert_not_called()
 
+    def test_error_suppresses_later_deltas_without_skipping_session_checks(self):
+        emit = mock.Mock()
+        events = adapter.ClaudeEvents(emit, "initial")
+        events.accept({"type": "assistant", "error": "authentication_failed"})
+        events.accept({"type": "stream_event", "event": {
+            "type": "content_block_delta", "delta": {"type": "text_delta", "text": "private"},
+        }})
+        events.accept({"type": "assistant", "message": {"content": [{"type": "text", "text": "private"}]}})
+        emit.assert_not_called()
+        with self.assertRaises(adapter.AdapterError):
+            events.accept({"type": "result", "session_id": "other"})
+
+    def test_structured_assistant_errors_never_become_replies_or_tool_activity(self):
+        for scenario in ("auth_error", "api_error", "conflicting_error"):
+            with self.subTest(scenario=scenario):
+                events, _ = self.run_adapter(scenario)
+                self.assertEqual([item["type"] for item in events], ["thread", "usage", "done"])
+                self.assertEqual(events[-1]["status"], "failure")
+                self.assertEqual(events[1]["run_tokens"], 5)
+                self.assertNotIn("private provider diagnostic", json.dumps(events))
+                if scenario == "auth_error":
+                    self.assertIn("claude auth status", events[-1]["text"])
+
     def test_expected_failures(self):
         for scenario in (
             "missing", "version", "capabilities", "signed_out", "malformed",

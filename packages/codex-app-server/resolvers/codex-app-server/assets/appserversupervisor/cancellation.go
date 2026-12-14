@@ -266,9 +266,12 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 	if !validTurnTerminal(status) {
 		return providersession.Event{}, DisconnectUnsupportedLifecycle
 	}
-	if (!s.lifecycle.turnNotified && status == "completed") ||
+	failedCompaction := status == "failed" && s.lifecycle.manualCompaction == compactionPending &&
+		s.lifecycle.itemType == "contextCompaction"
+	if (s.lifecycle.manualCompaction == compactionPending && status == "completed") ||
+		(!s.lifecycle.turnNotified && status == "completed") ||
 		(status == "completed" && s.lifecycle.review != noReview && s.lifecycle.review != reviewExited) ||
-		(s.lifecycle.itemID != "" && (s.lifecycle.cancellation == nil || status != "interrupted")) {
+		(s.lifecycle.itemID != "" && !failedCompaction && (s.lifecycle.cancellation == nil || status != "interrupted")) {
 		return providersession.Event{}, DisconnectEventOrdering
 	}
 	turnID := s.lifecycle.turnID
@@ -284,6 +287,11 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 		terminalClass = "no_review_result"
 	}
 	s.lastNotification = "turn_" + status + "_" + terminalClass
+	if s.lifecycle.manualCompaction != noCompaction {
+		s.lifecycle.manualCompaction = noCompaction
+		s.lifecycle.itemID = ""
+		s.lifecycle.itemType = ""
+	}
 	if pending := s.lifecycle.cancellation; pending != nil {
 		if pending.expired {
 			return providersession.Event{}, DisconnectRequestDeadline

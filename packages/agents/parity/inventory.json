@@ -322,7 +322,11 @@
     {
       "id": "ClientRequest:app/list",
       "schema_file": "ClientRequest.json",
-      "operation": "app/list"
+      "operation": "app/list",
+      "status": "version-gated",
+      "source": "ClientRequest.json definitions/AppsListParams description (codex-cli 0.144.1)",
+      "ui": "No app or connector catalog",
+      "limitation": "The parameter schema marks this operation experimental. The MCP status view does not enumerate connected apps."
     },
     {
       "id": "ClientRequest:command/exec",
@@ -825,7 +829,25 @@
     {
       "id": "ClientRequest:thread/compact/start",
       "schema_file": "ClientRequest.json",
-      "operation": "thread/compact/start"
+      "operation": "thread/compact/start",
+      "status": "implemented",
+      "ui": "Chat options > Compact context",
+      "test": "tests/test_compaction.py and parity/README.md manual context checks",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/lifecycle.go",
+          "literal": "\"thread/compact/start\""
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
+          "symbol": "compact"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
+          "symbol": "_compact_context"
+        }
+      ],
+      "limitation": "Explicit confirmation on the most recent successful single-provider lead thread. May incur usage or retain input. A system error can prevent continuation. Live provider qualification pending."
     },
     {
       "id": "ClientRequest:thread/delete",
@@ -858,7 +880,25 @@
     {
       "id": "ClientRequest:thread/goal/clear",
       "schema_file": "ClientRequest.json",
-      "operation": "thread/goal/clear"
+      "operation": "thread/goal/clear",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Provider threads > View goal > Clear",
+      "test": "packages/agents/tests/test_ui_provider_threads.py and packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/goal_change_test.go",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
+          "literal": "Clear goal"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/goal_change.go",
+          "literal": "\"thread/goal/clear\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"goal_changes\""
+        }
+      ],
+      "limitation": "Unarchived workspace threads only. No activation or atomic protection against concurrent clients. Signed-in desktop evidence pending."
     },
     {
       "id": "ClientRequest:thread/goal/get",
@@ -881,12 +921,30 @@
           "literal": "\"thread_goal\""
         }
       ],
-      "limitation": "Read-only workspace-scoped snapshot bounded to 4096 bytes. No goal mutation or subscription. Signed-in desktop evidence pending."
+      "limitation": "Read-only workspace-scoped snapshot bounded to 4096 bytes. Refresh manually to see other clients’ updates. Signed-in desktop evidence pending."
     },
     {
       "id": "ClientRequest:thread/goal/set",
       "schema_file": "ClientRequest.json",
-      "operation": "thread/goal/set"
+      "operation": "thread/goal/set",
+      "status": "implemented",
+      "ui": "Chat options > Provider catalog > Provider threads > View goal > Create goal or Edit, Pause, Complete",
+      "test": "packages/agents/tests/test_ui_provider_threads.py and packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/goal_change_test.go",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
+          "literal": "Save paused"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/goal_change.go",
+          "literal": "\"thread/goal/set\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"goal_changes\""
+        }
+      ],
+      "limitation": "Unarchived workspace threads only. No activation or atomic protection against concurrent clients. Signed-in desktop evidence pending."
     },
     {
       "id": "ClientRequest:thread/inject_items",
@@ -983,7 +1041,11 @@
     {
       "id": "ClientRequest:thread/rollback",
       "schema_file": "ClientRequest.json",
-      "operation": "thread/rollback"
+      "operation": "thread/rollback",
+      "status": "version-gated",
+      "source": "ClientRequest.json definitions/ThreadRollbackParams description (codex-cli 0.144.1)",
+      "ui": "No in-place rollback. Chat options > Fork provider thread > Fork through a completed turn creates a separate history.",
+      "limitation": "Deprecated upstream. A fork leaves the source thread intact. Neither operation reverts edits in the shared workspace."
     },
     {
       "id": "ClientRequest:thread/shellCommand",
@@ -1244,7 +1306,11 @@
     {
       "id": "ServerNotification:app/list/updated",
       "schema_file": "ServerNotification.json",
-      "operation": "app/list/updated"
+      "operation": "app/list/updated",
+      "status": "version-gated",
+      "source": "ServerNotification.json definitions/AppListUpdatedNotification description (codex-cli 0.144.1)",
+      "ui": "No live app catalog updates",
+      "limitation": "The notification schema marks these updates experimental. Skills and MCP snapshots do not establish app catalog coverage."
     },
     {
       "id": "ServerNotification:command/exec/outputDelta",
@@ -1413,7 +1479,21 @@
     {
       "id": "ServerNotification:item/commandExecution/terminalInteraction",
       "schema_file": "ServerNotification.json",
-      "operation": "item/commandExecution/terminalInteraction"
+      "operation": "item/commandExecution/terminalInteraction",
+      "status": "implemented",
+      "ui": "Collect the lead’s command output for this send > Chat options > Command output",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/terminal_test.go TestTerminalOutputIsOptInAndTransient",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"item/commandExecution/terminalInteraction\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "[Provider sent input]"
+        }
+      ],
+      "limitation": "Opt-in markers for a matching active command only. No raw stdin or interactive input channel. Command output may echo input."
     },
     {
       "id": "ServerNotification:item/completed",
@@ -1598,12 +1678,20 @@
     {
       "id": "ServerNotification:process/exited",
       "schema_file": "ServerNotification.json",
-      "operation": "process/exited"
+      "operation": "process/exited",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs#L1650",
+      "ui": "No stable notification route",
+      "limitation": "The default schema lists this experimental notification. Agents leaves experimentalApi disabled."
     },
     {
       "id": "ServerNotification:process/outputDelta",
       "schema_file": "ServerNotification.json",
-      "operation": "process/outputDelta"
+      "operation": "process/outputDelta",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs#L1647",
+      "ui": "No stable notification route",
+      "limitation": "The default schema lists this experimental notification. Agents leaves experimentalApi disabled."
     },
     {
       "id": "ServerNotification:remoteControl/status/changed",
@@ -1688,7 +1776,7 @@
           "literal": "Compacting context"
         }
       ],
-      "limitation": "Deprecated in 0.144.1. The contextCompaction item supplies progress. A matching legacy notice can report completion once per turn. Manual compaction and live qualification remain open."
+      "limitation": "Deprecated in 0.144.1. The contextCompaction item supplies progress. A matching legacy notice can report completion once per turn. Manual compaction has a separate confirmed request. Live qualification remains open."
     },
     {
       "id": "ServerNotification:thread/deleted",
@@ -1759,47 +1847,83 @@
     {
       "id": "ServerNotification:thread/realtime/closed",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/realtime/closed"
+      "operation": "thread/realtime/closed",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs#L1698",
+      "ui": "No stable notification route",
+      "limitation": "The default schema lists this experimental notification. Agents leaves experimentalApi disabled."
     },
     {
       "id": "ServerNotification:thread/realtime/error",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/realtime/error"
+      "operation": "thread/realtime/error",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs#L1696",
+      "ui": "No stable notification route",
+      "limitation": "The default schema lists this experimental notification. Agents leaves experimentalApi disabled."
     },
     {
       "id": "ServerNotification:thread/realtime/itemAdded",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/realtime/itemAdded"
+      "operation": "thread/realtime/itemAdded",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs#L1686",
+      "ui": "No stable notification route",
+      "limitation": "The default schema lists this experimental notification. Agents leaves experimentalApi disabled."
     },
     {
       "id": "ServerNotification:thread/realtime/outputAudio/delta",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/realtime/outputAudio/delta"
+      "operation": "thread/realtime/outputAudio/delta",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs#L1692",
+      "ui": "No stable notification route",
+      "limitation": "The default schema lists this experimental notification. Agents leaves experimentalApi disabled."
     },
     {
       "id": "ServerNotification:thread/realtime/sdp",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/realtime/sdp"
+      "operation": "thread/realtime/sdp",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs#L1694",
+      "ui": "No stable notification route",
+      "limitation": "The default schema lists this experimental notification. Agents leaves experimentalApi disabled."
     },
     {
       "id": "ServerNotification:thread/realtime/started",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/realtime/started"
+      "operation": "thread/realtime/started",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs#L1684",
+      "ui": "No stable notification route",
+      "limitation": "The default schema lists this experimental notification. Agents leaves experimentalApi disabled."
     },
     {
       "id": "ServerNotification:thread/realtime/transcript/delta",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/realtime/transcript/delta"
+      "operation": "thread/realtime/transcript/delta",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs#L1688",
+      "ui": "No stable notification route",
+      "limitation": "The default schema lists this experimental notification. Agents leaves experimentalApi disabled."
     },
     {
       "id": "ServerNotification:thread/realtime/transcript/done",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/realtime/transcript/done"
+      "operation": "thread/realtime/transcript/done",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs#L1690",
+      "ui": "No stable notification route",
+      "limitation": "The default schema lists this experimental notification. Agents leaves experimentalApi disabled."
     },
     {
       "id": "ServerNotification:thread/settings/updated",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/settings/updated"
+      "operation": "thread/settings/updated",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs#L1626",
+      "ui": "No stable notification route",
+      "limitation": "The default schema lists this experimental notification. Agents leaves experimentalApi disabled."
     },
     {
       "id": "ServerNotification:thread/started",
@@ -1897,7 +2021,11 @@
     {
       "id": "ServerNotification:turn/moderationMetadata",
       "schema_file": "ServerNotification.json",
-      "operation": "turn/moderationMetadata"
+      "operation": "turn/moderationMetadata",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs#L1675",
+      "ui": "No stable notification route",
+      "limitation": "The default schema lists this experimental notification. Agents leaves experimentalApi disabled."
     },
     {
       "id": "ServerNotification:turn/plan/updated",
@@ -2067,21 +2195,26 @@
     {
       "id": "desktop:multimodal",
       "operation": "turn/start image input",
-      "ui": "Context > Send images (Send image for single-image providers)",
+      "ui": "Context > Send images (Send image for single-image providers) or Review clipboard image",
       "test": "README.md native matrix: multimodal",
       "anchors": [
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
           "symbol": "_send_image"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_image.py",
+          "symbol": "load_clipboard_image"
         }
       ],
-      "supported_route": "Up to four reviewed PNG or JPEG images in order with a text prompt to the selected lead",
+      "supported_route": "Up to four reviewed PNG or JPEG files in order or one clipboard image with a text prompt to the selected lead",
       "limitation": "Up to 512 KiB and 16,777,216 pixels in total, 4096 × 4096 per image. Image steering is available through Activity. Audio remains unavailable."
     },
     {
       "id": "desktop:context",
       "operation": "turn/start text input",
-      "ui": "Add context and Attach text file",
+      "ui": "Context > Find workspace file > Review send with @path, Add text or Attach text file",
+      "text_elements": "One reviewed workspace-relative @path can carry a Codex UTF-8 display span. This annotates text only and is not a provider file object.",
       "test": "README.md native matrix: context",
       "anchors": [
         {

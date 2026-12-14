@@ -35,6 +35,11 @@ func TestTerminalOutputIsOptInAndTransient(t *testing.T) {
 			t.Fatalf("unexpected command phases: %v", labels)
 		}
 		if enabled {
+			if strings.Contains(text.String(), "private-stdin") || strings.Contains(text.String(), "12345") ||
+				strings.Count(text.String(), "[Waiting for command]") != 1 ||
+				strings.Count(text.String(), "[Provider sent input]") != 1 {
+				t.Fatalf("unexpected terminal interaction: %q", text.String())
+			}
 			if strings.Count(text.String(), "private-stream") != 1 || !strings.Contains(text.String(), "private-final") ||
 				strings.Contains(text.String(), "\x1b") || strings.Count(text.String(), "exit 0") != 2 {
 				t.Fatalf("unexpected terminal content: %q", text.String())

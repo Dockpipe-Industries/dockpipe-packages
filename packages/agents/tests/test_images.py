@@ -13,7 +13,7 @@ from unittest.mock import patch
 ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
 sys.path.insert(0, str(ASSETS))
 
-from backend import Backend, MAX_IMAGE_BYTES, MAX_IMAGE_REQUEST_BYTES
+from backend import Backend, ImageSendTarget, MAX_IMAGE_BYTES, MAX_IMAGE_REQUEST_BYTES
 from providers import Provider
 
 
@@ -112,6 +112,43 @@ class ImageSendTests(unittest.TestCase):
         self.dispatch.assert_not_called()
         self.backend.send(self.cid, "Ordinary fallback")
         self.assertNotIn("image", self.requests[-1])
+
+    def test_image_review_binds_only_selected_history_and_access(self):
+        self.backend.edit(self.cid, draft="Describe")
+        history = self.backend.review_history(self.cid, "first", read_only=False)
+        target = ImageSendTarget(self.cid, "first", "Describe", "", "", False, history, False)
+        arguments = {"image": image_url(), "expected_image_route": target}
+        for change in ({"read_only": True}, {"capture_output_from": "first"}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "access"):
+                self.backend.send(self.cid, "Describe", **arguments, **change)
+        self.backend.edit(self.cid, draft="Other draft")
+        with self.assertRaisesRegex(ValueError, "draft"):
+            self.backend.send(self.cid, "Describe", **arguments)
+        self.backend.edit(self.cid, draft="Describe")
+        with self.backend.db:
+            self.backend.db.execute(
+                "INSERT INTO threads(conversation, provider, read_only, thread) VALUES (?, 'first', 1, 'private')",
+                (self.cid,),
+            )
+        self.dispatch.assert_not_called()
+        self.backend.send(self.cid, "Describe", **arguments)
+        self.assertNotIn("thread", self.requests[0])
+        self.assertEqual(self.backend.review_history(self.cid, "first").thread, "private")
+        with self.assertRaisesRegex(ValueError, "history changed"):
+            self.backend.send(self.cid, "Describe", **arguments)
+        self.dispatch.assert_called_once()
+
+    def test_image_review_detects_thread_change_during_request_creation(self):
+        self.backend.edit(self.cid, draft="Describe")
+        history = self.backend.review_history(self.cid, "first")
+        target = ImageSendTarget(self.cid, "first", "Describe", "", "", True, history, False)
+        with (
+            patch.object(self.backend, "_request", return_value={"thread": "another-thread"}),
+            self.assertRaisesRegex(ValueError, "thread changed"),
+        ):
+            self.backend.send(self.cid, "Describe", read_only=True, image=image_url(), expected_image_route=target)
+        self.dispatch.assert_not_called()
+        self.assertFalse(self.backend.snapshot()["runs"])
 
     def test_reviewed_route_is_rechecked_for_lead_model_and_reasoning(self):
         self.backend.edit(self.cid, models={"first": "selected"}, reasoning={"first": "high"})

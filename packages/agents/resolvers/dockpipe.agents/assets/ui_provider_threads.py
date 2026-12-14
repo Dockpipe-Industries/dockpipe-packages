@@ -28,6 +28,7 @@ import backend
 from backend import validate_title_search
 from ui_common import BACKEND_ERRORS, plain_label
 from ui_composer import confirm_text, normalize_editor_text
+from ui_goal import edit_goal
 from ui_history_pages import HistoryPages
 
 
@@ -47,7 +48,10 @@ class ThreadActionTarget:
 class ProviderThreadsDialog(QDialog):
     """Keep only the current lookup and never adopt the provider's continuation."""
 
-    def __init__(self, provider, inspect, parent, *, thread_action=None, local_link=None, open_link=None):
+    def __init__(
+        self, provider, inspect, parent, *, thread_action=None, local_link=None, open_link=None,
+        goal_target=None, change_goal=None, workspace="",
+    ):
         super().__init__(parent)
         self.provider_id = provider["id"]
         self.provider_name = provider["name"]
@@ -56,6 +60,11 @@ class ProviderThreadsDialog(QDialog):
         capabilities = provider.get("capabilities", ())
         self.paging = "thread_pages" in capabilities
         self.message_search = self.supports_message_search(provider)
+        self.goal_changes = "goal_changes" in capabilities
+        self._goal_target = goal_target
+        self._change_goal = change_goal
+        self._workspace = workspace
+        self._goal_snapshot = None
         self.goal_preview = self.supports_goal_preview(provider)
         self.thread_actions = callable(thread_action) and self.supports_thread_actions(provider)
         self.archive_descendants = self.thread_actions and self.supports_archive_descendants(provider)
@@ -163,6 +172,18 @@ class ProviderThreadsDialog(QDialog):
         messages = QVBoxLayout(right)
         messages.setContentsMargins(0, 0, 0, 0)
         messages.addWidget(self.preview)
+        controls = QHBoxLayout()
+        self.goal_buttons = {}
+        for operation, label in (
+            ("save_paused", "Edit…"), ("pause", "Pause…"), ("complete", "Complete…"), ("clear", "Clear…"),
+        ):
+            button = QPushButton(label)
+            button.setAutoDefault(False)
+            button.hide()
+            button.clicked.connect(lambda checked=False, action=operation: self._review_goal(action))
+            self.goal_buttons[operation] = button
+            controls.addWidget(button)
+        messages.addLayout(controls)
         self.message_pages = HistoryPages("Later messages", "Earlier messages", self._read_thread)
         messages.addWidget(self.message_pages)
         self.message_pages.setVisible(self.paging)
@@ -268,7 +289,73 @@ class ProviderThreadsDialog(QDialog):
         self.action_blocked_notice.setVisible(self._actions_blocked)
         self._update_action_buttons()
 
+    def _current_goal(self):
+        item = self.threads.currentItem()
+        if (
+            self._goal_snapshot is None or self._closed or self._pending_action or self.future is not None
+            or self._actions_blocked or item is None or self.archived.isChecked() or self._searching_messages()
+            or item.data(Qt.ItemDataRole.UserRole) != self._goal_snapshot[0]
+        ):
+            return None
+        return self._goal_snapshot
+
+    def _review_goal(self, action):
+        snapshot = self._current_goal()
+        if snapshot is None:
+            return
+        thread, expected = snapshot
+        options = {}
+        details = (
+            f"Workspace · {self._workspace}\nProvider · {self.provider_name} ({self.provider_id})\n"
+            f"Thread · {thread}\n\nCurrent goal\n{expected or 'No goal'}"
+        )
+        labels = {"pause": "Pause goal", "complete": "Complete goal", "clear": "Clear goal", "save_paused": "Save paused"}
+        if action == "save_paused":
+            options = edit_goal(self, expected)
+            if options is None:
+                return
+            if self._current_goal() is not snapshot:
+                self._show_stale_action()
+                return
+            budget = options["budget_action"] or ("keep current" if expected else "none")
+            if budget == "set":
+                budget = str(options["token_budget"])
+            details += f"\n\nNew goal · Paused\nToken budget · {budget}\n\nObjective\n{options['objective']}"
+        elif not expected:
+            return
+
+        description = (
+            "This changes the native provider goal without starting a turn. Close other clients first. "
+            "Concurrent changes could be overwritten."
+        )
+        if action == "clear":
+            description += " Clearing removes the goal and its usage record."
+        if not confirm_text(self, labels[action], description, details, labels[action]):
+            return
+        if self._current_goal() is not snapshot:
+            self._show_stale_action()
+            return
+        self._pending_action = action
+        self._set_page_controls(False)
+        self.status.setText("Changing goal… The request can continue after this window closes.")
+        try:
+            self._action_future = self._change_goal(thread, expected, action, **options)
+        except ValueError as error:
+            self._action_finished(confirmed=False, rejection=str(error))
+            return
+        except BACKEND_ERRORS:
+            self._action_finished(confirmed=False, rejection="Could not verify this goal. Refresh the thread list.")
+            return
+        if not self._closed:
+            self._poll.start()
+
     def _update_action_buttons(self):
+        existing = bool(self._goal_snapshot and self._goal_snapshot[1])
+        self.goal_buttons["save_paused"].setText("Edit…" if existing else "Create goal…")
+        for action, button in self.goal_buttons.items():
+            shown = self._goal_snapshot is not None and (existing or action == "save_paused")
+            button.setVisible(shown)
+            button.setEnabled(shown and self._current_goal() is not None)
         visible = self.thread_actions and not self._searching_messages()
         archived = self.archived.isChecked()
         enabled = self._action_target() is not None
@@ -432,6 +519,8 @@ class ProviderThreadsDialog(QDialog):
             if cursor is not None:
                 arguments["cursor"] = cursor
         if section == "thread_goal":
+            if self._goal_target is not None:
+                arguments["reviewed_provider"] = self._goal_target
             self.message_pages.hide()
             self.status.setText("Reading the provider goal…")
         else:
@@ -568,6 +657,10 @@ class ProviderThreadsDialog(QDialog):
                 "archive": "Archive confirmed. Eligible descendants may also be archived.",
                 "restore": "Restore confirmed. Descendants may remain archived.",
                 "rename": "Rename confirmed.",
+                "save_paused": "Goal saved as paused.",
+                "pause": "Goal paused.",
+                "complete": "Goal marked complete.",
+                "clear": "Goal cleared.",
             }
             notice = messages[action]
             if warning:
@@ -596,6 +689,9 @@ class ProviderThreadsDialog(QDialog):
             self.status.setText(rejection or message)
 
     def _clear_preview(self):
+        self._goal_snapshot = None
+        for button in self.goal_buttons.values():
+            button.hide()
         self.message_pages.setVisible(self.paging)
         self.preview.setExtraSelections([])
         self.preview.clear()
@@ -680,9 +776,22 @@ class ProviderThreadsDialog(QDialog):
         next_cursor = getattr(rows, "next_cursor", None) if self.paging else None
         self._pages.accept(self._direction, next_cursor)
         if self._section == "thread_goal":
+            item = self.threads.currentItem()
+            if item is None:
+                return
+            thread = item.data(Qt.ItemDataRole.UserRole)
+            if rows and (len(rows) != 1 or rows[0]["id"] != thread or not rows[0]["text"].strip()):
+                self._show_error()
+                return
+            if (
+                self.goal_changes and self._goal_target is not None and callable(self._change_goal)
+                and not self.archived.isChecked() and not self._searching_messages()
+            ):
+                self._goal_snapshot = (thread, rows[0]["text"] if rows else "")
+                self._update_action_buttons()
             if rows:
                 self.preview.setPlainText(rows[0]["text"])
-                self.status.setText("Read-only provider snapshot. Choose View goal again to refresh.")
+                self.status.setText("Provider snapshot. Choose View goal again to refresh.")
             else:
                 self.status.setText("The provider reported no goal for this thread.")
             return

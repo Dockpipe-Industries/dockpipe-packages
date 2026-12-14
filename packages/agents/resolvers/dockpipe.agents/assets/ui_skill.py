@@ -21,10 +21,6 @@ class SkillSendTarget:
     reasoning: str
     read_only: bool
 
-    @property
-    def expected_route(self):
-        return self.lead, self.model, self.reasoning
-
 
 class SkillPicker(QDialog):
     """Present the current provider's enabled choices without dispatching a turn."""

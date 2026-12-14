@@ -55,10 +55,22 @@ class ThreadSidebar(QWidget):
 
     def set_threads(self, conversations, providers, active):
         """Refresh session navigation from the current workspace."""
+        switched = active is not None and active != self._active
         self._conversations = conversations
         self._providers = providers
         self._active = active
         self._refresh()
+        if switched:
+            if self.list.currentItem() is None:
+                self.search.clear()
+            selected = self.list.currentItem()
+            if selected is not None:
+                self.list.scrollToItem(selected)
+
+    def first_match(self):
+        if self.search.text().strip() and self.list.count():
+            return self.list.item(0).data(ITEM_DATA)
+        return None
 
     def _refresh(self, *_):
         query = self.search.text().strip().casefold()

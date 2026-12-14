@@ -169,7 +169,7 @@ class Transcript(QTextBrowser):
 
     @staticmethod
     def _same_message(first, second):
-        fields = ("role", "provider", "run", "parent", "worker_number", "source", "first_sequence", "has_earlier")
+        fields = ("role", "provider", "run", "parent", "worker_number", "source", "read_only", "first_sequence", "has_earlier")
         return all(first.get(field) == second.get(field) for field in fields)
 
     def _sender(self, message, providers):
@@ -177,6 +177,8 @@ class Transcript(QTextBrowser):
         provider_id = message.get("provider")
         name = provider_name(providers, provider_id)
         is_worker = bool(message.get("parent")) or message.get("run") in self._workers
+        if message.get("source") == "compact" and role == "user":
+            return f"Context action · {name}"
         if message.get("source") == "review" and role in ("user", "assistant"):
             sender = "You" if role == "user" else name
             return f"{sender} · Read-only review"
@@ -187,6 +189,11 @@ class Transcript(QTextBrowser):
                 return f"Synthesis request · To {name}"
             if role == "assistant":
                 return f"{name} · Worker synthesis"
+        if not is_worker and message.get("read_only") and message.get("source") in ("prompt", "fork"):
+            if role == "user":
+                return f"You · To {name} · Read-only"
+            if role == "assistant":
+                return f"{name} · Read-only"
         if role == "user":
             if is_worker:
                 return f"{worker_label(message)} objective · {name}"

@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from test_ui_surfaces import QApplication, FakeBackend, QTest, Qt, create_window
 
-from backend import MAX_PROMPT
+from backend import FileReferenceTarget, MAX_PROMPT, ReviewHistory
 
 
 class WorkspaceFileSearchTests(unittest.TestCase):
@@ -42,12 +42,45 @@ class WorkspaceFileSearchTests(unittest.TestCase):
         pending.set_result([{"id": str(index), "text": path} for index, path in enumerate(paths)])
         dialog.poll_result()
 
+    def test_reference_send_is_explicit_and_cannot_follow_a_changed_selection(self):
+        self.provider["capabilities"].append("file_reference")
+        self.chat.composer.setPlainText("Review café")
+        self.chat.refresh()
+        dialog = self.open_dialog()
+        self.load_paths(dialog, ["docs/résumé notes.md", "other.md"])
+        self.assertTrue(dialog.reference_button.isVisible())
+        target = FileReferenceTarget(
+            Mock(id="fake"), ReviewHistory(self.chat_id, "fake", "test-thread", "old-run"),
+            "selected", "high", False, "docs/résumé notes.md", "Review café",
+        )
+        self.backend.file_reference_target = Mock(return_value=target)
+
+        def change_selection(*args):
+            dialog.results.setCurrentRow(1)
+            return True
+
+        with patch.object(self.backend, "send") as send:
+            with patch("ui_main.confirm_text", return_value=False) as confirm:
+                dialog.reference_button.click()
+                self.assertIn("Resume thread test-thread", confirm.call_args.args[2])
+                self.assertEqual(confirm.call_args.args[3], "Review café\n\n@docs/résumé notes.md")
+            with patch("ui_main.confirm_text", side_effect=change_selection):
+                dialog.reference_button.click()
+            send.assert_not_called()
+            self.assertEqual(self.chat.composer.draft_text(), "Review café")
+            dialog.results.setCurrentRow(0)
+            with patch("ui_main.confirm_text", return_value=True):
+                dialog.reference_button.click()
+            send.assert_called_once_with(self.chat_id, target.prompt, read_only=False, expected_file=target)
+        self.backend.workspace_file_text.assert_not_called()
+
     def test_path_insertion_reads_no_file_and_preserves_existing_draft(self):
         self.chat.composer.setPlainText("Original draft")
         dialog = self.open_dialog()
         self.backend.inspect.assert_not_called()
         self.backend.workspace_file_text.assert_not_called()
         self.load_paths(dialog, ["docs/README.md", "README.md"])
+        self.assertFalse(dialog.reference_button.isVisible())
         self.backend.inspect.assert_called_once_with("fake", "workspace_files", search="readme")
         self.assertEqual(dialog.results.item(0).text(), "docs/README.md")
         self.assertEqual(dialog.results.item(1).text(), "README.md")

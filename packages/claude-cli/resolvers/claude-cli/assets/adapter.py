@@ -503,6 +503,7 @@ class ClaudeEvents:
         self.reported_thread = False
         self.saw_delta = False
         self.result = None
+        self.provider_error = ""
         self.tool_calls: dict[tuple[str | None, str], str | None] = {}
 
     @staticmethod
@@ -560,6 +561,15 @@ class ClaudeEvents:
                 self.reported_thread = True
                 self.emit("thread", thread=thread)
         event_type = record["type"]
+        # Claude Code can put the HTTP response body in an assistant error.
+        # Keep reading for usage and shutdown evidence without displaying it.
+        if event_type == "assistant" and record.get("error") is not None:
+            if record["error"] == "authentication_failed":
+                self.provider_error = "Claude sign-in failed. Check claude auth status in a terminal."
+            elif not self.provider_error:
+                self.provider_error = "Claude reported a provider error. Check the CLI before retrying."
+        if self.provider_error and event_type != "result":
+            return
         if event_type == "stream_event":
             event = record.get("event", {})
             if not isinstance(event, dict):
@@ -891,6 +901,8 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
             return "unknown", "Claude CLI exited without session or terminal evidence"
         if cancelled.is_set():
             return "cancelled", "Turn cancelled"
+        if normalized.provider_error:
+            return "failure", normalized.provider_error
         if returncode or normalized.result.get("is_error") is True:
             return "failure", "Claude CLI failed; check provider authentication and permissions"
         if normalized.result.get("permission_denials"):

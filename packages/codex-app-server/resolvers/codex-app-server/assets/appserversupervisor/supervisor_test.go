@@ -117,7 +117,7 @@ func startInitialized(t *testing.T, s *Supervisor, child *fakeChild, result stri
 		t.Fatalf("initialize request = %s, err=%v", scanner.Text(), err)
 	}
 	expected := []string{remoteControlStatusNotification, threadStartedNotification}
-	if !s.initialization.Review {
+	if !s.initialization.Review && !s.initialization.ManualCompaction {
 		expected = append(expected, turnStartedNotification)
 	}
 	expected = append(expected, threadSettingsNotification)

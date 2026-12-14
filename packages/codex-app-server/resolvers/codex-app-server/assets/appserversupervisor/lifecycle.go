@@ -116,6 +116,10 @@ type lifecycleState struct {
 	goalProgressTurn       string
 	goalProgressStatus     string
 	compactionNoticeTurn   string
+	restoredUsageTurn      string
+	restoredEstimate       uint64
+	manualCompaction       compactionStage
+	compactionWait         *compactionWait
 	copiedUsageTurns       map[string]bool
 	turnID                 string
 	itemID                 string
@@ -126,6 +130,8 @@ type lifecycleState struct {
 	earlyNotifications     []earlyNotification
 	earlyNotificationBytes int
 	itemStreamed           bool
+	commandProcess         string
+	commandWaiting         bool
 	active                 bool
 	steerable              bool
 	threadNotified         bool
@@ -666,11 +672,13 @@ func (s *Supervisor) waitForIdlePublicationLocked(ctx context.Context) bool {
 }
 
 type turnStartInput struct {
-	items    []any
-	hasImage bool
-	review   *ReviewTarget
-	detached bool
-	skillID  string
+	fileReference string
+	items         []any
+	hasImage      bool
+	review        *ReviewTarget
+	compact       bool
+	detached      bool
+	skillID       string
 }
 
 // startTurn shares the ordered transport, claim, and correlation boundaries
@@ -693,7 +701,16 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
 	policy = resolved.policy
-	if len(input.items) == 0 && input.review == nil {
+	if input.fileReference != "" {
+		regular, err := workspaceRegularFile(ctx, policy.Workspace, input.fileReference)
+		if ctx.Err() != nil {
+			return LifecycleReference{}, ctx.Err()
+		}
+		if err != nil || !regular {
+			return LifecycleReference{}, ErrFileReferenceUnavailable
+		}
+	}
+	if input.compact != s.initialization.ManualCompaction || (!input.compact && len(input.items) == 0 && input.review == nil) {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
 	s.mu.Lock()
@@ -752,7 +769,10 @@ func (s *Supervisor) dispatchTurn(ctx context.Context, client *protocolClient, t
 ) (LifecycleReference, error) {
 	var params map[string]any
 	method, projectReply := "turn/start", projectTurn
-	if input.review != nil {
+	if input.compact {
+		method = "thread/compact/start"
+		params = map[string]any{"threadId": threadID}
+	} else if input.review != nil {
 		method, projectReply = "review/start", projectReviewStart
 		delivery := "inline"
 		if input.detached {
@@ -768,7 +788,7 @@ func (s *Supervisor) dispatchTurn(ctx context.Context, client *protocolClient, t
 		params["input"] = input.items
 	}
 	applied := make(chan struct{})
-	defer close(applied)
+	defer func() { close(applied) }()
 	var writeHooks []func() error
 	if beforeWrite != nil {
 		writeHooks = append(writeHooks, beforeWrite)
@@ -805,7 +825,14 @@ func (s *Supervisor) dispatchTurn(ctx context.Context, client *protocolClient, t
 		s.fail(client.failureReason())
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
-	returnedThread, turnID, steerable, reason := projectReply(result)
+	var returnedThread, turnID string
+	var steerable bool
+	var reason DisconnectReason
+	if input.compact {
+		turnID, reason = s.compactionStart(ctx, client, result, &applied)
+	} else {
+		returnedThread, turnID, steerable, reason = projectReply(result)
+	}
 	if reason != "" {
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
@@ -836,11 +863,15 @@ func (s *Supervisor) dispatchTurn(ctx context.Context, client *protocolClient, t
 	s.lifecycle.deferredIdle = false
 	s.lifecycle.lastFinishedTurn = ""
 	s.lifecycle.copiedUsageTurns = nil
+	s.lifecycle.restoredUsageTurn = ""
 	s.completedTurnText = ""
 	s.completedTurnTextRef = providersession.Correlation{}
 	s.lifecycle.turnID, s.lifecycle.itemID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.startPending = turnID, "", true, steerable, false
 	s.lifecycle.turnNotified, s.lifecycle.warningNotified, s.lifecycle.errorCount, s.lifecycle.tokenTotal = false, false, 0, 0
 	s.lifecycle.lastErrorLabel = ""
+	if input.compact {
+		s.lifecycle.manualCompaction = compactionPending
+	}
 	if input.review != nil {
 		s.lifecycle.review = reviewPending
 		s.lifecycle.reviewInterruptReady = make(chan struct{})

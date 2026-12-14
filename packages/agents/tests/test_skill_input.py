@@ -15,7 +15,7 @@ from unittest.mock import patch
 ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
 sys.path.insert(0, str(ASSETS))
 
-from backend import Backend, SKILL_CHOICE_SECONDS
+from backend import Backend, SKILL_CHOICE_SECONDS, SkillReview
 from providers import Provider
 
 
@@ -399,6 +399,31 @@ else:
         while time.monotonic() < deadline and not self.backend.proposals:
             time.sleep(0.005)
         self.assertTrue(self.backend.proposals, "ordinary reply did not prove the proposed worker is eligible")
+
+    def test_review_binds_skill_access_and_exact_history_before_dispatch(self):
+        other_id = "skill-" + "b" * 64
+        self.load_choices([choice(), choice(identifier=other_id, name="Other")])
+        history = self.backend.review_history(self.cid, "first", read_only=False)
+        review = SkillReview(history, False, "selected", "high", "Explain the change", SKILL_ID, SKILL_NAME)
+        with patch.object(self.backend, "_start") as start:
+            for change in ({"skill_id": other_id, "skill_name": "Other"}, {"read_only": True}):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "history changed"):
+                    self.send(expected_skill_route=review, **change)
+            with (
+                patch.object(self.backend, "_request", return_value={"thread": "other"}),
+                self.assertRaisesRegex(ValueError, "thread changed"),
+            ):
+                self.send(expected_skill_route=review)
+            with self.backend.db:
+                self.backend.db.execute(
+                    "INSERT INTO threads(conversation,provider,read_only,thread) VALUES (?, 'first', 0, 'new-thread')",
+                    (self.cid,),
+                )
+            with self.assertRaisesRegex(ValueError, "history changed"):
+                self.send(expected_skill_route=review)
+            start.assert_not_called()
+        self.assertFalse(self.backend.snapshot()["runs"])
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "Explain the change")
 
     def test_saved_route_draft_capability_and_exact_cached_name_are_rechecked(self):
         self.load_choices()

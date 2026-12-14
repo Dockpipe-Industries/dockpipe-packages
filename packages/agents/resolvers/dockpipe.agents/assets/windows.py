@@ -86,6 +86,15 @@ def snapshot(state):
             resources.append(item)
         except (OSError, TypeError, ValueError, KeyError, RecursionError):
             continue
+    if not resources:
+        # Discovery also reads this snapshot. Only the surface action opens chat.
+        resources.append({
+            "id": "chat-guide",
+            "title": "Choose Actions → Open chat",
+            "state": "Available",
+            "details": {},
+            "actions": [],
+        })
     return {"schema": 1, "kind": "snapshot", "resources": resources}
 
 

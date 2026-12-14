@@ -15,6 +15,12 @@ alias after dependency selection cannot redirect later probes or the turn. Authe
 settings, native conversation storage and credentials remain owned by Claude Code;
 this package never copies or emits credentials. Revocation during a turn produces
 a failed turn. CLI stderr is deliberately excluded from the host event stream.
+Claude Code can encode an API failure as a structured assistant error
+followed by a result whose subtype is `success`. The adapter discards the
+error content and subsequent assistant and tool output, preserves reported
+token counts, and reports failure. For authentication failures, check
+`claude auth status` in a terminal before deciding whether to send again.
+The installed CLI can retry requests internally within the turn deadline.
 
 The canonical adapter and descriptor live in `resolvers/claude-cli/assets/` so a
 compiled resolver carries its runtime sources. Agents starts `python3 adapter.py`

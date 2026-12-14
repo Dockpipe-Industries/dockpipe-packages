@@ -20,9 +20,24 @@ interactions. Desktop reference version and native captures have not been obtain
 those rows are an explicit acceptance checklist, not a complete verified inventory
 of a particular Codex Desktop release. Add evidence-driven rows during that pass.
 
-The schema includes methods whose descriptions say experimental or deprecated,
-even in default generation. Such rows are `version-gated`; their presence does not
-permit experimental capability enablement. `implemented` means the bounded source
+The default server notification union includes twelve methods marked experimental
+in the [0.144.1 protocol declarations](https://github.com/openai/codex/blob/rust-v0.144.1/codex-rs/app-server-protocol/src/protocol/common.rs#L1626-L1699).
+These cover thread settings, process events, moderation metadata and realtime
+events. On upgrades, compare the server notification declarations carrying an
+`experimental` attribute with the generated union. Review the intersection in
+`check.py` and its version pin alongside the inventory, even if the JSON digests
+are unchanged. The stable client cannot rely on receiving these events.
+
+With `--schema-dir`, the checker requires `version-gated` status when a method
+or its parameter type has a description starting with experimental or deprecated.
+It reads inline and directly referenced parameter definitions. A warning on an
+optional field alone does not gate the entire method. These labels are separate
+from runtime capability negotiation. For example, both app list operations
+carry experimental labels, and the rollback request carries a deprecation
+warning. Forking through a completed turn creates a separate thread and
+leaves workspace files unchanged by the fork itself.
+
+`implemented` means the bounded source
 route is present, with a source anchor; every such row still has native evidence
 pending. `missing` means the complete intended interaction is absent, including
 partially implemented workflows. `unavailable-upstream` means no operation for
@@ -60,8 +75,11 @@ The largest current differences are:
   a capable lead. Image steering targets one selected active turn or worker.
   Check automatic context compaction in a long turn. Verify that the
   assistant reply follows the status labels and that legacy notices during
-  or after a compaction item never duplicate the completion. Manual
-  compaction and audio remain open.
+  or after a compaction item never duplicate the completion. Test **Compact
+  context** with a saved draft, decline first, confirm on the same thread,
+  and check the next two replies after restarting. Repeat with Stop and a
+  provider error. Unverified continuation must block further dispatch.
+  Audio remains open.
 - Command output is opt-in for one lead send, read-only and transient. Interactive terminal, diff and
   diff editing remain open. Select a file section with multiple hunks and check the quote excludes the
   next file. Repeat with a truncated ending and verify no file is opened.

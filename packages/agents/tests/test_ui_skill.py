@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from test_ui_surfaces import QApplication, FakeBackend, create_window
+from backend import ReviewHistory, SkillReview
 
 
 SKILL_ID = "skill-" + "a" * 64
@@ -21,6 +22,8 @@ class SkillInputTests(unittest.TestCase):
         self.provider = self.backend.state["providers"][0]
         self.provider["capabilities"].extend(("skill_input", "read_only", "reasoning", "terminal_output"))
         self.cid = self.backend.create()
+        self.history = ReviewHistory(self.cid, "fake", "skill-thread", "previous-run")
+        self.backend.review_history = Mock(return_value=self.history)
         self.backend.edit(self.cid, models={"fake": "review-model"}, reasoning={"fake": "medium"})
         self.lookups = []
 
@@ -83,7 +86,10 @@ class SkillInputTests(unittest.TestCase):
             picker.review_button.click()
         send.assert_called_once_with(
             self.cid, draft, skill_id=SKILL_ID, skill_name="Review checklist",
-            expected_skill_route=("fake", "updated-model", "medium"), read_only=False,
+            expected_skill_route=SkillReview(
+                self.history, False, "updated-model", "medium", draft, SKILL_ID, SKILL["text"],
+            ),
+            read_only=False,
         )
         description, scope = confirm.call_args.args[2:4]
         self.assertIn("Fake provider", description)
@@ -91,6 +97,8 @@ class SkillInputTests(unittest.TestCase):
         self.assertIn("billable", description)
         self.assertIn("command-output selection stays ready", description)
         self.assertIn("Skill · Review checklist", scope)
+        self.assertIn("History · Resume thread skill-thread", scope)
+        self.backend.review_history.assert_called_with(self.cid, "fake", read_only=False)
         self.assertIn("Workspace · /workspaces/sample", scope)
         self.assertIn("Model · updated-model", scope)
         self.assertIn("Reasoning · medium", scope)
@@ -99,6 +107,8 @@ class SkillInputTests(unittest.TestCase):
         self.assertEqual(self.chat.composer.draft_text(), "")
 
     def test_reviewed_read_only_skill_stays_read_only_when_writer_finishes(self):
+        self.history = ReviewHistory(self.cid, "fake", "", "")
+        self.backend.review_history.return_value = self.history
         draft = "Read code with the selected skill"
         self.chat.composer.setPlainText(draft)
         self.backend.state["active_writer"] = "another-writer"
@@ -108,6 +118,7 @@ class SkillInputTests(unittest.TestCase):
 
         def writer_finishes(*args):
             self.assertIn("in read-only mode", args[2])
+            self.assertIn("History · New thread", args[3])
             self.assertEqual(args[4], "Send read-only with skill")
             self.backend.state["active_writer"] = ""
             return True
@@ -119,8 +130,12 @@ class SkillInputTests(unittest.TestCase):
             picker.review_button.click()
         send.assert_called_once_with(
             self.cid, draft, skill_id=SKILL_ID, skill_name=SKILL["text"],
-            expected_skill_route=("fake", "review-model", "medium"), read_only=True,
+            expected_skill_route=SkillReview(
+                self.history, True, "review-model", "medium", draft, SKILL_ID, SKILL["text"],
+            ),
+            read_only=True,
         )
+        self.backend.review_history.assert_called_with(self.cid, "fake", read_only=True)
 
     def test_lookup_cancels_on_draft_edit_or_dashboard_navigation(self):
         self.chat.composer.setPlainText("First draft")
@@ -171,6 +186,39 @@ class SkillInputTests(unittest.TestCase):
         send.assert_not_called()
         self.assertEqual(self.chat.composer.draft_text(), "Updated draft")
         self.assertFalse(self.chat.send_skill.isEnabled())
+
+    def test_history_read_failure_keeps_draft_and_skips_lookup(self):
+        self.chat.composer.setPlainText("Keep the draft")
+        self.backend.review_history.side_effect = ValueError("Cannot verify history")
+        self.chat.send_skill.trigger()
+        self.backend.inspect.assert_not_called()
+        self.assertEqual(self.chat.composer.draft_text(), "Keep the draft")
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Keep the draft")
+        self.assertFalse(self.backend.calls)
+
+    def test_changed_thread_while_choosing_skill_requires_new_lookup(self):
+        self.chat.composer.setPlainText("Keep the draft")
+        picker = self.select_skill()
+        self.backend.review_history.return_value = ReviewHistory(self.cid, "fake", "other-thread", "")
+        with patch("ui_main.confirm_text", return_value=True) as confirm, patch.object(self.backend, "send") as send:
+            picker.review_button.click()
+        confirm.assert_not_called()
+        send.assert_not_called()
+        self.assertIn("history", self.chat.flash.text())
+        self.assertEqual(self.chat.composer.draft_text(), "Keep the draft")
+
+    def test_new_run_on_same_thread_during_confirmation_blocks_skill(self):
+        self.chat.composer.setPlainText("Check this")
+        picker = self.select_skill()
+
+        def advance_history(*_args):
+            self.backend.review_history.return_value = ReviewHistory(self.cid, "fake", "skill-thread", "later")
+            return True
+
+        with patch("ui_main.confirm_text", side_effect=advance_history), patch.object(self.backend, "send") as send:
+            picker.review_button.click()
+        send.assert_not_called()
+        self.assertEqual(self.chat.composer.draft_text(), "Check this")
 
     def test_changed_saved_reasoning_during_confirmation_prevents_dispatch(self):
         self.chat.composer.setPlainText("Keep my reviewed message")

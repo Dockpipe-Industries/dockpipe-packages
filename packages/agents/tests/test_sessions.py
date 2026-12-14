@@ -59,6 +59,33 @@ class ConversationTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail(f"Did not reach {status}: {runs}")
 
+    def test_file_reference_is_an_explicit_visible_suffix_for_one_turn(self):
+        provider = self.providers["first"]
+        self.providers["first"] = replace(provider, capabilities=provider.capabilities + ("workspace_files", "file_reference"))
+        self.backend.edit(self.cid, draft="Review café")
+        for path in ("../secret", "/tmp/file", "docs/line\nbreak", "file "):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.backend.file_reference_target(self.cid, path, read_only=False)
+        target = self.backend.file_reference_target(self.cid, "docs/résumé notes.md", read_only=False)
+        self.assertEqual(target.prompt, "Review café\n\n@docs/résumé notes.md")
+        for options in ({"read_only": True}, {"broadcast": True}, {"capture_output_from": "first"}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.backend.send(self.cid, target.prompt, expected_file=target, **options)
+        self.backend.edit(self.cid, draft="Different")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.send(self.cid, target.prompt, expected_file=target)
+        self.assertFalse(self.backend.snapshot()["runs"])
+        self.backend.edit(self.cid, draft="Review café")
+        self.backend.send(self.cid, target.prompt, expected_file=target)
+        self.wait("success")
+        request, = self.requests("first")
+        self.assertEqual(request["prompt"], target.prompt)
+        self.assertEqual(request["file_reference"], target.path)
+        self.assertEqual(self.backend.last_prompt(self.cid), target.prompt)
+        self.backend.edit(self.cid, draft="Review café")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.send(self.cid, target.prompt, expected_file=target)
+
     def test_inspect_is_opt_in_cancellable_and_transient(self):
         with self.assertRaises(ValueError):
             self.backend.inspect("first", "plugins")
@@ -130,6 +157,86 @@ class ConversationTests(unittest.TestCase):
         self.backend.send(self.cid, "hold")
         with self.assertRaisesRegex(ValueError, "workspace"):
             self.backend.send(self.backend.create(), "conflict")
+
+    def test_read_only_target_binds_draft_provider_and_exact_history(self):
+        self.backend.edit(self.cid, draft="Inspect only", both=True)
+        target = self.backend.read_only_target(self.cid)
+        self.assertFalse(target.history.thread)
+
+        def submit(reviewed):
+            self.backend.send(self.cid, "Inspect only", read_only=True, expected_read_only=reviewed)
+
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "Inspect only", expected_read_only=target)
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "Inspect only", broadcast=True, read_only=True, expected_read_only=target)
+        self.backend.edit(self.cid, draft="Changed")
+        with self.assertRaises(ValueError):
+            submit(target)
+        self.backend.edit(self.cid, draft="Inspect only")
+        with patch.dict(self.providers, first=replace(target.provider, name="Other")):
+            with self.assertRaises(ValueError):
+                submit(target)
+        self.assertEqual(self.backend.snapshot()["runs"], [])
+        submit(target)
+        self.wait("success")
+        self.backend.edit(self.cid, draft="Inspect only")
+        current = self.backend.read_only_target(self.cid)
+        self.assertTrue(current.history.thread)
+        self.assertTrue(current.history.latest_run)
+        with self.assertRaises(ValueError):
+            submit(target)
+        with self.assertRaises(ValueError):
+            submit(replace(current, history=replace(current.history, latest_run="stale")))
+        submit(current)
+        self.wait("success", 2)
+        self.assertFalse(self.requests("second"))
+        self.assertTrue(all(request["read_only"] for request in self.requests("first")))
+        self.assertIn(current.history.thread, [request.get("thread") for request in self.requests("first")])
+        messages = self.backend.messages(self.cid)
+        self.assertTrue(messages)
+        self.assertTrue(all(message["read_only"] for message in messages))
+
+    def test_comparison_requires_both_exact_read_only_routes_before_launch(self):
+        self.backend.edit(self.cid, draft="Compare", both=True)
+        review = self.backend.broadcast_target(self.cid, capture=False)
+
+        def submit(target, **kwargs):
+            self.backend.send(self.cid, "Compare", broadcast=True, expected_broadcast=target, **kwargs)
+
+        self.backend.edit(self.cid, draft="Different text")
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "Different text", broadcast=True, expected_broadcast=review)
+        self.backend.edit(self.cid, draft="Compare")
+        with self.assertRaises(ValueError):
+            submit(review, capture_output_from="first")
+        self.backend.edit(self.cid, lead="second")
+        with self.assertRaises(ValueError):
+            submit(review)
+        self.backend.edit(self.cid, lead="first")
+        with patch.dict(self.providers, second=replace(self.providers["second"], read_only_tools="disabled")):
+            with self.assertRaises(ValueError):
+                submit(review)
+        self.assertFalse(self.backend.snapshot()["runs"])
+        submit(review)
+        self.wait("success", 2)
+        self.backend.edit(self.cid, draft="Compare")
+        current = self.backend.broadcast_target(self.cid, capture=False)
+        self.assertNotEqual(current.lead.history.thread, current.peer.history.thread)
+        for role in ("lead", "peer"):
+            route = getattr(current, role)
+            for field in ("thread", "latest_run"):
+                history = replace(route.history, **{field: "stale"})
+                changed = replace(current, **{role: replace(route, history=history)})
+                with self.subTest(role=role, field=field), self.assertRaises(ValueError):
+                    submit(changed)
+        self.assertEqual(len(self.backend.snapshot()["runs"]), 2)
+        submit(current)
+        self.wait("success", 4)
+        for route in (current.lead, current.peer):
+            requests = self.requests(route.provider.id)
+            self.assertEqual(len(requests), 2)
+            self.assertIn(route.history.thread, [request.get("thread") for request in requests])
 
     def test_resume_and_separate_read_only_conversations(self):
         self.backend.send(self.cid, "private", model="one")
@@ -1202,18 +1309,47 @@ class ConversationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Backend(self.workspace, self.workspace / "private", self.providers)
 
+    def test_empty_surface_shows_chat_route_without_claiming_a_window(self):
+        before = set(self.state.iterdir())
+        result = snapshot(self.state)
+        self.assertEqual(result["resources"], [{
+            "id": "chat-guide",
+            "title": "Choose Actions → Open chat",
+            "state": "Available",
+            "details": {},
+            "actions": [],
+        }])
+        self.assertEqual(snapshot(self.state), result)
+        self.assertEqual(set(self.state.iterdir()), before)
+        surface = json.loads((ASSETS / "ui/surface.json").read_text(encoding="utf-8"))
+        action = next(item for item in surface["actions"] if item["id"] == "chat")
+        self.assertEqual(action["scope"], "surface")
+        self.assertEqual(action["workflow_id"], "agents.chat")
+        self.assertTrue(result["resources"][0]["title"].endswith(action["title"]))
+
+    def test_chat_guide_yields_to_registered_chat_until_close(self):
+        with patch("windows.process_token", return_value="boot:42"):
+            with register(self.state, "chat", "xcb"):
+                resources = snapshot(self.state)["resources"]
+                self.assertEqual([row["id"] for row in resources], ["chat"])
+                self.assertEqual(resources[0]["display"]["kind"], "native-window")
+        self.assertEqual([row["id"] for row in snapshot(self.state)["resources"]], ["chat-guide"])
+
     def test_dashboard_registration_validates_process_and_launch_id(self):
+        idle = snapshot(self.state)["resources"]
         with patch("windows.process_token", return_value="boot:42"):
             with patch.dict(os.environ, {"DOCKPIPE_SURFACE_LAUNCH_ID": "opaque-12"}):
                 with register(self.state, "attention", "xcb"):
-                    item = snapshot(self.state)["resources"][0]
+                    resources = snapshot(self.state)["resources"]
+                    self.assertEqual([row["id"] for row in resources], ["attention"])
+                    item = resources[0]
                     self.assertEqual(item["launch_id"], "opaque-12")
                     self.assertEqual(item["details"], {})
                     self.assertEqual(item["actions"], [])
                     self.assertEqual(item["display"]["process_id"], os.getpid())
                     with patch("windows.process_token", return_value="boot:99"):
-                        self.assertFalse(snapshot(self.state)["resources"])
-        self.assertFalse(snapshot(self.state)["resources"])
+                        self.assertEqual(snapshot(self.state)["resources"], idle)
+        self.assertEqual(snapshot(self.state)["resources"], idle)
 
     def test_malformed_protocol_and_untrusted_command(self):
         for frame in (b"[]\n", b'{"type":"done"}\n', b'{"type":"usage","input":-1}\n'):

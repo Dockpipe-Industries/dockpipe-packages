@@ -12,6 +12,32 @@ import (
 	"dockpipe.packages/codex-app-server/providersession"
 )
 
+func TestProviderHTTPUnauthorizedRequiresUnambiguousStatus(t *testing.T) {
+	for _, kind := range []string{
+		"httpConnectionFailed", "responseStreamConnectionFailed",
+		"responseStreamDisconnected", "responseTooManyFailedAttempts",
+	} {
+		raw := `{"message":"private","codexErrorInfo":{"` + kind + `":{"httpStatusCode":401}}}`
+		if !providerHTTPUnauthorized([]byte(raw)) {
+			t.Errorf("missing 401 notice for %s", kind)
+		}
+	}
+	for _, detail := range []string{
+		`null`, `"other"`, `{"unrecognized":{"httpStatusCode":401}}`,
+		`{"responseStreamDisconnected":{"httpStatusCode":"401"}}`,
+		`{"responseStreamDisconnected":{"httpStatusCode":null}}`,
+		`{"httpConnectionFailed":{"httpStatusCode":403}}`,
+		`{"httpConnectionFailed":{"httpStatusCode":401,"httpStatusCode":401}}`,
+		`{"httpConnectionFailed":{"httpStatusCode":401},"responseStreamDisconnected":{}}`,
+		`{"activeTurnNotSteerable":{"httpStatusCode":401}}`,
+	} {
+		raw := `{"message":"401 unauthorized","codexErrorInfo":` + detail + "}"
+		if providerHTTPUnauthorized([]byte(raw)) {
+			t.Errorf("misleading sign-in notice for %s", detail)
+		}
+	}
+}
+
 func sendNotification(t *testing.T, child *fakeChild, method, params string) {
 	t.Helper()
 	frame := `{"jsonrpc":"2.0","method":` + quoteJSON(method) + `,"params":` + params + "}\n"

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 
 RESPONSE_FILES = (
@@ -25,6 +26,43 @@ SCHEMA_FILES = RESPONSE_FILES + (
 PARITY_ROOT = Path(__file__).resolve().parent
 REPOSITORY_ROOT = PARITY_ROOT.parents[2]
 
+# The default schema also lists experimental server notifications. See the
+# pinned protocol declarations linked from README.md before updating this set.
+EXPERIMENTAL_NOTIFICATION_VERSION = "0.144.1"
+EXPERIMENTAL_NOTIFICATIONS = {
+    "process/exited",
+    "process/outputDelta",
+    "thread/realtime/closed",
+    "thread/realtime/error",
+    "thread/realtime/itemAdded",
+    "thread/realtime/outputAudio/delta",
+    "thread/realtime/sdp",
+    "thread/realtime/started",
+    "thread/realtime/transcript/delta",
+    "thread/realtime/transcript/done",
+    "thread/settings/updated",
+    "turn/moderationMetadata",
+}
+
+
+def has_method_warning(branch, document):
+    """Inspect only method and parameter type labels, never optional field labels."""
+    params = branch["properties"].get("params", {})
+    if not isinstance(params, dict) or not isinstance(params.get("$ref", ""), str):
+        raise ValueError("Invalid method parameter schema")
+    sources = [branch, params]
+    reference = params.get("$ref", "")
+    if reference.startswith("#/definitions/"):
+        name = reference.removeprefix("#/definitions/")
+        sources.append(document["definitions"][name])
+    for source in sources:
+        if not isinstance(source, dict) or not isinstance(source.get("description", ""), str):
+            raise ValueError("Invalid method or parameter description")
+        description = source.get("description", "")
+        if re.match(r"(experimental|deprecated)\b", description.lstrip(), re.IGNORECASE):
+            return True
+    return False
+
 
 @dataclass(frozen=True)
 class SchemaSnapshot:
@@ -32,12 +70,14 @@ class SchemaSnapshot:
 
     digests: dict[str, str]
     methods: dict[str, tuple[str, ...]]
+    warned_methods: frozenset[tuple[str, str]]
 
     @classmethod
     def read(cls, directory: Path):
         """Read a previously generated, nonexperimental App Server schema directory."""
         digests = {}
         methods = {}
+        warned_methods = set()
         for filename in SCHEMA_FILES:
             document = json.loads((directory / filename).read_text(encoding="utf-8"))
             canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
@@ -55,10 +95,12 @@ class SchemaSnapshot:
                 if len(values) != 1 or not isinstance(values[0], str) or not values[0]:
                     raise ValueError(f"Invalid method declaration in {filename}")
                 names.append(values[0])
+                if has_method_warning(branch, document):
+                    warned_methods.add((filename, values[0]))
             if len(names) != len(set(names)):
                 raise ValueError(f"Duplicate methods in {filename}")
             methods[filename] = tuple(sorted(names))
-        return cls(digests, methods)
+        return cls(digests, methods, frozenset(warned_methods))
 
 
 def load_inventory():
@@ -85,12 +127,35 @@ def compare_schema(snapshot: SchemaSnapshot, baseline, version: str):
             differences.append(f"{filename}: removed {method}")
         if snapshot.digests[filename] != expected["sha256"]:
             differences.append(f"{filename}: schema structure changed")
+    gated = {
+        (row["schema_file"], row["operation"])
+        for row in baseline.get("protocol", [])
+        if row["status"] == "version-gated"
+    }
+    for filename, method in sorted(snapshot.warned_methods - gated):
+        differences.append(f"{filename}: {method} requires version-gated status")
     return differences
+
+
+def check_notification_gates(inventory):
+    """Keep the reviewed runtime gates independent of the generated method union."""
+    if inventory["reference"]["codex_version"] != EXPERIMENTAL_NOTIFICATION_VERSION:
+        return ["Review experimental notification gates for this Codex version"]
+    notifications = {
+        row["operation"]: row["status"]
+        for row in inventory["protocol"]
+        if row["schema_file"] == "ServerNotification.json"
+    }
+    return [
+        f"ServerNotification:{method}: experimental notification requires version-gated status"
+        for method in sorted(EXPERIMENTAL_NOTIFICATIONS)
+        if notifications.get(method) != "version-gated"
+    ]
 
 
 def check_evidence(inventory, repository_root=REPOSITORY_ROOT):
     """Verify source anchors still exist; presence never proves runtime behavior."""
-    errors = []
+    errors = check_notification_gates(inventory)
     statuses = {"implemented", "missing", "version-gated", "unavailable-upstream"}
     keys = set()
     for row in inventory["protocol"] + inventory["workflows"]:

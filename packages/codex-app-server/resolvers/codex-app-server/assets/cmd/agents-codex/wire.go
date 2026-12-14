@@ -27,8 +27,10 @@ var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 var skillIdentifier = regexp.MustCompile(`^skill-[0-9a-f]{64}$`)
 
 type inputMessage struct {
+	goalChange     *appserversupervisor.ThreadGoalChange
 	skillSetting   *appserversupervisor.SkillSettingRequest
 	SkillID        json.RawMessage `json:"skill_id,omitempty"`
+	FileReference  json.RawMessage `json:"file_reference,omitempty"`
 	Review         json.RawMessage `json:"review,omitempty"`
 	Version        int             `json:"v"`
 	Operation      string          `json:"op"`
@@ -84,6 +86,9 @@ func (message inputMessage) validImageSteer(line []byte) bool {
 }
 
 func (message inputMessage) invalidControlPayload() bool {
+	if message.FileReference != nil {
+		return true
+	}
 	return message.ForkPoint != nil || message.ForkAttempt != nil || message.ForkThread != nil || message.SkillID != nil || message.Review != nil || message.Image != nil || message.Images != nil || message.TerminalOutput || message.RateLimitAlert ||
 		message.Search != nil || message.Cursor != nil || message.Thread != "" ||
 		message.QuestionForms || (message.Answers != nil && message.Operation != "answer")
@@ -108,6 +113,27 @@ func (message inputMessage) selectedSkill(line []byte) (string, error) {
 		return "", errors.New("invalid skill selection")
 	}
 	return id, nil
+}
+
+func (message inputMessage) selectedFile(line []byte) (string, error) {
+	fields, err := uniqueRequestFields(line)
+	if err != nil {
+		return "", err
+	}
+	for key := range fields {
+		switch key {
+		case "v", "op", "prompt", "read_only", "model", "reasoning", "state_dir", "thread", "question_forms",
+			"rate_limit_alert", "file_reference":
+		default:
+			return "", errors.New("unexpected file reference field")
+		}
+	}
+	var path string
+	if message.Operation != "start" || json.Unmarshal(message.FileReference, &path) != nil ||
+		path == "" || !strings.HasSuffix(message.Prompt, "\n\n@"+path) {
+		return "", errors.New("invalid file reference")
+	}
+	return path, nil
 }
 
 func (message inputMessage) inlineImages() (appserversupervisor.InlineImages, error) {

@@ -204,7 +204,7 @@ func TestMCPStartupSummarizesOnlyMatchingServers(t *testing.T) {
 }
 
 func TestProviderWarningsAndErrorsKeepTheirScope(t *testing.T) {
-	for _, prompt := range []string{"provider notices", "early notices", "wrong warning target", "invalid warning", "stale error"} {
+	for _, prompt := range []string{"provider notices", "early notices", "wrong warning target", "invalid warning", "stale error", "sign-in notices"} {
 		t.Run(prompt, func(t *testing.T) {
 			_, state := fakeEnvironment(t)
 			if prompt == "provider notices" {
@@ -217,6 +217,14 @@ func TestProviderWarningsAndErrorsKeepTheirScope(t *testing.T) {
 			switch prompt {
 			case "invalid warning", "stale error":
 				checkEvents(t, messages, "unknown", "thread", "done")
+			case "sign-in notices":
+				checkEvents(t, messages, "success", "thread", "tool", "tool", "tool", "delta", "done")
+				if messages[1].Text != "Response stream disconnected · Codex will retry" ||
+					messages[2].Text != "Authorization failed · Check codex login status · Codex will retry" ||
+					messages[3].Text != "Authorization failed · Check codex login status" ||
+					messages[4].Text != "Recovered reply" {
+					t.Fatalf("unexpected sign-in guidance or reply: %+v", messages)
+				}
 			case "early notices":
 				checkEvents(t, messages, "success", "thread", "tool", "tool", "delta", "done")
 				if messages[1].Text != "Codex thread warning · Details kept private" ||
@@ -1242,6 +1250,20 @@ func runFakeCodex() error {
 				status = map[string]any{"type": "active", "activeFlags": []string{}}
 			}
 			thread := map[string]any{"id": threadID, "cwd": params.Cwd, "status": status}
+			restoreUsage := resumed && os.Getenv("AGENTS_CODEX_FIXTURE_COMPACTED") == "interrupted"
+			if restoreUsage {
+				thread["turns"] = []map[string]string{
+					{"id": "original", "status": "completed"},
+					{"id": "stopped", "status": "interrupted"},
+				}
+			}
+			restoreEstimate := resumed && os.Getenv("AGENTS_CODEX_FIXTURE_COMPACTED") == "1"
+			if restoreEstimate {
+				thread["turns"] = []map[string]any{{
+					"id": "previous-compact", "status": "completed",
+					"items": []map[string]string{{"id": "previous-item", "type": "contextCompaction"}},
+				}}
+			}
 			if forked {
 				thread["forkedFromId"] = params.ThreadID
 				thread["ephemeral"] = false
@@ -1251,6 +1273,12 @@ func runFakeCodex() error {
 				}
 			}
 			response(map[string]any{"thread": thread, "cwd": params.Cwd, "approvalPolicy": params.Approval, "approvalsReviewer": params.Reviewer, "sandbox": sandbox, "model": params.Model, "modelProvider": params.Provider})
+			if restoreUsage {
+				noticeUsage(notice, threadID, "original")
+			}
+			if restoreEstimate {
+				notice("thread/tokenUsage/updated", fixtureCompactionEstimate(threadID, "previous-compact"))
+			}
 			if os.Getenv("AGENTS_CODEX_FIXTURE_MCP_STARTUP") != "" {
 				for _, name := range []string{"private-a", "private-b"} {
 					notice("mcpServer/startupStatus/updated", map[string]string{
@@ -1270,6 +1298,24 @@ func runFakeCodex() error {
 				return err
 			}
 			response(choices)
+		case "thread/compact/start":
+			var params map[string]string
+			if !resumed || json.Unmarshal(request.Params, &params) != nil || len(params) != 1 || params["threadId"] != threadID {
+				return errors.New("compaction requires an exact resumed thread")
+			}
+			response(map[string]any{})
+			notice("thread/status/changed", map[string]any{"threadId": threadID, "status": map[string]string{"type": "active"}})
+			notice("turn/started", map[string]any{
+				"threadId": threadID, "turn": map[string]string{"id": turnID, "status": "inProgress"},
+			})
+			item := map[string]any{
+				"threadId": threadID, "turnId": turnID,
+				"item": map[string]string{"id": itemID, "type": "contextCompaction"},
+			}
+			notice("item/started", item)
+			notice("thread/tokenUsage/updated", fixtureCompactionEstimate(threadID, turnID))
+			notice("item/completed", item)
+			terminalNotice("completed")
 		case "review/start":
 			if !readOnly {
 				return errors.New("review needs read-only policy")
@@ -1316,7 +1362,11 @@ func runFakeCodex() error {
 			if strings.HasPrefix(prompt, fixtureQuestionForm+"\n\n[Agents] Optional:") {
 				prompt = fixtureQuestionForm
 			}
-			if prompt == fixtureSkillPrompt {
+			if prompt == fixtureFilePrompt {
+				if err := verifyFileSpan(request.Params); err != nil {
+					return err
+				}
+			} else if prompt == fixtureSkillPrompt {
 				want := fixtureTurnInput{Type: "skill", Name: fixtureSkillName, Path: fixtureSkillPath(workspace)}
 				if len(params.Input) != 2 || params.Input[0] != (fixtureTurnInput{Type: "text", Text: prompt}) || params.Input[1] != want {
 					return errors.New("native skill item did not match the selected entry")
@@ -1406,6 +1456,11 @@ func runFakeCodex() error {
 				itemNotice("item/completed", "agentMessage", "", prompt)
 				terminalNotice("completed")
 				continue
+			case fixtureFilePrompt:
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", "file span received")
+				terminalNotice("completed")
+				continue
 			case fixtureSkillPrompt:
 				itemNotice("item/started", "agentMessage", "", "")
 				itemNotice("item/completed", "agentMessage", "", "skill received")
@@ -1441,11 +1496,27 @@ func runFakeCodex() error {
 					"threadId": threadID, "turnId": turnID, "itemId": itemID, "message": "wrong type",
 				})
 				continue
-			case "provider notices", "early notices", "wrong warning target", "invalid warning", "stale error":
+			case "provider notices", "early notices", "wrong warning target", "invalid warning", "stale error", "sign-in notices":
 				notice("warning", map[string]string{"threadId": "unrelated", "message": "private other"})
 				switch prompt {
 				case "invalid warning":
 					notice("warning", map[string]any{"threadId": threadID, "message": nil})
+				case "sign-in notices":
+					for _, status := range []any{nil, 401, 401, 401} {
+						notice("error", map[string]any{
+							"threadId": threadID, "turnId": turnID, "willRetry": true,
+							"error": map[string]any{
+								"message": "private body 401",
+								"codexErrorInfo": map[string]any{
+									"responseStreamDisconnected": map[string]any{"httpStatusCode": status},
+								},
+							},
+						})
+					}
+					notice("error", map[string]any{
+						"threadId": threadID, "turnId": turnID, "willRetry": false,
+						"error": map[string]string{"message": "private diagnostic", "codexErrorInfo": "unauthorized"},
+					})
 				case "provider notices", "stale error":
 					target := turnID
 					if prompt == "stale error" {
@@ -1588,7 +1659,18 @@ func runFakeCodex() error {
 				terminalNotice("completed")
 				continue
 			case "terminal preview":
-				itemNotice("item/started", "commandExecution", "inProgress", "")
+				notice("item/started", map[string]any{
+					"threadId": threadID, "turnId": turnID,
+					"item": map[string]string{
+						"id": itemID, "type": "commandExecution", "status": "inProgress", "processId": "12345",
+					},
+				})
+				for _, input := range []string{"", "", "private-stdin"} {
+					notice("item/commandExecution/terminalInteraction", map[string]string{
+						"threadId": threadID, "turnId": turnID, "itemId": itemID,
+						"processId": "12345", "stdin": input,
+					})
+				}
 				notice("item/commandExecution/outputDelta", map[string]string{
 					"threadId": threadID, "turnId": turnID, "itemId": itemID, "delta": "private-stream\x1b[31m",
 				})
@@ -1713,6 +1795,9 @@ func runFakeCodex() error {
 				terminalNotice("completed")
 			} else if prompt == "resume with no deltas" {
 				itemNotice("item/completed", "agentMessage", "", "final answer")
+				if os.Getenv("AGENTS_CODEX_FIXTURE_COMPACTED") == "1" {
+					notice("thread/tokenUsage/updated", fixtureCompactionEstimate(threadID, turnID))
+				}
 				noticeUsage(notice, threadID, turnID)
 				terminalNotice("completed")
 			} else {

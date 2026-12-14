@@ -8,6 +8,7 @@ import stat
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt
 from PySide6.QtGui import QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QDialog,
     QDialogButtonBox,
@@ -40,18 +41,23 @@ class ReviewedImage:
         return f"data:image/{self.media_subtype};base64,{contents}"
 
 
-@dataclass(frozen=True)
-class ImageSendTarget:
-    conversation: str
-    lead: str
-    draft: str
-    model: str
-    reasoning: str
-    read_only: bool
-
-    @property
-    def expected_route(self):
-        return self.lead, self.model, self.reasoning
+def load_clipboard_image():
+    """Read only an explicit PNG or JPEG representation on user request."""
+    try:
+        mime = QApplication.clipboard().mimeData()
+        if mime is not None:
+            for media_type in ("image/png", "image/jpeg"):
+                if not mime.hasFormat(media_type):
+                    continue
+                encoded = mime.data(media_type)
+                if encoded.size() > MAX_IMAGE_BYTES:
+                    raise ValueError("Clipboard images must be 512 KiB or less.")
+                if encoded.isEmpty():
+                    raise ValueError("The clipboard image could not be read. Copy the image again.")
+                return _sanitize(bytes(encoded), MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS)
+    except RuntimeError as error:
+        raise ValueError("The clipboard changed. Copy the image again.") from error
+    raise ValueError("Copy a PNG or JPEG image, or choose an image file instead.")
 
 
 def load_image(path):
@@ -208,6 +214,14 @@ def confirm_images(parent, attachments, target, provider):
             description = plain_label(f"{provider} will receive {media} {mode}. This starts a provider call.")
         description.setWordWrap(True)
         layout.addWidget(description)
+        if not steering:
+            history = "New thread"
+            if target.history.thread:
+                history = f"Resume thread {target.history.thread}"
+            capture = "Collect command output" if target.capture else "No command output collection"
+            route = plain_label(f"{history} · {capture}", "muted")
+            route.setWordWrap(True)
+            layout.addWidget(route)
 
         if multiple:
             layout.addWidget(plain_label("Images are sent in the order shown.", "muted"))

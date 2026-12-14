@@ -23,13 +23,14 @@ from ui_composer import MAX_ATTACHMENT_BYTES, editor_text
 class WorkspaceFileSearchDialog(QDialog):
     """Keep search results and reviewed file text only in the open dialog."""
 
-    def __init__(self, parent, lookup, read_text, add_context):
+    def __init__(self, parent, lookup, read_text, add_context, review_reference=None):
         super().__init__(parent)
         self.setWindowTitle("Find workspace file")
         self.resize(670, 520)
         self._lookup = lookup
         self._read_text = read_text
         self._add_context = add_context
+        self._review_reference = review_reference
         self._future = None
         self._reviewed_path = None
         self._closed = False
@@ -65,6 +66,12 @@ class WorkspaceFileSearchDialog(QDialog):
         self.preview_button.setEnabled(False)
         self.preview_button.clicked.connect(self.preview_text)
         actions.addWidget(self.preview_button)
+        self.reference_button = QPushButton("Review send with @path…")
+        self.reference_button.setVisible(review_reference is not None)
+        self.reference_button.setAutoDefault(False)
+        self.reference_button.setEnabled(False)
+        self.reference_button.clicked.connect(self.review_reference)
+        actions.addWidget(self.reference_button)
         actions.addStretch()
         layout.addLayout(actions)
 
@@ -118,6 +125,7 @@ class WorkspaceFileSearchDialog(QDialog):
         selected = self.results.currentItem() is not None
         self.path_button.setEnabled(selected)
         self.preview_button.setEnabled(selected)
+        self.reference_button.setEnabled(selected and self._review_reference is not None)
         self.status.clear()
 
     def search(self):
@@ -162,9 +170,23 @@ class WorkspaceFileSearchDialog(QDialog):
         else:
             self.status.setText("No matching workspace files.")
 
+    def has_selected_path(self, path):
+        return not self._closed and self._selected_path() == path
+
     def _selected_path(self):
         item = self.results.currentItem()
         return item.text() if item is not None else None
+
+    def review_reference(self):
+        path = self._selected_path()
+        if self._closed or path is None or self._review_reference is None:
+            return
+        try:
+            if self._review_reference(path):
+                self.accept()
+        except BACKEND_ERRORS as error:
+            if not self._closed:
+                self.status.setText(str(error))
 
     def add_path(self):
         path = self._selected_path()

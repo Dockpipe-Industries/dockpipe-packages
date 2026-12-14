@@ -397,6 +397,15 @@ func startThreadActionWithChild(t *testing.T, workspace string, request ThreadAc
 	child *fakeChild, native Child,
 ) (*bufio.Scanner, <-chan error, context.CancelFunc) {
 	t.Helper()
+	return startMetadataFixture(t, child, native, func(ctx context.Context, launcher Launcher) error {
+		return applyThreadAction(ctx, launcher, workspace, request)
+	})
+}
+
+func startMetadataFixture(t *testing.T, child *fakeChild, native Child,
+	run func(context.Context, Launcher) error,
+) (*bufio.Scanner, <-chan error, context.CancelFunc) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	t.Cleanup(func() {
 		cancel()
@@ -407,7 +416,7 @@ func startThreadActionWithChild(t *testing.T, workspace string, request ThreadAc
 	done := make(chan error, 1)
 	go func() {
 		launcher := fakeLauncher{start: func(context.Context) (Child, error) { return native, nil }}
-		done <- applyThreadAction(ctx, launcher, workspace, request)
+		done <- run(ctx, launcher)
 	}()
 	scanner := bufio.NewScanner(child.stdinR)
 	_ = lifecycleRequest(t, scanner, "initialize", 1)

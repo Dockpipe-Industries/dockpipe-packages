@@ -28,19 +28,29 @@ func (s *Supervisor) inspectThreadGoal(ctx context.Context, client *protocolClie
 }
 
 func projectThreadGoal(raw json.RawMessage, threadID string) ([]InspectionOption, error) {
-	var response struct {
-		Goal json.RawMessage `json:"goal"`
+	goal, err := readGoalReply(raw, threadID)
+	if err != nil || goal == nil {
+		return nil, err
 	}
-	if !utf8.Valid(raw) || !uniqueJSONObjectKeys(raw, "goal") || json.Unmarshal(raw, &response) != nil {
+	return goalOptions(*goal)
+}
+
+func readGoalReply(raw json.RawMessage, threadID string) (*threadGoal, error) {
+	fields, ok := objectFields(raw, "goal")
+	if !ok || !utf8.Valid(raw) {
 		return nil, errInspectionResponse
 	}
-	if string(response.Goal) == "null" {
+	if string(fields["goal"]) == "null" {
 		return nil, nil
 	}
-	goal, err := parseThreadGoal(response.Goal, threadID)
+	goal, err := parseThreadGoal(fields["goal"], threadID)
 	if err != nil {
 		return nil, err
 	}
+	return &goal, nil
+}
+
+func goalOptions(goal threadGoal) ([]InspectionOption, error) {
 	budget := "Not set"
 	if goal.TokenBudget != nil {
 		budget = fmt.Sprint(*goal.TokenBudget)
@@ -51,7 +61,7 @@ func projectThreadGoal(raw json.RawMessage, threadID string) ([]InspectionOption
 	if !validToolText(text, maxInspectionMessageBytes) {
 		return nil, errInspectionResponse
 	}
-	return []InspectionOption{{ID: threadID, Text: text}}, nil
+	return []InspectionOption{{ID: goal.ThreadID, Text: text}}, nil
 }
 
 type threadGoal struct {

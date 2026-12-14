@@ -109,6 +109,98 @@ class ProviderThreadsTests(unittest.TestCase):
         self.assertFalse(browser.local_button.isEnabled())
         self.assertFalse(self.backend.calls)
 
+    def test_goal_editor_validates_budget_and_keeps_the_complete_objective(self):
+        from ui_goal import GoalEditor
+
+        editor = GoalEditor(self.chat, "Provider goal · Paused\n\nObjective\nExample\n\nObjective\nNotes")
+        self.addCleanup(editor.close)
+        self.assertEqual(editor.changes(), {"objective": "Example\n\nObjective\nNotes", "budget_action": ""})
+        editor.policy.setCurrentIndex(1)
+        for amount in ("", "-1", "0", "1.2", "9007199254740992"):
+            editor.amount.setText(amount)
+            self.assertFalse(editor.review.isEnabled())
+        editor.amount.setText("123")
+        self.assertTrue(editor.review.isEnabled())
+        self.assertEqual(editor.changes()["token_budget"], 123)
+        editor.policy.setCurrentIndex(2)
+        self.assertNotIn("token_budget", editor.changes())
+        editor.objective.setPlainText("é" * 1537)
+        self.assertFalse(editor.review.isEnabled())
+
+    def test_create_goal_requires_verified_absence(self):
+        self.provider["capabilities"].extend(["thread_goal", "goal_changes"])
+        self.backend.workspace = "/fixture"
+        self.backend.goal_target = Mock(return_value=object())
+        self.backend.change_goal = Mock(return_value=Future())
+        self.chat.refresh()
+        browser = self.open_browser()
+        self.load_titles(browser)
+        create = browser.goal_buttons["save_paused"]
+        browser.goal_button.click()
+        self.pending[-1].set_exception(ValueError("Unavailable"))
+        browser.poll_result()
+        self.assertTrue(create.isHidden())
+        browser.goal_button.click()
+        self.pending[-1].set_result([])
+        browser.poll_result()
+        self.assertTrue(create.isVisible())
+        self.assertTrue(browser.goal_buttons["clear"].isHidden())
+        options = {"objective": "Review", "budget_action": "set", "token_budget": 800}
+        with (
+            patch("ui_provider_threads.edit_goal", return_value=options),
+            patch("ui_provider_threads.confirm_text", return_value=True) as confirm,
+        ):
+            create.click()
+        self.assertIn("Token budget · 800", confirm.call_args.args[3])
+        self.backend.change_goal.assert_called_once_with(
+            "fake", "t1", "", "save_paused", reviewed_provider=self.backend.goal_target.return_value,
+            confirm_goal=True, **options,
+        )
+
+    def test_goal_changes_require_current_preview_and_provider(self):
+        self.provider["capabilities"].extend(["thread_goal", "goal_changes"])
+        self.backend.workspace = "/fixture"
+        target = object()
+        self.backend.goal_target = Mock(return_value=target)
+        self.backend.change_goal = Mock(return_value=Future())
+        self.chat.refresh()
+        browser = self.open_browser()
+        self.load_titles(browser)
+        expected = "Provider goal · Active\n\nObjective\nReview notes"
+
+        def preview(thread):
+            browser.goal_button.click()
+            self.backend.inspect.assert_called_with("fake", "thread_goal", thread=thread, reviewed_provider=target)
+            self.pending[-1].set_result([{"id": thread, "text": expected}])
+            browser.poll_result()
+
+        preview("t1")
+        pause = browser.goal_buttons["pause"]
+        self.assertTrue(pause.isEnabled())
+        with patch("ui_provider_threads.confirm_text", return_value=False):
+            pause.click()
+        self.backend.change_goal.assert_not_called()
+
+        def switch(*args):
+            browser.threads.setCurrentRow(1)
+            return True
+
+        with patch("ui_provider_threads.confirm_text", side_effect=switch):
+            pause.click()
+        self.backend.change_goal.assert_not_called()
+        self.assertTrue(pause.isHidden())
+        preview("t2")
+        with patch("ui_provider_threads.confirm_text", return_value=True) as confirm:
+            pause.click()
+        self.assertIn(expected, confirm.call_args.args[3])
+        self.backend.change_goal.assert_called_once_with(
+            "fake", "t2", expected, "pause", reviewed_provider=target, confirm_goal=True,
+        )
+        self.assertFalse(pause.isEnabled())
+        self.backend.change_goal.return_value.set_result(None)
+        browser.poll_result()
+        self.assertIn("Goal paused", browser.status.text())
+
     def test_goal_is_explicit_and_late_response_cannot_follow_selection(self):
         self.provider["capabilities"].extend(["thread_goal", "thread_pages"])
         self.chat.refresh()
