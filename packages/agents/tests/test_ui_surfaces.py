@@ -1048,6 +1048,65 @@ class AgentsSurfaceTests(unittest.TestCase):
                 self.assertTrue(viewport.rect().contains(action.mapTo(viewport, action.rect().bottomRight())))
                 scroll.setValue(0)
 
+    def test_run_transcript_answers_its_worker_without_moving_activity(self):
+        identity = self.backend.create(draft="Unsent")
+        worker = self.backend.add_run(
+            identity, parent="lead", worker_number=1, status="question",
+            question_id="same", question_text="Which example?", question_options=[],
+        )
+        chat = self.show_view("chat", identity)
+        chat._open_run_transcript(worker["id"])
+        transcript = chat._run_transcript
+        self.assertTrue(transcript.request_button.isVisible())
+        self.assertEqual(transcript.request_button.text(), "Answer question…")
+        sibling = self.backend.add_run(
+            identity, parent="lead", worker_number=2, status="question",
+            question_id="same", question_text="Which directory?", question_options=[],
+        )
+        chat.refresh()
+        self.assertEqual(chat.run_panel.selected_run_id(), sibling["id"])
+        before_send = []
+
+        def answer():
+            dialog = QApplication.activeModalWidget()
+            try:
+                dialog.editor.setPlainText("The first example.")
+                dialog.review_button.click()
+                before_send.append(list(self.backend.answers))
+                dialog.send_button.click()
+            finally:
+                if QApplication.activeModalWidget() is dialog:
+                    dialog.reject()
+
+        QTimer.singleShot(0, answer)
+        transcript.request_button.click()
+        self.assertEqual(before_send, [[]])
+        self.assertEqual(self.backend.answers, [(worker["id"], "same", "", "The first example.")])
+        self.assertEqual(chat.run_panel.selected_run_id(), sibling["id"])
+        self.assertTrue(transcript.isVisible())
+        self.assertEqual(chat.composer.toPlainText(), "Unsent")
+
+    def test_run_transcript_rejects_a_held_click_on_a_replaced_request(self):
+        identity = self.backend.create()
+        run = self.backend.add_run(identity, status="approval", approval_id="first")
+        chat = self.show_view("chat", identity)
+        chat._open_run_transcript(run["id"])
+        button = chat._run_transcript.request_button
+        self.assertEqual(button.text(), "Review decision…")
+        self.assertFalse(button.autoDefault())
+        with patch.object(chat.run_panel, "_review") as review:
+            button.pressed.emit()
+            run["approval_id"] = "second"
+            chat.refresh()
+            button.clicked.emit()
+            review.assert_not_called()
+            button.click()
+            review.assert_called_once()
+        run.update(status="running", approval_id=None)
+        chat.refresh()
+        self.assertFalse(button.isVisible())
+        self.assertFalse(self.backend.calls)
+
     def test_run_transcript_stays_with_one_worker_across_another_request(self):
         identity = self.backend.create(draft="Unsent")
         other = self.backend.create()

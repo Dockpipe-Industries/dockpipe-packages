@@ -1,7 +1,5 @@
 """Conversation activity, child steering, approvals, and questions."""
 
-from dataclasses import dataclass
-
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
@@ -26,17 +24,8 @@ from ui_common import (
     worker_label,
 )
 from ui_question import QuestionDialog
+from ui_request import PendingRequest, question_label
 from ui_steering import SteerButton
-
-
-@dataclass(frozen=True)
-class PendingRequest:
-    conversation: str
-    run_id: str
-    provider: str
-    parent: str
-    kind: str
-    request_id: str
 
 
 class RunPanel(QWidget):
@@ -208,15 +197,7 @@ class RunPanel(QWidget):
         return False
 
     def _request_key(self, run):
-        status = run.get("status")
-        if status not in ("approval", "question"):
-            return None
-        request = run.get(f"{status}_id")
-        if not request:
-            return None
-        return PendingRequest(
-            self._conversation, run["id"], run["provider"], run.get("parent", ""), status, request,
-        )
+        return PendingRequest.from_run(self._conversation, run)
 
     def _next_request(self):
         if not self._request_keys:
@@ -237,10 +218,19 @@ class RunPanel(QWidget):
         self._pressed_request = None
         if not pressed or pressed != self._request_key(self._selected_run()):
             return
-        if self.sender() is self.review:
-            self._review()
-        elif self.sender() is self.answer_button:
-            self._answer_question()
+        expected = self.review if pressed.kind == "approval" else self.answer_button
+        if self.sender() is expected:
+            self.open_request(pressed)
+
+    def open_request(self, request):
+        """Review this exact request without changing the Activity selection."""
+        run = self._runs.get(request.run_id, {})
+        if request != self._request_key(run):
+            return
+        if request.kind == "approval":
+            self._review(run)
+        elif request.kind == "question":
+            self._answer_question(run)
 
     def select_run(self, run_id):
         """Select a run by persisted identity within the current conversation."""
@@ -269,8 +259,7 @@ class RunPanel(QWidget):
         status = run.get("status")
         self.review.setVisible(bool(run.get("approval_id")) and status == "approval")
         self.answer_button.setVisible(bool(run.get("question_id")) and status == "question")
-        question_fields = run.get("question_fields") or ()
-        self.answer_button.setText("Answer questions…" if len(question_fields) > 1 else "Answer question…")
+        self.answer_button.setText(question_label(run))
         self.steer.update_target(self._conversation, run, self._providers)
         selected, tree = self._stop_targets(run)
         self.stop.setVisible(bool(selected))
@@ -309,8 +298,7 @@ class RunPanel(QWidget):
         dialog = self._question_dialog
         return dialog is not None and dialog.verify(run)
 
-    def _review(self):
-        run = self._selected_run()
+    def _review(self, run):
         if self._approval_dialog is not None or run.get("status") != "approval":
             return
         if not run.get("approval_id") or not self.review.isEnabled():
@@ -332,10 +320,9 @@ class RunPanel(QWidget):
             self._approval_dialog = None
             dialog.deleteLater()
 
-    def _answer_question(self):
+    def _answer_question(self, run):
         if self._question_dialog is not None or not self.answer_button.isEnabled():
             return
-        run = self._selected_run()
         question_id = run.get("question_id")
         if run.get("status") != "question" or not question_id:
             return

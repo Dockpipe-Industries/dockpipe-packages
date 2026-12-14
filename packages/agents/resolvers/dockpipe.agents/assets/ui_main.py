@@ -853,6 +853,7 @@ class ConversationWindow(AgentsSurface):
         self._run_transcript = dialog
         dialog.preview_requested.connect(lambda index: self._open_linked_preview(index, dialog))
         dialog.command_output.clicked.connect(lambda: self._open_terminal(run_dialog=dialog))
+        dialog.request_selected.connect(self.run_panel.open_request)
         dialog.steer.execute.connect(self._run_action)
         dialog.stop_worker.clicked.connect(lambda: self._stop_transcript_worker(dialog))
         dialog.show_activity.clicked.connect(lambda: self._show_transcript_activity(dialog))

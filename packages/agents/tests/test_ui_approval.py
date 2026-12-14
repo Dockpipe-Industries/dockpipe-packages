@@ -33,8 +33,32 @@ class ApprovalDialogTests(unittest.TestCase):
 
     def review(self, interact):
         with patch.object(ApprovalDialog, "exec", new=interact):
-            self.chat.run_panel._review()
+            panel = self.chat.run_panel
+            panel.open_request(panel._request_key(panel._selected_run()))
         return [call for call in self.backend.calls if call[0] == "decide"]
+
+    def test_transcript_reviews_its_own_patch_even_when_a_sibling_has_the_same_id(self):
+        self.run.update(parent="lead", worker_number=1)
+        self.chat.refresh()
+        self.chat._open_run_transcript(self.run["id"])
+        transcript = self.chat._run_transcript
+        sibling = self.backend.add_run(
+            self.cid, parent="lead", worker_number=2, status="approval",
+            approval_id="once", approval_text="Sibling change",
+        )
+        self.chat.refresh()
+        self.assertEqual(self.chat.run_panel.selected_run_id(), sibling["id"])
+        reviewed = []
+
+        def allow(dialog):
+            reviewed.append((dialog.run_id, dialog.details.toPlainText()))
+            return ApprovalDialog.DialogCode.Accepted
+
+        with patch.object(ApprovalDialog, "exec", new=allow):
+            transcript.request_button.click()
+        self.assertEqual(reviewed, [(self.run["id"], self.run["approval_text"])])
+        self.assertEqual(self.backend.calls, [("decide", self.run["id"], "once", True)])
+        self.assertTrue(transcript.isVisible())
 
     def test_another_request_cannot_redirect_review(self):
         def allow(dialog):

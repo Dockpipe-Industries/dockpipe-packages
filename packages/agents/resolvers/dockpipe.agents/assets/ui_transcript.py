@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QPushButton, Q
 
 from ui_activity_preview import activity_heading, activity_previews
 from ui_reply_highlight import ReplyHighlighter
+from ui_request import PendingRequest, question_label
 from ui_steering import SteerButton
 from ui_common import (
     BACKEND_ERRORS, STOPPABLE_STATUSES, plain_label, provider_name, requested_settings_label,
@@ -516,6 +517,7 @@ class RunTranscript(QDialog):
     """Keep one local run in view even when another worker requests attention."""
 
     preview_requested = Signal(int)
+    request_selected = Signal(object)
 
     def __init__(self, parent, backend, conversation, run_id):
         super().__init__(parent)
@@ -527,7 +529,17 @@ class RunTranscript(QDialog):
         layout = QVBoxLayout(self)
         self.heading = plain_label("", "threadTitle")
         self.heading.setWordWrap(True)
-        layout.addWidget(self.heading)
+        header = QHBoxLayout()
+        header.addWidget(self.heading, 1)
+        self._request = None
+        self._pressed_request = None
+        self.request_button = QPushButton()
+        self.request_button.setAutoDefault(False)
+        self.request_button.hide()
+        self.request_button.pressed.connect(self._remember_request)
+        self.request_button.clicked.connect(self._open_request)
+        header.addWidget(self.request_button)
+        layout.addLayout(header)
         self.scope = plain_label("", "muted")
         self.scope.setWordWrap(True)
         layout.addWidget(self.scope)
@@ -563,6 +575,15 @@ class RunTranscript(QDialog):
     def _load(self, conversation, before=None):
         return self.backend.messages(conversation, before=before, run_id=self.run_id)
 
+    def _remember_request(self):
+        self._pressed_request = self._request
+
+    def _open_request(self):
+        pressed = self._pressed_request
+        self._pressed_request = None
+        if pressed and pressed == self._request and self.isVisible():
+            self.request_selected.emit(pressed)
+
     def refresh(self, providers):
         run = self.backend.selected_run(self.conversation, self.run_id)
         messages = self._load(self.conversation)
@@ -574,6 +595,11 @@ class RunTranscript(QDialog):
             scope = "Read-only · " + scope
         elif run.get("parent") and run.get("read_only") == 0:
             scope = "Workspace write · " + scope
+        self._request = PendingRequest.from_run(self.conversation, run)
+        self.request_button.setVisible(self._request is not None)
+        if self._request:
+            label = "Review decision…" if self._request.kind == "approval" else question_label(run)
+            self.request_button.setText(label)
         self.steer.update_target(self.conversation, run, providers)
         self.stop_worker.setVisible(bool(run.get("parent")) and run["status"] in STOPPABLE_STATUSES)
         self.command_output.setVisible(bool(run.get("has_command_output")))

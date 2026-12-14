@@ -1005,6 +1005,10 @@ means Agents sent no override. Older runs without this information show
 **Model and reasoning not recorded**. These values describe the request
 and cannot confirm which model the provider actually used.
 The window stays with the same run when another worker asks for input.
+Choose **Review decision…** or **Answer question…** in the transcript header
+to inspect that run’s request without moving the selection in **Activity**.
+Opening the dialog sends nothing. Review the proposed action or your
+answer before confirming.
 **Stop worker** stops only the worker in this window and leaves any file
 edits in place. **Show in Activity** closes the window and selects that run
 without sending a message or answering a request. Switching conversations
