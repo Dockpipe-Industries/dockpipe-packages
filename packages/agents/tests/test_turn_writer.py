@@ -129,6 +129,76 @@ print(json.dumps({"type": "done", "status": "success"}), flush=True)
             if sys.platform == "linux" and hasattr(os, "WNOWAIT"):
                 self.assertTrue(turn.writer_stopped, "clean contained completion retained the writer reservation")
 
+    def test_stop_preempts_unclaimed_input(self):
+        for fill_queue in (False, True):
+            with self.subTest(full=fill_queue):
+                self._check_stop_preempts_input(fill_queue)
+
+    def _check_stop_preempts_input(self, fill_queue):
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            adapter = workspace / "adapter.py"
+            adapter.write_text('''import json
+from pathlib import Path
+import sys
+
+json.loads(sys.stdin.readline())
+print(json.dumps({"type": "thread", "thread": "fixture-thread"}), flush=True)
+operations = []
+for line in sys.stdin:
+    operation = json.loads(line)["op"]
+    operations.append(operation)
+    if operation == "cancel":
+        break
+Path("operations.json").write_text(json.dumps(operations), encoding="utf-8")
+print(json.dumps({"type": "done", "status": "cancelled"}), flush=True)
+''', encoding="utf-8")
+            ready = threading.Event()
+            waiting = threading.Event()
+            release = threading.Event()
+            provider = Provider("fixture", "Fixture", ("resume", "steer"), adapter)
+            events = []
+
+            def record(event):
+                events.append(event)
+                if event["type"] == "thread":
+                    ready.set()
+
+            turn = Turn(workspace, provider, {"op": "start"}, record)
+            claim = turn._claim_write
+
+            def pause_before_claim(message):
+                if message["op"] == "answer":
+                    waiting.set()
+                    if not release.wait(timeout=5):
+                        raise OSError("dispatch watchdog expired")
+                return claim(message)
+
+            with patch.object(turn, "_claim_write", side_effect=pause_before_claim):
+                try:
+                    turn.worker.start()
+                    self.assertTrue(ready.wait(timeout=2))
+                    turn.control({"op": "answer", "id": "first", "text": "unsent"})
+                    self.assertTrue(waiting.wait(timeout=2))
+                    turn.control({"op": "decision", "id": "next", "allow": False})
+                    if fill_queue:
+                        for index in range(turn.commands.maxsize - 1):
+                            turn.control({"op": "steer", "text": f"queued {index}"})
+                    self.assertEqual(turn.commands.full(), fill_queue)
+                    turn.cancel()
+                    release.set()
+                    turn.worker.join(timeout=3)
+                    self.assertFalse(turn.worker.is_alive())
+                    self.assertFalse(turn.forced_kill)
+                    received = (workspace / "operations.json").read_text(encoding="utf-8")
+                    self.assertEqual(json.loads(received), ["cancel"])
+                    self.assertEqual(events[-1], {"type": "done", "status": "cancelled"})
+                finally:
+                    release.set()
+                    if turn.worker.is_alive():
+                        turn.kill()
+                        turn.worker.join(timeout=3)
+
     def test_completion_before_dispatch_abandons_unclaimed_control(self):
         with TemporaryDirectory() as directory:
             workspace = Path(directory)

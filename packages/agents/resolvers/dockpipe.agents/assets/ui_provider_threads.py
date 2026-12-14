@@ -429,8 +429,11 @@ class ProviderThreadsDialog(QDialog):
             return
         if link is not None:
             self._selected_link = (thread, link)
-            mode = "read-only" if link[1] else "writable"
-            self.local_button.setText(f"Open linked chat ({mode} thread)")
+            mode = "read-only" if link.read_only else "writable"
+            if link.worker_run:
+                self.local_button.setText(f"Open worker transcript ({mode})")
+            else:
+                self.local_button.setText(f"Open linked chat ({mode} thread)")
             self.local_button.setToolTip("Open saved history without changing the lead or sending a message.")
             self.local_button.setEnabled(True)
 

@@ -26,6 +26,24 @@ index 1234567..abcdef0 100644
 -last
 +done
 """
+# Git diff --no-index --no-prefix on two directories with core.quotePath=true.
+QUOTED = r'''diff --git "a/caf\303\251 notes.txt" "b/caf\303\251 notes.txt"
+index 7898192..6178079 100644
+--- "a/caf\303\251 notes.txt"\t
++++ "b/caf\303\251 notes.txt"\t
+@@ -1 +1 @@
+-a
++b
+'''.replace(r'\t', '\t')
+INDEXED_LINES = """diff --git a/note.txt b/note.txt
+index 8b05eaec0a58845cf3ade46832033cb5bf618b99..19885a5b6468e74537b3f959f0ea35e24f9a6100 100644
+--- a/note.txt
++++ b/note.txt
+@@ -1,0 +2 @@
++added
+@@ -3 +3,0 @@
+-charlie
+"""
 BEFORE = b"keep\nold\nuntouched\nlast\nno newline"
 # Codex 0.144.1 turn_diff_tracker accumulates_move_and_update, with
 # independently computed Git blob IDs for the two file versions.
@@ -37,6 +55,34 @@ index a999a0c211215fd28e77d6a7c66ade6ec76ccbcb..8a6a2d098ecaf90105f1cf2fa90fc460
 -line
 +line2
 """
+QUOTED_MOVE = r'''diff --git a/before file.txt "b/caf\303\251 notes.txt"
+similarity index 70%
+rename from before file.txt
+rename to "caf\303\251 notes.txt"
+index aa591b87ed4efecd18a3f8990ac144c94ff96d69..74583fe8ec3f6fe87b5eb8c953f170bbde4dcd6d 100644
+--- a/before file.txt\t
++++ "b/caf\303\251 notes.txt"\t
+@@ -1,2 +1,2 @@
+ common unchanged line
+-original
++updated
+'''.replace(r'\t', '\t')
+# Full IDs from git hash-object in a SHA-256 fixture repository.
+MOVE_EDIT_SHA256 = MOVE_EDIT.replace(
+    "a999a0c211215fd28e77d6a7c66ade6ec76ccbcb..8a6a2d098ecaf90105f1cf2fa90fc4608bb08067",
+    "0524a2466fc6cba3ba8d084bcdfe538095d398137d59dc166408effe87350353.."
+    "7fcad2c41d7fafb9a268e301c28dc3e40fefd524d1b1f0997a0ce16af68aae47",
+)
+QUOTED_MOVE_SHA256 = QUOTED_MOVE.replace(
+    "aa591b87ed4efecd18a3f8990ac144c94ff96d69..74583fe8ec3f6fe87b5eb8c953f170bbde4dcd6d",
+    "93f949a7bc76380a89680d63041a8c48a40a76bde19258ee7c5e17f07fc62379.."
+    "c3bc3265138df2133e88d0007273ab54331ed1ba54404ed4e0fc307eb272959a",
+)
+QUOTED_RENAME = r'''diff --git "a/caf\303\251 notes.txt" "b/apr\303\250s.txt"
+similarity index 100%
+rename from "caf\303\251 notes.txt"
+rename to "apr\303\250s.txt"
+'''
 RENAME = """diff --git a/note.txt b/docs/new name.txt
 similarity index 100%
 rename from note.txt
@@ -70,6 +116,97 @@ AFTER = "keep\nnew\ncafé\nuntouched\ndone\nno newline".encode()
 
 
 class DiffPlanTests(unittest.TestCase):
+    def test_quoted_file_headers_require_matching_utf8_and_preserve_patch_bytes(self):
+        body = QUOTED.replace("+b\n", r"+\303\251" + "\n")
+        self.assertEqual(diff_edit.reported_files(body), ("Edit · café notes.txt",))
+        edit = plan_edit(selected_section(body, 1), b"a\n", False)
+        self.assertEqual(edit.result, b"\\303\\251\n")
+        for invalid in (
+            QUOTED.replace(r"\303\251", r"\377"),
+            QUOTED.replace(r"\303\251", r"\057"),
+            QUOTED.replace(r"\303\251", r"\342\200\256"),
+            QUOTED.replace("caf", "../caf"),
+            QUOTED.replace("caf", ".git/caf"),
+            QUOTED.replace('+++ "b/caf', '+++ "b/other'),
+            QUOTED.replace('--- "a/caf', '--- "a/other'),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                selected_section(invalid, 1)
+
+    def test_reported_files_show_actions_and_paths_without_patch_contents(self):
+        body = BODY + MOVE_EDIT + RENAME + EMPTY + NEW_FILE + DELETED_FILE
+        self.assertEqual(diff_edit.reported_files(body), (
+            "Edit · note.txt",
+            "Move and edit · src.txt → dst.txt",
+            "Rename · note.txt → docs/new name.txt",
+            "Create · empty b/file",
+            "Create · new.txt",
+            "Delete · new.txt",
+        ))
+
+    def test_reported_files_bound_sections_and_reject_bad_or_incomplete_paths(self):
+        for body in (
+            BODY.replace("note.txt", "../private"),
+            BODY.replace("note.txt", ".git/config"),
+            BODY.replace("note.txt", "bad\u202ename"),
+            BODY.removesuffix("+done\n"),
+            BODY + "x" * 8192,
+            "unstructured private text",
+        ):
+            with self.subTest(size=len(body)):
+                message, = diff_edit.reported_files(body)
+                self.assertTrue(message.startswith("Could not identify"))
+        entries = diff_edit.reported_files(EMPTY * 17)
+        self.assertEqual(len(entries), 17)
+        self.assertIn("More than 16", entries[-1])
+
+    def test_quoted_moves_require_consistent_names_and_full_blob_ids_for_edits(self):
+        self.assertEqual(diff_edit.reported_files(QUOTED_MOVE + QUOTED_RENAME), (
+            "Move and edit · before file.txt → café notes.txt",
+            "Rename · café notes.txt → après.txt",
+        ))
+        source_only = QUOTED_RENAME.replace(r'"b/apr\303\250s.txt"', "b/plain").replace(
+            r'"apr\303\250s.txt"', "plain"
+        )
+        self.assertEqual(selected_section(source_only, 1).destination, "plain")
+        for body in (
+            QUOTED_MOVE.replace("before file", "../before file"),
+            QUOTED_MOVE.replace("rename from before", "rename from other"),
+            QUOTED_MOVE.replace('rename to "caf', 'rename to "other'),
+            QUOTED_MOVE.replace('+++ "b/caf', '+++ "b/different'),
+            QUOTED_MOVE.replace("aa591b87", "aa"),
+            QUOTED_MOVE.replace("100644", "120000"),
+            QUOTED_RENAME.replace("apr", ".git/apr"),
+            QUOTED_RENAME.replace('rename from "caf', 'rename from "other'),
+            QUOTED_RENAME.replace(r"\303\250", r"\377"),
+        ):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                selected_section(body, 1)
+
+    def test_sha256_move_validates_both_blob_ids_in_either_direction(self):
+        section = selected_section(MOVE_EDIT_SHA256, 1)
+        self.assertEqual(plan_edit(section, b"line\n", False).result, b"line2\n")
+        self.assertEqual(plan_edit(section, b"line2\n", True).result, b"line\n")
+        for marker in ("0524a246", "7fcad2c4"):
+            changed = selected_section(MOVE_EDIT_SHA256.replace(marker, "deadbeef"), 1)
+            for reverse, content in ((False, b"line\n"), (True, b"line2\n")):
+                with self.subTest(marker=marker, reverse=reverse), self.assertRaisesRegex(ValueError, "recorded move"):
+                    plan_edit(changed, content, reverse)
+
+    def test_moves_reject_mixed_hashes_truncation_and_invalid_modes(self):
+        for body in (MOVE_EDIT_SHA256, QUOTED_MOVE_SHA256):
+            index = next(line for line in body.splitlines() if line.startswith("index "))
+            old, new = index.split()[1].split("..")
+            for malformed in (
+                body.replace(old, old[:40]),
+                body.replace(new, new[:40]),
+                body.replace(old, old[:-1]).replace(new, new[:-1]),
+                body.replace(index, index + " 100755"),
+                body.replace(index, index.removesuffix(" 100644") + " 120000"),
+            ):
+                with self.subTest(index=index, malformed=malformed), self.assertRaises(ValueError):
+                    selected_section(malformed, 1)
+
     def test_move_requires_whole_section_and_matching_blob_ids(self):
         for body, content in (
             (MOVE_EDIT, b"line\nunreviewed\n"),
@@ -213,6 +350,57 @@ class DiffPlanTests(unittest.TestCase):
             with self.subTest(lines=lines), self.assertRaises(ValueError):
                 plan_edit(FileSection("note", lines), b"old\ntail\n", False)
 
+    def test_zero_context_positions_require_both_complete_versions(self):
+        source = b"alpha\nbravo\ncharlie\n"
+        result = b"alpha\nadded\nbravo\n"
+        sha256 = INDEXED_LINES.replace(
+            "8b05eaec0a58845cf3ade46832033cb5bf618b99..19885a5b6468e74537b3f959f0ea35e24f9a6100",
+            "cd783b167729339d1eeeef6362e38a77120fdcd9c8588064423692344a5d71ab"
+            "..2cb86ae969d60ec98b8462535858c79a8f005a870a7d9755400624b3b25748f1",
+        )
+        for body in (INDEXED_LINES, sha256):
+            self.assertEqual(diff_edit.reported_files(body), ("Edit · note.txt",))
+            section = selected_section(body, 1)
+            forward = plan_edit(section, source, False)
+            self.assertEqual(forward.result, result)
+            self.assertIn("@@ -1,0 +2,1 @@", forward.preview)
+            self.assertIn("@@ -3,1 +3,0 @@", forward.preview)
+            reverse = plan_edit(section, result, True)
+            self.assertEqual(reverse.result, source)
+            self.assertIn("@@ -2,1 +1,0 @@", reverse.preview)
+            self.assertIn("@@ -3,0 +3,1 @@", reverse.preview)
+            for hunk in (1, 2):
+                with self.assertRaises(ValueError):
+                    plan_edit(section, source, False, hunk=hunk)
+            with self.assertRaises(ValueError):
+                plan_edit(section, result, False)
+            with self.assertRaises(ValueError):
+                plan_edit(section, source.replace(b"alpha", b"other"), False)
+            with self.assertRaises(ValueError):
+                plan_edit(section, result.replace(b"alpha", b"other"), True)
+
+        for invalid in (
+            INDEXED_LINES.replace("8b05e", "7b05e"),
+            INDEXED_LINES.replace("19885", "19886"),
+            INDEXED_LINES.replace("8b05e", "8"),
+            INDEXED_LINES.replace("+added", "+different"),
+            INDEXED_LINES.replace("-1,0 +2", "-2,0 +2"),
+            INDEXED_LINES.split("@@ -3")[0],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                plan_edit(selected_section(invalid, 1), source, False)
+
+    def test_zero_context_insertions_at_first_and_last_line_boundaries(self):
+        source = b"alpha\nbravo\ncharlie\n"
+        for header, blob, result in (
+            ("-0,0 +1", "23d65ee9c028600de2d48385bf5e9075e996c6ad", b"added\n" + source),
+            ("-3,0 +4", "94706b545817e3f08e945892487d4e6468e434b7", source + b"added\n"),
+        ):
+            body = INDEXED_LINES.split("@@")[0].replace("19885a5b6468e74537b3f959f0ea35e24f9a6100", blob)
+            section = selected_section(body + f"@@ {header} @@\n+added\n", 1)
+            self.assertEqual(plan_edit(section, source, False).result, result)
+            self.assertEqual(plan_edit(section, result, True).result, source)
+
     def test_append_cannot_be_applied_twice(self):
         lines = ["@@ -1 +1,2 @@", " first", "+second"]
         edit = plan_edit(FileSection("note", lines), b"first\n", False)
@@ -238,6 +426,50 @@ class DiffWorkspaceTests(unittest.TestCase):
             self.backend.append(self.rid, "tool", "Diff update\n" + BODY)
             self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (self.rid,))
         self.target = (self.cid, self.rid, BODY)
+
+    def test_quoted_move_edit_and_rename_round_trip_refuse_occupied_destinations(self):
+        source = self.workspace / "before file.txt"
+        updated = self.workspace / "café notes.txt"
+        renamed = self.workspace / "après.txt"
+        original = b"common unchanged line\noriginal\n"
+        result = b"common unchanged line\nupdated\n"
+        source.write_bytes(original)
+        for body, reverse, start, end, expected in (
+            (QUOTED_MOVE, False, source, updated, result),
+            (QUOTED_RENAME, False, updated, renamed, result),
+            (QUOTED_RENAME, True, renamed, updated, result),
+            (QUOTED_MOVE, True, updated, source, original),
+        ):
+            before = start.read_bytes()
+            edit = prepare_edit(self.workspace, body, 1, reverse)
+            end.write_bytes(b"external")
+            with self.assertRaises(ValueError):
+                publish_edit(self.workspace, edit)
+            self.assertEqual(end.read_bytes(), b"external")
+            self.assertEqual(start.read_bytes(), before)
+            end.unlink()
+            publish_edit(self.workspace, prepare_edit(self.workspace, body, 1, reverse))
+            self.assertFalse(start.exists())
+            self.assertEqual(end.read_bytes(), expected)
+
+    def test_quoted_sha256_move_and_edit_round_trips_through_chat(self):
+        source = self.workspace / "before file.txt"
+        target = self.workspace / "café notes.txt"
+        original = b"common unchanged line\noriginal\n"
+        result = b"common unchanged line\nupdated\n"
+        source.write_bytes(original)
+        with self.backend.db:
+            self.backend.append(self.rid, "tool", "Diff update\n" + QUOTED_MOVE_SHA256)
+        args = self.cid, self.rid, QUOTED_MOVE_SHA256
+        for reverse, start, end, expected in (
+            (False, source, target, result),
+            (True, target, source, original),
+        ):
+            review = self.backend.review_diff(*args, 1, reverse)
+            self.backend.save_diff(*args, review)
+            self.assertFalse(start.exists())
+            self.assertEqual(end.read_bytes(), expected)
+            self.assertFalse(self.backend.preference("workspace_writer"))
 
     def test_codex_move_and_edit_round_trips_through_chat(self):
         source = self.workspace / "src.txt"
@@ -379,6 +611,25 @@ class DiffWorkspaceTests(unittest.TestCase):
             prepare_edit(self.workspace, partial, 1, False, hunk=1)
         self.assertEqual(target.read_bytes(), b"first\nsecond\nthird\n")
 
+    def test_indexed_line_edits_use_reviewed_revision_for_apply_and_revert(self):
+        source = b"alpha\nbravo\ncharlie\n"
+        result = b"alpha\nadded\nbravo\n"
+        with self.backend.db:
+            self.backend.append(self.rid, "tool", "Diff update\n" + INDEXED_LINES)
+        args = self.cid, self.rid, INDEXED_LINES
+        self.file.write_bytes(source)
+        for reverse, expected in ((False, result), (True, source)):
+            reviewed = self.backend.review_diff(*args, 1, reverse)
+            previous = self.file.read_bytes()
+            self.file.write_bytes(b"external edit\n")
+            with self.assertRaises(ValueError):
+                self.backend.save_diff(*args, reviewed)
+            self.assertEqual(self.file.read_bytes(), b"external edit\n")
+            self.file.write_bytes(previous)
+            self.backend.save_diff(*args, self.backend.review_diff(*args, 1, reverse))
+            self.assertEqual(self.file.read_bytes(), expected)
+            self.assertFalse(self.backend.preference("workspace_writer"))
+
     def test_fill_and_clear_existing_file_through_files_service(self):
         self.file.write_bytes(b"")
         body = BODY.split("@@")[0] + "@@ -0,0 +1 @@\n+text\n\\ No newline at end of file\n"
@@ -390,6 +641,19 @@ class DiffWorkspaceTests(unittest.TestCase):
         self.assertIn("@@ -1,1 +0,0 @@", undo.preview)
         publish_edit(self.workspace, undo)
         self.assertEqual(self.file.read_bytes(), b"")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX execute bits")
+    def test_apply_and_revert_quoted_git_path_preserve_executable_permissions(self):
+        target = self.workspace / "café notes.txt"
+        target.write_bytes(b"a\n")
+        target.chmod(0o750)
+        patch_text = QUOTED.replace("100644", "100755")
+        for reverse, result in ((False, b"b\n"), (True, b"a\n")):
+            edit = prepare_edit(self.workspace, patch_text, 1, reverse)
+            self.assertEqual(edit.path, target.name)
+            publish_edit(self.workspace, edit)
+            self.assertEqual(target.read_bytes(), result)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o750)
 
     def test_save_and_revert_with_no_provider(self):
         review = self.backend.review_diff(*self.target, 1, False)

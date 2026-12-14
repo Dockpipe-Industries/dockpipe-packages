@@ -49,13 +49,21 @@ visibility. **Close side view** returns the tool to its regular
 page. The shell session stays with Dockpipe. Commands you type there
 are independent of provider command output in the transcript.
 On a Linux X11 launcher with **View → Focus package window**, press F6
-in the embedded chat to move to Dockpipe’s resource selector. From there,
+in the embedded chat to return to Dockpipe’s page or its visible window selector. From there,
 use the launcher shortcuts or press F6 again to return to chat.
 
-When no conversation is open, choose **New chat** to focus the composer.
+When no conversation is open, click the message box or choose **New chat**.
+Opening Agents alone does not create a draft or start a provider turn.
+In narrow split views, **Chats** temporarily replaces the conversation.
+Select a chat or press Escape in search to return. Stop stays available
+while a turn is running. A new decision request returns you to Activity.
+The message box grows as you type. During a turn, routing controls give
+way to activity and pending decisions. **+** opens the Context menu for
+attachments, images and skills. Use **•••** for Chat options and **Settings**
+for workspace settings.
 You can draft a message before connecting a provider. **Browse archived
 chats** shows saved chats when only archived conversations remain.
-It leaves them archived until you explicitly restore one. Use **New**
+It leaves them archived until you explicitly restore one. Use **New chat**
 in the Chats sidebar to start another conversation.
 When no window is registered, the page shows **Choose Actions → Open chat**
 as a reminder. Use the **Actions** menu above the list to open the window.
@@ -84,7 +92,7 @@ and Max. Choose **Provider default** to leave the CLI's setting unchanged.
 The Claude adapter checks each explicit choice against the installed CLI
 before starting a turn. Model support can vary.
 
-**Browse models** lists models and their reasoning
+**Models** lists models and their reasoning
 options when the lead advertises discovery. Type part of a model ID to
 filter the loaded list locally. Hiding a selection clears it in the picker.
 Choose a visible model and **Apply settings** to change the conversation.
@@ -176,8 +184,10 @@ a model's ability to accept an image. The lookup grants no tools or permissions.
 
 Choose **Chat options → Provider catalog → Usage** to read the selected
 provider's current quota snapshot when supported. Codex shows the default
-windows first, followed by additional metered quotas with reported windows
-or recognized limit reasons. Reset times use UTC. Additional quota numbers
+quota first, followed by additional metered quotas. Each can include usage
+windows, a reported limit reason and the remaining percentage of an
+individual spending limit. The spending limit is separate from the local
+worker token threshold. Reset times use UTC. Additional quota numbers
 apply only within this snapshot and may change on refresh. Provider labels,
 account identifiers, balances and billing history stay outside this view.
 Reopen Usage to refresh.
@@ -189,7 +199,7 @@ shows reported lifetime and peak token counts, streaks, longest turn and
 daily totals, newest first. Missing values stay absent. These figures can
 include other workspaces and never feed worker thresholds or chat history.
 
-To use a skill, write a message and choose **Context → Send with skill…**.
+To use a skill, write a message and choose **+ → Send with skill…**.
 Choose an enabled skill, then review the provider, access mode, workspace,
 new or resumed thread, model, reasoning and exact message. If a different
 thread or a newer turn appears in that history, choose the skill again.
@@ -270,6 +280,11 @@ ID again before switching. If your draft cannot be saved, the current
 chat stays open. Opening a link preserves the saved lead and settings.
 It does not send a message, import the preview or resume a provider.
 Use the matching provider and access mode for a follow-up.
+
+For a matching delegated task, **Open worker transcript** opens the exact
+saved run in its parent conversation. This link is separate from the lead’s
+continuation. Sending a new message still targets the selected lead.
+Worker links are available for runs that recorded a native thread ID.
 Threads without a local link remain available for preview only.
 
 Select a provider thread and choose **View goal** when supported. The
@@ -392,12 +407,12 @@ literal and case-insensitive and happens before text is shortened for display.
 A failed lookup means the page could not be checked. It does not establish
 that there are no matches.
 
-**Context → Attach text file** reads a regular UTF-8 file of up to 32 KiB
+**+ → Attach text file** reads a regular UTF-8 file of up to 32 KiB
 for review. Cancel the loading dialog to discard the result immediately.
 If a filesystem is slow, another attachment must wait until the previous
 read returns. Confirming the preview adds the text to the draft.
 
-To send a file reference, first type your message. Open **Context → Find
+To send a file reference, first type your message. Open **+ → Find
 workspace file**, search and select a file, then choose **Review send with
 @path…** on a supporting lead. Confirm the thread, access, message and
 relative path. This sends to the lead only. The provider can use its tools
@@ -405,7 +420,7 @@ to read the file. No file contents are attached. Restoring the prompt
 restores the visible path as plain text without a new reference.
 
 With a compatible lead, press Ctrl+P in the composer or open
-**Context → Find workspace file**. Enter searches from the query field.
+**+ → Find workspace file**. Enter searches from the query field.
 Press Down to focus the results and use the arrow keys to choose a file.
 Enter previews the selected file without adding it to your draft.
 Ctrl+L selects the query for replacement. Escape closes the picker.
@@ -433,7 +448,7 @@ the lead receives the attachments. Local history retains the text prompt and
 an attachment notice. Restoring the prompt restores text alone. The provider
 may retain the images as part of its native thread.
 
-For a copied screenshot, type your message and choose **Context → Review
+For a copied screenshot, type your message and choose **+ → Review
 clipboard image…**. This reads one image when you choose the action. The
 clipboard must offer PNG or JPEG data, with PNG preferred. The same size
 limits and review apply. Check the preview before sending. Copying something
@@ -465,7 +480,8 @@ before repeating the task. An MCP call can show **Progress reported** once.
 These labels omit output, arguments and progress text.
 
 Command output collection is off by default. For a capable lead, select
-**Collect the lead’s command output for this send** below the draft. This
+**+ → Capture lead command output once** in the message box. The checked
+notice remains visible above the model controls until you clear it or send. This
 applies to one submission, including only the lead when sending to both.
 Workers and automatic follow-ups do not inherit it. Output can include
 sensitive information. Open **Chat options → Command output** to view it
@@ -512,16 +528,29 @@ revision cannot be shown completely, Agents declines the request instead
 of presenting an older patch. The notice does not mean a file was written.
 
 **Chat options → Review plans and diffs** opens the plan steps and patch
-previews already received from Codex. A preview may be truncated and
+previews already received from Codex. Worker updates show the same worker
+number as the transcript. The file confirmation repeats the selected update
+and its origin before you apply or revert it. A preview may be truncated and
 does not establish which changes reached disk.
 Choose a plan step, file section or diff hunk, or select any passage by hand.
 File sections use Git diff headers or paired unified diff headers. Selecting
 one highlights only the displayed lines and never opens the named path.
-With a Codex lead that supports workspace files, **View current file**
-reads the displayed path only on request. Matching unquoted Git headers
-are required. This shows the current workspace snapshot below the patch,
-even when it differs from the preview. Use **Next page** and **Previous page**
-for larger files. Pages cover about 32 KiB each and keep UTF-8 characters
+When Codex is available with workspace file support, **View current file**
+reads the displayed path only on request. This also works for Codex worker
+updates under a Claude lead. The local comparison does not change the
+lead, dispatch a provider request or attach the contents to the draft.
+Git headers must match. Agents also recognizes Git’s
+quoted UTF-8 octal bytes and the trailing tab used for names with spaces.
+The patch retains the original spelling. The file selector shows the decoded
+name. For a deletion, **View current file** checks the original path.
+You can also check empty files whose Git diff has no text hunks.
+A missing path and an existing empty file have distinct status messages.
+The comparison shows the current workspace snapshot below the patch,
+even when it differs from the preview. Drag the divider to give either
+pane more space. For larger files, use **Next page** and **Previous page**
+or type a number in **Go to page** and press Enter. Jumping reads the
+selected page directly and checks the same snapshot as sequential navigation.
+Pages cover about 32 KiB each and keep UTF-8 characters
 and CRLF line endings together. Each read checks for links and validates
 the selected page as UTF-8 text. If the file identity, size or timestamps
 change, choose **View current file** again to start over. Changing sections
@@ -542,9 +571,14 @@ revision before replacing the file. Agents reserves the workspace while
 saving. There is no Git staging, commit or provider request.
 
 This works on UTF-8 workspace files up to 1 MiB with matching
-Git headers and complete text hunks. Agents preserves Git's
+Git headers and complete text hunks. On Linux, Dockpipe Files preserves
+existing execute bits during a text update. Agents preserves Git's
 `\ No newline at end of file` markers in the review. A hunk with an
-empty side must fill an empty file or clear the entire file.
+empty side normally needs to fill or clear an entire file. For an insertion
+or deletion without surrounding lines, select the whole file. Agents can
+apply or revert it when the diff supplies both complete Git blob IDs
+(SHA-1 or SHA-256) and the original and resulting bytes match. A partial
+hunk cannot establish both file versions.
 For new or deleted regular files, a matching Git mode header (100644)
 and either a complete content hunk with `/dev/null` or an empty Git blob
 index for a zero-byte file are required. Even with a hunk
@@ -566,6 +600,15 @@ destination, then checks the revision again before writing. These are
 two separate operations. If the write is unconfirmed, inspect the
 destination in Files. Agents leaves the file there to avoid moving an
 external edit back to the old path.
+
+Git renames can quote either path or both. The rename headers must match
+the source and destination exactly. For moves with edits, Agents also
+accepts Git similarity and rename headers with an unchanged regular file
+mode. Both move formats require two complete Git blob IDs of the same
+type, SHA-1 or SHA-256. For a move, the comparison pane starts on
+**Destination**. Choose **Source** to check the old location. Switching paths
+discards the previous snapshot. Press **View current file** to read the
+selected path. If it is absent, the other path is never opened automatically.
 
 Moves with abbreviated blob IDs, links, mode changes, malformed newline markers
 and incomplete hunks are refused. If the file changed or saving was not
@@ -592,30 +635,38 @@ Enter opens the marked chat. With a filter, Enter also opens the first
 match if you haven’t chosen one.
 If the marked chat disappears, choose again. Escape clears the filter and
 returns to the composer.
-Choose **New** or use the system New shortcut (Ctrl+N on Linux) to start
+Choose **New chat** or use the system New shortcut (Ctrl+N on Linux) to start
 a chat. Switching chats clears the filter only if it hides the destination.
 If a new chat was saved but could not be opened, check Chats before
 creating another. The previous draft stays in its original chat.
 Use Ctrl+F to search the current transcript page.
 Select text in the transcript to hold your reading position while replies
-stream in. **Chat options → Jump to latest message** (Ctrl+Alt+End) clears
+stream in. Scroll back and choose **↓ Latest** in the chat header (**↓** in a
+narrow pane) to follow replies again. This button shares the action in
+**Chat options → Jump to latest message** (Ctrl+Alt+End). It clears
 the selection and resumes following replies. Your search and draft stay in
 place. Use **All pages** in the find bar or **Chat options → Search this chat**
 (Ctrl+Alt+F) to search saved messages in this chat, including earlier pages.
 Press Enter to search, then open a result to see the match in context.
 Use **Workspace settings → Search workspace messages** (Ctrl+Shift+H)
 to include other open and archived chats.
-Each message search returns up to 50 matches, newest first, and stops after 40,000 fragments,
-16 million characters or two seconds. Search terms stay on this device.
+Use **Older** and **Newer** to page through results, up to 50 matches per
+page, newest first. Each page searches the latest saved history again.
+New replies and deletions can change results. Each scan stops after 40,000
+fragments, 16 million characters or two seconds. A scan limit warning
+means some history may be missing. Search terms stay on this device.
 On first open, Agents indexes existing messages by conversation and sequence
 in a single transaction. Large histories can take longer to open during
 this upgrade. Older writers remain supported by an insert trigger.
 
 Choose **Workspace settings → Desktop notifications while chat is open**
 to receive generic system tray messages for new decisions, questions,
-provider limit alerts and observed live runs ending in this workspace. Alerts start off. Enabling them
-skips existing requests and alerts. Simultaneous changes share one message with requests
-taking priority. Short runs between refreshes can be missed. Desktop permissions
+provider limit alerts and runs ending in this workspace. Alerts start off.
+Enabling them skips existing requests and earlier completions. The open chat
+counts run endings on its own database connection, including workers that
+finish between refreshes. This temporary counter stores no chat content and
+resets on restart. Simultaneous changes share one message with requests
+taking priority. Desktop permissions
 and tray support determine delivery. Alerts contain no chat content and cannot
 answer requests. Hiding the chat surface or closing it turns tray alerts off.
 
@@ -667,7 +718,11 @@ If the selected row disappears or the dashboard cannot read local activity,
 **Open conversation** stays disabled until you select a row again. Click a
 row or focus it and press Space, then press Enter to open it. The widget
 rechecks that the same conversation and task still appear in that view
-before queuing a link. Opening a link never answers a pending request.
+before queuing a link. **Needs attention** also checks that the task has
+not changed status since selection. If a second question replaces the first
+on the same worker, select it again. Agents discards a queued alert link
+if its status changed before chat received it, including during restart.
+Opening a link never answers a pending request.
 
 ### Close Agents before removal
 
@@ -758,7 +813,10 @@ when your lead supports it. The confirmation identifies the provider, model,
 reasoning effort, command output choice and read-only thread. Only the lead
 receives this prompt, even with multiple providers enabled. It can resume
 the lead’s read-only history from a comparison or review. Regular **Send**
-continues the separate writable history. The read-only choice applies once.
+continues the separate writable history. If routing changed since the lead
+was displayed, Send keeps the draft and asks you to check the lead. Routing
+changes also clear one-time command output collection on refresh. The
+read-only choice applies once.
 A changed thread, provider, draft or settings requires another review.
 
 **Enable multiple providers** allows individually reviewed workers from any
@@ -769,6 +827,9 @@ Review the lead and peer, their models and reasoning settings, tool access
 and each new or resumed thread. Command output collection applies only to
 the lead. Agents rechecks both routes, the saved draft and the capture
 choice before starting either call. If a route changed, review both again.
+Switching leads, changing multi-provider access or archiving a chat expires
+pending worker, summary and comparison reviews for that chat. Restoring
+the previous setting requires a fresh review, even after restart.
 A missing provider never causes automatic failover. A thread that cannot be
 verified may require a fresh conversation. An unknown outcome is never replayed.
 
@@ -808,8 +869,24 @@ leaves the request pending until the provider deadline. A separate worker
 proposal shows the proposed objective and billing scope. If the request
 expires, changes or cannot be verified, close the dialog and check Activity.
 
-**Activity → Delegate** starts a fresh worker with just the reviewed
-objective. Workers default to read-only. A lead can also propose a worker by returning a final JSON line with
+**Activity → Delegate** starts a fresh worker with the reviewed objective.
+Workers default to read-only and inherit the selected provider’s saved
+model and reasoning effort. Use **Choose settings for this worker only** to
+enter a model ID or choose a reasoning effort when supported. A blank model
+or **Provider default** effort uses the provider’s default for that field.
+Check both choices in the review. The worker starts a fresh thread and
+leaves the lead and later workers’ settings unchanged. The provider still
+validates the requested combination.
+
+Select text in the transcript before opening
+Delegate to offer that excerpt as context. Sharing is off by default.
+Choose a requested response format or leave the default reply unchanged.
+The review shows the exact prompt, including any format request and quoted
+lines. The worker may return a different format. Check its actual answer
+before sharing reports with the lead. The reviewed prompt is stored with
+the worker and can appear in the synthesis preview.
+
+A lead can also propose a worker by returning a final JSON line with
 `delegate` and `objective` fields. Agents asks for a one-use decision before
 dispatch. Both review paths show the worker provider and ID, model, reasoning,
 workspace, access, reply format and exact objective. Agents sends only this
@@ -819,6 +896,10 @@ so include the necessary text in the objective. Provider configuration and
 ambient context still apply. Agents rechecks the worker descriptor and
 route before dispatch, including the adapter path and default effort.
 If the settings changed, deny the stale proposal and review a new task.
+Each read-only review covers the exact objective, including any quoted
+context. Starting that task consumes the review even if the worker fails or
+is cancelled. Review it again to retry. Other objectives can still run in
+parallel when the worker budget allows.
 A child cannot delegate again or inherit an approval. Both adapters
 disable built-in provider delegation tools for leads and workers, including
 writable turns. This keeps delegation in the reviewed Agents flow. It does
@@ -857,7 +938,12 @@ This setting cannot cap provider charges.
 In **Activity**, double-click a run or select it and press Enter to follow
 its local transcript in a separate window. You can also use **Chat options
 → View selected run…**. It shows that run’s objective, messages and tool
-updates, including earlier pages. The window stays with the same run when
+updates, including earlier pages. The transcript shows the model and reasoning
+effort requested for this run, even after a restart. **Provider default**
+means Agents sent no override. Older runs without this information show
+**Model and reasoning not recorded**. These values describe the request
+and cannot confirm which model the provider actually used.
+The window stays with the same run when
 another worker asks for input. Switch conversations to close it. Opening
 the transcript does not send a message or answer a request.
 
@@ -879,15 +965,47 @@ its result or stop it before reviewing a new delegation.
 **Summarize worker results**
 sends the reviewed reports to the lead only after checking the exact worker
 batch, lead settings, access mode and provider thread again. Use **Worker reports**
-to inspect each objective, status and response. **Exact prompt** shows the
+to inspect each objective, status and response. If a run did not succeed,
+the review flags its response and asks the lead to treat its claims as
+unverified. For example, a worker can claim it saved a file after the
+provider denied the write. Check the workspace before relying on that claim.
+The local review shows
+the worker’s access, requested model and reasoning, and provider-reported
+token total for that run. The recorded settings stay local and are excluded
+from the summary prompt and dashboard widgets.
+An unavailable total is distinct from zero. Claude workers show local
+event counts for Edit, Write, MultiEdit and NotebookEdit when recorded.
+Requests and results count separately. Untracked names lack a paired
+outcome. A result without a status does not establish success. The
+adapter omits arguments and paths. These counts exclude shell commands,
+do not verify disk changes and stay out of the summary prompt.
+
+When a Codex worker
+reports a diff, **Reported files** groups up to 16 file sections from each
+worker’s latest diff by worker number and status. This local list does
+not read the workspace or establish which edits reached disk. Agents
+does not add it to the lead prompt. Objectives and responses may themselves
+mention paths. Check **Review plans and diffs** to compare a specific file.
+
+In the main conversation, **View synthesis request** opens the run transcript
+with the generated instructions and worker records. The reply stays in the
+conversation. Unsent attempts are labeled separately. Use **All pages** to
+search the saved request text.
+
+**Exact prompt** shows the
 complete message including any retry notice. Selecting a worker changes
-only the preview. The lead receives all displayed reports. The review
+only the preview. When there are several workers, clear **Share this worker’s
+objective and response with the lead** to send just that worker’s number,
+provider, status and a marker that the report was withheld. Include at least
+one report. Each new review starts with all reports included, including
+retries. Check the exact message each time. Withholding a report does not
+erase local history, other workers’ references to it or earlier messages
+in the lead thread. The review
 shows the model, reasoning effort, workspace and whether the lead thread
 will resume. The transcript, Activity, dashboard and reports use the same
 worker numbers in dispatch order, even when replies arrive out of order.
-Numbering restarts for each lead turn. Agents includes the number,
-provider, status, objective and answer for each worker. It keeps local run
-IDs out of the prompt. After a confirmed cancellation or an explicit summary failure,
+Numbering restarts for each lead turn. Agents keeps local run IDs out
+of the prompt. After a confirmed cancellation or an explicit summary failure,
 review the reports again before retrying. An unknown outcome blocks a retry.
 The summary inherits the lead turn's access mode. The review marks truncated
 objectives and reports. Each provider's account, context files, model billing
@@ -1095,7 +1213,11 @@ fields are `model`, `reasoning` and the exact native `thread`. Keep stdin open.
 A resolver advertising `resume` must emit a `thread` event with the native
 thread ID in the `thread` field (1–1024 characters) before each successful
 `done`, including on resumed turns. The ID must match any supplied `thread`.
-Missing confirmation leaves the outcome unknown.
+Missing confirmation leaves the outcome unknown. A worker must report a
+fresh ID for its provider. Reusing a linked chat or worker ID, changing
+the ID mid-run or returning a conflicting completion ID makes the outcome
+unknown. Worker IDs are stored locally for correlation and never used as
+resume targets.
 When a resolver advertises both `steer` and `image_steer`, an active turn can
 receive a separate control containing exactly `op` set to `steer_images`,
 `text` (nonblank, up to 4096 UTF-8 bytes) and `images` (an ordered array of
@@ -1115,11 +1237,17 @@ An optional `decision_received` receipt with the same `id` confirms that the
 adapter sent the decision. The provider can still reject the action.
 A single terminal `done` must carry a `status` of
 `success`, `failure`, `cancelled` or `unknown`. The client limits output
-to 256 KiB per line, 8 MiB and 50,000 events per turn. Timeout is 30 minutes
-with five seconds for graceful cancellation and six seconds overall for
-confirmation. Waiting for the pipe reader and writer shares that same
-budget. Completion discards queued controls. A write already claimed can
-finish. Providers may impose lower limits.
+to 256 KiB per line, 8 MiB and 50,000 events per turn. Chat turns and workers have a
+30-minute deadline starting before adapter process creation, after the
+resolver check. An adapter returning after expiry receives no prompt.
+If launch is still pending after the cancellation grace period, Agents
+reports an unconfirmed outcome and retains any workspace write reservation
+while it waits for the late process to clean up. Cancellation allows five
+seconds for graceful shutdown and six seconds overall for confirmation.
+Waiting for the pipe reader and writer shares that same budget. Stop and
+completion discard queued steering, answers and decisions. A write already
+claimed can finish. A submission in history does not confirm delivery.
+Providers may impose lower limits.
 
 A provider advertising `image` accepts an optional `image` field on start
 with a canonical base64 PNG or JPEG data URL. A provider advertising both

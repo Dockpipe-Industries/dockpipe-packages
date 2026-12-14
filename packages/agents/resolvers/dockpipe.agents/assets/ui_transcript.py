@@ -1,20 +1,36 @@
 """Read-only conversation transcript with incremental streaming updates."""
 
-from PySide6.QtGui import QFont, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor
+from bisect import bisect_left
+
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QTextBrowser, QVBoxLayout
 
-from ui_common import BACKEND_ERRORS, plain_label, provider_name, status_label, worker_label
+from ui_common import (
+    BACKEND_ERRORS, plain_label, provider_name, requested_settings_label, status_label, text_color, worker_label,
+)
 
 
 class Transcript(QTextBrowser):
     """Render attributed messages while keeping the reader's scroll position."""
 
-    def __init__(self):
+    def __init__(self, *, open_run=None):
         super().__init__()
+        self._open_run = open_run
+        self._request_links = {}
+        self._prompt_ranges = []
+        self._next_link = 0
+        self.anchorClicked.connect(self._open_request)
         self.setAccessibleName("Conversation transcript")
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
         self.document().setDocumentMargin(14)
+        self.greeting = plain_label("What are we working on?", "chatGreeting")
+        self.greeting.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.greeting.setWordWrap(True)
+        self.greeting.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        QVBoxLayout(self.viewport()).addWidget(self.greeting)
+        self.greeting.hide()
         self._conversation = None
         self._messages = []
         self._names = ()
@@ -27,6 +43,57 @@ class Transcript(QTextBrowser):
         self.earlier_button.hide()
         self.earlier_button.clicked.connect(self._earlier)
 
+    def _open_request(self, url):
+        run = self._request_links.get(url.toString())
+        if run and self._open_run:
+            self._open_run(run)
+
+    def _has_request_link(self, message):
+        return (
+            self._open_run is not None
+            and message.get("role") == "user"
+            and message.get("source") in ("summary", "unsent_summary")
+            and bool(message.get("run"))
+        )
+
+    def paintEvent(self, event):
+        if self._prompt_ranges:
+            self._paint_prompts()
+        super().paintEvent(event)
+
+    def _paint_prompts(self):
+        # Paint behind the text so selection, links and search keep native offsets.
+        viewport = self.viewport()
+        top = self.cursorForPosition(viewport.rect().topLeft()).block().position()
+        first = max(0, bisect_left(self._prompt_ranges, (top,)) - 1)
+        cursor = QTextCursor(self.document())
+        fill = text_color(self.palette(), QPalette.ColorRole.Text, QPalette.ColorRole.Base, 0.065)
+        with QPainter(viewport) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(fill))
+            for index in range(first, len(self._prompt_ranges)):
+                end, start = self._prompt_ranges[index]
+                cursor.setPosition(start)
+                head = self.cursorRect(cursor)
+                if head.top() > viewport.height() + 8:
+                    break
+                block = cursor.block()
+                cursor.setPosition(end)
+                tail = self.cursorRect(cursor)
+                margin = self.document().documentMargin()
+                left = margin + block.blockFormat().leftMargin()
+                right = viewport.width() - margin
+                if head.top() == tail.top() and block.blockFormat().alignment() == Qt.AlignmentFlag.AlignRight:
+                    left = right - block.blockFormat().rightMargin() - block.layout().lineAt(0).naturalTextWidth()
+                # Keep coordinates bounded for very long pasted prompts.
+                y = max(-16, head.top() - 8)
+                bottom = min(viewport.height() + 16, tail.bottom() + 9)
+                if bottom <= 0:
+                    continue
+                rect = QRectF(left - 12, y, right - left + 12, bottom - y)
+                painter.drawRoundedRect(rect, 14, 14)
+
     def resizeEvent(self, event):
         # Composer controls can shrink the viewport between streaming updates.
         scroll = self.verticalScrollBar()
@@ -34,6 +101,10 @@ class Transcript(QTextBrowser):
         super().resizeEvent(event)
         if following:
             scroll.setValue(scroll.maximum())
+
+    def following_replies(self):
+        scroll = self.verticalScrollBar()
+        return scroll.value() >= scroll.maximum() - 12 and not self.textCursor().hasSelection()
 
     def set_history_loader(self, loader):
         self._loader = loader
@@ -61,11 +132,12 @@ class Transcript(QTextBrowser):
             return False
 
         self._conversation = conversation
+        self.greeting.setVisible(bool(conversation) and not messages)
         self._provider_details = providers
         self.earlier_button.setVisible(bool(self._loader and messages and messages[0].get("has_earlier")))
         scroll = self.verticalScrollBar()
         position = scroll.value()
-        follow = position >= scroll.maximum() - 12 and not self.textCursor().hasSelection()
+        follow = self.following_replies()
         self.updating_messages = True
         try:
             self._render_messages(messages, providers, same_view)
@@ -90,7 +162,7 @@ class Transcript(QTextBrowser):
             if last_message == previous:
                 self._append_messages(cursor, messages[count:], providers)
                 appended = True
-            elif self._same_message(last_message, previous):
+            elif self._same_message(last_message, previous) and last_message.get("role") != "user":
                 appended = self._update_last_message(cursor, last_message, previous)
                 self._append_messages(cursor, messages[count:], providers)
             else:
@@ -108,23 +180,22 @@ class Transcript(QTextBrowser):
 
     def _rebuild(self, messages, providers):
         self.selection_generation += 1
+        self._request_links.clear()
+        self._prompt_ranges.clear()
         self.clear()
         cursor = QTextCursor(self.document())
         if messages:
             self._append_messages(cursor, messages, providers)
             return
 
-        label = (
-            "Start the conversation with a message below."
-            if self._conversation
-            else "Select a conversation or start a new chat."
-        )
-        cursor.insertText(label, self._body_format())
+        if not self._conversation:
+            cursor.insertText("Select a conversation or start a new chat.", self._body_format())
 
     def _append_messages(self, cursor, messages, providers):
         cursor.beginEditBlock()
         for message in messages:
             role = message.get("role", "system")
+            prompt = role == "user" and self._open_run is not None and not self._has_request_link(message)
             sender = self._sender(message, providers)
             if message.get("has_earlier") and role == "assistant":
                 sender += " · Earlier text may be on the preceding page"
@@ -133,7 +204,17 @@ class Transcript(QTextBrowser):
             title.setForeground(self.palette().color(QPalette.ColorRole.Text))
 
             title_block = QTextBlockFormat()
-            title_block.setTopMargin(12 if cursor.position() else 3)
+            title_block.setTopMargin(22 if cursor.position() else 3)
+            if role == "tool":
+                title_block.setTopMargin(14 if cursor.position() else 3)
+                title.setForeground(QColor(text_color(
+                    self.palette(), QPalette.ColorRole.Text, QPalette.ColorRole.Base, 0.74
+                )))
+            if role == "user":
+                title_block.setAlignment(Qt.AlignmentFlag.AlignRight)
+                if prompt:
+                    title_block.setRightMargin(12)
+                    title_block.setBottomMargin(13)
             if cursor.position():
                 cursor.insertBlock(title_block, title)
             else:
@@ -141,13 +222,38 @@ class Transcript(QTextBrowser):
             cursor.insertText(sender, title)
 
             body_block = QTextBlockFormat()
-            body_block.setTopMargin(4)
+            body_block.setTopMargin(6)
+            if prompt:
+                body_block.setTopMargin(0)
+                body_block.setLeftMargin(44)
+                body_block.setRightMargin(12)
+                text = message.get("text", "")
+                # Keep short replies compact without right-aligning lists or pasted code.
+                single_line = len(text) <= 60 and text.splitlines() == [text]
+                if single_line and self.fontMetrics().horizontalAdvance(text) <= 240:
+                    body_block.setAlignment(Qt.AlignmentFlag.AlignRight)
+            elif role == "user":
+                body_block.setAlignment(Qt.AlignmentFlag.AlignRight)
+                body_block.setLeftMargin(28)
             body = self._body_format()
             if role == "tool":
                 body.setFontFamilies(["monospace"])
+                body.setForeground(title.foreground())
             cursor.insertBlock(body_block, body)
             self._last_text_start = cursor.position()
-            cursor.insertText(message.get("text", ""), body)
+            if self._has_request_link(message):
+                self._next_link += 1
+                link = f"request:{self._next_link}"
+                self._request_links[link] = message["run"]
+                body.setAnchor(True)
+                body.setAnchorHref(link)
+                body.setFontUnderline(True)
+                body.setForeground(self.palette().color(QPalette.ColorRole.Link))
+                cursor.insertText("View synthesis request", body)
+            else:
+                cursor.insertText(message.get("text", ""), body)
+                if prompt:
+                    self._prompt_ranges.append((cursor.position(), self._last_text_start))
         cursor.endEditBlock()
 
     def _update_last_message(self, cursor, message, previous):
@@ -284,7 +390,8 @@ class RunTranscript(QDialog):
             scope = "Read-only · " + scope
         if run.get("parent"):
             scope += f"\nParent run {run['parent']}"
-        self.scope.setText(scope)
+        settings = requested_settings_label(run.get("requested_model"), run.get("requested_reasoning"))
+        self.scope.setText(f"{scope}\n{settings}")
         self.transcript.update_messages(self.conversation, messages, providers, set())
 
 

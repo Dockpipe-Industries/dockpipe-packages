@@ -230,8 +230,9 @@ class CodeReviewTests(unittest.TestCase):
         self.provider["capabilities"].append("terminal_output")
         self.backend.edit(self.cid, draft="Prompt after review")
         self.chat.refresh()
+        self.assertTrue(self.chat.capture_action.isVisible())
+        self.chat.capture_action.trigger()
         self.assertTrue(self.chat.capture_output.isVisible())
-        self.chat.capture_output.setChecked(True)
 
         def mark_review(cid, expected_lead, target, *, expected_settings, expected_history):
             self.backend.add_run(cid, source="review")
@@ -266,6 +267,7 @@ class CodeReviewTests(unittest.TestCase):
         self.assertFalse(self.chat.capture_output.isChecked())
         send.assert_called_once_with(
             self.cid, "Prompt after review", model="", broadcast=False, read_only=False, capture_output_from="fake",
+            expected_lead_route=("fake", 0),
         )
 
     def test_command_output_opt_in_clears_when_chat_changes(self):
@@ -274,5 +276,7 @@ class CodeReviewTests(unittest.TestCase):
         self.chat.capture_output.setChecked(True)
         other = self.backend.create()
         self.assertTrue(self.chat._open_thread(other))
-        self.assertTrue(self.chat.capture_output.isVisible())
+        self.assertTrue(self.chat.capture_action.isVisible())
+        self.assertFalse(self.chat.capture_action.isChecked())
+        self.assertTrue(self.chat.capture_output.isHidden())
         self.assertFalse(self.chat.capture_output.isChecked())

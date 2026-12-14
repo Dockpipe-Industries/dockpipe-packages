@@ -9,7 +9,7 @@ from ui_composer import begin_file_read
 
 
 class DiffEditDialog(QDialog):
-    def __init__(self, parent, reverse, prepare, save):
+    def __init__(self, parent, reverse, prepare, save, *, origin):
         super().__init__(parent)
         self.action = "Revert" if reverse else "Apply"
         self.setWindowTitle(f"{self.action} file changes")
@@ -22,6 +22,9 @@ class DiffEditDialog(QDialog):
         self.timer.timeout.connect(self._finish)
 
         layout = QVBoxLayout(self)
+        self.origin = plain_label(origin)
+        self.origin.setWordWrap(True)
+        layout.addWidget(self.origin)
         self.status = plain_label("Checking the current file with Dockpipe Files…")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)

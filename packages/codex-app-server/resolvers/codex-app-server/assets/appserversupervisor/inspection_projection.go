@@ -227,8 +227,9 @@ func projectQuotaWindows(raw json.RawMessage) ([]InspectionOption, error) {
 		ReachedType string           `json:"rateLimitReachedType"`
 		Primary     *json.RawMessage `json:"primary"`
 		Secondary   *json.RawMessage `json:"secondary"`
+		Individual  *json.RawMessage `json:"individualLimit"`
 	}
-	if !uniqueJSONObjectKeys(raw, "limitId", "rateLimitReachedType", "primary", "secondary") ||
+	if !uniqueJSONObjectKeys(raw, "limitId", "rateLimitReachedType", "primary", "secondary", "individualLimit") ||
 		json.Unmarshal(raw, &limits) != nil {
 		return nil, errInspectionResponse
 	}
@@ -240,7 +241,7 @@ func projectQuotaWindows(raw json.RawMessage) ([]InspectionOption, error) {
 		{id: "primary", name: "Primary window", window: limits.Primary},
 		{id: "secondary", name: "Secondary window", window: limits.Secondary},
 	}
-	options := make([]InspectionOption, 0, len(windows)+1)
+	options := make([]InspectionOption, 0, len(windows)+2)
 	if notice := usageLimitNotice(limits.ReachedType); notice != "" {
 		options = append(options, InspectionOption{ID: "limit", Text: notice})
 	}
@@ -263,18 +264,52 @@ func projectQuotaWindows(raw json.RawMessage) ([]InspectionOption, error) {
 			}
 			label = fmt.Sprintf("%s (%d min)", label, *window.WindowDurationMin)
 		}
-		label = fmt.Sprintf("%s · %d%% remaining", label, 100-*window.UsedPercent)
-		if window.ResetsAt != nil {
-			const maxUnixSecond = 253402300799
-			if *window.ResetsAt < 0 || *window.ResetsAt > maxUnixSecond {
-				return nil, errInspectionResponse
-			}
-			reset := time.Unix(*window.ResetsAt, 0).UTC()
-			label += " · Reset " + reset.Format("2006-01-02 15:04:05 UTC")
+		row, err := quotaOption(entry.id, label, 100-*window.UsedPercent, window.ResetsAt)
+		if err != nil {
+			return nil, err
 		}
-		options = append(options, InspectionOption{ID: entry.id, Text: label})
+		options = append(options, row)
+	}
+	if limits.Individual != nil {
+		row, err := projectIndividualLimit(*limits.Individual)
+		if err != nil {
+			return nil, err
+		}
+		options = append(options, row)
 	}
 	return options, nil
+}
+
+func projectIndividualLimit(raw json.RawMessage) (InspectionOption, error) {
+	var limit struct {
+		Limit            *string `json:"limit"`
+		Used             *string `json:"used"`
+		RemainingPercent *int    `json:"remainingPercent"`
+		ResetsAt         *int64  `json:"resetsAt"`
+	}
+	if !uniqueJSONObjectKeys(raw, "limit", "used", "remainingPercent", "resetsAt") ||
+		json.Unmarshal(raw, &limit) != nil || limit.Limit == nil || limit.Used == nil ||
+		limit.RemainingPercent == nil || limit.ResetsAt == nil {
+		return InspectionOption{}, errInspectionResponse
+	}
+	// The provider supplies the percentage directly. Never display the amounts.
+	return quotaOption("individual", "Individual spending limit", *limit.RemainingPercent, limit.ResetsAt)
+}
+
+func quotaOption(id, label string, remaining int, resetsAt *int64) (InspectionOption, error) {
+	if remaining < 0 || remaining > 100 {
+		return InspectionOption{}, errInspectionResponse
+	}
+	text := fmt.Sprintf("%s · %d%% remaining", label, remaining)
+	if resetsAt != nil {
+		const maxUnixSecond = 253402300799
+		if *resetsAt < 0 || *resetsAt > maxUnixSecond {
+			return InspectionOption{}, errInspectionResponse
+		}
+		reset := time.Unix(*resetsAt, 0).UTC()
+		text += " · Reset " + reset.Format("2006-01-02 15:04:05 UTC")
+	}
+	return InspectionOption{ID: id, Text: text}, nil
 }
 
 func projectInspectionSkills(raw json.RawMessage, workspace string) ([]InspectionOption, error) {

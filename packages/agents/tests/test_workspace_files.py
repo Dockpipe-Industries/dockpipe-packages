@@ -51,6 +51,24 @@ print(json.dumps({"type": "done", "status": "success"}))
         self.assertEqual(self.backend.workspace_file_text(name), "é" * 16384)
         self.assertEqual(list(self.backend.db.iterdump()), before)
 
+    def test_missing_path_is_distinct_from_empty_file_and_removal_between_pages(self):
+        path = self.folder / "text"
+        with self.assertRaisesRegex(ValueError, "path was not found"):
+            self.backend.workspace_file_page("src/text", index=0, version=None)
+        path.write_bytes(b"")
+        empty = self.backend.workspace_file_page("src/text", index=0, version=None)
+        self.assertEqual((empty.text, empty.count), ("", 1))
+
+        path.write_bytes(b"a" * 40000)
+        first = self.backend.workspace_file_page("src/text", index=0, version=None)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "workspace file changed"):
+            self.backend.workspace_file_page("src/text", index=1, version=first.version)
+        path.write_bytes(b"")
+        with patch("workspace_files.os.open", side_effect=PermissionError()):
+            with self.assertRaisesRegex(ValueError, "Could not read"):
+                self.backend.workspace_file_page("src/text", index=0, version=None)
+
     def test_comparison_pages_preserve_utf8_and_crlf_without_expanding_attachments(self):
         path = self.folder / "text"
         before = list(self.backend.db.iterdump())

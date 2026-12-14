@@ -49,6 +49,33 @@ class CompactDashboardTests(unittest.TestCase):
                 self.assertEqual(backend.focused, (other, "" if view == "recent" else worker["id"]))
                 self.assertEqual(backend.calls, [])
 
+    def test_replaced_alert_requires_reselection_even_when_labels_match(self):
+        backend = FakeBackend()
+        identity = backend.create()
+        worker = backend.add_run(identity, parent="lead", status="question", status_revision=1)
+        widget = DashboardWidget(backend, "attention")
+        self.addCleanup(widget.close)
+        widget.show()
+        self.app.processEvents()
+        worker["input"] = 17
+        widget.refresh()
+        self.assertTrue(widget.open_button.isEnabled())
+
+        worker["status_revision"] = 3
+        widget.open_button.click()
+        self.assertIsNone(backend.focused)
+        self.assertFalse(widget.open_button.isEnabled())
+        self.assertIn("Select", widget.status.text())
+        worker.update(status="unknown", status_revision=4)
+        widget.refresh()
+        self.assertIsNotNone(widget.activity.currentItem())
+        self.assertFalse(widget.activity.currentItem().isSelected())
+        self.assertFalse(widget.open_button.isEnabled())
+        QTest.keyClick(widget.activity, Qt.Key.Key_Space)
+        QTest.keyClick(widget.activity, Qt.Key.Key_Return)
+        self.assertEqual(backend.focused, (identity, worker["id"]))
+        self.assertFalse(backend.calls)
+
     def test_open_rechecks_destination_between_timer_ticks(self):
         for view in ("active", "attention", "recent"):
             with self.subTest(view=view):

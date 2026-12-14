@@ -110,7 +110,7 @@ class LocalHistorySearchTests(SearchFixture):
         cancelled = Event()
         cancelled.set()
         interrupted = self.history.search_messages("Findable", cancelled)
-        self.assertEqual(interrupted, MessageSearchResult((), limited=True))
+        self.assertEqual(interrupted, MessageSearchResult((), scan_limited=True))
         with self.assertRaisesRegex(ValueError, "up to 200"):
             self.history.search_messages("a" * 201)
 
@@ -131,6 +131,12 @@ class LocalHistorySearchTests(SearchFixture):
         self.assertIn(f"needle {SEARCH_LIMIT}", result.hits[1].excerpt)
         sequences = [hit.sequence for hit in result.hits]
         self.assertEqual(sequences, sorted(sequences, reverse=True))
+        self.assertTrue(result.has_older)
+        self.assertFalse(result.scan_limited)
+        older = self.history.search_messages("needle", before=sequences[-1])
+        self.assertEqual([hit.excerpt for hit in older.hits], ["needle 1", "needle 0"])
+        self.assertFalse(older.limited)
+        self.assertNotIn(split, {hit.conversation for hit in older.hits})
 
 
 @unittest.skipIf(QApplication is None, "PySide6 is required for Qt surface tests.")
@@ -218,6 +224,45 @@ class WorkspaceSearchTests(SearchFixture):
         self.assertEqual(window.conversation_id, current)
         self.assertNotEqual(window.conversation_id, target)
         self.assertEqual(window.composer.toPlainText(), "Unsent work")
+
+    def test_scope_and_cursor_survive_new_replies_until_query_changes(self):
+        target, run = self.add_chat()
+        _, sibling = self.add_chat()
+        for index in range(SEARCH_LIMIT + 1):
+            self.append(run, "tool", f"match {index}")
+        self.append(sibling, "tool", "match elsewhere")
+        dialog = WorkspaceSearch(None, self.history.search_messages, self.fail, conversation=target)
+        self.addCleanup(dialog.reject)
+        dialog.show()
+
+        def load(button):
+            self.assertTrue(button.isEnabled())
+            button.click()
+            self.assertFalse(dialog.open_button.isEnabled())
+            dialog._pending.result(timeout=5)
+            dialog._collect_results()
+            self.assertTrue(dialog.search_button.isEnabled())
+
+        dialog.query.setText("match")
+        load(dialog.search_button)
+        self.assertEqual(dialog.results.count(), SEARCH_LIMIT)
+        self.assertIn("Page 1", dialog.status.text())
+        self.assertNotIn("scan limit", dialog.status.text())
+        self.append(run, "tool", "match new")
+        load(dialog.older)
+        self.assertEqual(dialog.results.count(), 1)
+        self.assertIn("match 0", dialog.results.item(0).text())
+        self.assertFalse(dialog.older.isEnabled())
+        self.assertIn("Page 2", dialog.status.text())
+        load(dialog.newer)
+        self.assertIn("match new", dialog.results.item(0).text())
+        self.assertFalse(dialog.newer.isEnabled())
+        load(dialog.older)
+        dialog.query.setText("elsewhere")
+        self.assertFalse(dialog.newer.isEnabled())
+        self.assertFalse(dialog.older.isEnabled())
+        load(dialog.search_button)
+        self.assertEqual(dialog.results.count(), 0)
 
     def test_dialog_cancels_stale_query_and_opens_explicit_result(self):
         target, run = self.add_chat("<b>Match title</b>")

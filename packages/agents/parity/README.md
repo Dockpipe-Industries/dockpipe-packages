@@ -105,6 +105,8 @@ The largest current differences are:
 - In a disposable workspace, capture the final diff of a successful
   writable turn. Apply one hunk, verify untouched bytes and revert it.
   Repeat for a whole file, creation, deletion, an empty file and a rename.
+  Include a zero-context insertion and deletion with both full Git blob IDs.
+  Verify that an unrelated byte change outside those lines blocks the write.
   Supply a pure rename fixture explicitly when the provider omits it.
   For a move with edits use full Git blob IDs and verify both paths after
   reversal. Cancel the review, change the source after preview, occupy
@@ -118,7 +120,10 @@ The largest current differences are:
   crossing a page boundary. Change the file before returning to the first
   page and verify that the snapshot clears. Reopen it. Verify that the local
   contents stay out of a draft quote, even after selecting the local text.
-  Switch to a provider without workspace files and check the button is absent.
+  Repeat with a Codex worker under a Claude lead. Verify the same file
+  opens, the lead stays selected and no new turn starts. Remove Codex
+  workspace file support during a read and check the pending page is
+  discarded. Reopen the preview and check the button is absent.
   Select a plan step, diff hunk or arbitrary passage
   in the update viewer to quote it in a draft. Revise the latest structured
   plan to propose an ordered list of steps. The stable protocol reports
@@ -359,7 +364,7 @@ more fails the normal frame limit. Use the provider to inspect such threads.
 ### Selected skill acceptance
 
 1. Use an isolated Codex profile with a synthetic enabled skill. Put a
-   unique marker only in the body of its SKILL.md. Select **Context →
+   unique marker only in the body of its SKILL.md. Select **+ →
    Send with skill** and verify that the list omits disabled skills.
 2. Cancel the review and verify the draft is intact and no turn started.
    Choose the skill again, check scope and settings, and confirm. Verify
@@ -373,7 +378,7 @@ more fails the normal frame limit. Use the provider to inspect such threads.
 ### Workspace file search acceptance
 
 Create separate temporary workspaces with distinct UTF-8 fixtures. Use
-**Context → Find workspace file** to search for a non-contiguous substring.
+**+ → Find workspace file** to search for a non-contiguous substring.
 Repeat with Ctrl+P from the composer. Type a query, press Enter, then Down
 and Enter to preview. Confirm no text is attached and no turn starts.
 Use Ctrl+L to replace the query and confirm the old preview disappears.

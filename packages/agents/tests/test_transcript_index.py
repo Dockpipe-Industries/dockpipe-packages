@@ -18,6 +18,35 @@ class TranscriptIndexTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.state = Path(directory.name)
 
+    def test_older_writer_routing_changes_invalidate_reviews_only_on_commit(self):
+        database = self.state / "history.sqlite3"
+        with closing(sqlite3.connect(database)) as legacy:
+            legacy.executescript("""
+                CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, updated REAL NOT NULL,
+                    lead TEXT NOT NULL, both INTEGER DEFAULT 0, archived INTEGER DEFAULT 0,
+                    draft TEXT DEFAULT '', models TEXT DEFAULT '{}', reasoning TEXT DEFAULT '{}'
+                );
+                INSERT INTO conversations (id, title, updated, lead, draft)
+                VALUES ('c', 'Chat', 1, 'first', 'Saved text');
+            """)
+            history = History(self.state, owner=False)
+            with closing(history.db):
+                self.assertEqual(history.conversation("c")["routing_revision"], 0)
+                legacy.execute("UPDATE conversations SET both=1 WHERE id='c'")
+                legacy.rollback()
+                self.assertEqual(history.conversation("c")["routing_revision"], 0)
+                with legacy:
+                    legacy.execute("UPDATE conversations SET lead='first', both=0 WHERE id='c'")
+                    legacy.execute("UPDATE conversations SET both=1 WHERE id='c'")
+                    legacy.execute("UPDATE conversations SET both=0 WHERE id='c'")
+                self.assertEqual(history.conversation("c")["routing_revision"], 2)
+        reopened = History(self.state, owner=False)
+        with closing(reopened.db):
+            chat = reopened.conversation("c")
+            self.assertEqual(chat["routing_revision"], 2)
+            self.assertEqual(chat["draft"], "Saved text")
+
     def test_legacy_history_and_writer_remain_visible_after_upgrade(self):
         with closing(sqlite3.connect(self.state / "history.sqlite3")) as legacy:
             legacy.executescript("""
@@ -43,6 +72,8 @@ class TranscriptIndexTests(unittest.TestCase):
         self.assertEqual([row["text"] for row in page], ["old", "legacy writer", "current writer"])
         self.assertEqual(page[0]["first_sequence"], 17)
         self.assertEqual(history.messages("other"), [])
+        self.assertIsNone(history.run("r")["requested_model"])
+        self.assertIsNone(history.run("r")["requested_reasoning"])
 
     def test_upgrade_reconciles_interrupted_worker_and_preserves_legacy_writer_history(self):
         database = self.state / "history.sqlite3"
