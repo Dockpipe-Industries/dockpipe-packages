@@ -333,6 +333,92 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertTrue(chat._open_thread(origin))
         self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
 
+    def test_keyboard_search_browses_without_a_filter_from_the_active_chat(self):
+        for title in ("First", "Second", "Third"):
+            self.backend.edit(self.backend.create(draft=title), title=title)
+        chat = self.show_view("chat")
+        results = chat.sidebar.list
+        origin = results.item(1).data(ITEM_DATA)
+        self.assertTrue(chat._open_thread(origin))
+        chat.composer.setPlainText("Unsent edit")
+        chat._focus_search()
+        search = chat.sidebar.search
+        QTest.keyClick(search, Qt.Key.Key_Return)
+        self.assertEqual(chat.conversation_id, origin)
+        self.assertTrue(search.hasFocus())
+
+        active = results.currentRow()
+        previous = (active - 1) % results.count()
+        QTest.keyClick(search, Qt.Key.Key_Up)
+        self.assertEqual(chat.sidebar.search_match(), results.item(previous).data(ITEM_DATA))
+        QTest.keyClick(search, Qt.Key.Key_Escape)
+        self.assertIsNone(chat.sidebar.search_match())
+        self.assertEqual(chat.composer.toPlainText(), "Unsent edit")
+
+        chat._focus_search()
+        following = (active + 1) % results.count()
+        destination = results.item(following).data(ITEM_DATA)
+        QTest.keyClick(search, Qt.Key.Key_Down)
+        self.assertEqual(chat.sidebar.search_match(), destination)
+        self.assertEqual(chat.conversation_id, origin)
+        QTest.keyClick(search, Qt.Key.Key_Return)
+        self.assertEqual(chat.conversation_id, destination)
+        self.assertTrue(chat.composer.hasFocus())
+        self.assertTrue(chat._open_thread(origin))
+        self.assertEqual(chat.composer.toPlainText(), "Unsent edit")
+        self.assertEqual(self.backend.calls, [])
+
+    def test_keyboard_search_tracks_choice_across_refresh_without_opening_it(self):
+        origin = self.backend.create(draft="Keep this")
+        first = self.backend.create(draft="Apples")
+        second = self.backend.create(draft="Pears")
+        self.backend.edit(first, title="Orchard apples")
+        self.backend.edit(second, title="Orchard pears")
+        chat = self.show_view("chat", origin)
+        chat._focus_search()
+        search = chat.sidebar.search
+        search.setText("orchard")
+        results = chat.sidebar.list
+        target = results.item(1).data(ITEM_DATA)
+        QTest.keyClick(search, Qt.Key.Key_Up)
+        self.assertTrue(results.item(1).text().startswith("→ "))
+        QTest.keyClick(search, Qt.Key.Key_Down)
+        self.assertTrue(results.item(0).text().startswith("→ "))
+        QTest.keyClick(search, Qt.Key.Key_Down)
+        self.assertEqual(chat.conversation_id, origin)
+        self.assertEqual(chat.composer.toPlainText(), "Keep this")
+        self.backend.edit(target, title="Orchard fruit")
+        chat.refresh()
+        self.assertEqual(chat.sidebar.search_match(), target)
+        QTest.keyClick(search, Qt.Key.Key_Return)
+        self.assertEqual(chat.conversation_id, target)
+        self.assertEqual(chat.composer.toPlainText(), "Apples" if target == first else "Pears")
+        self.assertTrue(chat.composer.hasFocus())
+        self.assertEqual(self.backend.calls, [])
+
+    def test_keyboard_search_does_not_redirect_a_disappearing_choice(self):
+        origin = self.backend.create(draft="Private")
+        for title in ("Orchard apples", "Orchard pears"):
+            self.backend.edit(self.backend.create(), title=title)
+        chat = self.show_view("chat", origin)
+        chat._focus_search()
+        search = chat.sidebar.search
+        search.setText("orchard")
+        QTest.keyClick(search, Qt.Key.Key_Down)
+        self.backend.edit(chat.sidebar.search_match(), title="Other")
+        chat.refresh()
+        self.assertEqual(chat.sidebar.list.count(), 1)
+        self.assertTrue(chat.sidebar.empty.isVisible())
+        QTest.keyClick(search, Qt.Key.Key_Return)
+        self.assertEqual(chat.conversation_id, origin)
+        self.assertTrue(search.hasFocus())
+        QTest.keyClick(search, Qt.Key.Key_Down)
+        self.assertTrue(chat.sidebar.list.item(0).text().startswith("→ "))
+        QTest.keyClick(search, Qt.Key.Key_Escape)
+        self.assertEqual(chat.conversation_id, origin)
+        self.assertEqual(chat.composer.toPlainText(), "Private")
+        self.assertEqual(self.backend.calls, [])
+
     def test_new_chat_reveals_destination_hidden_by_search(self):
         origin = self.backend.create(draft="Original draft")
         self.backend.edit(origin, title="Orchard notes")
@@ -380,6 +466,58 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertTrue(search.hasFocus())
         self.assertIn("created", chat.flash.text())
         self.assertEqual(self.backend.state["conversations"][-1]["draft"], "Separate draft")
+        self.assertEqual(self.backend.calls, [])
+
+    def test_welcome_starts_one_unsent_draft_with_hidden_sidebar(self):
+        chat = self.show_view("chat")
+        chat.show_threads.setChecked(False)
+        chat.refresh()
+        self.assertTrue(chat.new_chat.isVisible())
+        self.assertFalse(chat.composer.isVisible())
+        self.assertFalse(chat.send.isVisible())
+        self.assertFalse(chat.context.isVisible())
+        self.assertFalse(chat.browse_archived.isVisible())
+        self.assertIn("Fake provider", chat.welcome_hint.text())
+        self.assertIn("Peer provider", chat.welcome_hint.text())
+        self.assertEqual(self.backend.state["conversations"], [])
+        QTest.mouseClick(chat.new_chat, Qt.MouseButton.LeftButton)
+        self.assertEqual(len(self.backend.state["conversations"]), 1)
+        self.assertFalse(chat.welcome.isVisible())
+        self.assertTrue(chat.composer.hasFocus())
+        self.assertEqual(self.backend.calls, [])
+        self.assertEqual(self.backend.inspections, [])
+
+    def test_welcome_offers_provider_setup_and_a_local_draft_without_tools(self):
+        self.backend.state["providers"] = []
+        self.backend.state["default_lead"] = ""
+        chat = self.show_view("chat")
+        self.assertTrue(chat.setup_button.isVisible())
+        self.assertIn("draft", chat.welcome_title.text())
+        chat.new_chat.setFocus()
+        QTest.keyClick(chat.new_chat, Qt.Key.Key_Space)
+        self.assertTrue(chat.composer.hasFocus())
+        self.assertFalse(chat.send.isEnabled())
+        chat.composer.setPlainText("Draft for later")
+        chat.close()
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Draft for later")
+        self.assertEqual(self.backend.calls, [])
+
+    def test_welcome_reveals_archived_chats_without_opening_or_restoring_them(self):
+        archived = self.backend.create(draft="Keep private")
+        self.backend.edit(archived, title="Archived work", archived=True)
+        chat = self.show_view("chat")
+        self.assertEqual(chat.sidebar.empty.text(), "All chats are archived.")
+        chat.sidebar.search.setText("Other")
+        chat.show_threads.setChecked(False)
+        self.assertTrue(chat.browse_archived.isVisible())
+        chat.browse_archived.click()
+        self.assertTrue(chat.sidebar.search.hasFocus())
+        self.assertEqual(chat.sidebar.search.text(), "")
+        self.assertTrue(chat.sidebar.archived.isChecked())
+        self.assertEqual(chat.sidebar.list.count(), 1)
+        self.assertEqual(chat.sidebar.list.item(0).data(ITEM_DATA), archived)
+        self.assertIsNone(chat.conversation_id)
+        self.assertTrue(self.backend.state["conversations"][0]["archived"])
         self.assertEqual(self.backend.calls, [])
 
     def test_keyboard_send_and_scoped_draft_restore(self):
@@ -945,6 +1083,24 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(self.backend.calls, [("purge", 21, expected)])
         self.assertEqual(len(self.backend.state["conversations"]), 1)
 
+    def test_reasoning_menu_tracks_the_current_resolver_choices(self):
+        identity = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["capabilities"].append("reasoning")
+        provider["reasoning_efforts"] = ["low", "max"]
+        chat = self.show_view("chat", identity)
+        self.assertEqual(list(chat.reasoning_actions), ["", "low", "max"])
+        chat.reasoning_actions["max"].trigger()
+        self.assertEqual(self.backend.state["conversations"][0]["reasoning"], {"fake": "max"})
+        provider["reasoning_efforts"] = ["low"]
+        chat.refresh()
+        self.assertEqual(list(chat.reasoning_actions), ["", "low"])
+        self.assertTrue(chat.reset_unsupported.isVisible())
+        provider["reasoning_efforts"] = []
+        chat.refresh()
+        self.assertTrue(chat.reasoning_actions["high"].isVisible())
+        self.assertFalse(chat.reset_unsupported.isVisible())
+
     def test_reasoning_is_capability_gated_and_scoped_to_provider(self):
         conversation_id = self.backend.create()
         chat = self.show_view("chat", conversation_id)
@@ -1145,6 +1301,36 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.refresh()
         self.assertIsNone(chat._catalog)
 
+    def test_mcp_resource_list_reviews_metadata_and_displays_names_as_plain_text(self):
+        identity = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        chat = self.show_view("chat", identity)
+        action = chat.catalog_actions["mcp_resources"]
+        self.assertFalse(action.isVisible())
+        provider["capabilities"].append("mcp_resources")
+        target = Provider("fake", "Fake", ("mcp_resources",), Path("fixture")), "mcp_resources"
+        self.backend.mcp_resources_target = lambda lead: target
+        chat.refresh()
+        self.assertTrue(action.isVisible())
+        with patch("ui_main.confirm_text", return_value=False) as confirm:
+            action.trigger()
+            self.assertIn("resource and template metadata", confirm.call_args.args[3])
+            self.assertIn("contact", confirm.call_args.kwargs["opt_in"])
+        self.assertFalse(self.backend.inspections)
+        pending = Future()
+        with patch("ui_main.confirm_text", return_value=True), patch.object(
+            self.backend, "inspect", return_value=pending,
+        ) as inspect:
+            action.trigger()
+            inspect.assert_called_once_with("fake", "mcp_resources", reviewed_provider=target)
+        text = "example · Template · <b>Chapter</b>"
+        pending.set_result([{"id": "resource-1", "text": text}])
+        dialog = chat._catalog
+        dialog.poll_result()
+        self.assertEqual(dialog.details.toPlainText(), text)
+        self.assertTrue(dialog.details.isReadOnly())
+        self.assertIsNone(dialog.apply)
+
     def test_hook_snapshot_requires_a_capable_lead_and_cannot_edit_settings(self):
         identity = self.backend.create()
         provider = self.backend.state["providers"][0]
@@ -1243,6 +1429,35 @@ class AgentsSurfaceTests(unittest.TestCase):
         provider["capabilities"].remove("feature_flags")
         chat.refresh()
         self.assertIsNone(chat._catalog)
+
+    def test_windows_readiness_requires_windows_and_explicit_provider_support(self):
+        identity = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["capabilities"].append("windows_readiness")
+        with patch("ui_main.platform", "linux"):
+            chat = self.show_view("chat", identity)
+            action = chat.catalog_actions["windows_readiness"]
+            self.assertFalse(action.isVisible())
+        with patch("ui_main.platform", "win32"):
+            chat.refresh()
+            self.assertTrue(action.isVisible())
+            self.assertFalse(self.backend.inspections)
+            before = self.backend.snapshot()
+            action.trigger()
+            lead, section, future = self.backend.inspections[-1]
+            self.assertEqual((lead, section), ("fake", "windows_readiness"))
+            label = "Windows sandbox · Update required"
+            future.set_result([{"id": "windows-readiness", "text": label}])
+            dialog = chat._catalog
+            dialog.poll_result()
+            self.assertEqual(dialog.details.toPlainText(), label)
+            self.assertTrue(dialog.details.isReadOnly())
+            self.assertIsNone(dialog.apply)
+            self.assertEqual(self.backend.snapshot(), before)
+            provider["capabilities"].remove("windows_readiness")
+            chat.refresh()
+            self.assertFalse(action.isVisible())
+            self.assertIsNone(chat._catalog)
 
     def test_permission_profiles_show_eligibility_without_changing_chat_access(self):
         identity = self.backend.create()
@@ -1947,6 +2162,12 @@ class AgentsSurfaceTests(unittest.TestCase):
                 chat.refresh()
                 observations["message"] = dialog.status.text()
                 observations["preview"] = dialog.preview.toPlainText()
+                observations["text_cleared"] = all(
+                    not widget.toPlainText() for widget in dialog.findChildren(QPlainTextEdit)
+                )
+                observations["actions"] = [
+                    button.text() for button in dialog.findChildren(QPushButton) if button.isVisible()
+                ]
                 observations["disabled"] = not dialog.send_button.isEnabled()
                 dialog.send_button.click()
             finally:
@@ -1957,11 +2178,59 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(observations, {
             "message": "This question is no longer active.",
             "preview": "",
+            "text_cleared": True,
+            "actions": ["Close"],
             "disabled": True,
         })
         self.assertEqual(self.backend.answers, [])
         QTest.mouseClick(chat.run_panel.stop, Qt.MouseButton.LeftButton)
         self.assertIn(("cancel", question["id"]), self.backend.calls)
+
+    def test_stop_tree_targets_completed_lead_and_preserves_individual_stop(self):
+        identity = self.backend.create()
+        lead = self.backend.add_run(identity, status="success")
+        first = self.backend.add_run(identity, parent=lead["id"])
+        second = self.backend.add_run(identity, parent=lead["id"], provider="peer")
+        self.backend.add_run(identity, provider="peer")
+        chat = self.show_view("chat", identity)
+        chat.show_activity.setChecked(True)
+        panel = chat.run_panel
+        self.assertTrue(panel.select_run(lead["id"]))
+        self.assertFalse(panel.stop.isVisible())
+        self.assertTrue(panel.stop_tree.isVisible())
+        panel.stop_tree.click()
+        self.assertTrue(panel.select_run(first["id"]))
+        self.assertTrue(panel.stop_tree.isVisible())
+        panel.stop.click()
+        panel.stop_tree.click()
+        self.assertEqual(self.backend.calls, [
+            ("cancel", lead["id"]), ("cancel", first["id"]), ("cancel", lead["id"]),
+        ])
+
+        second["status"] = "cancelled"
+        chat.refresh()
+        self.assertFalse(panel.stop_tree.isVisible())
+        self.assertTrue(panel.stop.isVisible())
+        self.assertTrue(panel.select_run(lead["id"]))
+        self.assertTrue(panel.stop_tree.isVisible())
+        first["status"] = "cancelling"
+        chat.refresh()
+        self.assertFalse(panel.stop_tree.isVisible())
+        self.assertFalse(panel.stop.isVisible())
+
+    def test_stop_tree_does_not_redirect_when_selection_changes_during_click(self):
+        identity = self.backend.create()
+        leads = [self.backend.add_run(identity) for _ in range(2)]
+        workers = [self.backend.add_run(identity, parent=lead["id"]) for lead in leads]
+        chat = self.show_view("chat", identity)
+        chat.show_activity.setChecked(True)
+        panel = chat.run_panel
+        for button in (panel.stop, panel.stop_tree):
+            self.assertTrue(panel.select_run(workers[0]["id"]))
+            QTest.mousePress(button, Qt.MouseButton.LeftButton)
+            self.assertTrue(panel.select_run(workers[1]["id"]))
+            QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+            self.assertEqual(self.backend.calls, [])
 
     def test_stop_all_attempts_each_root_and_retains_earlier_errors(self):
         identity = self.backend.create()
@@ -2634,6 +2903,45 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.backend.add_run(conversation_id, status="failure")
         chat = self.show_view("chat", conversation_id)
         self.assertFalse(chat.run_panel.delegate_button.isEnabled())
+
+    def test_worker_steering_expires_when_selection_changes_or_refresh_fails(self):
+        identity = self.backend.create()
+        parent = self.backend.add_run(identity)
+        worker = self.backend.add_run(identity, parent=parent["id"], worker_number=2, read_only=True)
+        chat = self.show_view("chat", identity)
+        chat.show_activity.setChecked(True)
+        panel = chat.run_panel
+        for change in ("selection", "completion", "offline"):
+            with self.subTest(change=change):
+                worker["status"] = "running"
+                chat.refresh()
+                self.assertTrue(panel.select_run(worker["id"]))
+                observations = []
+
+                def change_target():
+                    dialog = QApplication.activeModalWidget()
+                    try:
+                        editor = dialog.findChild(QPlainTextEdit)
+                        editor.setPlainText("Keep my instructions")
+                        if change == "selection":
+                            panel.select_run(parent["id"])
+                            panel.select_run(worker["id"])
+                        elif change == "completion":
+                            worker["status"] = "success"
+                            chat.refresh()
+                        else:
+                            panel.suspend_requests()
+                            chat.refresh()
+                        send = next(button for button in dialog.findChildren(QPushButton)
+                                    if button.text() == "Send instructions")
+                        observations.append((send.isEnabled(), editor.isReadOnly(), editor.toPlainText()))
+                    finally:
+                        dialog.accept()
+
+                QTimer.singleShot(0, change_target)
+                panel.steer.click()
+                self.assertEqual(observations, [(False, True, "Keep my instructions")])
+                self.assertEqual(self.backend.calls, [])
 
     def test_steering_dialog_preserves_nonbreaking_spaces_and_outer_whitespace(self):
         identity = self.backend.create()

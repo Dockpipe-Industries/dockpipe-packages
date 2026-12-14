@@ -28,6 +28,8 @@ const (
 	mcpStartupNotification          = "mcpServer/startupStatus/updated"
 	mcpOAuthNotification            = "mcpServer/oauthLogin/completed"
 	globalWarningNotification       = "warning"
+	guardianWarningNotification     = "guardianWarning"
+	windowsWarningNotification      = "windows/worldWritableWarning"
 	accountRateLimitsNotification   = "account/rateLimits/updated"
 	skillsChangedNotification       = "skills/changed"
 	willRepeatField                 = "will" + "Re" + "try"

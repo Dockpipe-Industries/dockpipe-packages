@@ -2,7 +2,8 @@
 
 from concurrent.futures import CancelledError
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -100,6 +101,26 @@ class WorkspaceFileSearchDialog(QDialog):
         self.finished.connect(self._finish)
         self.query.setFocus()
 
+        for widget, key, handler in (
+            (self.query, "Down", self._focus_results),
+            (self.results, "Return", self.preview_text),
+            (self.results, "Enter", self.preview_text),
+        ):
+            shortcut = QShortcut(QKeySequence(key), widget)
+            shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+            shortcut.setAutoRepeat(False)
+            shortcut.activated.connect(handler)
+        focus_query = QShortcut(QKeySequence("Ctrl+L"), self)
+        focus_query.activated.connect(self._focus_query)
+
+    def _focus_query(self):
+        self.query.setFocus()
+        self.query.selectAll()
+
+    def _focus_results(self):
+        if self.results.currentItem() is not None:
+            self.results.setFocus()
+
     def _cancel(self):
         self._poll.stop()
         pending = self._future
@@ -166,7 +187,7 @@ class WorkspaceFileSearchDialog(QDialog):
             self.results.addItem(QListWidgetItem(row["text"]))
         if self.results.count():
             self.results.setCurrentRow(0)
-            self.status.setText("Add a relative path or preview the selected file before attaching its text.")
+            self.status.setText("Down focuses the results. Enter previews a file. Ctrl+L returns to the query.")
         else:
             self.status.setText("No matching workspace files.")
 

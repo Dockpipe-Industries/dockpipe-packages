@@ -7,6 +7,31 @@ import (
 	"testing"
 )
 
+func TestMCPResourceSnapshotRejectsPartialOrUnsafeResults(t *testing.T) {
+	const format = `{"data":[{"name":"example","authStatus":"oAuth","tools":{},"resources":[%s],"resourceTemplates":[{"name":"Chapter","uriTemplate":"file:///{id}"}]}]}`
+	const row = `{"name":"Book","uri":"file:///private"}`
+	page := strings.Repeat(row+",", maxInspectionRows-2) + row
+	options, err := projectMCPInventory(json.RawMessage(fmt.Sprintf(format, page)), true)
+	if err != nil || len(options) != maxInspectionRows || options[0].ID == options[1].ID {
+		t.Fatalf("unexpected full snapshot: %v %v", options, err)
+	}
+	for _, malformed := range []string{
+		page + "," + row,
+		`{"name":"Book"}`,
+		`{"name":"Book","uri":null}`,
+		`{"name":"Book","name":"Other","uri":"x"}`,
+		`{"name":"  ","uri":"x"}`,
+		`{"name":"a\u202eb","uri":"x"}`,
+		`{"name":"a\nb","uri":"x"}`,
+		`{"name":"` + strings.Repeat("é", 65) + `","uri":"x"}`,
+	} {
+		options, err := projectMCPInventory(json.RawMessage(fmt.Sprintf(format, malformed)), true)
+		if err == nil || options != nil {
+			t.Fatalf("accepted malformed or incomplete resource list: %v", options)
+		}
+	}
+}
+
 func TestMCPStatusRequiresCompleteBoundedSnapshot(t *testing.T) {
 	const row = `{"name":"fixture","authStatus":"oAuth","tools":{},"resources":[],"resourceTemplates":[]}`
 	options, err := projectMCPStatus(json.RawMessage(`{"data":[` + row + `],"nextCursor":null}`))

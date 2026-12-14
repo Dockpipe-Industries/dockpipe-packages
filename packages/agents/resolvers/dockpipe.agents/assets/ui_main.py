@@ -3,6 +3,7 @@
 from concurrent.futures import CancelledError
 from functools import partial
 from pathlib import Path
+from sys import platform
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut
@@ -221,16 +222,10 @@ class ConversationWindow(AgentsSurface):
         menu.addSeparator()
         self.dual = menu.addAction("Enable multiple providers…", self._toggle_dual)
         self.reasoning_menu = menu.addMenu("Reasoning effort")
-        reasoning_group = QActionGroup(self.reasoning_menu)
-        reasoning_group.setExclusive(True)
-        reasoning_group.triggered.connect(self._select_reasoning)
+        self.reasoning_group = QActionGroup(self.reasoning_menu)
+        self.reasoning_group.setExclusive(True)
+        self.reasoning_group.triggered.connect(self._select_reasoning)
         self.reasoning_actions = {}
-        for value, label in EFFORT_LABELS.items():
-            action = self.reasoning_menu.addAction(label)
-            action.setCheckable(True)
-            action.setData(value)
-            reasoning_group.addAction(action)
-            self.reasoning_actions[value] = action
         self.reset_unsupported = menu.addAction("Reset unsupported settings…", self._reset_unsupported_settings)
         self.catalog_menu = menu.addMenu("Provider catalog")
         self.catalog_actions = {}
@@ -265,6 +260,14 @@ class ConversationWindow(AgentsSurface):
         self.setup_button.clicked.connect(self._open_provider_setup)
         setup_row.addWidget(self.setup_button)
         layout.addLayout(setup_row)
+
+        self.welcome = self._welcome_panel()
+        layout.addWidget(self.welcome, 1)
+        self.conversation_body = ChatBody()
+        layout.addWidget(self.conversation_body, 1)
+        layout = QVBoxLayout(self.conversation_body)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
 
         self.transcript = Transcript()
         self.transcript.set_history_loader(self.backend.messages)
@@ -318,12 +321,18 @@ class ConversationWindow(AgentsSurface):
         self._capture_target = None
         layout.addWidget(self.capture_output)
 
-        composer_toolbar = QHBoxLayout()
+        self.composer_actions = QWidget()
+        composer_toolbar = QHBoxLayout(self.composer_actions)
+        composer_toolbar.setContentsMargins(0, 0, 0, 0)
         self.context = QPushButton("Context")
         context_menu = QMenu(self.context)
         context_menu.addAction("Add text…", self.composer.add_context)
         context_menu.addAction("Attach text file…", self.composer.attach_file)
         self.find_workspace_file = context_menu.addAction("Find workspace file…", self._open_file_search)
+        self.find_workspace_file.setShortcut(QKeySequence("Ctrl+P"))
+        self.find_workspace_file.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        self.find_workspace_file.setAutoRepeat(False)
+        self.composer.addAction(self.find_workspace_file)
         self.send_image = context_menu.addAction("Send image…", self._send_image)
         self.clipboard_image = context_menu.addAction("Review clipboard image…", self._review_clipboard_image)
         self.send_skill = context_menu.addAction("Send with skill…", self._open_skill_picker)
@@ -348,8 +357,62 @@ class ConversationWindow(AgentsSurface):
         self.send.setToolTip("Send to the lead agent (Ctrl+Enter)")
         self.send.clicked.connect(self._send)
         composer_toolbar.addWidget(self.send)
-        panel_layout.addLayout(composer_toolbar)
+        panel_layout.addWidget(self.composer_actions)
         return widget
+
+    def _welcome_panel(self):
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setSpacing(12)
+        layout.addStretch()
+        self.welcome_title = plain_label("", "threadTitle")
+        self.welcome_hint = plain_label("", "muted")
+        for label in (self.welcome_title, self.welcome_hint):
+            label.setWordWrap(True)
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(label)
+
+        self.new_chat = QPushButton("New chat")
+        self.new_chat.setObjectName("primary")
+        shortcut = QKeySequence(QKeySequence.StandardKey.New)
+        self.new_chat.setToolTip(shortcut.toString(QKeySequence.SequenceFormat.NativeText))
+        self.new_chat.clicked.connect(self._create_thread)
+        self.browse_archived = QPushButton("Browse archived chats")
+        self.browse_archived.clicked.connect(self._browse_archived)
+        layout.addWidget(self.new_chat, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(self.browse_archived, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addStretch()
+        return panel
+
+    def _browse_archived(self):
+        self.sidebar.search.clear()
+        self.sidebar.archived.setChecked(True)
+        self._focus_search()
+
+    def _refresh_welcome(self, conversation):
+        self.welcome.setVisible(not conversation)
+        self.conversation_body.setVisible(bool(conversation))
+        self.composer_actions.setVisible(bool(conversation))
+        self.show_activity.setVisible(bool(conversation))
+        self.thread_options.setVisible(bool(conversation))
+        self.title.setVisible(bool(conversation))
+        if conversation:
+            return
+
+        ready = self._ready_providers()
+        self.browse_archived.setVisible(any(item.get("archived") for item in self._conversations.values()))
+        if ready:
+            self.welcome_title.setText("Start a conversation")
+            names = [item.get("name") or item["id"] for item in ready]
+            if len(names) == 1:
+                self.welcome_hint.setText(f"Chat with {names[0]} in this workspace.")
+            elif len(names) == 2:
+                self.welcome_hint.setText(f"Choose {names[0]} or {names[1]} to lead your chat.")
+            else:
+                self.welcome_hint.setText(f"Choose a lead from {len(names)} available providers.")
+        else:
+            self.welcome_title.setText("Start a draft")
+            self.welcome_hint.setText("You can write a draft here and connect a provider before sending.")
 
     def _size_activity_controls(self, expanded):
         self.transcript.setMinimumHeight(64 if expanded else 90)
@@ -369,6 +432,8 @@ class ConversationWindow(AgentsSurface):
         for widget, sequence, handler in (
             (self.composer, "Ctrl+Return", self._send),
             (self.composer, "Ctrl+Enter", self._send),
+            (self.sidebar.search, "Down", lambda: self.sidebar.move_match(1)),
+            (self.sidebar.search, "Up", lambda: self.sidebar.move_match(-1)),
             (self.sidebar.search, "Return", self._open_search_match),
             (self.sidebar.search, "Enter", self._open_search_match),
             (self.sidebar.search, "Escape", self._leave_search),
@@ -475,6 +540,7 @@ class ConversationWindow(AgentsSurface):
         self.title.setToolTip(title)
         self.sidebar.set_threads(self._conversations.values(), self._providers, self.conversation_id)
         self._refresh_setup(conversation, provider)
+        self._refresh_welcome(conversation)
         self._refresh_route(conversation, provider)
         self._refresh_catalog(conversation, provider)
         if not self._draft_pending:
@@ -599,15 +665,13 @@ class ConversationWindow(AgentsSurface):
             for item in self._providers.values():
                 if item.get("error"):
                     message += f"\n{item.get('name', item['id'])} · {item['error']}"
-        elif not conversation:
-            message = "Start a chat to choose a provider and send a message."
         elif conversation.get("archived"):
             message = "This conversation is archived. Restore it from Chat options to continue."
         elif conversation.get("lead") and not provider:
             message = "The saved lead is unavailable. Choose a new lead to continue."
         elif provider.get("error"):
             message = f"{provider.get('name', provider['id'])} · {provider['error']}"
-        elif self._model_bound(conversation) and not self._unsupported_provider_settings(conversation, provider):
+        elif conversation and self._model_bound(conversation) and not self._unsupported_provider_settings(conversation, provider):
             message = self._bound_model_guidance(conversation)
 
         if conversation and not conversation.get("archived"):
@@ -650,6 +714,20 @@ class ConversationWindow(AgentsSurface):
         self.setup.setVisible(bool(message))
         self.setup_button.setVisible(not ready)
 
+    def _refresh_effort_choices(self, provider):
+        efforts = provider.get("reasoning_efforts") if provider else None
+        choices = ("", *efforts) if efforts else tuple(EFFORT_LABELS)
+        if tuple(self.reasoning_actions) == choices:
+            return
+        self.reasoning_menu.clear()
+        self.reasoning_actions.clear()
+        for value in choices:
+            action = self.reasoning_menu.addAction(CATALOG_EFFORT_LABELS[value])
+            action.setCheckable(True)
+            action.setData(value)
+            self.reasoning_group.addAction(action)
+            self.reasoning_actions[value] = action
+
     def _refresh_route(self, conversation, provider):
         lead = conversation.get("lead")
         options = [("Choose lead", "")]
@@ -687,6 +765,7 @@ class ConversationWindow(AgentsSurface):
         reasoning_available = bool(
             provider and not provider.get("error") and "reasoning" in provider.get("capabilities", [])
         )
+        self._refresh_effort_choices(provider)
         self.reasoning_menu.menuAction().setVisible(reasoning_available)
         self.reasoning_menu.setEnabled(settings_editable)
         selected_effort = conversation.get("reasoning", {}).get(lead, "")
@@ -709,7 +788,9 @@ class ConversationWindow(AgentsSurface):
     def _unsupported_provider_settings(conversation, provider):
         if not provider or provider.get("error"):
             return {}
-        return unsupported_saved_settings(conversation, provider["id"], provider.get("capabilities", ()))
+        return unsupported_saved_settings(
+            conversation, provider["id"], provider.get("capabilities", ()), provider.get("reasoning_efforts", ()),
+        )
 
     def _settings_destinations(self, conversation):
         return [
@@ -823,34 +904,52 @@ class ConversationWindow(AgentsSurface):
         advertised = set(provider.get("inspect", ())).intersection(CATALOG_SECTIONS)
         for section in (
             "account_tokens", "model_provider_capabilities", "config_requirements",
-            "permission_profiles", "feature_flags", "hooks", "mcp_status", "skill_settings",
+            "permission_profiles", "feature_flags", "hooks", "mcp_status", "mcp_resources", "skill_settings",
         ):
             if section in provider.get("capabilities", ()):
                 advertised.add(section)
             else:
                 advertised.discard(section)
+        if platform == "win32" and "windows_readiness" in provider.get("capabilities", ()):
+            advertised.add("windows_readiness")
+        else:
+            advertised.discard("windows_readiness")
         if "archived_threads" in provider.get("inspect", ()):
             advertised.add("threads")
         if conversation.get("archived") or "model" not in provider.get("capabilities", ()):
             advertised.discard("models")
         return advertised
 
-    def _check_mcp_status(self, identity, lead):
-        target = self.backend.mcp_status_target(lead)
+    def _check_mcp_status(self, identity, lead, section):
+        if section == "mcp_resources":
+            target = self.backend.mcp_resources_target(lead)
+            provider, _ = target
+            title = "List MCP resources"
+            button = "List resources"
+            details = (
+                "The provider also requests resource and template metadata, including URIs. "
+                "Agents shows only server, resource and template names. It will not read resource contents."
+            )
+        else:
+            target = self.backend.mcp_status_target(lead)
+            provider = target
+            title = "Check MCP server status"
+            button = "Check status"
+            details = "Agents shows only server names, tool counts and authentication status."
         workspace = self._snapshot.get("workspace", "")
         description = (
             "The provider may start configured local server processes, contact remote servers "
             "and use existing sign-in information. Only continue if you trust these servers."
         )
         scope = (
-            f"Provider: {target.name} ({lead})\nWorkspace: {workspace}\n\n"
+            f"Provider: {provider.name} ({lead})\nWorkspace: {workspace}\n\n"
             "Check all MCP servers available to the provider. This can include servers "
             "configured outside the workspace. The provider lists tools and authentication status. "
-            "Agents shows only server names, tool counts and authentication status. "
+            f"{details} "
             "It will not invoke tools or start a sign-in flow."
         )
         if not confirm_text(
-            self, "Check MCP server status", description, scope, "Check status",
+            self, title, description, scope, button,
             opt_in="Allow the provider to start and contact configured servers for this check.",
         ):
             return None
@@ -859,7 +958,7 @@ class ConversationWindow(AgentsSurface):
             or self._snapshot.get("workspace", "") != workspace
         ):
             raise ValueError("The selected workspace or provider changed.")
-        return self.backend.inspect(lead, "mcp_status", reviewed_provider=target)
+        return self.backend.inspect(lead, section, reviewed_provider=target)
 
     def _open_catalog(self, section):
         conversation = self._conversation()
@@ -935,8 +1034,8 @@ class ConversationWindow(AgentsSurface):
                 dialog.set_actions_blocked(self._provider_change_notice())
                 self._show_catalog(dialog, conversation["id"], lead, section)
                 return
-            if section == "mcp_status":
-                future = self._check_mcp_status(conversation["id"], lead)
+            if section in ("mcp_status", "mcp_resources"):
+                future = self._check_mcp_status(conversation["id"], lead, section)
                 if future is None:
                     return
             else:
@@ -1564,7 +1663,7 @@ class ConversationWindow(AgentsSurface):
         self.sidebar.search.selectAll()
 
     def _open_search_match(self):
-        identity = self.sidebar.first_match()
+        identity = self.sidebar.search_match()
         if identity and self._open_thread(identity) and self.conversation_id == identity:
             self.composer.setFocus()
 

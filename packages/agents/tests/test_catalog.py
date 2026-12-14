@@ -92,14 +92,18 @@ class CatalogTests(unittest.TestCase):
                 self.assertIn("model_provider_capabilities", provider.capabilities)
                 self.assertIn("config_requirements", provider.capabilities)
                 self.assertIn("permission_profiles", provider.capabilities)
+                self.assertIn("windows_readiness", provider.capabilities)
                 self.assertIn("rate_limit_alert", provider.capabilities)
                 self.assertIn("feature_flags", provider.capabilities)
                 self.assertIn("hooks", provider.capabilities)
                 self.assertIn("mcp_status", provider.capabilities)
+                self.assertIn("mcp_resources", provider.capabilities)
                 self.assertIn("skill_settings", provider.capabilities)
                 self.assertTrue({"image", "images"}.issubset(provider.capabilities))
             elif name == "claude-cli":
                 self.assertEqual(provider.read_only_tools, "disabled")
+                self.assertIn("reasoning", provider.capabilities)
+                self.assertEqual(provider.reasoning_efforts, ("low", "medium", "high", "xhigh", "max"))
                 self.assertTrue(browsing.isdisjoint(provider.inspection))
                 self.assertNotIn("thread_pages", provider.capabilities)
                 self.assertNotIn("account_tokens", provider.capabilities)
@@ -107,10 +111,12 @@ class CatalogTests(unittest.TestCase):
                 self.assertNotIn("model_provider_capabilities", provider.capabilities)
                 self.assertNotIn("config_requirements", provider.capabilities)
                 self.assertNotIn("permission_profiles", provider.capabilities)
+                self.assertNotIn("windows_readiness", provider.capabilities)
                 self.assertNotIn("rate_limit_alert", provider.capabilities)
                 self.assertNotIn("feature_flags", provider.capabilities)
                 self.assertNotIn("hooks", provider.capabilities)
                 self.assertNotIn("mcp_status", provider.capabilities)
+                self.assertNotIn("mcp_resources", provider.capabilities)
                 self.assertNotIn("skill_settings", provider.capabilities)
                 self.assertNotIn("images", provider.capabilities)
 
@@ -256,6 +262,19 @@ class ProviderDescriptorTests(unittest.TestCase):
                 self.assertEqual(providers.load_provider(assets).error, "")
             with patch.dict(os.environ, {"CLAUDE_CLI_BIN": ""}):
                 self.assertIn("claude", providers.load_provider(assets).error)
+
+    def test_reasoning_choices_must_match_the_descriptor(self):
+        assets = self.provider_assets(reasoning_efforts=["low", "max"])
+        self.assertEqual(providers.load_provider(assets).describe()["reasoning_efforts"], ["low", "max"])
+        for index, invalid in enumerate((
+            {"reasoning_efforts": None}, {"reasoning_efforts": []}, {"reasoning_efforts": "high"},
+            {"reasoning_efforts": ["low", "low"]}, {"reasoning_efforts": ["invalid"]},
+            {"reasoning_efforts": ["medium"], "default_effort": "high"},
+            {"reasoning_efforts": ["high"], "capabilities": []},
+        )):
+            assets = self.provider_assets(directory=f"effort-{index}", **invalid)
+            with self.assertRaisesRegex(ValueError, "Invalid provider reasoning efforts"):
+                providers.load_provider(assets)
 
     def test_default_effort_is_optional_validated_and_described_as_text(self):
         for default in (None, "high"):

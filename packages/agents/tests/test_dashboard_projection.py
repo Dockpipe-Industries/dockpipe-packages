@@ -25,8 +25,8 @@ class DashboardProjectionTests(unittest.TestCase):
         self.backend.edit(self.cid, draft=self.draft)
         with self.backend.db as db:
             db.execute("""
-                INSERT INTO runs (id, conversation, provider, status, parent, objective, approval_text, input)
-                VALUES ('r', ?, 'fake', 'approval', '', 'private', 'private', 17)
+                INSERT INTO runs (id, conversation, provider, status, parent, objective, approval_text, input, run_tokens)
+                VALUES ('r', ?, 'fake', 'approval', '', 'private', 'private', 17, 101)
             """, (self.cid,))
 
     def test_activity_uses_only_metadata_and_chat_keeps_draft(self):
@@ -46,6 +46,7 @@ class DashboardProjectionTests(unittest.TestCase):
         self.assertNotIn(("runs", "objective"), reads)
         self.assertNotIn(("runs", "approval_text"), reads)
         self.assertEqual(snapshot["runs"][0]["input"], 17)
+        self.assertEqual(snapshot["runs"][0]["run_tokens"], 101)
         self.assertEqual(snapshot["conversations"][0]["id"], self.cid)
         self.assertEqual(self.backend.snapshot()["conversations"][0]["draft"], self.draft)
 

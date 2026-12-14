@@ -81,6 +81,29 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 	return s.handleNotificationContext(context.Background(), method, raw)
 }
 
+// A thread notification cannot establish the outcome of an unfinished turn.
+// Only attribute the disconnect to a thread loss for the active local thread.
+func (s *Supervisor) threadLossReason(method string, raw json.RawMessage) DisconnectReason {
+	fields, ok := objectFields(raw, "threadId")
+	var threadID string
+	if !ok || json.Unmarshal(fields["threadId"], &threadID) != nil || !validID(threadID) {
+		return DisconnectMalformedEnvelope
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.started || !s.initialized || !s.lifecycle.active || s.state == providersession.StateDisconnected {
+		return DisconnectLifecycleRejected
+	}
+	if threadID != s.lifecycle.threadID {
+		return DisconnectCorrelationMismatch
+	}
+	if method == "thread/deleted" {
+		return DisconnectThreadDeleted
+	}
+	return DisconnectThreadClosed
+}
+
 func (s *Supervisor) handleNotificationContext(ctx context.Context, method string, raw json.RawMessage) DisconnectReason {
 	if ctx.Err() != nil {
 		return DisconnectRequestDeadline
@@ -103,6 +126,12 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 	if len(raw) == 0 || !json.Valid(raw) {
 		return DisconnectMalformedEnvelope
 	}
+	if s.initialization.StableWire && (method == "account/updated" || method == "account/login/completed") {
+		return s.accountNoticeReason(method, raw)
+	}
+	if s.initialization.StableWire && (method == "thread/closed" || method == "thread/deleted") {
+		return s.threadLossReason(method, raw)
+	}
 	if s.initialization.RateLimitAlert && method == accountRateLimitsNotification {
 		// Account notices have no turn identity. Never use them as lifecycle
 		// evidence, usage counts or input to a worker budget.
@@ -119,6 +148,18 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		}
 		return ""
 	}
+	if s.initialization.StableWire && s.initialization.ToolProgress && (method == "model/safetyBuffering/updated" || method == "model/verification") {
+		if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
+			return reason
+		}
+		return s.handleModelNotice(method, raw)
+	}
+	if s.initialization.StableWire && s.initialization.ToolProgress && (method == autoReviewStarted || method == autoReviewCompleted) {
+		if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
+			return reason
+		}
+		return s.handleAutoReview(method, raw)
+	}
 	if s.initialization.StableWire && s.initialization.ToolProgress && (method == "hook/started" || method == "hook/completed") {
 		if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
 			return reason
@@ -129,12 +170,15 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		return s.handleMCPStartup(raw)
 	}
 	if s.initialization.ToolProgress && method == globalWarningNotification {
-		return s.handleProviderWarning(raw)
+		return s.handleProviderWarning(method, raw)
+	}
+	if s.initialization.StableWire && method == guardianWarningNotification {
+		return s.handleProviderWarning(method, raw)
 	}
 	if method == skillsChangedNotification && s.initialization.StableWire && s.initialization.ToolProgress && !s.initialization.inspectionOnly {
 		return s.handleConfigurationNotice(method, raw)
 	}
-	if s.initialization.StableWire && (method == "configWarning" || method == "deprecationNotice") {
+	if s.initialization.StableWire && (method == "configWarning" || method == "deprecationNotice" || method == windowsWarningNotification) {
 		return s.handleConfigurationNotice(method, raw)
 	}
 	if s.initialization.StableWire && (method == "thread/goal/cleared" ||
@@ -381,6 +425,9 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		}
 		s.lifecycle.itemID = params.Item.ID
 		s.lifecycle.itemType = params.Item.Type
+		if params.Item.Type == "mcpToolCall" && s.initialization.StableWire {
+			s.lifecycle.mcpServer, s.lifecycle.mcpTool = mcpChoiceOrigin(raw)
+		}
 		s.lifecycle.commandProcess = params.Item.ProcessID
 		s.lifecycle.commandWaiting = false
 		s.lifecycle.itemChanges = nil
@@ -459,6 +506,7 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		itemID := s.lifecycle.itemID
 		s.lifecycle.itemID = ""
 		s.lifecycle.itemType = ""
+		s.lifecycle.mcpServer, s.lifecycle.mcpTool = "", ""
 		s.lifecycle.commandProcess = ""
 		s.lifecycle.itemChanges = nil
 		summary, correlation = "item_completed", s.eventCorrelation(s.lifecycle.turnID, itemID)
@@ -862,9 +910,11 @@ func notificationClass(method string) string {
 		return "turn_complete"
 	case "error":
 		return "error"
+	case autoReviewStarted, autoReviewCompleted:
+		return "auto_review"
 	case "warning":
 		return "warning"
-	case "deprecationNotice", "guardianWarning", "windows/worldWritableWarning":
+	case "deprecationNotice", guardianWarningNotification, windowsWarningNotification:
 		return "environment_warning"
 	case terminalInteraction:
 		return "terminal_interaction"

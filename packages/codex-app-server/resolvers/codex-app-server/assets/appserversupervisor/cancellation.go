@@ -60,10 +60,6 @@ func (s *Supervisor) Cancel(parent context.Context, intent providersession.Cance
 		s.mu.Unlock()
 		return ErrCancellationApprovalPending
 	}
-	if s.state != providersession.StateRunning || s.lifecycle.pending != nil {
-		s.mu.Unlock()
-		return s.rejectCancellation(DisconnectEventOrdering)
-	}
 	if ready := s.lifecycle.reviewInterruptReady; ready != nil {
 		s.mu.Unlock()
 		select {
@@ -85,11 +81,32 @@ func (s *Supervisor) Cancel(parent context.Context, intent providersession.Cance
 			return ErrCancellationUnavailable
 		}
 	}
+	pending := &pendingCancellation{intent: intent}
+	if s.initialization.StableWire && s.state == providersession.StateWaitingForUserInput {
+		question := s.lifecycle.pending
+		if question == nil || question.kind != pendingUserInput || question.decisionInFlight ||
+			question.expired || !time.Now().Before(question.expiresAt) {
+			s.mu.Unlock()
+			return s.rejectCancellation(DisconnectEventOrdering)
+		}
+		// Stop owns this unanswered request now. Do not invent a reply,
+		// or retain its prompt while waiting for the interrupt to finish.
+		if question.timer != nil {
+			question.timer.Stop()
+		}
+		requestID := question.providerID
+		s.lifecycle.withdrawnQuestionID = &requestID
+		s.lifecycle.pending = nil
+		s.state = providersession.StateRunning
+	}
+	if s.state != providersession.StateRunning || s.lifecycle.pending != nil {
+		s.mu.Unlock()
+		return s.rejectCancellation(DisconnectEventOrdering)
+	}
 	interruptTurnID := s.lifecycle.turnID
 	if s.lifecycle.reviewInterruptID != "" {
 		interruptTurnID = s.lifecycle.reviewInterruptID
 	}
-	pending := &pendingCancellation{intent: intent}
 	s.lifecycle.cancellation = pending
 	s.sequence++
 	event := providersession.Event{ContractVersion: providersession.ContractVersion, Sequence: s.sequence, OccurredAt: nowUTC(), Session: s.session, Kind: providersession.EventCancellationRequested, Correlation: intent.Correlation, Summary: "cancellation_requested", Cancellation: &intent}
@@ -287,6 +304,7 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 		terminalClass = "no_review_result"
 	}
 	s.lastNotification = "turn_" + status + "_" + terminalClass
+	s.lifecycle.mcpServer, s.lifecycle.mcpTool = "", ""
 	if s.lifecycle.manualCompaction != noCompaction {
 		s.lifecycle.manualCompaction = noCompaction
 		s.lifecycle.itemID = ""

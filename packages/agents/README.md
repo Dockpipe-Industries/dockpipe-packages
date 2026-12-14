@@ -33,7 +33,12 @@ Opening a page does not start either provider.
 
 ## Use the desktop
 
-Select **Agents** in the sidebar, choose **Actions → Open chat**, then **New**.
+Select **Agents** in the sidebar and choose **Actions → Open chat**.
+When no conversation is open, choose **New chat** to focus the composer.
+You can draft a message before connecting a provider. **Browse archived
+chats** shows saved chats when only archived conversations remain.
+It leaves them archived until you explicitly restore one. Use **New**
+in the Chats sidebar to start another conversation.
 When no window is registered, the page shows **Choose Actions → Open chat**
 as a reminder. Use the **Actions** menu above the list to open the window.
 The reminder does not indicate whether a provider is configured.
@@ -56,7 +61,12 @@ use `codex login status` or `claude auth status` to check sign-in. Keep
 credentials out of chat. Reopen Agents after a setup change.
 
 Select a lead and optionally enter its model. Use **Chat options**
-for reasoning effort when supported. **Browse models** lists models and their reasoning
+for reasoning effort when supported. Claude offers Low, Medium, High, Extra high
+and Max. Choose **Provider default** to leave the CLI's setting unchanged.
+The Claude adapter checks each explicit choice against the installed CLI
+before starting a turn. Model support can vary.
+
+**Browse models** lists models and their reasoning
 options when the lead advertises discovery. Type part of a model ID to
 filter the loaded list locally. Hiding a selection clears it in the picker.
 Choose a visible model and **Apply settings** to change the conversation.
@@ -90,6 +100,14 @@ including for servers configured outside this workspace. Cancel before
 confirming to avoid the lookup. Closing the view after confirmation
 cannot undo connections already made.
 
+**List MCP resources…** requires a separate confirmation and the lead's
+`mcp_resources` capability. The same server startup and connection risks
+apply. Codex requests full metadata. The view shows up to 64 resource and
+template names with their server names. Treat these names as untrusted
+text. Agents leaves out URI fields and descriptions, does not read
+resource contents and does not save the list to the conversation.
+An incomplete or oversized snapshot fails as a whole.
+
 During a Codex turn, **MCP startup** shows counts for the active provider
 thread. A server can fail while the chat succeeds. **Awaiting sign-in**
 reports that a server needs authentication. It does not start sign-in.
@@ -97,9 +115,15 @@ Startup entries omit server names and raw diagnostics. Counts may be
 partial if many servers start. Reopen the separate status check for
 a fresh snapshot.
 
-The snapshot shows server names, reported authentication and tool counts.
+The status snapshot shows server names, reported authentication and tool counts.
 An empty list or zero tools does not establish connection health. Agents
 does not call tools, start OAuth or include server details in chat history.
+
+On Windows, choose **Chat options → Provider catalog → Windows sandbox readiness**
+when the lead advertises `windows_readiness`. This read-only check shows
+**Ready**, **Not configured** or **Update required**. Readiness does not
+establish that the current chat uses a sandbox. The lookup leaves chat
+permissions unchanged and never starts setup.
 
 Choose **Chat options → Provider catalog → Permission profiles** to see
 profile names and whether the provider permits selecting each one for
@@ -265,11 +289,46 @@ attempt. Repeated error labels appear once until the category or retry
 status changes. Wait for the turn result before deciding whether to send again.
 Agents does not resubmit the prompt.
 
+**Codex auto-review** shows a provider review number, action category and
+reported status. Numbers restart with each turn. A review can finish
+without a visible start. **Approved** means the provider's reviewer allowed
+an action. Check tool results separately to see whether the action ran.
+These labels never answer a pending request for your approval. Commands,
+destinations, file names and the reviewer's rationale stay out of the labels.
+
+**Codex Guardian warning** belongs to the active provider thread. It does
+not request or grant approval. **Codex Windows warning** asks you to check
+write permissions. Codex can send it when a scan fails, so the notice alone
+does not establish which paths are writable. Both warnings omit private
+details and appear at most once each per provider process.
+
 **Authorization failed** indicates that Codex reported an authorization
 error or a structured HTTP 401. After the turn ends, check `codex login status`
 in a terminal. If Codex could not save the continuation, inspect the
 original thread before using **Copy last prompt to new draft**. During a
 comparison the other provider may already have answered.
+
+**Codex is buffering the response** follows the provider's display
+indicator. Clearing it does not confirm that the reply is complete.
+**Codex model verification notice** reports a provider message. It does
+not grant access or change your model.
+
+**Codex reported a model routing change** means the resolver disconnected
+instead of accepting a different model. For an attempted turn, the outcome
+is unknown. Check the original thread and workspace before retrying.
+Agents does not replay the prompt or save a continuation for this turn.
+
+**Codex sent an account notice** means the resolver disconnected during
+a turn after an account update or sign-in result. The turn outcome is
+unknown. Check **Chat options → Provider catalog → Account**, the original
+thread and any workspace changes before trying again. The notice alone
+does not establish which account is active or whether sign-in succeeded.
+Agents does not start sign-in or retry the turn.
+
+If Codex reports that the active thread closed or was deleted before it
+confirmed the result, the chat records an unknown outcome. A closed thread
+may still exist. Check the original history and any workspace changes before
+trying again. Agents keeps the local chat and does not retry automatically.
 
 **Compacting context** and **Context compacted** show when Codex shortens
 the context it uses for the conversation. The local transcript stays in
@@ -327,9 +386,16 @@ relative path. This sends to the lead only. The provider can use its tools
 to read the file. No file contents are attached. Restoring the prompt
 restores the visible path as plain text without a new reference.
 
-With a compatible lead, open **Context → Find workspace file**. Enter part
-of a file name and choose **Search**. Codex ranks fuzzy matches from the
-current workspace. The list shows up to 64 relative paths. Search results
+With a compatible lead, press Ctrl+P in the composer or open
+**Context → Find workspace file**. Enter searches from the query field.
+Press Down to focus the results and use the arrow keys to choose a file.
+Enter previews the selected file without adding it to your draft.
+Ctrl+L selects the query for replacement. Escape closes the picker.
+
+You can also type part of a file name and click **Search**. Codex ranks
+fuzzy matches in the workspace. The picker skips generated files under
+the workspace's `bin/.dockpipe/` directory and shows up to 64 relative
+paths from the provider's response. Search results
 are transient. **Add path to draft** inserts only the selected path.
 **Preview text** reads the selected regular UTF-8 file, up to 32 KiB.
 Links and junctions are excluded. Check the preview before choosing
@@ -356,6 +422,14 @@ limits and review apply. Check the preview before sending. Copying something
 else during review leaves the preview unchanged. Cancel and reopen to use
 the new image. Clipboard text, links and file paths are ignored by this
 action. If the format is unavailable, use the file picker.
+
+To steer a running turn or worker, select it in **Activity** and choose
+**Steer…** when supported. Check the provider, worker number when shown,
+access mode and run ID before choosing **Send instructions**. If the
+selection changes, the run finishes or history becomes unavailable, the
+dialog keeps your text for copying and disables sending. Reopen it for
+the intended run. Agents rechecks the resolver installation before queuing
+text or images. Stop remains available independently of steering.
 
 To send images to an active turn or worker, select it in **Activity** and
 choose **Steer…**. Enter instructions, check **Include images with these
@@ -450,8 +524,12 @@ before sending. Codex retains the original progress until it issues an update.
 
 Use Ctrl+Enter in the composer to send. The shortcut is inactive in search
 and other fields. Use Ctrl+Shift+F to search chats by title or provider.
-With a nonempty filter, press Enter to open the first visible match and
-focus the composer. Escape clears the filter and returns to the composer.
+Use Down or Up to mark a result with an arrow. With an empty search,
+navigation starts at the current chat and wraps around the visible list.
+Enter opens the marked chat. With a filter, Enter also opens the first
+match if you haven’t chosen one.
+If the marked chat disappears, choose again. Escape clears the filter and
+returns to the composer.
 Choose **New** or use the system New shortcut (Ctrl+N on Linux) to start
 a chat. Switching chats clears the filter only if it hides the destination.
 If a new chat was saved but could not be opened, check Chats before
@@ -506,6 +584,12 @@ verifies window ownership. Other platforms use standalone Qt windows. A dashboar
 selection queues the exact conversation and run for chat to pick up when visible.
 One instance of each view is allowed per workspace. Chat titles are hidden in
 dashboard lists by default.
+
+**Active agents** and **Needs attention** show the latest reported input
+and output tokens. Hover over **Tokens** or a compact row for the separate
+run total across model calls, when available. A dash means the provider
+did not report a count. Zero means it explicitly reported zero. These
+figures are snapshots and may change while work is pending.
 
 If the selected row disappears or the dashboard cannot read local activity,
 **Open conversation** stays disabled until you select a row again. Click a
@@ -674,8 +758,15 @@ different threshold. It leaves running work alone. A single call can exceed
 the threshold. Lead calls, summaries and other lead turns have separate usage.
 This setting cannot cap provider charges.
 
-Stop a worker, its
-running parent tree or all tasks in the conversation. **Summarize worker results**
+In **Activity**, select a worker and choose **Stop selected** to stop just
+that worker. **Stop tree** stops a lead turn and all its running workers.
+Select the lead even if it already finished, or select a running worker
+when its lead or a sibling is still active. Other lead turns are unaffected.
+**Stop all** applies to the entire conversation. The Claude CLI resolver
+supports cancellation. It cannot redirect a worker in place. Wait for
+its result or stop it before reviewing a new delegation.
+
+**Summarize worker results**
 sends the reviewed reports to the lead only after checking the exact worker
 batch, lead settings, access mode and provider thread again. Use **Worker reports**
 to inspect each objective, status and response. **Exact prompt** shows the
@@ -718,7 +809,10 @@ when file access is unspecified. This field grants no permissions.
 
 The optional `default_effort` names the reasoning effort used when an adapter
 receives no explicit choice. For a model that excludes this effort, select an
-advertised setting before applying it.
+advertised setting before applying it. A provider with the `reasoning`
+capability may narrow the choices using `reasoning_efforts`, a nonempty list
+of unique effort names. Include any declared default in this list. Saved
+settings outside the list require a new choice before dispatch.
 
 The optional `model_provider_capabilities` capability adds a read-only
 inspection section of the same name. Agents displays the option descriptions
@@ -951,9 +1045,27 @@ answer**. **First incomplete** jumps to a missing or invalid answer in a
 multi-question form. Pressing Enter on a choice leaves the form open.
 **Review later** closes the form and discards your entries. The provider
 still waits for a response. Reopen the question from Activity while it
-is pending, or stop the turn to cancel it. Leave private credentials out. Agents keeps the prompt and answer
+is pending. **Stop** interrupts the entire Codex turn without submitting
+a pending answer. Codex can notify the MCP server that the request was
+cancelled. Agents reports cancellation only after Codex confirms the
+interruption. If the connection closes first, check the original thread
+before retrying. If the request expires or
+changes, the dialog clears the prompt, choices and answer and offers
+only **Close**. A temporary refresh failure pauses sending and preserves
+your draft until Agents can verify the request. Leave private credentials
+out. Agents keeps the prompt and answer
 out of its history and dashboard. The provider receives the answer and may
 retain or repeat it in its own output.
+
+During a writable Codex turn, an active MCP tool may ask for one
+required choice. Check the server, tool and field shown in **Answer
+question…**. Treat the server message as untrusted. **Send value** shares
+the listed value with that server after review. **Decline request** and
+**Cancel request** send only the corresponding action. Neither stops
+the entire turn. No answer is selected initially. URL requests, free
+text from MCP, extra metadata and complex forms are unsupported. An
+unsupported or mismatched request can disconnect the turn with an
+unknown outcome. Check the provider before trying again.
 
 The `question` event carries `id`, `text` and up to 16 `options` with opaque
 IDs, labels and optional descriptions. Question IDs, question text, option IDs

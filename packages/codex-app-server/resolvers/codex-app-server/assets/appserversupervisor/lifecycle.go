@@ -124,6 +124,8 @@ type lifecycleState struct {
 	turnID                 string
 	itemID                 string
 	itemType               string
+	mcpServer              string
+	mcpTool                string
 	itemChanges            []providerFileChange
 	idlePublishing         chan struct{}
 	deferredIdle           bool
@@ -138,6 +140,9 @@ type lifecycleState struct {
 	turnNotified           bool
 	threadStatus           string
 	warningNotified        bool
+	modelBuffering         bool
+	modelVerificationShown bool
+	autoReviews            map[string]autoReviewState
 	errorCount             uint8
 	lastErrorLabel         string
 	tokenTotal             uint64
@@ -146,6 +151,7 @@ type lifecycleState struct {
 	declaredRoots          map[string]bool
 	pending                *pendingRequest
 	cancellation           *pendingCancellation
+	withdrawnQuestionID    *uint64
 	requestCounter         uint64
 	startPending           bool
 	review                 reviewStage
@@ -862,6 +868,7 @@ func (s *Supervisor) dispatchTurn(ctx context.Context, client *protocolClient, t
 	}
 	s.lifecycle.deferredIdle = false
 	s.lifecycle.lastFinishedTurn = ""
+	s.lifecycle.withdrawnQuestionID = nil
 	s.lifecycle.copiedUsageTurns = nil
 	s.lifecycle.restoredUsageTurn = ""
 	s.completedTurnText = ""
@@ -869,6 +876,9 @@ func (s *Supervisor) dispatchTurn(ctx context.Context, client *protocolClient, t
 	s.lifecycle.turnID, s.lifecycle.itemID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.startPending = turnID, "", true, steerable, false
 	s.lifecycle.turnNotified, s.lifecycle.warningNotified, s.lifecycle.errorCount, s.lifecycle.tokenTotal = false, false, 0, 0
 	s.lifecycle.lastErrorLabel = ""
+	s.lifecycle.autoReviews = nil
+	s.lifecycle.modelBuffering = false
+	s.lifecycle.modelVerificationShown = false
 	if input.compact {
 		s.lifecycle.manualCompaction = compactionPending
 	}

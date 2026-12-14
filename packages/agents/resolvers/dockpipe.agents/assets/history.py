@@ -521,7 +521,7 @@ class History:
         # All live tasks are visible. Only eligible terminal alerts share
         # the dashboard limit, independently of the chat activity history.
         runs = self.db.execute(f"""
-            SELECT r.id, r.conversation, r.provider, r.parent, r.status, r.input, r.output, {WORKER_NUMBER}
+            SELECT r.id, r.conversation, r.provider, r.parent, r.status, r.input, r.output, r.run_tokens, {WORKER_NUMBER}
             FROM runs AS r
             JOIN conversations AS c ON c.id=r.conversation
             WHERE c.archived=0 AND (

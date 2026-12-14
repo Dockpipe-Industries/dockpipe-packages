@@ -51,6 +51,7 @@ class Provider:
     recovery_error: Optional[str] = None
     read_only_tools: str = ""
     resolver_name: str = ""
+    reasoning_efforts: tuple[str, ...] = ()
 
     def installation_current(self):
         """Recheck the selected resolver before launch without trusting the extraction cache."""
@@ -75,6 +76,7 @@ class Provider:
             "error": self.error,
             "inspect": list(self.inspection),
             "default_effort": self.default_effort,
+            "reasoning_efforts": list(self.reasoning_efforts),
         }
 
     def command(self, *, recover_fork=False):
@@ -142,6 +144,14 @@ def load_provider(assets, resolver_name=""):
     if not isinstance(default_effort, str) or default_effort and default_effort not in EFFORTS:
         raise ValueError("Invalid default reasoning effort.")
 
+    efforts = document.get("reasoning_efforts", [])
+    if "reasoning_efforts" in document and (
+        "reasoning" not in document["capabilities"] or not isinstance(efforts, list) or not efforts
+        or any(item not in EFFORTS for item in efforts) or len(set(efforts)) != len(efforts)
+        or (default_effort and default_effort not in efforts)
+    ):
+        raise ValueError("Invalid provider reasoning efforts.")
+
     recovery_tools = document.get("fork_recovery_requires", document["requires"])
     if not isinstance(recovery_tools, list) or any(tool not in document["requires"] for tool in recovery_tools):
         raise ValueError("Invalid fork recovery requirements.")
@@ -160,6 +170,7 @@ def load_provider(assets, resolver_name=""):
     return Provider(
         identifier, name, tuple(document["capabilities"]), adapter, error,
         inspection=tuple(sections), default_effort=default_effort, read_only_tools=read_only_tools,
+        reasoning_efforts=tuple(efforts),
         recovery_error="Missing tools: " + ", ".join(missing_recovery) if missing_recovery else "",
         resolver_name=resolver_name,
     )

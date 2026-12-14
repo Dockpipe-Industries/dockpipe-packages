@@ -6,6 +6,27 @@ import (
 	"strings"
 )
 
+func projectWindowsReadiness(raw json.RawMessage) ([]InspectionOption, error) {
+	var response struct {
+		Status string `json:"status"`
+	}
+	if !uniqueJSONObjectKeys(raw, "status") || json.Unmarshal(raw, &response) != nil {
+		return nil, errInspectionResponse
+	}
+	var label string
+	switch response.Status {
+	case "ready":
+		label = "Ready"
+	case "notConfigured":
+		label = "Not configured"
+	case "updateRequired":
+		label = "Update required"
+	default:
+		return nil, errInspectionResponse
+	}
+	return []InspectionOption{{ID: "windows-readiness", Text: "Windows sandbox · " + label}}, nil
+}
+
 // Profile names are shown only in this explicit lookup. Keep descriptions
 // and configuration private. An allowed profile need not be active.
 func projectPermissionProfiles(raw json.RawMessage) ([]InspectionOption, error) {

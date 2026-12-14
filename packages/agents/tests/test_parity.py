@@ -1,10 +1,13 @@
 """Offline inventory and schema-drift regression checks without a Codex dependency."""
 
 import copy
+import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -51,6 +54,106 @@ class ParityTests(unittest.TestCase):
             if row["status"] == "implemented":
                 self.assertTrue(row["anchors"], row["id"])
 
+    def test_report_separates_declarations_from_native_evidence(self):
+        inventory = parity.load_inventory()
+        report = parity.qualification_report(inventory, schema_checked=False)
+        self.assertFalse(report["schema_checked"])
+        self.assertEqual(report["reference"]["native_ui_parity"], "unqualified")
+        rows = report["protocol"] + report["workflows"]
+        self.assertEqual(report["native_evidence_counts"], {"pending": len(rows)})
+        for surface in ("protocol", "desktop", "cli"):
+            selected = [row for row in rows if row["surface"] == surface]
+            self.assertEqual(sum(report["source_status_counts"][surface].values()), len(selected))
+            self.assertTrue(all(row["owner"] and row["test"] for row in selected))
+        for provider in ("codex", "claude"):
+            entry = report["declared_providers"][provider]
+            source = (parity.REPOSITORY_ROOT / entry["path"]).read_bytes()
+            self.assertEqual(entry["sha256"], hashlib.sha256(source).hexdigest())
+            self.assertEqual(entry["capabilities"], sorted(json.loads(source)["capabilities"]))
+            self.assertNotIn("command", entry)
+            self.assertNotIn("archive", entry)
+
+        codex = report["declared_providers"]["codex"]
+        self.assertEqual(codex["default_effort"], "high")
+        self.assertEqual(codex["read_only_tools"], "workspace_read")
+        self.assertEqual(codex["fork_recovery_requires"], ["go", "python3"])
+        self.assertNotIn("reasoning_efforts", codex)
+        claude = report["declared_providers"]["claude"]
+        self.assertEqual(claude["reasoning_efforts"], ["low", "medium", "high", "xhigh", "max"])
+        self.assertEqual(claude["requires"], ["claude", "python3"])
+        self.assertEqual(claude["read_only_tools"], "disabled")
+        self.assertNotIn("default_effort", claude)
+
+    def write_resolver(self, directory, package, contents, copies=1, linked=False):
+        archive = directory / f"dockpipe-resolver-{package}-0.1.0.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            for _ in range(copies):
+                member = tarfile.TarInfo(f"resolvers/{package}/assets/agents-provider.json")
+                if linked:
+                    member.type = tarfile.SYMTYPE
+                    member.linkname = "other.json"
+                    bundle.addfile(member)
+                else:
+                    member.size = len(contents)
+                    bundle.addfile(member, io.BytesIO(contents))
+        return archive
+
+    def test_report_verifies_both_packaged_descriptors_and_records_archive_hashes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            inventory = parity.load_inventory()
+            source = parity.qualification_report(inventory, schema_checked=False)
+            expected = {}
+            for provider, descriptor in source["declared_providers"].items():
+                path = parity.REPOSITORY_ROOT / descriptor["path"]
+                archive = self.write_resolver(directory, path.parents[1].name, path.read_bytes())
+                expected[provider] = {"name": archive.name, "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
+            report = parity.qualification_report(inventory, schema_checked=False, resolver_dir=directory)
+            for provider, descriptor in report["declared_providers"].items():
+                self.assertEqual(descriptor["archive"], expected[provider])
+
+            claude = directory / expected["claude"]["name"]
+            claude.rename(directory / "dockpipe-resolver-other-0.1.0.tar.gz")
+            with self.assertRaisesRegex(ValueError, "Expected one claude-cli"):
+                parity.qualification_report(inventory, schema_checked=False, resolver_dir=directory)
+
+    def test_packaged_descriptor_requires_exactly_one_regular_matching_member(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            cases = (
+                (0, False, b"{}"),
+                (2, False, b"{}"),
+                (1, True, b""),
+                (1, False, b"[]"),
+            )
+            for copies, linked, contents in cases:
+                with self.subTest(copies=copies, linked=linked, contents=contents):
+                    self.write_resolver(directory, "claude-cli", contents, copies, linked)
+                    with self.assertRaises(ValueError):
+                        parity.check_packaged_descriptor(directory, "claude-cli", b"{}")
+            (directory / "dockpipe-resolver-claude-cli-0.2.0.tar.gz").touch()
+            with self.assertRaisesRegex(ValueError, "found 2"):
+                parity.check_packaged_descriptor(directory, "claude-cli", b"{}")
+
+    def test_report_rejects_ambiguous_capability_declarations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json"
+            path.parent.mkdir(parents=True)
+            descriptor = {"id": "codex", "v": 1, "capabilities": ["resume", "resume"]}
+            path.write_text(json.dumps(descriptor), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid capabilities"):
+                parity.qualification_report(parity.load_inventory(), schema_checked=False, repository_root=root)
+
+    def test_missing_anchor_and_unverified_native_claim_fail_the_checker(self):
+        inventory = parity.load_inventory()
+        row = next(item for item in inventory["protocol"] if item["status"] == "implemented")
+        row["anchors"] = []
+        inventory["reference"]["native_ui_parity"] = "verified"
+        errors = parity.check_evidence(inventory)
+        self.assertIn(f"{row['id']}: implemented route has no source anchor", errors)
+        self.assertIn("Native parity requires a reviewed qualification artifact", errors)
+
     def test_experimental_notifications_cannot_be_claimed_as_stable(self):
         inventory = parity.load_inventory()
         notification = next(
@@ -62,6 +165,19 @@ class ParityTests(unittest.TestCase):
             "ServerNotification:thread/settings/updated: experimental notification requires version-gated status",
             parity.check_notification_gates(inventory),
         )
+
+    def test_one_shot_file_search_does_not_qualify_session_notifications(self):
+        inventory = parity.load_inventory()
+        rows = {row["id"]: row for row in inventory["protocol"]}
+        self.assertEqual(rows["ClientRequest:fuzzyFileSearch"]["status"], "implemented")
+        for operation in ("sessionUpdated", "sessionCompleted"):
+            key = f"ServerNotification:fuzzyFileSearch/{operation}"
+            self.assertEqual(rows[key]["status"], "version-gated")
+            rows[key]["status"] = "implemented"
+            self.assertIn(
+                f"{key}: experimental session requires version-gated status",
+                parity.check_notification_gates(inventory),
+            )
 
     def test_codex_upgrade_requires_notification_gate_review(self):
         inventory = parity.load_inventory()

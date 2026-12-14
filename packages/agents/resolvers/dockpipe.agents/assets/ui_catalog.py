@@ -37,12 +37,14 @@ FILTERABLE_SNAPSHOTS = {
 
 SNAPSHOT_SECTIONS = {
     *FILTERABLE_SNAPSHOTS,
-    "usage", "account_tokens", "model_provider_capabilities", "config_requirements", "permission_profiles", "hooks", "mcp_status",
+    "windows_readiness",
+    "usage", "account_tokens", "model_provider_capabilities", "config_requirements", "permission_profiles", "hooks", "mcp_status", "mcp_resources",
 }
 
 CATALOG_SECTIONS = {
     "config_requirements": "Managed requirements",
     "permission_profiles": "Permission profiles",
+    "windows_readiness": "Windows sandbox readiness",
     "feature_flags": "Feature flags",
     "hooks": "Hooks",
     "models": "Models and reasoning",
@@ -56,6 +58,7 @@ CATALOG_SECTIONS = {
     "plugins": "Plugins",
     "mcp": "MCP servers",
     "mcp_status": "Check MCP server status…",
+    "mcp_resources": "List MCP resources…",
 }
 EFFORT_LABELS = {
     "": "Provider default",
@@ -138,6 +141,14 @@ class ProviderCatalogDialog(QDialog):
         if section in SNAPSHOT_SECTIONS:
             self.entries.hide()
             self.details.setAccessibleName("Provider usage snapshot")
+        if section == "mcp_resources":
+            self.details.setAccessibleName("MCP resources and templates")
+            scope = plain_label(
+                "Server-reported names only. An empty list does not establish whether servers are reachable.",
+                "muted",
+            )
+            scope.setWordWrap(True)
+            layout.insertWidget(1, scope)
         if section == "mcp_status":
             self.details.setAccessibleName("MCP server status")
             scope = plain_label(
@@ -166,6 +177,14 @@ class ProviderCatalogDialog(QDialog):
             self.snapshot_filter.textChanged.connect(self._filter_snapshot)
             layout.insertWidget(2, self.snapshot_filter)
             scope = plain_label(explanation, "muted")
+            scope.setWordWrap(True)
+            layout.insertWidget(1, scope)
+        if section == "windows_readiness":
+            self.details.setAccessibleName("Windows sandbox readiness")
+            scope = plain_label(
+                "Ready means the provider can use its Windows sandbox. "
+                "This check does not show whether the current chat uses it or start setup.", "muted"
+            )
             scope.setWordWrap(True)
             layout.insertWidget(1, scope)
         if section == "permission_profiles":

@@ -34,6 +34,14 @@ advertised for the model, including `none` and `minimal` where available. With n
 explicit effort, the adapter requires the pinned `high` default to be
 advertised for the selected model. A native thread can be resumed for a new prompt
 when this adapter has verified its idle state in the same workspace and policy.
+With `ToolProgress`, the active thread and turn can report changes to
+the buffering indicator and one nonempty model verification notice.
+Model names, suggested alternatives, verification values and reasons
+are omitted. These notifications never select a model or grant access.
+A `model/rerouted` event or reroute flag still disconnects the resolver.
+The bridge reports an unknown outcome for an attempted turn even if
+the notification arrives before the turn acknowledgement.
+
 The ordinary frame limit is 1 MiB. A stable thread resume response can
 carry up to 16 MiB including prior turns. The resolver discards that history
 before validating the remaining metadata against the ordinary limit. Larger
@@ -47,6 +55,19 @@ claim at the prompt write boundary. If the transport confirms that no write
 started, the bridge restores the prior claim after any pending commit finishes.
 If cleanup exceeds the shutdown deadline, it reports lost continuation.
 A timeout during the write leaves delivery uncertain and closes the session.
+During an active turn, a validated `account/updated` or
+`account/login/completed` notification keeps the disconnect behavior
+and reports a fixed reminder to check the account. These process-wide
+notices cannot confirm ownership of the session. The bridge drops the
+login ID, sign-in result, error text, authentication mode and plan. It
+does not refresh account information, sign in or retry the prompt.
+
+During an active turn, a matching `thread/closed` or `thread/deleted`
+notification disconnects the session with a distinct unknown-outcome
+message. The bridge does not infer completion, retry or publish a resumable
+successor from either notice. Malformed and unrelated notices still fail
+without attributing a closure or deletion to the user's thread.
+
 After dispatch, a successor claim requires a terminal event, a correlated idle
 notification, and a confirmed clean child shutdown. The bridge syncs a
 recoverable successor before retiring its consumed predecessor. If retirement
@@ -103,9 +124,23 @@ The empty object signals stale catalog data. The client shows one
 refresh reminder per process on an accepted turn. Inspection clients
 opt out. The notice does not trigger a lookup or run a skill.
 
+With `ToolProgress`, the bridge displays the unstable 0.144.1
+`item/autoApprovalReview/started` and `item/autoApprovalReview/completed`
+notifications for the active thread and turn. It numbers reviews by first
+observation and matches the review ID, start time, optional target and
+action digest. Multiple reviews can share a target. Completion requires
+the agent decision source and can arrive without a start. Repeated statuses
+are suppressed. Conflicting outcomes, changed bindings or more than 128
+distinct reviews in one turn disconnect the stream. No review updates
+the pending user decision, tool result or terminal turn status.
+
 With `ToolProgress`, the stable client subscribes to `warning`. A session
 warning waits for the first accepted turn. A targeted warning requires
-the active thread. The bridge shows at most one of each per process.
+the active thread. A `guardianWarning` requires the active thread even
+when ordinary warnings have no target. A `windows/worldWritableWarning`
+belongs to the process and can arrive at startup. The bridge preserves
+only the warning category and emits each label at most once per process.
+It omits messages and sample paths and makes no approval decisions.
 An `error` needs the active thread and turn. Only fixed categories and
 a positive provider retry indication appear in chat. Repeated identical
 labels in a turn are suppressed. All events still count against the
@@ -278,6 +313,18 @@ A writable turn can also emit a non-secret `question` with an opaque `id`,
 either a listed `choice` ID or, when the list is empty, nonblank `text` up to
 4096 UTF-8 bytes. The `answer_received` event acknowledges dispatch.
 
+A writable turn can use the same single-choice exchange for
+`mcpServer/elicitation/request`. The active MCP tool, server, thread and
+turn must match. Only a form with exactly one required string enum and
+no extra constraints or non-null metadata is supported. The message must
+be printable, normalized and at most 200 UTF-8 bytes. Server, tool, field
+and up to 14 distinct values use 1–64 ASCII letters, digits, underscores,
+dots or hyphens without a leading dot or hyphen. The host displays the
+server and tool before the untrusted message. The first two options
+decline or cancel without content. Other options identify the exact value
+sent back to the server. A host must never preselect an answer.
+Uncorrelated requests, URL mode and unsupported shapes fail closed.
+
 For a writable turn, a host can also request `question_forms: true` on
 `start`. A batch of two to eight questions arrives as one `question`
 with a request `id` and ordered `fields`. A single choice question that
@@ -290,8 +337,16 @@ The bridge checks the entire form before mapping it to one native reply.
 Question and option identifiers from Codex stay inside the supervisor.
 A host without form support never receives a partial batch.
 
-Secret prompts are unsupported. Stopping
-a pending question never fabricates a response. The adapter respects the
+Secret prompts are unsupported. Stopping an unanswered question withdraws
+the local prompt and requests `turn/interrupt` for the active thread and
+turn. The adapter sends no answer. Codex may forward a cancellation to
+an MCP tool. A matching `serverRequest/resolved` can retire this question
+once, before or after the interrupted turn notification. Neither that
+event nor the interrupt acknowledgement establishes
+cancellation without the correlated interrupted terminal event. An answer
+already in flight retains its bounded delivery and resolution checks.
+
+The adapter respects the
 native configuration. In Codex CLI 0.144.1, `codex features list` reports
 `default_mode_request_user_input` under development and off by default.
 
@@ -416,6 +471,7 @@ untouched.
 | `models` | Visible model IDs, default marker, input types and advertised reasoning efforts |
 | `hooks` | Read-only `hooks/list` for the exact workspace. One summary with warning and error counts and up to 63 hooks. Reports event, handler type, source, enabled and managed state, trust and timeout. Rejects oversized snapshots. Omits paths, commands, matchers, identifiers and raw diagnostics. |
 | `feature_flags` | Feature keys, stage, current and default settings from `experimentalFeature/list` without a thread ID. Requires a complete response of up to 256 flags. Omits descriptions, display names and announcements. |
+| `windows_readiness` | Read-only `windowsSandbox/readiness`. Only ready, not configured or update required. Codex returns not configured on other platforms. The check does not start setup or establish a thread’s effective policy. |
 | `permission_profiles` | Workspace profile identifiers and selection eligibility from `permissionProfile/list`. Only complete lists of up to 64 profiles with supported IDs are shown. Descriptions and policy contents are omitted. |
 | `config_requirements` | Selected managed approval, sandbox, web search, hooks, remote control, appshot and residency requirements from `configRequirements/read`. Excludes profile names, model rules, feature maps and granular policy details. |
 | `model_provider_capabilities` | Provider-wide support for image generation, namespaced tools and web search |
@@ -425,6 +481,7 @@ untouched.
 | `skills` | Skill names and enabled state for the current workspace |
 | `skill_choices` | Up to 64 enabled, unambiguous choices for a single prompt |
 | `mcp` | Configured server names and enabled state from Codex configuration |
+| `mcp_resources` | Separately confirmed `mcpServerStatus/list` with `full` detail. Same startup and connection risks as the status check. Returns at most 64 combined resource and template names with server labels and transient row IDs. Rejects pagination, oversized lists and nonprintable or empty names or names exceeding 128 UTF-8 bytes. Omits URI fields and descriptions. |
 | `mcp_status` | Explicit `mcpServerStatus/list` with `toolsAndAuthOnly`. This may start configured processes or contact services with existing sign-in information. Request only after confirmation. Returns up to 64 server names, reported authentication and tool counts. Rejects incomplete pages. |
 | `plugins` | Configured plugin names and enabled state. Marketplace numbers distinguish same-named plugins within a snapshot. Marketplace names and paths stay private. |
 | `threads` | Up to 32 current threads in the exact workspace, newest update first |
@@ -515,7 +572,7 @@ display may exceed 64 entries. A conflicting default mirror or invalid
 window rejects the snapshot. Missing reset times stay blank.
 Only a reported limit reason produces a notice. A rounded percentage alone
 cannot establish why a request failed. MCP connection health, tool execution,
-resource browsing, marketplace inventory and interactive sign-in are outside
+reading resource contents, marketplace inventory and interactive sign-in are outside
 this inspection interface. [Codex App Server protocol](https://developers.openai.com/codex/app-server)
 
 For `threads` and `archived_threads`, an optional `search` of up to 256 UTF-8
@@ -615,8 +672,11 @@ The optional `workspace_files` capability enables file-path lookup with
 of up to 256 UTF-8 bytes. Native fuzzy matching ranks filenames and paths.
 The request supplies the exact workspace as its only search root. Results
 contain IDs such as `file-1` and slash-separated paths relative to that root.
-Directory matches, stale entries, links, and filenames unsuitable for portable
-display are omitted while valid matches retain their rank. For example,
+The picker skips results under the workspace root's `bin/.dockpipe/` runtime
+directory before assigning result numbers. This filters the ranked provider
+response and does not change the provider's search root or result limit.
+Directory matches, stale entries, links and filenames unsuitable for portable
+display are omitted while valid matches retain their order. For example,
 the Unix name `draft:note.md` is omitted. Containment checks take precedence
 over display filtering. A path beginning with an ASCII letter followed by a
 colon, such as `a:b.md`, is treated as a drive-qualified path even on Unix

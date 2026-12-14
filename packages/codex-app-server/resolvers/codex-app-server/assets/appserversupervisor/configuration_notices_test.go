@@ -6,6 +6,43 @@ import (
 	"testing"
 )
 
+func TestAccountNoticesRequireAnActiveTurnAndStableShape(t *testing.T) {
+	s := &Supervisor{
+		started:        true,
+		initialized:    true,
+		initialization: InitializationConfig{StableWire: true},
+	}
+	const update = "account/updated"
+	const login = "account/login/completed"
+	if reason := s.handleNotification(update, json.RawMessage(`{}`)); reason != DisconnectLifecycleRejected {
+		t.Fatalf("idle account notice = %q", reason)
+	}
+	s.lifecycle.active = true
+	for _, test := range []struct {
+		method string
+		body   string
+		want   DisconnectReason
+	}{
+		{update, `{}`, DisconnectAccountNotice},
+		{update, `{"authMode":null,"planType":null}`, DisconnectAccountNotice},
+		{update, `{"authMode":"chatgpt","planType":"unknown"}`, DisconnectAccountNotice},
+		{update, `{"authMode":"future"}`, DisconnectUnsupportedSchema},
+		{update, `{"planType":"private"}`, DisconnectUnsupportedSchema},
+		{update, `{"planType":3}`, DisconnectMalformedEnvelope},
+		{update, `{"extra":null}`, DisconnectMalformedEnvelope},
+		{login, `{"success":true,"loginId":null,"error":null}`, DisconnectAccountNotice},
+		{login, `{"success":false}`, DisconnectAccountNotice},
+		{login, `{"success":null}`, DisconnectMalformedEnvelope},
+		{login, `{}`, DisconnectMalformedEnvelope},
+		{login, `{"success":true,"loginId":3}`, DisconnectMalformedEnvelope},
+		{login, `{"success":false,"error":{}}`, DisconnectMalformedEnvelope},
+	} {
+		if got := s.handleNotification(test.method, json.RawMessage(test.body)); got != test.want {
+			t.Errorf("%s %s = %q, want %q", test.method, test.body, got, test.want)
+		}
+	}
+}
+
 func TestSkillsChangedWaitsForAcceptedTurnAndCoalesces(t *testing.T) {
 	var activity []TransientActivity
 	s := &Supervisor{

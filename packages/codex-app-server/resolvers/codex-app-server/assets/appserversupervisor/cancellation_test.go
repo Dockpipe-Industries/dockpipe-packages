@@ -230,6 +230,39 @@ func TestLateInterruptErrorPreservesCompletedTurn(t *testing.T) {
 	}
 }
 
+func TestCancellationCannotWithdrawExpiredOrSubmittedQuestions(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		inFlight  bool
+		expired   bool
+		remaining time.Duration
+	}{
+		{name: "submitted", inFlight: true, remaining: time.Minute},
+		{name: "expired", expired: true, remaining: time.Minute},
+		{name: "deadline elapsed before callback", remaining: -time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, _, _, _, turn := startEventTurn(t)
+			client, _ := s.lifecycleReady()
+			before := protocolRequestID(client)
+			s.mu.Lock()
+			s.initialization.StableWire = true
+			s.state = providersession.StateWaitingForUserInput
+			s.lifecycle.pending = &pendingRequest{
+				kind:             pendingUserInput,
+				decisionInFlight: test.inFlight,
+				expired:          test.expired,
+				expiresAt:        time.Now().Add(test.remaining),
+			}
+			s.mu.Unlock()
+			err := s.Cancel(context.Background(), cancellationIntent(turn))
+			if !errors.Is(err, ErrCancellationRejected) || protocolRequestID(client) != before {
+				t.Fatalf("invalid question withdrawal issued an interrupt or returned %v", err)
+			}
+		})
+	}
+}
+
 func TestCancellationKeepsConnectionWhenExactTurnHasPendingApproval(t *testing.T) {
 	s, _, _, _, turn := startEventTurn(t)
 	s.mu.Lock()
