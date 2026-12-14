@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from backend import DETACHED_REVIEW_CAPABILITIES, ImageSendTarget, PartialStartError, SkillReview, WorkerSettings, unsupported_saved_settings
+from diff_edit import selected_section, workspace_candidate
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
 from ui_summary import confirm_summary
 from ui_activity_preview import ActivityPreviewDialog, activity_previews
@@ -1619,9 +1620,19 @@ class ConversationWindow(AgentsSurface):
         def edit_file(preview, number, reverse, hunk):
             check_target(preview)
             args = (target[1], preview.writable_run, preview.body)
+            section = selected_section(preview.body, number)
+            candidate = workspace_candidate(Path(target[0]), section)
+            workspace_path = None
+            if candidate and hunk is None:
+                choice = dialog.choose_file_path(section.path, candidate)
+                if choice is None:
+                    return None
+                check_target(preview)
+                if choice == candidate:
+                    workspace_path = candidate
 
             def prepare(_):
-                return self.backend.review_diff(*args, number, reverse, hunk=hunk)
+                return self.backend.review_diff(*args, number, reverse, hunk=hunk, workspace_path=workspace_path)
 
             def save():
                 check_target(preview)

@@ -1,7 +1,7 @@
 """Plan one file change and publish it through Dockpipe's Files service."""
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -63,6 +63,29 @@ class DiffReview:
     run: str
     section: int
     hunk: int | None = None
+    workspace_path: str | None = None
+
+
+def workspace_candidate(workspace, section):
+    """Offer one exact workspace prefix removal for a fully indexed text edit."""
+    if not workspace.is_absolute() or section.action != "write" or not section.blobs:
+        return None
+
+    parts = relative_parts(section.path)
+    root = workspace.parts[1:]
+    matches = [
+        count for count in range(1, min(len(root), len(parts) - 1) + 1)
+        if tuple(parts[:count]) == root[-count:]
+    ]
+    if len(matches) != 1:
+        return None
+
+    candidate = "/".join(parts[matches[0]:])
+    try:
+        _check_path(candidate)
+    except ValueError:
+        return None
+    return candidate
 
 
 def _check_path(path):
@@ -391,7 +414,7 @@ def _blob_id(content, *, sha256=False):
     return hashlib.sha1(header + content, usedforsecurity=False).hexdigest()
 
 
-def plan_edit(section, content, reverse, *, hunk=None):
+def plan_edit(section, content, reverse, *, hunk=None, verify_blobs=False):
     path, destination_path = section.paths(reverse)
     lines = section.lines
     action = section.operation(reverse)
@@ -422,7 +445,7 @@ def plan_edit(section, content, reverse, *, hunk=None):
     ]
     cursor = 0
     full_index = section.blobs is not None and hunk is None
-    check_blobs = action == "move_edit"
+    check_blobs = verify_blobs or action == "move_edit"
     if hunk is None:
         changes = _hunks(lines, full_index=full_index)
     else:
@@ -493,8 +516,13 @@ def _files(workspace, action, path, **fields):
     return record
 
 
-def prepare_edit(workspace, body, number, reverse, *, hunk=None):
+def prepare_edit(workspace, body, number, reverse, *, hunk=None, workspace_path=None):
     section = selected_section(body, number)
+    if workspace_path is not None:
+        if hunk is not None or workspace_path != workspace_candidate(workspace, section):
+            raise ValueError("Select a complete indexed edit and confirm its workspace path again.")
+        section = replace(section, path=workspace_path)
+
     if section.operation(reverse) == "create":
         # Only the exclusive create can determine absence at publication time.
         return plan_edit(section, b"", reverse, hunk=hunk)
@@ -503,7 +531,10 @@ def prepare_edit(workspace, body, number, reverse, *, hunk=None):
     content = record.get("content", "")
     if not isinstance(content, str):
         raise ValueError("Invalid file contents.")
-    edit = plan_edit(section, base64.b64decode(content, validate=True), reverse, hunk=hunk)
+    edit = plan_edit(
+        section, base64.b64decode(content, validate=True), reverse,
+        hunk=hunk, verify_blobs=workspace_path is not None,
+    )
     if record.get("revision") != edit.revision:
         raise ValueError("The file revision did not match the read. Reopen the preview.")
     return edit

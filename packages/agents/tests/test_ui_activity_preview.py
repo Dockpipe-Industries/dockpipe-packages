@@ -174,7 +174,7 @@ class ActivityPreviewTests(unittest.TestCase):
             preview = dialog.previews[0]
             prepare, save = dialog.edit_file(preview, 1, True, 1)
             prepare(None)
-            backend.review_diff.assert_called_once_with(cid, worker["id"], body, 1, True, hunk=1)
+            backend.review_diff.assert_called_once_with(cid, worker["id"], body, 1, True, hunk=1, workspace_path=None)
             update["text"] = "Diff update\n+Replacement"
             with self.assertRaisesRegex(ValueError, "update changed"):
                 save()
@@ -514,6 +514,35 @@ class ActivityPreviewTests(unittest.TestCase):
             QTest.qWait(10)
         self.assertEqual(dialog.result(), dialog.DialogCode.Accepted)
         self.assertEqual(written, [review])
+
+    def test_workspace_path_prompt_defaults_to_cancel_and_requires_an_explicit_choice(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        dialog = ActivityPreviewDialog(activity_previews([
+            {"role": "tool", "provider": "codex", "text": "Diff update\n+Example"},
+        ], {}), None)
+        self.addCleanup(dialog.close)
+        displayed = []
+
+        def choose():
+            prompt = QApplication.activeModalWidget()
+            if not isinstance(prompt, QMessageBox):
+                return
+            displayed.append((prompt.text(), prompt.defaultButton() == prompt.button(QMessageBox.StandardButton.Cancel)))
+            for button in prompt.buttons():
+                if button.text() == "Remove prefix":
+                    button.click()
+                    return
+            prompt.reject()
+
+        QTimer.singleShot(0, choose)
+        self.assertEqual(dialog.choose_file_path("sample/docs/a", "docs/a"), "docs/a")
+        text, default_cancel = displayed[0]
+        self.assertIn("sample/docs/a", text)
+        self.assertIn("Without workspace prefix\ndocs/a", text)
+        self.assertTrue(default_cancel)
+        QTimer.singleShot(0, lambda: QApplication.activeModalWidget().reject())
+        self.assertIsNone(dialog.choose_file_path("sample/docs/a", "docs/a"))
 
     def test_read_only_run_cannot_offer_editing(self):
         messages = [

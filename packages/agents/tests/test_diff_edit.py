@@ -35,6 +35,14 @@ index 7898192..6178079 100644
 -a
 +b
 '''.replace(r'\t', '\t')
+WORKSPACE_EDIT = """diff --git a/project/note.txt b/project/note.txt
+index 3367afdbbf91e638efe983616377c60477cc6612..3e757656cf36eca53338e520d134963a44f793f8
+--- a/project/note.txt
++++ b/project/note.txt
+@@ -1 +1 @@
+-old
++new
+"""
 INDEXED_LINES = """diff --git a/note.txt b/note.txt
 index 8b05eaec0a58845cf3ade46832033cb5bf618b99..19885a5b6468e74537b3f959f0ea35e24f9a6100 100644
 --- a/note.txt
@@ -116,6 +124,26 @@ AFTER = "keep\nnew\ncafé\nuntouched\ndone\nno newline".encode()
 
 
 class DiffPlanTests(unittest.TestCase):
+    def test_workspace_prefix_must_match_exactly_once_and_keep_the_remaining_path(self):
+        root = Path.cwd().anchor
+        workspace = Path(root) / "outer" / "project"
+        for prefix, expected in (
+            ("project", "notes/note.txt"),
+            ("outer/project", "notes/note.txt"),
+            ("other/project", None),
+            ("project-two", None),
+            ("outer", None),
+        ):
+            body = WORKSPACE_EDIT.replace("project/note.txt", f"{prefix}/notes/note.txt")
+            self.assertEqual(diff_edit.workspace_candidate(workspace, selected_section(body, 1)), expected)
+
+        ambiguous = selected_section(WORKSPACE_EDIT.replace("project/", "project/project/"), 1)
+        self.assertIsNone(diff_edit.workspace_candidate(workspace / "project", ambiguous))
+        unindexed = selected_section(BODY.replace("note.txt", "project/note.txt"), 1)
+        self.assertIsNone(diff_edit.workspace_candidate(workspace, unindexed))
+        move = selected_section(MOVE_EDIT.replace("src.txt", "project/src.txt"), 1)
+        self.assertIsNone(diff_edit.workspace_candidate(workspace, move))
+
     def test_quoted_file_headers_require_matching_utf8_and_preserve_patch_bytes(self):
         body = QUOTED.replace("+b\n", r"+\303\251" + "\n")
         self.assertEqual(diff_edit.reported_files(body), ("Edit · café notes.txt",))
@@ -426,6 +454,43 @@ class DiffWorkspaceTests(unittest.TestCase):
             self.backend.append(self.rid, "tool", "Diff update\n" + BODY)
             self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (self.rid,))
         self.target = (self.cid, self.rid, BODY)
+
+    def test_workspace_prefix_choice_is_bound_to_both_versions_and_rechecked_on_save(self):
+        reported = self.workspace / "project" / "note.txt"
+        reported.parent.mkdir()
+        reported.write_bytes(b"old\n")
+        self.file.write_bytes(b"old\n")
+        with self.backend.db:
+            self.backend.append(self.rid, "tool", "Diff update\n" + WORKSPACE_EDIT)
+        args = self.cid, self.rid, WORKSPACE_EDIT
+        original = self.backend.review_diff(*args, 1, False)
+        self.assertEqual(original.edit.path, "project/note.txt")
+
+        reviewed = self.backend.review_diff(*args, 1, False, workspace_path="note.txt")
+        self.assertEqual(reviewed.edit.path, "note.txt")
+        self.assertIn("+++ b/note.txt", reviewed.edit.preview)
+        self.file.write_bytes(b"old\nextra\n")
+        with self.assertRaisesRegex(ValueError, "complete file"):
+            self.backend.save_diff(*args, reviewed)
+        self.assertEqual(self.file.read_bytes(), b"old\nextra\n")
+        self.file.write_bytes(b"old\n")
+        for reverse, expected in ((False, b"new\n"), (True, b"old\n")):
+            review = self.backend.review_diff(*args, 1, reverse, workspace_path="note.txt")
+            self.backend.save_diff(*args, review)
+            self.assertEqual(self.file.read_bytes(), expected)
+            self.assertEqual(reported.read_bytes(), b"old\n")
+
+    def test_workspace_prefix_choice_rejects_other_targets_hunks_and_wrong_output(self):
+        with patch.object(diff_edit, "_files") as read:
+            for target, hunk in (("other.txt", None), ("../note.txt", None), ("note.txt", 1)):
+                with self.assertRaises(ValueError):
+                    prepare_edit(self.workspace, WORKSPACE_EDIT, 1, False, hunk=hunk, workspace_path=target)
+            read.assert_not_called()
+
+        self.file.write_bytes(b"old\n")
+        with self.assertRaisesRegex(ValueError, "complete file"):
+            prepare_edit(self.workspace, WORKSPACE_EDIT.replace("+new", "+different"), 1, False, workspace_path="note.txt")
+        self.assertEqual(self.file.read_bytes(), b"old\n")
 
     def test_quoted_move_edit_and_rename_round_trip_refuse_occupied_destinations(self):
         source = self.workspace / "before file.txt"

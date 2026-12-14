@@ -1266,11 +1266,11 @@ class Backend(History):
             raise ValueError("Choose the last diff from this turn and review it again.")
         return self.preference("writer_generation")
 
-    def review_diff(self, cid, rid, body, number, reverse, *, hunk=None):
+    def review_diff(self, cid, rid, body, number, reverse, *, hunk=None, workspace_path=None):
         with self.lock:
             generation = self._check_diff(cid, rid, body)
-        edit = prepare_edit(self.workspace, body, number, reverse, hunk=hunk)
-        return DiffReview(edit, generation, cid, rid, number, hunk)
+        edit = prepare_edit(self.workspace, body, number, reverse, hunk=hunk, workspace_path=workspace_path)
+        return DiffReview(edit, generation, cid, rid, number, hunk, workspace_path)
 
     def save_diff(self, cid, rid, body, review):
         if review.conversation != cid or review.run != rid:
@@ -1285,7 +1285,10 @@ class Backend(History):
             finished = threading.Event()
             self._file_writer = finished
         try:
-            current = prepare_edit(self.workspace, body, review.section, review.edit.reverse, hunk=review.hunk)
+            current = prepare_edit(
+                self.workspace, body, review.section, review.edit.reverse,
+                hunk=review.hunk, workspace_path=review.workspace_path,
+            )
             if current != review.edit:
                 raise ValueError("The file changed. Review the new contents before saving.")
             publish_edit(self.workspace, current)

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
+    QMessageBox,
     QPlainTextEdit,
     QSplitter,
     QStackedWidget,
@@ -411,6 +412,31 @@ class ActivityPreviewDialog(QDialog):
         self.apply_file.setVisible(editable)
         self.revert_file.setVisible(editable)
 
+    def choose_file_path(self, reported, candidate):
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle("Choose a file to check")
+        prompt.setTextFormat(Qt.TextFormat.PlainText)
+        prompt.setText(
+            "The reported path starts with the workspace folder. Which path should Dockpipe Files check?\n\n"
+            f"Reported path\n{reported}\n\n"
+            f"Without workspace prefix\n{candidate}\n\n"
+            "The shorter path requires both file versions to match the diff. You’ll review before saving."
+        )
+        original = prompt.addButton("Use reported path", QMessageBox.ButtonRole.ActionRole)
+        shorter = prompt.addButton("Remove prefix", QMessageBox.ButtonRole.ActionRole)
+        cancel = prompt.addButton(QMessageBox.StandardButton.Cancel)
+        prompt.setDefaultButton(cancel)
+        prompt.setEscapeButton(cancel)
+        try:
+            prompt.exec()
+            if prompt.clickedButton() == original:
+                return reported
+            if prompt.clickedButton() == shorter:
+                return candidate
+            return None
+        finally:
+            prompt.deleteLater()
+
     def _edit(self, reverse):
         preview = self.previews[self.selector.currentIndex()]
         number, hunk = self._edit_target()
@@ -419,7 +445,10 @@ class ActivityPreviewDialog(QDialog):
         if self._requires_whole_file(number, hunk):
             return
         try:
-            prepare, save = self.edit_file(preview, number, reverse, hunk)
+            operations = self.edit_file(preview, number, reverse, hunk)
+            if operations is None:
+                return
+            prepare, save = operations
         except ValueError as error:
             self.notice.setText(str(error))
             return

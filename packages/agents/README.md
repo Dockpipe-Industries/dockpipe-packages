@@ -585,6 +585,15 @@ Choose **File N · Hunk M** in the passage list for **Apply hunk…** or
 diff or press Enter on that line to select it. Selection alone never
 writes a file. Freehand selections are for quotes only.
 
+Outside Git, Codex may include the workspace folder in a reported path.
+When a whole-file text edit carries both full Git blob IDs and one unambiguous
+workspace prefix, choose **Use reported path** or **Remove prefix** before
+Dockpipe Files reads the file. Cancel leaves both paths untouched. Choosing
+the shorter path requires the complete original and resulting file contents
+to match the recorded IDs, including when reverting. The choice applies only
+to this review. Hunk edits, moves, creations and deletions always use the
+reported paths.
+
 Check the file path, direction and lines in the confirmation dialog.
 The line totals and colors show what the selected operation will add and
 remove, including when reverting. For a file with multiple hunks, **Jump to
