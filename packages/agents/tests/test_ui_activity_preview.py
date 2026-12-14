@@ -4,7 +4,7 @@ from concurrent.futures import Future
 import unittest
 
 from test_ui_surfaces import FakeBackend
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -77,6 +77,162 @@ class ActivityPreviewTests(unittest.TestCase):
         self.assertEqual(versioned.steps, (("Pending", "Test"),))
         self.assertEqual(legacy.body, f"{explanation}\n- [pending] Test")
         self.assertEqual(legacy.steps, ())
+
+    def test_transcript_links_open_the_exact_worker_update_after_newer_messages(self):
+        backend = FakeBackend()
+        cid = backend.create(draft="Keep this draft")
+        rows = backend.history[cid] = [
+            dict(role="assistant", provider="codex", text="Diff update\nLiteral text"),
+            dict(role="tool", provider="claude", text="Plan update\nLiteral text"),
+        ]
+        chat = create_window(backend, "chat", cid)
+        self.addCleanup(chat.close)
+        chat.show()
+        self.app.processEvents()
+        document = chat.transcript.document()
+        self.assertFalse(document.find("Diff update").charFormat().isAnchor())
+        self.assertFalse(document.find("Plan update").charFormat().isAnchor())
+
+        worker = dict(role="tool", provider="codex", parent="lead", worker_number=2, run="second")
+        rows.append(dict(worker, text="Diff update\n+Worker two"))
+        chat.refresh()
+        link = document.find("Diff update", document.find("Literal text")).charFormat().anchorHref()
+        self.assertTrue(link)
+        self.assertFalse(document.find("+Worker two").charFormat().isAnchor())
+        rows.extend([
+            dict(worker, text="Plan update v1\n- [completed] Test"),
+            dict(worker, text="Diff update\n+Later"),
+        ])
+        chat.refresh()
+        opened = []
+
+        def inspect():
+            dialog = QApplication.activeModalWidget()
+            if isinstance(dialog, ActivityPreviewDialog):
+                opened.append((dialog.selector.currentText(), dialog.diff.toPlainText()))
+                dialog.reject()
+
+        QTimer.singleShot(0, inspect)
+        chat.transcript.anchorClicked.emit(QUrl(link))
+        self.assertEqual(opened, [("Diff update 1 · codex · Worker 2", "+Worker two")])
+        self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
+        self.assertFalse(backend.calls)
+
+    def test_large_diff_collapses_in_chat_but_find_and_review_keep_the_patch(self):
+        backend = FakeBackend()
+        cid = backend.create(draft="Keep this draft")
+        patch = "+detail\n" * 8 + "+last change"
+        rows = backend.history[cid] = [
+            dict(role="tool", provider="codex", text="Diff update\n" + patch),
+            dict(role="assistant", provider="codex", text="Ready for review."),
+        ]
+        chat = create_window(backend, "chat", cid)
+        self.addCleanup(chat.close)
+        chat.show()
+        self.app.processEvents()
+        transcript = chat.transcript
+        document = transcript.document()
+        label = "Review patch (9 lines)"
+        compact_link = document.find(label).charFormat().anchorHref()
+        self.assertTrue(compact_link)
+        self.assertNotIn("+last change", transcript.toPlainText())
+        self.assertEqual(chat._activity_previews[0].body, patch)
+
+        transcript.setTextCursor(document.find("Ready for review"))
+        chat.find_transcript.trigger()
+        self.assertEqual(transcript.textCursor().selectedText(), "Ready for review")
+        self.assertIn(patch, transcript.toPlainText())
+        chat.transcript_search.query.setText("last change")
+        self.assertEqual(transcript.textCursor().selectedText(), "last change")
+        rows.append(dict(role="tool", provider="codex", text="Diff update\n+" + "z" * 480))
+        chat.refresh()
+        self.assertIn("z" * 480, transcript.toPlainText())
+        QTest.keyClick(chat.transcript_search.query, Qt.Key.Key_Escape)
+        self.app.processEvents()
+        self.assertNotIn("+last change", transcript.toPlainText())
+        self.assertIn("Review patch (1 line)", transcript.toPlainText())
+        self.assertNotEqual(document.find(label).charFormat().anchorHref(), compact_link)
+        self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
+        self.assertFalse(backend.calls)
+
+    def test_find_keeps_a_selected_reply_visible_when_the_patch_above_expands(self):
+        from ui_transcript import Transcript
+
+        transcript = Transcript(open_preview=lambda index: None)
+        self.addCleanup(transcript.close)
+        transcript.resize(530, 380)
+        transcript.show()
+        rows = [
+            dict(role="assistant", text="Before\n" * 60),
+            dict(role="tool", provider="codex", text="Diff update\n" + "+line\n" * 75),
+            dict(role="assistant", text="Selected reply\n" + "More\n" * 60),
+        ]
+        transcript.update_messages("chat", rows, {}, set())
+        self.app.processEvents()
+        match = transcript.document().find("Selected reply")
+        transcript.setTextCursor(match)
+        scroll = transcript.verticalScrollBar()
+        scroll.setValue(scroll.value() + transcript.cursorRect().top() - 280)
+        self.app.processEvents()
+        self.assertTrue(transcript.viewport().rect().intersects(transcript.cursorRect()))
+
+        for searching in (True, False):
+            transcript.set_searching(searching)
+            self.app.processEvents()
+            self.assertEqual(transcript.textCursor().selectedText(), "Selected reply")
+            self.assertTrue(transcript.viewport().rect().intersects(transcript.cursorRect()))
+
+    def test_compact_diff_thresholds_are_limited_to_linked_codex_updates(self):
+        from ui_transcript import Transcript
+
+        chat = Transcript(open_preview=lambda index: None)
+        full = Transcript()
+        self.addCleanup(chat.close)
+        self.addCleanup(full.close)
+        tool = dict(role="tool", provider="codex")
+        boundary = "+line\n" * 8
+        long_text = "Diff update\n" + "x" * 481
+        rows = [
+            dict(tool, text="Diff update\n" + boundary),
+            dict(tool, text="Diff update\n" + "y" * 480),
+            dict(tool, text=long_text),
+            dict(tool, role="assistant", text=long_text),
+            dict(tool, provider="claude", text=long_text),
+        ]
+        for view in (chat, full):
+            view.update_messages("chat", rows, {}, set())
+            self.assertIn(boundary, view.toPlainText())
+            self.assertIn("y" * 480, view.toPlainText())
+        self.assertEqual(chat.toPlainText().count(long_text), 2)
+        self.assertEqual(full.toPlainText().count(long_text), 3)
+        self.assertEqual(chat.toPlainText().count("Review patch"), 1)
+
+    def test_preview_links_expire_on_replacement_and_chat_switch(self):
+        from ui_transcript import Transcript
+
+        opened = []
+        transcript = Transcript(open_preview=opened.append)
+        self.addCleanup(transcript.close)
+        message = dict(role="tool", provider="codex", text="Plan update v1\n- [pending] Build")
+        transcript.update_messages("first", [message], {}, set())
+        document = transcript.document()
+        first = document.find("Plan update v1").charFormat().anchorHref()
+        self.assertTrue(first)
+        transcript.anchorClicked.emit(QUrl(first))
+        message["text"] = "Diff update\n+Replaced"
+        transcript.update_messages("first", [message], {}, set())
+        second = document.find("Diff update").charFormat().anchorHref()
+        self.assertNotEqual(first, second)
+        transcript.anchorClicked.emit(QUrl(first))
+        self.assertEqual(opened, [0])
+        transcript.anchorClicked.emit(QUrl(second))
+        self.assertEqual(opened, [0, 0])
+
+        literal = f'<a href="{second}">Review</a>'
+        transcript.update_messages("second", [dict(message, text=literal)], {}, set())
+        self.assertFalse(document.find("Review").charFormat().isAnchor())
+        transcript.anchorClicked.emit(QUrl(second))
+        self.assertEqual(opened, [0, 0])
 
     def test_chat_menu_opens_keyboard_accessible_read_only_previews(self):
         backend = FakeBackend()
@@ -262,6 +418,79 @@ class ActivityPreviewTests(unittest.TestCase):
         dialog.files.setCurrentIndex(1)
         self.assertTrue(dialog.apply_file.isHidden())
         self.assertTrue(dialog.revert_file.isHidden())
+
+    def test_double_click_and_enter_select_indexed_changes_without_saving(self):
+        body = (
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-🌱\n+🌲\n"
+            "diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n--- old\n+++ new\n"
+        )
+        messages = [{
+            "role": "tool", "provider": "codex", "text": "Diff update\n" + body,
+            "read_only": False, "run": "fixture",
+        }]
+        dialog = ActivityPreviewDialog(activity_previews(messages, {}), None, edit_file=self.fail)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.app.processEvents()
+        viewer = dialog.diff
+        cursor = viewer.textCursor()
+        cursor.setPosition(dialog.files.itemData(2)[0])
+        point = viewer.cursorRect(cursor).center()
+        QTest.mouseDClick(viewer.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        self.assertEqual(dialog._edit_target(), (2, None))
+        self.assertEqual(dialog.apply_file.text(), "Apply file…")
+        self.assertTrue(dialog.apply_file.isVisible())
+        self.assertNotIn("🌱", viewer.textCursor().selectedText())
+
+        cursor.setPosition(dialog.passages.itemData(2)[0])
+        viewer.setTextCursor(cursor)
+        QTest.keyClick(viewer, Qt.Key.Key_Return)
+        self.assertEqual(dialog._edit_target(), (2, 1))
+        self.assertEqual(dialog.revert_file.text(), "Revert hunk…")
+        self.assertIn("+++ new", viewer.textCursor().selectedText())
+
+        cursor.setPosition(viewer.document().find("--- old").selectionStart())
+        viewer.setTextCursor(cursor)
+        QTest.keyClick(viewer, Qt.Key.Key_Enter)
+        self.assertEqual(dialog._edit_target(), (0, None))
+        self.assertTrue(dialog.apply_file.isHidden())
+        self.assertTrue(dialog.isVisible())
+
+    def test_whole_file_changes_never_offer_a_partial_write(self):
+        from test_diff_edit import DELETED_FILE, MOVE_EDIT, NEW_FILE, QUOTED_MOVE
+
+        prefix = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n"
+        for body in (MOVE_EDIT, QUOTED_MOVE, NEW_FILE, DELETED_FILE):
+            with self.subTest(header=body.splitlines()[0]):
+                messages = [{
+                    "role": "tool", "provider": "codex", "text": "Diff update\n" + prefix + body,
+                    "read_only": False, "run": "fixture",
+                }]
+                requests = []
+
+                def record(preview, number, reverse, hunk):
+                    requests.append((number, reverse, hunk))
+                    raise ValueError("Stop before reading the workspace")
+
+                dialog = ActivityPreviewDialog(activity_previews(messages, {}), None, edit_file=record)
+                self.addCleanup(dialog.close)
+                dialog.passages.setCurrentIndex(2)
+                dialog.passages.activated.emit(2)
+                self.assertFalse(dialog.whole_file.isHidden())
+                self.assertTrue(dialog.apply_file.isHidden())
+                self.assertTrue(dialog.revert_file.isHidden())
+                dialog._edit(False)
+                dialog._edit(True)
+                dialog.whole_file.click()
+                self.assertEqual(requests, [])
+                self.assertEqual(dialog._edit_target(), (2, None))
+                self.assertEqual(dialog.passages.currentIndex(), 0)
+                self.assertTrue(dialog.whole_file.isHidden())
+                self.assertFalse(dialog.apply_file.isHidden())
+                self.assertFalse(dialog.revert_file.isHidden())
+                dialog.apply_file.click()
+                dialog.revert_file.click()
+                self.assertEqual(requests, [(2, False, None), (2, True, None)])
 
     def test_hunk_edit_tracks_file_and_resets_on_manual_selection(self):
         body = (

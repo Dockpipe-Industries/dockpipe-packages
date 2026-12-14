@@ -55,6 +55,7 @@ class TranscriptSearch(QWidget):
 
     def open_search(self):
         """Open the find bar and focus the current search query."""
+        self.transcript.set_searching(True)
         self.show()
         self.query.setFocus()
         self.query.selectAll()
@@ -156,6 +157,11 @@ class TranscriptSearch(QWidget):
         if owned:
             cursor.clearSelection()
             self.transcript.setTextCursor(cursor)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self.isHidden():
+            self.transcript.set_searching(False)
 
     def _close_search(self):
         self.hide()

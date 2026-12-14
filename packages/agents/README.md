@@ -40,6 +40,10 @@ The public workflow remains `agents.chat`. The surface action ID changed
 from `chat` to `open-on-navigation.chat`. Discovery and background refresh
 do not open chat. Opening chat does not send a message.
 
+On Linux X11, chat signals the launcher after registering its window so
+Dockpipe can check the window immediately. Older launchers discover it on
+their next refresh.
+
 On launchers with **Show beside**, open Dockpipe’s existing Terminal,
 Git, Web Browser, Workflows, Containers, Virtual Machines or Remote Desktop
 view next to the conversation. Drag the
@@ -52,7 +56,10 @@ On a Linux X11 launcher with **View → Focus package window**, press F6
 in the embedded chat to return to Dockpipe’s page or its visible window selector. From there,
 use the launcher shortcuts or press F6 again to return to chat.
 
-When no conversation is open, click the message box or choose **New chat**.
+In a workspace without chats, the history list starts collapsed. Type
+directly into the message box or choose **New chat**. Use **Chats** to
+open the list. The first prompt is centered when there is room, then the
+message box moves below the transcript.
 Opening Agents alone does not create a draft or start a provider turn.
 In narrow split views, **Chats** temporarily replaces the conversation.
 Select a chat or press Escape in search to return. Stop stays available
@@ -60,7 +67,8 @@ while a turn is running. A new decision request returns you to Activity.
 The message box grows as you type. During a turn, routing controls give
 way to activity and pending decisions. **+** opens the Context menu for
 attachments, images and skills. Use **•••** for Chat options and **Settings**
-for workspace settings.
+for workspace settings. In a narrow chat, look for the gear button in the
+upper right. It opens the same settings menu.
 You can draft a message before connecting a provider. **Browse archived
 chats** shows saved chats when only archived conversations remain.
 It leaves them archived until you explicitly restore one. Use **New chat**
@@ -200,12 +208,14 @@ daily totals, newest first. Missing values stay absent. These figures can
 include other workspaces and never feed worker thresholds or chat history.
 
 To use a skill, write a message and choose **+ → Send with skill…**.
-Choose an enabled skill, then review the provider, access mode, workspace,
+Choose an enabled skill. With a supporting lead, click or press Space
+to toggle up to four enabled skills. Review their names in catalog order.
+Then review the provider, access mode, workspace,
 new or resumed thread, model, reasoning and exact message. If a different
 thread or a newer turn appears in that history, choose the skill again.
 Cancel to keep the draft without sending.
 Confirm to send to the lead only. This action leaves command-output capture
-for a later regular send. The transcript records the selected name. Sending
+for a later regular send. The transcript records each selected name. Sending
 again does not automatically attach the skill. The provider can retain prior
 instructions in conversation context.
 
@@ -527,8 +537,13 @@ proposed change. Check the latest patch in the approval dialog. If a new
 revision cannot be shown completely, Agents declines the request instead
 of presenting an older patch. The notice does not mean a file was written.
 
-**Chat options → Review plans and diffs** opens the plan steps and patch
-previews already received from Codex. Worker updates show the same worker
+Click **Plan update** or **Diff update** in the conversation to review
+that exact Codex update. **Chat options → Review plans and diffs** opens
+the most recent update. Neither action reads a workspace file or applies
+a change. Patches longer than eight lines or 480 characters appear as
+a single **Review patch** link in chat. Ctrl+F expands the recorded text
+while you search. Run transcripts and the review dialog keep the original
+preview. Worker updates show the same worker
 number as the transcript. The file confirmation repeats the selected update
 and its origin before you apply or revert it. A preview may be truncated and
 does not establish which changes reached disk.
@@ -560,7 +575,9 @@ Attachments and workspace search previews retain their 32 KiB limit.
 To save or reverse changes, open the last diff of a successful writable
 Codex turn. Choose a whole file for **Apply file…** or **Revert file…**.
 Choose **File N · Hunk M** in the passage list for **Apply hunk…** or
-**Revert hunk…**. Freehand selections are for quotes only.
+**Revert hunk…**. You can also double-click a file or hunk header in the
+diff or press Enter on that line to select it. Selection alone never
+writes a file. Freehand selections are for quotes only.
 
 Check the file path, direction and lines in the confirmation dialog.
 An earlier change can shift the selected hunk. Agents checks the current
@@ -581,8 +598,9 @@ apply or revert it when the diff supplies both complete Git blob IDs
 hunk cannot establish both file versions.
 For new or deleted regular files, a matching Git mode header (100644)
 and either a complete content hunk with `/dev/null` or an empty Git blob
-index for a zero-byte file are required. Even with a hunk
-selected, confirmation covers the entire file. **Create file** refuses
+index for a zero-byte file are required. For creations, deletions and moves
+with edits, choose **Select whole file** from a selected hunk to review the
+entire operation before applying or reverting it. **Create file** refuses
 existing destinations and uses Dockpipe Files permissions (0600 on the
 tested Linux host). Recreating a file restores its bytes only. **Delete
 file** bypasses the trash and requires matching bytes and revision.
@@ -718,7 +736,11 @@ If the selected row disappears or the dashboard cannot read local activity,
 **Open conversation** stays disabled until you select a row again. Click a
 row or focus it and press Space, then press Enter to open it. The widget
 rechecks that the same conversation and task still appear in that view
-before queuing a link. **Needs attention** also checks that the task has
+in the same database transaction that queues the link. Once queued, a link
+from **Active agents** follows that task even if it finishes before chat opens.
+Visible widgets check for local database changes every 400 ms and skip
+unchanged rows. Hiding a widget stops its timer. **Needs attention** also
+checks that the task has
 not changed status since selection. If a second question replaces the first
 on the same worker, select it again. Agents discards a queued alert link
 if its status changed before chat received it, including during restart.
@@ -985,7 +1007,12 @@ reports a diff, **Reported files** groups up to 16 file sections from each
 worker’s latest diff by worker number and status. This local list does
 not read the workspace or establish which edits reached disk. Agents
 does not add it to the lead prompt. Objectives and responses may themselves
-mention paths. Check **Review plans and diffs** to compare a specific file.
+mention paths. In **Worker reports**, choose **View reported patch…** to
+inspect that worker’s latest recorded Codex diff up to 8 KiB, including
+reports withheld from the lead. This read-only preview does not access
+workspace files. If the patch changes, review the reports again before
+sending. For larger updates open the run transcript. Use **Review plans
+and diffs** to compare a file with the workspace.
 
 In the main conversation, **View synthesis request** opens the run transcript
 with the generated instructions and worker records. The reply stays in the
@@ -1098,8 +1125,10 @@ name of 1–128 characters and at most 256 UTF-8 bytes without path separators.
 Names must also be unique after trimming surrounding whitespace and applying
 Unicode case folding (`strip().casefold()`). Omit reasoning options.
 The client accepts the chosen name and ID from a recent lookup for that
-lead for up to five minutes. Send only `skill_id` with an ordinary single
-text request. The adapter must recheck the selection in its own workspace
+lead for up to five minutes. Send `skill_id` for one selection. Providers with
+both `skill_input` and `multi_skill_input` can instead receive `skill_ids`,
+an ordered list of two to four distinct IDs, on an ordinary text start.
+The adapter must recheck the entire selection in its own workspace
 before dispatch. Never accept a client-supplied skill path or silently
 fall back to an ordinary prompt. Reviews, image attachments, summaries,
 worker tasks, command-output capture and broadcast cannot use this field.

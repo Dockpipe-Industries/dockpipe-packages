@@ -12,6 +12,7 @@ import uuid
 
 
 LIVE = ("running", "approval", "question", "cancelling")
+RECENT_ORDER = "ORDER BY updated DESC, rowid DESC LIMIT 20"
 SEARCH_LIMIT = 50
 SEARCH_QUERY_LIMIT = 200
 SEARCH_ROWS = 40_000
@@ -316,18 +317,40 @@ class History:
         """, (run_id, cid, revision)).fetchone()
         return row is not None
 
-    def focus(self, cid, run_id="", *, alert_revision=None):
+    def _check_widget_destination(self, view, cid, run_id):
+        if view == "active":
+            row = self.db.execute("""
+                SELECT r.status FROM runs r JOIN conversations c ON c.id=r.conversation
+                WHERE r.id=? AND r.conversation=? AND c.archived=0
+            """, (run_id, cid)).fetchone()
+            if row is None or row["status"] not in LIVE:
+                raise ValueError("The task is no longer active. Select a current row.")
+        elif view == "recent":
+            row = self.db.execute(f"""
+                SELECT 1 FROM (SELECT id FROM conversations WHERE archived=0 {RECENT_ORDER})
+                WHERE id=?
+            """, (cid,)).fetchone()
+            if row is None or run_id:
+                raise ValueError("The conversation is no longer in Recent. Select a current row.")
+        else:
+            raise ValueError("Unknown dashboard destination.")
+
+    def focus(self, cid, run_id="", *, alert_revision=None, widget=None):
         with self.lock, self.db:
-            if alert_revision is not None:
+            if alert_revision is not None or widget is not None:
                 self.db.execute("BEGIN IMMEDIATE")
+            if alert_revision is not None:
                 if not self._matches_alert(cid, run_id, alert_revision):
                     raise ValueError("This alert changed. Select a current row.")
                 self.set_preference("focus_alert", str(alert_revision))
             else:
                 self.db.execute("DELETE FROM preferences WHERE key='focus_alert'")
-                self.conversation(cid)
-                if run_id and self.run(run_id)["conversation"] != cid:
-                    raise ValueError("The task is no longer in this conversation.")
+                if widget is not None:
+                    self._check_widget_destination(widget, cid, run_id)
+                else:
+                    self.conversation(cid)
+                    if run_id and self.run(run_id)["conversation"] != cid:
+                        raise ValueError("The task is no longer in this conversation.")
             self.set_preference("focus", cid + ":" + run_id)
             self.set_preference("focus_id", uuid.uuid4().hex)
 
@@ -614,7 +637,7 @@ class History:
             fields += ", title"
         query = f"SELECT {fields} FROM conversations WHERE archived=0"
         if recent:
-            query += " ORDER BY updated DESC LIMIT 20"
+            query += " " + RECENT_ORDER
         conversations = [dict(row) for row in self.db.execute(query)]
         if recent:
             return conversations, []

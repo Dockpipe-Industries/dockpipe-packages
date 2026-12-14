@@ -52,7 +52,7 @@ class FakeBackend:
         }
         self.history = {}
 
-    def dashboard_snapshot(self, *, recent, show_titles):
+    def dashboard_snapshot(self, *, recent, show_titles, unchanged_since=None):
         return self.snapshot()
 
     def snapshot(self):
@@ -63,7 +63,7 @@ class FakeBackend:
         self.focused = None
         return focused
 
-    def focus(self, conversation_id, run_id="", *, alert_revision=None):
+    def focus(self, conversation_id, run_id="", *, alert_revision=None, widget=None):
         self.focused = (conversation_id, run_id)
 
     def messages(self, conversation_id, *, before=None, run_id=None):
@@ -495,13 +495,42 @@ class AgentsSurfaceTests(unittest.TestCase):
     def test_first_click_uses_the_existing_editor_without_creating_a_chat_on_open(self):
         chat = self.show_view("chat")
         self.assertTrue(chat.composer.isVisible())
-        self.assertFalse(chat.new_chat.isVisible())
+        self.assertTrue(chat.new_chat.isVisible())
+        self.assertFalse(chat.sidebar.isVisible())
+        self.assertTrue(chat.composer.hasFocus())
         self.assertFalse(self.backend.state["conversations"])
         QTest.mouseClick(chat.composer.viewport(), Qt.MouseButton.LeftButton)
         self.assertTrue(chat.composer.hasFocus())
         self.assertEqual(len(self.backend.state["conversations"]), 1)
         self.assertFalse(self.backend.calls)
         self.assertFalse(self.backend.inspections)
+
+    def test_first_prompt_is_centered_until_the_first_message(self):
+        chat = self.show_view("chat")
+        chat.resize(1200, 700)
+        self.app.processEvents()
+        box = chat.composer_actions
+        self.assertLessEqual(box.width(), 760)
+        self.assertLess(abs(box.geometry().center().x() - chat.chat_panel.width() / 2), 12)
+        self.assertLess(abs(box.geometry().center().y() - chat.height() / 2), 95)
+        chat.show_threads.click()
+        self.assertTrue(chat.sidebar.isVisible())
+        self.assertFalse(chat.new_chat.isVisible())
+        chat.show_threads.click()
+        chat.composer.setFocus()
+        QTest.keyClicks(chat.composer, "First message")
+        self.app.processEvents()
+        self.assertLess(box.geometry().bottom(), chat.height() - 100)
+        greeting = chat.transcript.greeting
+        bottom = greeting.mapTo(chat.chat_panel, greeting.rect().bottomLeft()).y()
+        self.assertGreater(box.y(), bottom)
+        self.assertLess(box.y() - bottom, 50)
+        QTest.keyClick(chat.composer, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+        self.app.processEvents()
+        self.assertIn("First message", chat.transcript.toPlainText())
+        self.assertGreater(chat.transcript.height(), chat.height() * 0.6)
+        self.assertGreater(box.width(), 760)
+        self.assertLess(chat.height() - box.geometry().bottom(), 24)
 
     def test_first_keystroke_starts_one_local_draft_without_sending(self):
         chat = self.show_view("chat")
@@ -520,7 +549,7 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.resize(966, 516)
         self.app.processEvents()
         self.assertTrue(chat.transcript.greeting.isVisible())
-        self.assertGreater(chat.transcript.height(), chat.height() * 0.6)
+        self.assertLess(chat.composer_actions.geometry().center().y(), chat.height() * 0.7)
         initial = chat.composer.height()
         chat.composer.setPlainText("one\ntwo\nthree")
         self.app.processEvents()
@@ -1314,6 +1343,31 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.transcript_search.find_next()
         self.assertEqual(transcript.textCursor().selectedText(), "Keep reading")
         self.assertLess(scroll.value(), scroll.maximum())
+
+    def test_chat_header_fits_the_conversation_pane_and_reuses_settings_menu(self):
+        cid = self.backend.create(draft="Keep this draft")
+        chat = self.show_view("chat", cid)
+        settings = chat.workspace_options
+        menu = settings.menu()
+        compact_label = "⚙" if settings.fontMetrics().inFontUcs4(ord("⚙")) else "Settings"
+        chat.resize(920, 600)
+        self.app.processEvents()
+        self.assertEqual(settings.text(), "Settings")
+        chat.splitter.setSizes([510, 410])
+        self.app.processEvents()
+        self.assertLess(chat.chat_panel.width(), 520)
+        self.assertEqual(settings.text(), compact_label)
+        self.assertEqual(chat.latest_button.text(), "↓")
+        self.assertEqual(settings.accessibleName(), "Workspace settings")
+        self.assertIn(chat.provider_setup, menu.actions())
+        self.assertIs(settings.menu(), menu)
+
+        chat.splitter.setSizes([220, 700])
+        self.app.processEvents()
+        self.assertEqual(settings.text(), "Settings")
+        self.assertEqual(chat.latest_button.text(), "↓ Latest")
+        self.assertIs(settings.menu(), menu)
+        self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
 
     def test_latest_button_tracks_scrolling_and_returns_to_live_replies(self):
         cid = self.backend.create(draft="Do not send")
@@ -3862,6 +3916,75 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(dialog.prompt.toPlainText(), review.prompt)
         with self.backend.db:
             self.backend.append(worker, "tool", patch_text.replace("local.txt", "changed.txt"))
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.summarize(cid, review)
+
+    def test_summary_previews_only_the_selected_local_patch_and_rechecks_same_path(self):
+        from ui_activity_preview import ActivityPreviewDialog
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        body = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+local-only\n"
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Inspect", parent=parent, source="worker")
+            self.backend.append(worker, "tool", "Diff update\n" + body.replace("local-only", "previous"))
+            self.backend.append(worker, "tool", "Diff update\n" + body)
+            self.backend.db.execute("UPDATE runs SET status='failure' WHERE id=?", (worker,))
+        dialog = SummaryDialog(chat, "Review", self.backend.preview_summary(cid))
+        self.addCleanup(dialog.close)
+        self.assertTrue(dialog.view_patch.isHidden())
+        dialog.selector.setCurrentIndex(1)
+        self.assertFalse(dialog.view_patch.isHidden())
+        dialog.share_text.click()
+        reviewed = dialog.review
+        self.assertIn(2, reviewed.status_only)
+        self.assertNotIn("local-only", reviewed.prompt)
+        captured = []
+
+        def inspect_patch():
+            viewer = QApplication.activeModalWidget()
+            if isinstance(viewer, ActivityPreviewDialog):
+                captured.append((
+                    viewer.selector.currentText(), viewer.diff.toPlainText(),
+                    viewer.edit_file, viewer.add_quote, viewer.diff.isReadOnly(),
+                ))
+            if viewer:
+                viewer.close()
+
+        QTimer.singleShot(0, inspect_patch)
+        dialog.view_patch.click()
+        self.assertEqual(captured, [("Worker 2 · codex · Failed · Unverified diff", body, None, None, True)])
+        self.assertIs(dialog.review, reviewed)
+        dialog.selector.setCurrentIndex(0)
+        self.assertTrue(dialog.view_patch.isHidden())
+        with self.backend.db:
+            self.backend.append(worker, "tool", "Diff update\n" + body.replace("local-only", "different"))
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.summarize(cid, reviewed)
+
+    def test_summary_limits_local_patch_bytes_and_rechecks_oversized_changes(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        body = "🌱" * 2048
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Inspect", parent=parent, source="worker")
+            self.backend.append(worker, "tool", "Diff update\n" + body)
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        self.assertEqual(self.backend.preview_summary(cid).evidence[1].diff_body, body)
+        with self.backend.db:
+            self.backend.append(worker, "tool", "Diff update\n" + body + "x")
+        review = self.backend.preview_summary(cid)
+        self.assertFalse(review.evidence[1].diff_body)
+        dialog = SummaryDialog(chat, "Review", review)
+        self.addCleanup(dialog.close)
+        dialog.selector.setCurrentIndex(1)
+        self.assertTrue(dialog.view_patch.isHidden())
+        self.assertIn("run transcript", dialog.details.text())
+        with self.backend.db:
+            self.backend.append(worker, "tool", "Diff update\n" + body + "y")
         with self.assertRaisesRegex(ValueError, "changed"):
             self.backend.summarize(cid, review)
 

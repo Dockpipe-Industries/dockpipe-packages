@@ -44,6 +44,31 @@ class SkillInputTests(unittest.TestCase):
         self.assertTrue(picker.isVisible())
         return picker
 
+    def test_multi_selection_reviews_every_name_in_catalog_order_and_limits_count(self):
+        self.provider["capabilities"].append("multi_skill_input")
+        self.chat.composer.setPlainText("Review")
+        picker = self.open_picker()
+        options = [
+            {"id": "skill-" + letter * 64, "text": f"Skill {letter}", "efforts": []}
+            for letter in "abcde"
+        ]
+        self.lookups[-1].set_result(options)
+        picker.poll_result()
+        for index in reversed(range(5)):
+            picker.skills.item(index).setSelected(True)
+        self.assertFalse(picker.review_button.isEnabled())
+        picker.skills.item(4).setSelected(False)
+        self.assertTrue(picker.review_button.isEnabled())
+        with patch("ui_main.confirm_text", return_value=True) as confirm, patch.object(self.backend, "send") as send:
+            picker.review_button.click()
+        details = confirm.call_args.args[3]
+        self.assertIn("Skill · Skill a\nSkill · Skill b\nSkill · Skill c\nSkill · Skill d", details)
+        self.assertNotIn("Skill e", details)
+        self.assertNotIn("skill-", details.split("Workspace")[0])
+        review = send.call_args.kwargs["expected_skill_route"]
+        self.assertEqual(review.skill_id, options[0]["id"])
+        self.assertEqual(review.additional, tuple((row["id"], row["text"]) for row in options[1:4]))
+
     def select_skill(self):
         picker = self.open_picker()
         self.lookups[-1].set_result([SKILL])

@@ -14,6 +14,7 @@ from workspace_files import DIRECTIONAL_MARKS, relative_parts
 
 SCHEMA = "dockpipe.files/v1"
 LIMIT = 1 << 20
+REPORT_DIFF_BYTES = 8192
 NO_NEWLINE = r"\ No newline at end of file"
 HEADER = re.compile(r"@@ -(\d{1,8})(?:,(\d{1,8}))? \+(\d{1,8})(?:,(\d{1,8}))? @@(?: .*)?", re.ASCII)
 INDEX = re.compile(r"index ([0-9a-f]{4,64})\.\.([0-9a-f]{4,64})(?: (100644|100755))?")
@@ -319,7 +320,7 @@ def _hunks(lines, *, full_index=False):
 def reported_files(body):
     """Describe bounded, structured diff sections without reading the workspace."""
     unavailable = "Could not identify all files. Check the worker's diff update."
-    if not body.startswith("diff --git ") or len(body.encode("utf-8")) > 8192:
+    if not body.startswith("diff --git ") or len(body.encode("utf-8")) > REPORT_DIFF_BYTES:
         return (unavailable,)
     labels = {
         "write": "Edit",

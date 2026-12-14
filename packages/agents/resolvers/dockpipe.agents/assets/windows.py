@@ -10,6 +10,7 @@ import sys
 from providers import package_state
 
 
+LAUNCH_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 VIEWS = {
     "chat": "Agents",
     "active": "Active agents",
@@ -52,6 +53,13 @@ def register(state, view, platform):
     temporary.write_text(json.dumps(data), encoding="utf-8")
     temporary.replace(record)
     try:
+        launch = data["launch"]
+        if view == "chat" and LAUNCH_ID.fullmatch(launch):
+            try:
+                print(f"::dockpipe-display-ready::{launch}", flush=True)
+            except (OSError, ValueError):
+                # The launcher's normal inventory poll can still find the window.
+                pass
         yield
     finally:
         record.unlink(missing_ok=True)
@@ -83,7 +91,7 @@ def snapshot(state):
             }
             if view in {"active", "attention", "recent"}:
                 item["dashboard_widget"] = True
-            if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", data.get("launch", "")):
+            if LAUNCH_ID.fullmatch(data.get("launch", "")):
                 item["launch_id"] = data["launch"]
             resources.append(item)
         except (OSError, TypeError, ValueError, KeyError, RecursionError):

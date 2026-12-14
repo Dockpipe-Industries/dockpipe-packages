@@ -7,6 +7,6 @@
   "fork_recovery_requires": ["python3", "go"],
   "default_effort": "high",
   "read_only_tools": "workspace_read",
-  "capabilities": ["resume", "compact", "cancel", "model", "reasoning", "read_only", "review", "detached_review", "steer", "image_steer", "approval", "question", "question_forms", "image", "images", "terminal_output", "thread_pages", "thread_actions", "archive_descendants", "thread_search", "workspace_files", "file_reference", "skill_input", "thread_fork", "fork_points", "fork_recovery", "account_tokens", "thread_goal", "model_provider_capabilities", "config_requirements", "permission_profiles", "windows_readiness", "rate_limit_alert", "feature_flags", "hooks", "mcp_status", "mcp_resources", "skill_settings", "goal_changes"],
+  "capabilities": ["resume", "compact", "cancel", "model", "reasoning", "read_only", "review", "detached_review", "steer", "image_steer", "approval", "question", "question_forms", "image", "images", "terminal_output", "thread_pages", "thread_actions", "archive_descendants", "thread_search", "workspace_files", "file_reference", "skill_input", "multi_skill_input", "thread_fork", "fork_points", "fork_recovery", "account_tokens", "thread_goal", "model_provider_capabilities", "config_requirements", "permission_profiles", "windows_readiness", "rate_limit_alert", "feature_flags", "hooks", "mcp_status", "mcp_resources", "skill_settings", "goal_changes"],
   "inspect": ["models", "account", "usage", "skills", "mcp", "plugins", "threads", "archived_threads", "thread_messages"]
 }

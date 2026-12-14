@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from diff_edit import quoted_git_paths
+from diff_edit import quoted_git_paths, selected_section
 from ui_common import plain_label, provider_name, worker_label
 from ui_composer import normalize_editor_text
 from ui_diff_edit import DiffEditDialog
@@ -38,27 +38,39 @@ class ActivityPreview:
     body: str
     steps: tuple[tuple[str, str], ...] = ()
     writable_run: str = ""
+    message_index: int = -1
+
+
+def activity_heading(message):
+    """Return a linkable heading only for a recognized Codex tool update."""
+    if message.get("role") != "tool" or message.get("provider") != "codex":
+        return ""
+
+    text = message.get("text", "")
+    for heading in ("Plan update", PLAN_HEADING, "Diff update"):
+        if text.startswith(heading + "\n") and len(text) > len(heading) + 1:
+            return heading
+    return ""
 
 
 def activity_previews(messages, providers):
     """Recognize Codex plan and diff tool updates."""
     previews = []
     counts = {"plan": 0, "diff": 0}
-    for message in messages:
-        if message.get("role") != "tool" or message.get("provider") != "codex":
+    for index, message in enumerate(messages):
+        heading = activity_heading(message)
+        if not heading:
             continue
 
-        heading, _, body = message.get("text", "").partition("\n")
+        body = message["text"][len(heading) + 1:]
         steps = ()
-        if heading in ("Plan update", PLAN_HEADING) and body:
+        if heading in ("Plan update", PLAN_HEADING):
             kind = "plan"
             if heading == PLAN_HEADING:
                 body, steps = _plan_details(body)
             heading = "Plan update"
-        elif heading == "Diff update" and body:
-            kind = "diff"
         else:
-            continue
+            kind = "diff"
 
         counts[kind] += 1
         provider = provider_name(providers, message["provider"])
@@ -68,7 +80,7 @@ def activity_previews(messages, providers):
         writable_run = ""
         if kind == "diff" and message.get("read_only", True) == 0:
             writable_run = message.get("run", "")
-        previews.append(ActivityPreview(title, kind, body, steps, writable_run))
+        previews.append(ActivityPreview(title, kind, body, steps, writable_run, index))
     previews.reverse()
     return previews
 
@@ -124,6 +136,29 @@ class DiffHighlighter(QSyntaxHighlighter):
         self.setFormat(0, len(line.encode("utf-16-le")) // 2, style)
 
 
+class DiffText(QPlainTextEdit):
+    """Use the same indexed ranges as the file and passage selectors."""
+
+    def __init__(self, select_header):
+        super().__init__()
+        self._select_header = select_header
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and not event.modifiers():
+            cursor = self.cursorForPosition(event.position().toPoint())
+            if self._select_header(cursor.block().position()):
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not event.modifiers():
+            if self._select_header(self.textCursor().block().position()):
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+
 class ActivityPreviewDialog(QDialog):
     """Show transcript updates and require a separate review before editing files."""
 
@@ -177,8 +212,9 @@ class ActivityPreviewDialog(QDialog):
         self.plan.setOpenExternalLinks(False)
         self.views.addWidget(self.plan)
 
-        self.diff = QPlainTextEdit()
+        self.diff = DiffText(self._select_header)
         self.diff.setAccessibleName("Read-only diff")
+        self.diff.setAccessibleDescription("Double-click a file or hunk header or press Enter on it to select changes.")
         self.diff.setReadOnly(True)
         self.diff.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.diff.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
@@ -203,6 +239,11 @@ class ActivityPreviewDialog(QDialog):
         self.notice = plain_label("", "muted")
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
+        self.whole_file = buttons.addButton("Select whole file", QDialogButtonBox.ButtonRole.ActionRole)
+        self.whole_file.setAutoDefault(False)
+        self.whole_file.setToolTip("Moves, creations and deletions require the complete file.")
+        self.whole_file.clicked.connect(self._select_whole_file)
+        self.whole_file.hide()
         self.apply_file = buttons.addButton("Apply file…", QDialogButtonBox.ButtonRole.ActionRole)
         self.revert_file = buttons.addButton("Revert file…", QDialogButtonBox.ButtonRole.ActionRole)
         self.apply_file.clicked.connect(lambda: self._edit(False))
@@ -243,7 +284,10 @@ class ActivityPreviewDialog(QDialog):
             self.add_revision is not None and preview is self.latest_plan and bool(preview.steps)
         )
         if preview.kind == "diff":
-            self.notice.setText("Only the selected diff text goes into the draft. Check the recipient before sending.")
+            self.notice.setText(
+                "Double-click a file or hunk header or press Enter on it to select changes. "
+                "Only selected text goes into a quote."
+            )
             self.diff.setPlainText(preview.body)
             self.views.setCurrentWidget(self.diff)
             self._index_diff()
@@ -348,6 +392,16 @@ class ActivityPreviewDialog(QDialog):
             label = name if len(name) <= 100 else name[:48] + "…" + name[-48:]
             self.files.addItem(f"File {index + 1} · {label}", (start, end))
 
+    def _select_header(self, position):
+        for selector in (self.files, self.passages):
+            for index in range(1, selector.count()):
+                start, _ = selector.itemData(index)
+                if start == position:
+                    selector.setCurrentIndex(index)
+                    self._select_passage(selector, index)
+                    return True
+        return False
+
     def _edit_target(self):
         if self.files.currentIndex() > 0:
             return self.files.currentIndex(), None
@@ -356,10 +410,31 @@ class ActivityPreviewDialog(QDialog):
             return 0, None
         return self._hunk_targets.get(self.passages.currentIndex(), (0, None))
 
+    def _requires_whole_file(self, number, hunk):
+        if hunk is None:
+            return False
+        preview = self.previews[self.selector.currentIndex()]
+        try:
+            section = selected_section(preview.body, number)
+        except ValueError:
+            # An incomplete preview cannot establish the scope of an edit.
+            return True
+        return section.action != "write"
+
+    def _select_whole_file(self):
+        number, hunk = self._edit_target()
+        if not self._requires_whole_file(number, hunk):
+            return
+        self.files.setCurrentIndex(number)
+        self._select_passage(self.files, number)
+
     def _show_edit_actions(self):
         preview = self.previews[self.selector.currentIndex()]
         number, hunk = self._edit_target()
         editable = number > 0 and self.edit_file is not None and bool(preview.writable_run)
+        whole_file = editable and self._requires_whole_file(number, hunk)
+        self.whole_file.setVisible(whole_file)
+        editable = editable and not whole_file
         scope = "hunk" if hunk is not None else "file"
         self.apply_file.setText(f"Apply {scope}…")
         self.revert_file.setText(f"Revert {scope}…")
@@ -370,6 +445,8 @@ class ActivityPreviewDialog(QDialog):
         preview = self.previews[self.selector.currentIndex()]
         number, hunk = self._edit_target()
         if not self.edit_file or number <= 0 or not preview.writable_run:
+            return
+        if self._requires_whole_file(number, hunk):
             return
         try:
             prepare, save = self.edit_file(preview, number, reverse, hunk)

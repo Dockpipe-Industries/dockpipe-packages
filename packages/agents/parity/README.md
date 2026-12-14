@@ -375,6 +375,11 @@ more fails the normal frame limit. Use the provider to inspect such threads.
    can resume the same thread. Confirm a provider without `skill_input`
    has no skill-send action. Installation and configuration remain external.
 
+4. With `multi_skill_input`, select two enabled skills in reverse order.
+   Verify that the review shows both in catalog order and both body markers
+   reach the same turn. Try five selections and check that review is disabled.
+   Remove one of two selected skills and verify neither is dispatched.
+
 ### Workspace file search acceptance
 
 Create separate temporary workspaces with distinct UTF-8 fixtures. Use

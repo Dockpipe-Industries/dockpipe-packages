@@ -35,7 +35,7 @@ type setupResult struct {
 
 type turnPrompt struct {
 	fileReference string
-	skillID       string
+	skillIDs      []string
 	review        *appserversupervisor.ReviewTarget
 	text          string
 	images        appserversupervisor.InlineImages
@@ -95,7 +95,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	if err != nil {
 		return terminal("failure", "Invalid Codex adapter request.")
 	}
-	if request.RateLimitAlert && (request.Operation != "start" || request.SkillID != nil || request.Review != nil || request.ForkThread != nil) {
+	if request.RateLimitAlert && (request.Operation != "start" || request.hasSkills() || request.Review != nil || request.ForkThread != nil) {
 		return terminal("failure", "Rate limit alerts require an ordinary prompt.")
 	}
 	var prompt turnPrompt
@@ -137,8 +137,8 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		}
 		prompt.text = request.Prompt
 		prompt.images = images
-		if request.SkillID != nil {
-			prompt.skillID, err = request.selectedSkill(line)
+		if request.hasSkills() {
+			prompt.skillIDs, err = request.selectedSkills(line)
 			if err != nil {
 				return terminal("failure", "Invalid Codex skill selection.")
 			}
@@ -153,7 +153,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		request.Image = nil
 		request.Images = nil
 	case "inspect":
-		if request.ForkPoint != nil || request.ForkAttempt != nil || request.ForkThread != nil || request.SkillID != nil || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
+		if request.ForkPoint != nil || request.ForkAttempt != nil || request.ForkThread != nil || request.hasSkills() || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
 			request.Reasoning != "" || request.ReadOnly || request.ID != "" ||
 			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.Images != nil || request.TerminalOutput {
 			return terminal("failure", "Invalid Codex inspection request.")
@@ -480,8 +480,8 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) (result setupRes
 		turn, err = a.supervisor.StartReviewWithClaim(ctx, thread, a.policy, *prompt.review, beforeWrite)
 	} else if prompt.fileReference != "" {
 		turn, err = a.supervisor.StartFileReferenceTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.fileReference, beforeWrite)
-	} else if prompt.skillID != "" {
-		turn, err = a.supervisor.StartSkillTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.skillID, beforeWrite)
+	} else if len(prompt.skillIDs) > 0 {
+		turn, err = a.supervisor.StartSkillsTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.skillIDs, beforeWrite)
 	} else {
 		turn, err = a.supervisor.StartPromptImagesTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.images, beforeWrite)
 	}

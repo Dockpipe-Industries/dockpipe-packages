@@ -156,7 +156,7 @@ class DashboardWidget(AgentsSurface):
         self._initial_selection = True
         self.activity.setAccessibleName(title)
         self.activity.itemActivated.connect(self._open_item)
-        self.activity.itemSelectionChanged.connect(self._update_open_button)
+        self.activity.itemSelectionChanged.connect(self._selection_changed)
         root.addWidget(self.activity, 1)
 
         footer = QHBoxLayout()
@@ -174,7 +174,8 @@ class DashboardWidget(AgentsSurface):
         self._link_error = ""
         self._timer = QTimer(self)
         self._timer.setInterval(400)
-        self._timer.timeout.connect(self.refresh)
+        self._revision = None
+        self._timer.timeout.connect(self._poll)
         self.refresh()
 
     def resizeEvent(self, event):
@@ -201,13 +202,24 @@ class DashboardWidget(AgentsSurface):
         super().hideEvent(event)
 
     def refresh(self):
-        """Refresh only local activity data. Opening a widget never starts a run."""
+        """Always recheck explicit requests, including clicks, shows and privacy changes."""
+        self._refresh(None)
+
+    def _poll(self):
+        self._refresh(self._revision)
+
+    def _refresh(self, revision):
         try:
             snapshot = self.backend.dashboard_snapshot(
                 recent=self.view == "recent",
                 show_titles=self.show_titles.isChecked(),
+                unchanged_since=revision,
             )
+            if snapshot is None:
+                return
+            self._revision = snapshot.get("revision")
         except BACKEND_ERRORS as error:
+            self._revision = None
             self.status.setText(f"Activity unavailable · {error}")
             self.status.show()
             self._usage_details.clear()
@@ -326,6 +338,11 @@ class DashboardWidget(AgentsSurface):
             return item
         return None
 
+    def _selection_changed(self):
+        self._revision = None
+        self._link_error = ""
+        self._update_open_button()
+
     def _update_open_button(self, *_):
         self.open_button.setEnabled(self._selected_item() is not None)
 
@@ -349,7 +366,7 @@ class DashboardWidget(AgentsSurface):
                 revision = self._alert_revisions[(conversation_id, run_id)]
                 self.backend.focus(conversation_id, run_id, alert_revision=revision)
             else:
-                self.backend.focus(conversation_id, run_id)
+                self.backend.focus(conversation_id, run_id, widget=self.view)
         except BACKEND_ERRORS as error:
             self._link_error = str(error)
             self.refresh()

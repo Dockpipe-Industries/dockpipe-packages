@@ -1,11 +1,12 @@
 """Read-only conversation transcript with incremental streaming updates."""
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QTextBrowser, QVBoxLayout
 
+from ui_activity_preview import activity_heading
 from ui_common import (
     BACKEND_ERRORS, plain_label, provider_name, requested_settings_label, status_label, text_color, worker_label,
 )
@@ -14,13 +15,18 @@ from ui_common import (
 class Transcript(QTextBrowser):
     """Render attributed messages while keeping the reader's scroll position."""
 
-    def __init__(self, *, open_run=None):
+    def __init__(self, *, open_run=None, open_preview=None):
         super().__init__()
         self._open_run = open_run
         self._request_links = {}
+        self._open_preview = open_preview
+        self._preview_links = {}
+        self._body_starts = []
+        self._large_diffs = set()
+        self._searching = False
         self._prompt_ranges = []
         self._next_link = 0
-        self.anchorClicked.connect(self._open_request)
+        self.anchorClicked.connect(self._open_link)
         self.setAccessibleName("Conversation transcript")
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
@@ -29,7 +35,9 @@ class Transcript(QTextBrowser):
         self.greeting.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.greeting.setWordWrap(True)
         self.greeting.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        QVBoxLayout(self.viewport()).addWidget(self.greeting)
+        greeting_layout = QVBoxLayout(self.viewport())
+        greeting_layout.setContentsMargins(10, 0, 10, 16)
+        greeting_layout.addWidget(self.greeting, 0, Qt.AlignmentFlag.AlignBottom)
         self.greeting.hide()
         self._conversation = None
         self._messages = []
@@ -43,7 +51,12 @@ class Transcript(QTextBrowser):
         self.earlier_button.hide()
         self.earlier_button.clicked.connect(self._earlier)
 
-    def _open_request(self, url):
+    def _open_link(self, url):
+        index = self._preview_links.get(url.toString())
+        if index is not None and self._open_preview:
+            self._open_preview(index)
+            return
+
         run = self._request_links.get(url.toString())
         if run and self._open_run:
             self._open_run(run)
@@ -148,6 +161,61 @@ class Transcript(QTextBrowser):
         scroll.setValue(scroll.maximum() if follow or not same_view else position)
         return True
 
+    def set_searching(self, searching):
+        """Expose recorded patch text to Find and return to compact chat on close."""
+        if self._searching == searching:
+            return
+        self._searching = searching
+        if not self._large_diffs:
+            return
+
+        # Anchor the viewport to the same message while earlier patches change height.
+        follow = self.following_replies()
+        top = self.cursorForPosition(self.viewport().rect().topLeft())
+        index = max(0, bisect_right(self._body_starts, top.position()) - 1)
+        offset = top.position() - self._body_starts[index]
+        if index in self._large_diffs:
+            offset = 0
+
+        # Preserve manual selections only when their entire text remains unchanged.
+        selection = self.textCursor()
+        start = selection.selectionStart()
+        end = selection.selectionEnd()
+        selected_index = bisect_right(self._body_starts, start) - 1
+        keep_selection = (
+            selection.hasSelection()
+            and selected_index >= 0
+            and selected_index not in self._large_diffs
+            and selected_index == bisect_right(self._body_starts, end - 1) - 1
+        )
+        selected_rect = self.cursorRect(selection)
+        pin_selection = keep_selection and self.viewport().rect().intersects(selected_rect)
+        if keep_selection:
+            anchor_offset = selection.anchor() - self._body_starts[selected_index]
+            cursor_offset = selection.position() - self._body_starts[selected_index]
+
+        self.updating_messages = True
+        try:
+            self._rebuild(self._messages, self._provider_details)
+            if keep_selection:
+                base = self._body_starts[selected_index]
+                restored = QTextCursor(self.document())
+                restored.setPosition(base + anchor_offset)
+                restored.setPosition(base + cursor_offset, QTextCursor.MoveMode.KeepAnchor)
+                self.setTextCursor(restored)
+        finally:
+            self.updating_messages = False
+
+        scroll = self.verticalScrollBar()
+        if pin_selection:
+            scroll.setValue(scroll.value() + self.cursorRect().top() - selected_rect.top())
+        elif follow:
+            scroll.setValue(scroll.maximum())
+        else:
+            cursor = QTextCursor(self.document())
+            cursor.setPosition(self._body_starts[index] + offset)
+            scroll.setValue(scroll.value() + self.cursorRect(cursor).top())
+
     def _render_messages(self, messages, providers, same_view):
         count = len(self._messages)
         cursor = QTextCursor(self.document())
@@ -162,6 +230,9 @@ class Transcript(QTextBrowser):
             if last_message == previous:
                 self._append_messages(cursor, messages[count:], providers)
                 appended = True
+            elif self._open_preview and (activity_heading(previous) or activity_heading(last_message)):
+                # A replaced update must expire its old anchor, even at the same position.
+                self._rebuild(messages, providers)
             elif self._same_message(last_message, previous) and last_message.get("role") != "user":
                 appended = self._update_last_message(cursor, last_message, previous)
                 self._append_messages(cursor, messages[count:], providers)
@@ -181,6 +252,9 @@ class Transcript(QTextBrowser):
     def _rebuild(self, messages, providers):
         self.selection_generation += 1
         self._request_links.clear()
+        self._preview_links.clear()
+        self._body_starts.clear()
+        self._large_diffs.clear()
         self._prompt_ranges.clear()
         self.clear()
         cursor = QTextCursor(self.document())
@@ -193,7 +267,7 @@ class Transcript(QTextBrowser):
 
     def _append_messages(self, cursor, messages, providers):
         cursor.beginEditBlock()
-        for message in messages:
+        for index, message in enumerate(messages, start=len(self._body_starts)):
             role = message.get("role", "system")
             prompt = role == "user" and self._open_run is not None and not self._has_request_link(message)
             sender = self._sender(message, providers)
@@ -241,7 +315,31 @@ class Transcript(QTextBrowser):
                 body.setForeground(title.foreground())
             cursor.insertBlock(body_block, body)
             self._last_text_start = cursor.position()
-            if self._has_request_link(message):
+            self._body_starts.append(self._last_text_start)
+            heading = activity_heading(message) if self._open_preview else ""
+            if heading:
+                self._next_link += 1
+                link = f"preview:{self._next_link}"
+                self._preview_links[link] = index
+                anchor = QTextCharFormat(body)
+                anchor.setAnchor(True)
+                anchor.setAnchorHref(link)
+                anchor.setToolTip("Review this update")
+                anchor.setFontUnderline(True)
+                anchor.setForeground(self.palette().color(QPalette.ColorRole.Link))
+                content = message["text"][len(heading):]
+                if heading == "Diff update":
+                    patch = content[1:]
+                    lines = len(patch.splitlines())
+                    if lines > 8 or len(patch) > 480:
+                        self._large_diffs.add(index)
+                        if not self._searching:
+                            unit = "line" if lines == 1 else "lines"
+                            cursor.insertText(f"Diff update · Review patch ({lines} {unit})", anchor)
+                            continue
+                cursor.insertText(heading, anchor)
+                cursor.insertText(content, body)
+            elif self._has_request_link(message):
                 self._next_link += 1
                 link = f"request:{self._next_link}"
                 self._request_links[link] = message["run"]

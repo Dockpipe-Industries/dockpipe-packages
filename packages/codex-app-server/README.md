@@ -638,13 +638,16 @@ ambiguous entries. If Codex reports a skill discovery error, resolve it
 before choosing a skill. An unparsed file may shadow the selected name.
 The picker omits skill paths and bodies.
 
-Supply exactly one such ID as `skill_id` on an ordinary text `start`. Images,
+Supply one ID as `skill_id` on an ordinary text `start`. With
+`multi_skill_input`, send two to four distinct IDs in `skill_ids` instead.
+The adapter resolves the whole selection from one refreshed list and
+rejects the turn if any entry is unavailable or ambiguous. Images,
 review targets and terminal capture cannot accompany this selection. Before
 claiming the prompt, the adapter checks the current workspace, name, native
 path, scope, description and optional plugin identity against a fresh catalog. A stale selection fails
 without binding a new conversation or consuming a saved continuation.
-A successful lookup sends the original text and a native `skill` item in one
-`turn/start`. Codex resolves the actual instructions. The ID does not pin the
+A successful lookup sends the original text followed by one native `skill`
+item per selection in the reviewed order in one `turn/start`. Codex resolves the actual instructions. The ID does not pin the
 file contents, so select only skills whose current instructions you trust.
 
 The optional `skill_settings` capability exposes profile-wide skill

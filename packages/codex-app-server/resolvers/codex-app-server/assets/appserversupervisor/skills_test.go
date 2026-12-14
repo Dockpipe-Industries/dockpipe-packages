@@ -184,6 +184,60 @@ func TestSkillTurnRefreshesSelectionBeforeClaimAndPreservesNativeText(t *testing
 	}
 }
 
+func TestSkillBatchUsesOneCatalogInReviewedOrderOrRejectsEveryItem(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		stale bool
+	}{
+		{"current", false},
+		{"last skill removed", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, child, scanner, policy, thread := stableSkillThread(t)
+			first := fixtureSkill(policy.Workspace, "first", "first-path")
+			second := fixtureSkill(policy.Workspace, "second", "second-path")
+			ids := []string{
+				selectedSkillFixtureID(t, policy.Workspace, second),
+				selectedSkillFixtureID(t, policy.Workspace, first),
+			}
+			var claims atomic.Int32
+			done := make(chan error, 1)
+			go func() {
+				_, err := s.StartSkillsTurnWithClaim(context.Background(), thread, policy, "text", ids, func() error {
+					claims.Add(1)
+					return nil
+				})
+				done <- err
+			}()
+			expectSkillList(t, scanner, 3, policy.Workspace)
+			catalog := []skillFixtureMetadata{first, second}
+			if test.stale {
+				catalog = catalog[1:]
+			}
+			writeSkillFixture(t, child, 3, encodeSkillFixture(t, policy.Workspace, catalog))
+			if test.stale {
+				if !errors.Is(<-done, ErrSkillUnavailable) || claims.Load() != 0 || protocolRequestID(requireLifecycleClient(t, s)) != 3 {
+					t.Fatal("partial selection must not claim or dispatch")
+				}
+				return
+			}
+			params := requestParams(t, lifecycleRequest(t, scanner, "turn/start", 4))
+			expected := []any{
+				map[string]any{"type": "text", "text": "text"},
+				map[string]any{"type": "skill", "name": second.Name, "path": second.Path},
+				map[string]any{"type": "skill", "name": first.Name, "path": first.Path},
+			}
+			if !reflect.DeepEqual(params["input"], expected) || claims.Load() != 1 {
+				t.Fatal("selection order or claim count changed")
+			}
+			writeSkillFixture(t, child, 4, json.RawMessage(`{"turn":{"id":"skills","status":"inProgress"}}`))
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestSkillTurnRejectsStaleSelectionsWithoutDispatchOrClaim(t *testing.T) {
 	for _, name := range []string{
 		"wrong response workspace", "foreign selection", "disabled", "changed path",

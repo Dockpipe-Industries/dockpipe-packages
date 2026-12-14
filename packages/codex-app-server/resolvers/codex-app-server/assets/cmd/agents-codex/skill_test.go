@@ -56,8 +56,39 @@ func TestSkillSelectionOnlyAcceptsClosedStartFrame(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		if _, err := message.selectedSkill([]byte(line)); err == nil || !message.invalidControlPayload() {
+		if _, err := message.selectedSkills([]byte(line)); err == nil || !message.invalidControlPayload() {
 			t.Fatalf("accepted invalid skill frame %s", line)
+		}
+	}
+}
+
+func TestSkillListFrameRequiresDistinctOpaqueIDs(t *testing.T) {
+	first := "skill-" + strings.Repeat("a", 64)
+	second := "skill-" + strings.Repeat("b", 64)
+	raw, _ := json.Marshal([]string{second, first})
+	prefix := `{"v":1,"op":"start","prompt":"Hi","skill_ids":`
+	line := []byte(prefix + string(raw) + "}")
+	message, err := decodeMessage(line)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := message.selectedSkills(line)
+	if err != nil || len(selected) != 2 || selected[0] != second || selected[1] != first {
+		t.Fatal("lost ordered skill list")
+	}
+	for _, suffix := range []string{
+		`null}`, `[]}`, `["` + first + `"]}`, `["` + first + `","` + first + `"]}`,
+		`["` + first + `","../path"]}`, string(raw) + `,"skill_id":"` + first + `"}`,
+		string(raw) + `,"skill_ids":` + string(raw) + `}`, string(raw) + `,"images":[]}`,
+		string(raw) + `,"terminal_output":true}`, string(raw) + `,"file_reference":"path"}`,
+	} {
+		line := []byte(prefix + suffix)
+		message, err := decodeMessage(line)
+		if err != nil {
+			continue
+		}
+		if _, err := message.selectedSkills(line); err == nil || !message.invalidControlPayload() {
+			t.Fatal("invalid skill list accepted")
 		}
 	}
 }

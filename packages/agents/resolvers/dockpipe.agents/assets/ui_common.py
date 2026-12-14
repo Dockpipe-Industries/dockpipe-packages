@@ -232,6 +232,11 @@ class AgentsSurface(QWidget):
                 padding: 3px 16px;
                 border-radius: 15px;
             }}
+            QPushButton#chatControl::menu-indicator, QPushButton#chatContext::menu-indicator {{
+                image: none;
+                width: 0;
+                height: 0;
+            }}
             QPushButton#chatControl:hover, QPushButton#chatControl:checked,
             QWidget#messageBox QPushButton:hover, QWidget#messageBox QComboBox:hover {{
                 background: {panel};

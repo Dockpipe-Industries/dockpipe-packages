@@ -9,11 +9,13 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QPlainTextEdit,
+    QPushButton,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from ui_activity_preview import ActivityPreview, ActivityPreviewDialog
 from ui_common import plain_label, requested_settings_label, status_label
 
 
@@ -60,6 +62,10 @@ class SummaryDialog(QDialog):
         self.details = plain_label("", "muted")
         self.details.setWordWrap(True)
         panel.addWidget(self.details)
+        self.view_patch = QPushButton("View reported patch…")
+        self.view_patch.setAutoDefault(False)
+        self.view_patch.clicked.connect(self._view_patch)
+        panel.addWidget(self.view_patch, alignment=Qt.AlignmentFlag.AlignLeft)
         panel.addWidget(plain_label("Objective"))
         self.objective = self._viewer("Reviewed worker objective")
         panel.addWidget(self.objective, 1)
@@ -133,6 +139,15 @@ class SummaryDialog(QDialog):
             self.notice.setText("All worker reports will be sent. Check Exact prompt before sending.")
         self.send.setEnabled(True)
 
+    def _view_patch(self):
+        index = self.selector.currentIndex()
+        if index < 0 or not self.evidence[index].diff_body:
+            return
+        report = self.reports[index]
+        title = f"Worker {report.worker} · {report.provider} · {status_label(report.status)} · Unverified diff"
+        preview = ActivityPreview(title, "diff", self.evidence[index].diff_body)
+        ActivityPreviewDialog([preview], self).exec()
+
     def _show_report(self, index):
         report = self.reports[index]
         self.share_text.setChecked(report.worker not in self.status_only)
@@ -146,6 +161,11 @@ class SummaryDialog(QDialog):
         if item.edit_events:
             details += "\nClaude file tool events · " + " · ".join(item.edit_events)
             details += "\nPaths unavailable. Changes on disk are unverified."
+        self.view_patch.setVisible(bool(item.diff_body))
+        if item.diff_body:
+            details += "\nReported patch stays local. Changes on disk are unverified."
+        elif item.diff_digest:
+            details += "\nPatch exceeds the local review limit. Open the run transcript to inspect it."
         self.details.setText(details)
         self.objective.setPlainText(report.objective)
         label = "Response"

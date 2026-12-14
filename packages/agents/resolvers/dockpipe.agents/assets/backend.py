@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 import base64
 import binascii
+import hashlib
 import json
 import re
 import secrets
@@ -17,7 +18,7 @@ import time
 import unicodedata
 import uuid
 
-from diff_edit import DiffReview, prepare_edit, publish_edit, reported_files
+from diff_edit import REPORT_DIFF_BYTES, DiffReview, prepare_edit, publish_edit, reported_files
 from fork_recovery import ForkRecovery
 from history import History, LIVE
 from providers import Provider, check_setup
@@ -155,6 +156,7 @@ class SkillReview:
     draft: str = field(repr=False)
     skill_id: str = field(repr=False)
     skill_name: str
+    additional: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -233,6 +235,8 @@ class WorkerEvidence:
     requested_model: str | None
     requested_reasoning: str | None
     edit_events: tuple[str, ...] = ()
+    diff_body: str = ""
+    diff_digest: str = ""
 
 
 @dataclass(frozen=True, repr=False)
@@ -1334,12 +1338,20 @@ class Backend(History):
             self._include_request(run)
             return run
 
-    def dashboard_snapshot(self, *, recent, show_titles):
+    def dashboard_snapshot(self, *, recent, show_titles, unchanged_since=None):
         with self.lock:
             if self.storage_failure:
                 raise ValueError(self.storage_failure)
+            revision = None
+            if not self.owner and not self.db.in_transaction:
+                # Sample before reading rows so a concurrent commit triggers another poll.
+                version = self.db.execute("PRAGMA data_version").fetchone()[0]
+                revision = (version, self.db.total_changes, recent, show_titles)
+                if revision == unchanged_since:
+                    return None
             conversations, runs = self.dashboard_rows(recent=recent, show_titles=show_titles)
             return {
+                "revision": revision,
                 "workspace": str(self.workspace),
                 "providers": [provider.describe() for provider in self.providers.values()],
                 "conversations": conversations,
@@ -1809,14 +1821,29 @@ class Backend(History):
                     raise ValueError("Select one valid provider skill.")
                 if broadcast or preserve_draft or has_images or capture_output_from is not None:
                     raise ValueError("A selected skill requires one ordinary text send without attachments or command output.")
-                if type(read_only) is not bool or "skill_input" not in self._provider(chat["lead"]).capabilities:
+                skills = ((skill_id, skill_name),)
+                capabilities = self._provider(chat["lead"]).capabilities
+                if type(read_only) is not bool or "skill_input" not in capabilities:
                     raise ValueError("This lead cannot receive the selected skill.")
                 saved_model = json.loads(chat["models"]).get(chat["lead"], "")
                 saved_reasoning = json.loads(chat["reasoning"]).get(chat["lead"], "")
                 route = (chat["lead"], saved_model, saved_reasoning)
                 if isinstance(expected_skill_route, SkillReview):
                     history = self.review_history(cid, chat["lead"], read_only=read_only)
-                    current = SkillReview(history, read_only, saved_model, saved_reasoning, prompt, skill_id, skill_name)
+                    extra = expected_skill_route.additional
+                    if not isinstance(extra, tuple) or len(extra) > 3 or (extra and "multi_skill_input" not in capabilities):
+                        raise ValueError("This lead cannot receive that skill selection.")
+                    for option in extra:
+                        if (
+                            not isinstance(option, tuple) or len(option) != 2
+                            or not isinstance(option[0], str) or not SKILL_ID.fullmatch(option[0])
+                            or not skill_name_valid(option[1])
+                        ):
+                            raise ValueError("Select valid provider skills.")
+                    skills += extra
+                    if len({identifier for identifier, _ in skills}) != len(skills):
+                        raise ValueError("Select each skill only once.")
+                    current = SkillReview(history, read_only, saved_model, saved_reasoning, prompt, skill_id, skill_name, extra)
                     if current != expected_skill_route:
                         raise ValueError("The skill or chat history changed. Review the skill selection again.")
                 elif expected_skill_route != route:
@@ -1824,7 +1851,9 @@ class Backend(History):
                 if (model and model != saved_model) or prompt != chat["draft"]:
                     raise ValueError("The skill route or draft changed. Review the skill selection again.")
                 selected_at, choices = self._skill_choices.get(chat["lead"], (0, {}))
-                if time.monotonic() - selected_at >= SKILL_CHOICE_SECONDS or choices.get(skill_id) != skill_name:
+                if time.monotonic() - selected_at >= SKILL_CHOICE_SECONDS or any(
+                    choices.get(identifier) != name for identifier, name in skills
+                ):
                     raise ValueError("Refresh skill choices before sending the selected skill.")
             if has_images:
                 if images is None:
@@ -1929,7 +1958,10 @@ class Backend(History):
                 if has_skill:
                     # Only the opaque selection crosses the provider boundary.
                     # The resolver must revalidate live workspace skill metadata.
-                    request["skill_id"] = skill_id
+                    if len(skills) == 1:
+                        request["skill_id"] = skill_id
+                    else:
+                        request["skill_ids"] = [identifier for identifier, _ in skills]
                 source = "summary" if preserve_draft else "prompt"
                 rid, turn = self._schedule(cid, provider, prompt, request, source=source)
                 if has_images:
@@ -1938,7 +1970,8 @@ class Backend(History):
                         marker = f"{len(images)} image attachments included in this send attempt."
                     self.append(rid, "system", marker + " Image data is not saved or restored.")
                 if has_skill:
-                    self.append(rid, "system", f"Selected skill: {skill_name}. Skill selection is not reused automatically.")
+                    for _, name in skills:
+                        self.append(rid, "system", f"Selected skill: {name}. Skill selection is not reused automatically.")
                 scheduled.append((rid, turn))
 
             if chat["title"] == "New conversation":
@@ -2404,18 +2437,16 @@ class Backend(History):
         counts["Result without status"] = counts.pop("Result received")
         return tuple(f"{name} {count}" for name, count in counts.items() if count)
 
-    def _worker_files(self, task):
+    def _worker_diff(self, task):
         if task["provider"] != "codex":
-            return ()
+            return ""
         heading = "Diff update\n"
         latest = self.db.execute("""
             SELECT text FROM messages
             WHERE run=? AND role='tool' AND substr(text, 1, ?)=?
             ORDER BY sequence DESC LIMIT 1
         """, (task["id"], len(heading), heading)).fetchone()
-        if not latest:
-            return ()
-        return reported_files(latest[0][len(heading):])
+        return latest[0][len(heading):] if latest else ""
 
     def preview_summary(self, cid):
         with self.lock:
@@ -2436,10 +2467,14 @@ class Backend(History):
                 edit_events = ()
                 if task["provider"] == "claude":
                     edit_events = self._claude_edit_events(task["id"])
+                diff_body = self._worker_diff(task)
+                encoded = diff_body.encode("utf-8")
                 evidence.append(WorkerEvidence(
                     read_only=bool(task["read_only"]),
                     run_tokens=task["run_tokens"],
-                    files=self._worker_files(task),
+                    files=reported_files(diff_body) if diff_body else (),
+                    diff_body=diff_body if len(encoded) <= REPORT_DIFF_BYTES else "",
+                    diff_digest=hashlib.sha256(encoded).hexdigest() if diff_body else "",
                     requested_model=task["requested_model"],
                     requested_reasoning=task["requested_reasoning"],
                     edit_events=edit_events,
@@ -2536,7 +2571,10 @@ class Backend(History):
             return
         chat = self.conversation(run["conversation"])
         turn = self.turns.get(run["id"])
-        if turn is None or run["provider"] != chat["lead"] or turn.request["read_only"] or turn.request.get("skill_id"):
+        if (
+            turn is None or run["provider"] != chat["lead"] or turn.request["read_only"]
+            or turn.request.get("skill_id") or turn.request.get("skill_ids")
+        ):
             return
         with turn.lock:
             # Stop is host intent even when saving cancelling rolled back.

@@ -351,6 +351,33 @@ else:
                     self.send()
         self.assertFalse(self.backend.snapshot()["runs"])
 
+    def test_multiple_skills_require_full_review_and_live_distinct_choices(self):
+        other = ("skill-" + "b" * 64, "Other")
+        self.load_choices([choice(), choice(*other)])
+        history = self.backend.review_history(self.cid, "first", read_only=False)
+        review = SkillReview(history, False, "selected", "high", "Explain the change", SKILL_ID, SKILL_NAME, (other,))
+        with self.assertRaisesRegex(ValueError, "cannot receive"):
+            self.send(expected_skill_route=review)
+        self.providers["first"] = replace(self.provider, capabilities=self.provider.capabilities + ("multi_skill_input",))
+        for invalid in (
+            ((SKILL_ID, SKILL_NAME),), (other, other), (other,) * 4, ((other[0], "Changed"),), (("path", "Other"),),
+        ):
+            with self.subTest(extra=invalid), self.assertRaises(ValueError):
+                self.send(expected_skill_route=replace(review, additional=invalid))
+        self.assertEqual(self.backend.snapshot()["runs"], [])
+        self.send(expected_skill_route=review)
+        run = self.wait_success()
+        request = json.loads((self.root / "request.json").read_text(encoding="utf-8"))
+        self.assertEqual(request["skill_ids"], [SKILL_ID, other[0]])
+        self.assertNotIn("skill_id", request)
+        self.assertNotIn("skill_name", request)
+        self.assertEqual(request["prompt"], "Explain the change")
+        stored = "\n".join(self.backend.db.iterdump())
+        for identifier, name in ((SKILL_ID, SKILL_NAME), other):
+            self.assertNotIn(identifier, stored)
+            self.assertIn(f"Selected skill: {name}.", stored)
+        self.assertNotIn("skill_ids", run)
+
     def test_one_skill_wire_marker_and_restore_do_not_reuse_selection(self):
         rows = self.load_choices()
         rows[0]["text"] = "Caller mutation"

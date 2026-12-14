@@ -2495,8 +2495,8 @@
       "operation": "skills/list + skills/config/write",
       "ui": "Provider catalog > Skills and + > Send with skill",
       "test": "README.md native matrix: skills",
-      "supported_route": "Filter skills/list, review profile changes in Skill settings and send an explicit skill on turn/start",
-      "limitation": "One enabled skill per lead text turn. No installation, name-based changes or content pinning."
+      "supported_route": "Filter skills/list, review profile changes in Skill settings and send one to four reviewed skills on turn/start",
+      "limitation": "Multiple selections require multi_skill_input. No installation, name-based changes or content pinning."
     },
     {
       "id": "desktop:plugins",

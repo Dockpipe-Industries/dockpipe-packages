@@ -1759,6 +1759,35 @@ class ConversationTests(unittest.TestCase):
                 self.assertNotIn("dashboard_widget", resources[0])
         self.assertEqual([row["id"] for row in snapshot(self.state)["resources"]], ["chat-guide"])
 
+    def test_chat_signals_only_after_registration(self):
+        def check_snapshot(*args, **kwargs):
+            resource, = snapshot(self.state)["resources"]
+            self.assertEqual(resource["launch_id"], "chat-42")
+
+        with patch("windows.process_token", return_value="boot:42"), patch.dict(
+            os.environ, {"DOCKPIPE_SURFACE_LAUNCH_ID": "chat-42"}
+        ):
+            with patch("builtins.print", side_effect=check_snapshot) as output:
+                with register(self.state, "chat", "xcb"):
+                    output.assert_called_once_with("::dockpipe-display-ready::chat-42", flush=True)
+            with patch("builtins.print", side_effect=BrokenPipeError):
+                with register(self.state, "chat", "xcb"):
+                    self.assertEqual(snapshot(self.state)["resources"][0]["id"], "chat")
+
+    def test_readiness_requires_a_registered_chat_and_valid_launch(self):
+        for view, platform, launch in (
+            ("active", "xcb", "widget"),
+            ("chat", "wayland", "chat"),
+            ("chat", "xcb", ""),
+            ("chat", "xcb", "invalid\nmarker"),
+            ("chat", "xcb", "x" * 129),
+        ):
+            with self.subTest(view=view, platform=platform, launch=launch), patch(
+                "windows.process_token", return_value="boot:42"
+            ), patch.dict(os.environ, {"DOCKPIPE_SURFACE_LAUNCH_ID": launch}), patch("builtins.print") as output:
+                with register(self.state, view, platform):
+                    output.assert_not_called()
+
     def test_only_activity_views_offer_a_reusable_dashboard_slot(self):
         with patch("windows.process_token", return_value="boot:42"):
             for view in ("active", "attention", "recent"):
