@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import re
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette, QSyntaxHighlighter, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QFont, QFontDatabase, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -22,6 +22,7 @@ from ui_common import plain_label, provider_name, worker_label
 from ui_composer import normalize_editor_text
 from ui_diff_edit import DiffEditDialog
 from ui_diff_file import DiffFilePreview
+from ui_diff_highlight import DiffHighlighter
 from ui_plan_revision import PlanRevisionDialog
 
 
@@ -103,37 +104,6 @@ def _plan_details(body):
         steps.append((STEP_STATUS[status], step))
 
     return explanation, tuple(steps)
-
-
-class DiffHighlighter(QSyntaxHighlighter):
-    """Highlight unified diff markers while preserving literal selectable text."""
-
-    def __init__(self, editor):
-        super().__init__(editor.document())
-        palette = editor.palette()
-        dark = palette.color(QPalette.ColorRole.Base).lightness() < 128
-        self.added = self._format("#86d59a" if dark else "#12683b")
-        self.removed = self._format("#f6a2a9" if dark else "#a12638")
-        self.heading = QTextCharFormat()
-        self.heading.setFontWeight(QFont.Weight.DemiBold)
-
-    @staticmethod
-    def _format(color):
-        style = QTextCharFormat()
-        style.setForeground(QColor(color))
-        return style
-
-    def highlightBlock(self, line):
-        if line.startswith(("diff ", "index ", "@@", "+++ ", "--- ")):
-            style = self.heading
-        elif line.startswith("+"):
-            style = self.added
-        elif line.startswith("-"):
-            style = self.removed
-        else:
-            return
-
-        self.setFormat(0, len(line.encode("utf-16-le")) // 2, style)
 
 
 class DiffText(QPlainTextEdit):

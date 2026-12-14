@@ -379,6 +379,48 @@ class ActivityPreviewTests(unittest.TestCase):
             dialog.reject()
             self.assertFalse(written)
 
+    def test_review_jump_and_directional_totals_preserve_the_whole_edit(self):
+        body = (
+            "diff --git a/log b/log\n--- a/log\n+++ b/log\n"
+            "@@ -1 +1,2 @@\n--- old\n+++ new\n+extra 🧭\n"
+            "@@ -3 +4 @@\n-last\n+done\n"
+        )
+        before = b"-- old\nkeep\nlast\n"
+        after = "++ new\nextra 🧭\nkeep\ndone\n".encode()
+        for reverse, source, result, added, removed in (
+            (False, before, after, 3, 2),
+            (True, after, before, 2, 3),
+        ):
+            with self.subTest(reverse=reverse):
+                edit = plan_edit(selected_section(body, 1), source, reverse)
+                review = DiffReview(edit, "", "chat", "run", 1)
+                written = []
+                dialog = DiffEditDialog(None, reverse, lambda _: review, lambda: written.append, origin="Worker 1")
+                self.addCleanup(dialog.close)
+                dialog.show()
+                for _ in range(100):
+                    if dialog.consent.isEnabled():
+                        break
+                    QTest.qWait(10)
+                self.assertEqual(dialog.summary.text(), f"Lines added · {added}    Lines removed · {removed}")
+                self.assertTrue(dialog.jump.isVisible())
+                self.assertEqual(dialog.jump.count(), 3)
+                dialog.highlighter.rehighlight()
+                document = dialog.diff.document()
+                for number in (3, 4, 5):
+                    block = document.findBlockByNumber(number)
+                    style, = block.layout().formats()
+                    expected = dialog.highlighter.added if block.text().startswith("+") else dialog.highlighter.removed
+                    self.assertEqual(style.format.foreground(), expected.foreground())
+                    self.assertEqual(style.length, len(block.text().encode("utf-16-le")) // 2)
+                dialog.jump.activated.emit(2)
+                self.assertEqual(dialog.diff.textCursor().blockNumber(), 6)
+                self.assertEqual(dialog.diff.toPlainText(), edit.preview)
+                self.assertFalse(dialog.commit.isEnabled())
+                self.assertEqual(dialog.review.edit.result, result)
+                dialog.reject()
+                self.assertFalse(written)
+
     def test_workspace_edit_requires_checked_consent_and_uses_reviewed_bytes(self):
         body = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y"
         review = DiffReview(plan_edit(selected_section(body, 1), b"x\n", False), "", "chat", "run", 1)
@@ -392,6 +434,7 @@ class ActivityPreviewTests(unittest.TestCase):
             QTest.qWait(10)
         self.assertTrue(dialog.consent.isEnabled())
         self.assertIn("-x\n+y", dialog.diff.toPlainText())
+        self.assertTrue(dialog.jump.isHidden())
         self.assertFalse(dialog.commit.isEnabled())
         self.assertFalse(written)
         dialog.consent.click()

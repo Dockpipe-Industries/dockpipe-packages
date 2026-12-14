@@ -583,6 +583,10 @@ diff or press Enter on that line to select it. Selection alone never
 writes a file. Freehand selections are for quotes only.
 
 Check the file path, direction and lines in the confirmation dialog.
+The line totals and colors show what the selected operation will add and
+remove, including when reverting. For a file with multiple hunks, **Jump to
+hunk** moves within the confirmation without changing what will be saved.
+To save just one hunk, cancel and select that hunk in the passage list.
 An earlier change can shift the selected hunk. Agents checks the current
 lines against both sides of earlier changes that affect line counts and
 stops if the position is uncertain. Check for unsaved edits in other windows,

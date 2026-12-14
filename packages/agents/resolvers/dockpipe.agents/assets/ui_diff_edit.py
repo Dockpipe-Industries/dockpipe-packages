@@ -1,11 +1,20 @@
 """Review a single file operation without blocking Qt during Dockpipe I/O."""
 
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QFontDatabase
-from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QPlainTextEdit, QVBoxLayout
+from PySide6.QtGui import QFontDatabase, QTextCursor
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QHBoxLayout,
+    QPlainTextEdit,
+    QVBoxLayout,
+)
 
 from ui_common import plain_label
 from ui_composer import begin_file_read
+from ui_diff_highlight import DiffHighlighter
 
 
 class DiffEditDialog(QDialog):
@@ -28,11 +37,24 @@ class DiffEditDialog(QDialog):
         self.status = plain_label("Checking the current file with Dockpipe Files…")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        navigation = QHBoxLayout()
+        self.summary = plain_label("")
+        self.summary.hide()
+        navigation.addWidget(self.summary)
+        navigation.addStretch()
+        self.jump = QComboBox()
+        self.jump.setAccessibleName("Jump to a hunk in the reviewed file")
+        self.jump.setToolTip("Jump without changing which hunks will be saved.")
+        self.jump.activated.connect(self._jump_to_hunk)
+        self.jump.hide()
+        navigation.addWidget(self.jump)
+        layout.addLayout(navigation)
         self.diff = QPlainTextEdit()
         self.diff.setReadOnly(True)
         self.diff.setAccessibleName("Changes to save")
         self.diff.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.diff.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.highlighter = DiffHighlighter(self.diff, reviewed_file=True)
         layout.addWidget(self.diff)
         self.consent = QCheckBox("Save these changes to the workspace file on disk.")
         self.consent.setEnabled(False)
@@ -120,7 +142,43 @@ class DiffEditDialog(QDialog):
                 "Check for unsaved edits in other windows."
             )
         self.diff.setPlainText(edit.preview)
+        self._index_preview()
         self.consent.setEnabled(True)
+
+    def _index_preview(self):
+        """Count only the prepared edit, in the direction about to be saved."""
+        added = removed = 0
+        headers = []
+        block = self.diff.document().begin()
+        while block.isValid():
+            text = block.text()
+            if text.startswith("@@ "):
+                headers.append(block.blockNumber())
+            elif headers and text.startswith("+"):
+                added += 1
+            elif headers and text.startswith("-"):
+                removed += 1
+            block = block.next()
+        if not headers:
+            return
+        self.summary.setText(f"Lines added · {added}    Lines removed · {removed}")
+        self.summary.show()
+        if len(headers) > 1:
+            self.jump.addItem("Jump to hunk…")
+            for index, number in enumerate(headers, 1):
+                self.jump.addItem(f"Hunk {index} of {len(headers)}", number)
+            self.jump.show()
+
+    def _jump_to_hunk(self, index):
+        number = self.jump.itemData(index)
+        if number is None:
+            return
+        block = self.diff.document().findBlockByNumber(number)
+        cursor = QTextCursor(block)
+        self.diff.setTextCursor(cursor)
+        self.diff.centerCursor()
+        self.diff.setFocus()
+        self.jump.setCurrentIndex(0)
 
     def _save(self):
         if self.writing or not self.review or not self.consent.isChecked():
