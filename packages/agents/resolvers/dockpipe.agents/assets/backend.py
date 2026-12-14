@@ -141,10 +141,16 @@ class FileReferenceTarget:
     read_only: bool
     path: str
     draft: str = field(repr=False)
+    additional_paths: tuple[str, ...] = ()
+
+    @property
+    def paths(self):
+        return (self.path, *self.additional_paths)
 
     @property
     def prompt(self):
-        return f"{self.draft}\n\n@{self.path}"
+        references = "\n".join("@" + path for path in self.paths)
+        return f"{self.draft}\n\n{references}"
 
 
 @dataclass(frozen=True)
@@ -1738,15 +1744,23 @@ class Backend(History):
             raise WorkerStartError("No tasks could start. Your draft was retained.")
 
     def file_reference_target(self, cid, path, *, read_only):
-        """Bind a visible path suffix to the lead and saved draft without opening the file."""
-        relative_parts(path)
-        if path != path.strip() or type(read_only) is not bool:
-            raise ValueError("Choose a workspace path without leading or trailing whitespace.")
+        """Bind visible path suffixes to the lead and saved draft without opening files."""
+        paths = path if isinstance(path, tuple) else (path,)
+        if not 1 <= len(paths) <= 4 or type(read_only) is not bool:
+            raise ValueError("Choose one to four workspace files and check the access mode.")
+        for name in paths:
+            if not isinstance(name, str) or name != name.strip():
+                raise ValueError("Choose a workspace path without leading or trailing whitespace.")
+            relative_parts(name)
+        if len(set(paths)) != len(paths):
+            raise ValueError("Choose distinct workspace files.")
         with self.lock:
             chat = self.conversation(cid)
             provider = self._provider(chat["lead"])
             if not {"workspace_files", "file_reference"}.issubset(provider.capabilities):
                 raise ValueError("The lead does not support file references.")
+            if len(paths) > 1 and "file_references" not in provider.capabilities:
+                raise ValueError("The lead supports only one file reference.")
             if read_only and "read_only" not in provider.capabilities:
                 raise ValueError("The lead cannot use read-only mode.")
             if chat["archived"] or not chat["draft"].strip() or self.live(cid):
@@ -1754,7 +1768,7 @@ class Backend(History):
             history = self.review_history(cid, provider.id, read_only=read_only)
             target = FileReferenceTarget(
                 provider, history, json.loads(chat["models"]).get(provider.id, ""),
-                json.loads(chat["reasoning"]).get(provider.id, ""), read_only, path, chat["draft"],
+                json.loads(chat["reasoning"]).get(provider.id, ""), read_only, paths[0], chat["draft"], paths[1:],
             )
             validate_text(target.prompt)
             return target
@@ -1799,7 +1813,7 @@ class Backend(History):
                     or has_images or has_skill or capture_output_from is not None or model
                     or expected_read_only is not None or expected_broadcast is not None
                     or prompt != expected_file.prompt
-                    or expected_file != self.file_reference_target(cid, expected_file.path, read_only=read_only)
+                    or expected_file != self.file_reference_target(cid, expected_file.paths, read_only=read_only)
                 ):
                     raise ValueError("The file reference, draft or route changed. Review the message again.")
             if expected_broadcast is not None:
@@ -1933,7 +1947,10 @@ class Backend(History):
                 if expected_file is not None:
                     if request.get("thread", "") != expected_file.history.thread:
                         raise ValueError("The file reference thread changed. Review the message again.")
-                    request["file_reference"] = expected_file.path
+                    if expected_file.additional_paths:
+                        request["file_references"] = list(expected_file.paths)
+                    else:
+                        request["file_reference"] = expected_file.path
                 elif not has_images and not has_skill and not request["read_only"] and not preserve_draft:
                     workers = self.worker_options(cid)
                     if workers:

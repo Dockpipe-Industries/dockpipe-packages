@@ -400,6 +400,12 @@ with @path** on a filename containing spaces and accented letters. Cancel
 first. Confirm on the next attempt and compare the visible path, UTF-8
 byte offsets and saved thread text. Check that no file contents were added.
 
+When the lead advertises `file_references`, select two files in reverse
+order. Verify that the prompt and spans use result order. Change the
+selection while confirming, then retry with a removed file. Neither case
+should send a turn. Confirm again with four valid files and verify that
+selecting a fifth disables the send action.
+
 ### Multiple image acceptance
 
 Use four visually distinct synthetic PNG and JPEG files with harmless metadata

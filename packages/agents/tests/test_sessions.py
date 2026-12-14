@@ -86,6 +86,29 @@ class ConversationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed"):
             self.backend.send(self.cid, target.prompt, expected_file=target)
 
+    def test_multiple_file_references_bind_the_complete_draft_and_lead(self):
+        provider = self.providers["first"]
+        capabilities = provider.capabilities + ("workspace_files", "file_reference")
+        self.providers["first"] = replace(provider, capabilities=capabilities)
+        self.backend.edit(self.cid, draft="Compare café")
+        paths = ("docs/résumé notes.md", "docs/図.md")
+        with self.assertRaisesRegex(ValueError, "only one"):
+            self.backend.file_reference_target(self.cid, paths, read_only=False)
+        self.providers["first"] = replace(provider, capabilities=capabilities + ("file_references",))
+        for invalid in ((), ("a", "a"), ("a", "../b"), tuple("abcde")):
+            with self.subTest(paths=invalid), self.assertRaises(ValueError):
+                self.backend.file_reference_target(self.cid, invalid, read_only=False)
+        target = self.backend.file_reference_target(self.cid, paths, read_only=False)
+        self.assertEqual(target.prompt, "Compare café\n\n@docs/résumé notes.md\n@docs/図.md")
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, target.prompt, expected_file=target, broadcast=True)
+        self.backend.send(self.cid, target.prompt, expected_file=target)
+        self.wait("success")
+        request, = self.requests("first")
+        self.assertEqual(request["file_references"], list(paths))
+        self.assertNotIn("file_reference", request)
+        self.assertEqual(self.backend.last_prompt(self.cid), target.prompt)
+
     def test_inspect_is_opt_in_cancellable_and_transient(self):
         with self.assertRaises(ValueError):
             self.backend.inspect("first", "plugins")

@@ -424,8 +424,11 @@ read returns. Confirming the preview adds the text to the draft.
 
 To send a file reference, first type your message. Open **+ → Find
 workspace file**, search and select a file, then choose **Review send with
-@path…** on a supporting lead. Confirm the thread, access, message and
-relative path. This sends to the lead only. The provider can use its tools
+@path…** on a supporting lead. If the picker offers multiple references,
+use Ctrl or Shift to select up to four files from the same search. The
+confirmation lists paths in search result order. Preview and Add path
+still act on the current file. Confirm the thread, access, message and
+relative paths. This sends to the lead only. The provider can use its tools
 to read the file. No file contents are attached. Restoring the prompt
 restores the visible path as plain text without a new reference.
 
@@ -1147,7 +1150,10 @@ The chat host handles explicit preview and draft insertion separately.
 With both `file_reference` and `workspace_files`, a single lead start can
 include `file_reference` equal to the relative path at the end of the
 reviewed prompt after two newlines and an @ sign. The reference is sent
-as text with a span. No local file data is passed. This mode excludes
+as text with a span. With the additional `file_references` capability,
+use the `file_references` array instead for two to four distinct paths.
+The final paragraph contains one @path per line in the same order.
+No local file data is passed. This mode excludes
 images, skills, terminal output collection, worker instructions and broadcast.
 
 For `threads` and `archived_threads`, the optional single-line `search`

@@ -28,6 +28,11 @@ path using file metadata and sends one `text_elements` span in UTF-8 byte
 offsets. It leaves the prompt intact, does not read the file or expand a
 path, and grants no additional access. Ordinary prompts stay plain text.
 
+The optional `file_references` capability permits a list of two to four
+distinct paths instead of `file_reference`. The prompt ends with a blank
+line and one @path per line in list order. Each marker gets its own UTF-8
+span. If any path is unavailable, the resolver refuses the whole turn.
+
 An Agents start request can name a model advertised by Codex, or use the
 provider's advertised default. A request can select any reasoning effort
 advertised for the model, including `none` and `minimal` where available. With no

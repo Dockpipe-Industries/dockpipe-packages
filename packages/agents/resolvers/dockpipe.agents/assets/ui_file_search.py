@@ -5,6 +5,7 @@ from concurrent.futures import CancelledError
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
@@ -24,7 +25,7 @@ from ui_composer import MAX_ATTACHMENT_BYTES, editor_text
 class WorkspaceFileSearchDialog(QDialog):
     """Keep search results and reviewed file text only in the open dialog."""
 
-    def __init__(self, parent, lookup, read_text, add_context, review_reference=None):
+    def __init__(self, parent, lookup, read_text, add_context, review_reference=None, *, multiple=False):
         super().__init__(parent)
         self.setWindowTitle("Find workspace file")
         self.resize(670, 520)
@@ -53,6 +54,10 @@ class WorkspaceFileSearchDialog(QDialog):
 
         self.results = QListWidget()
         self.results.setAccessibleName("Matching workspace file paths")
+        self._multiple = multiple
+        if multiple:
+            self.results.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+            self.results.itemSelectionChanged.connect(self._selection_changed)
         self.results.currentItemChanged.connect(self._selection_changed)
         layout.addWidget(self.results, 1)
 
@@ -146,8 +151,13 @@ class WorkspaceFileSearchDialog(QDialog):
         selected = self.results.currentItem() is not None
         self.path_button.setEnabled(selected)
         self.preview_button.setEnabled(selected)
-        self.reference_button.setEnabled(selected and self._review_reference is not None)
+        count = len(self.results.selectedItems())
+        self.reference_button.setEnabled(self._review_reference is not None and 1 <= count <= 4)
         self.status.clear()
+        if count > 4:
+            self.status.setText("Select at most four files for one message.")
+        elif self._multiple and count:
+            self.status.setText(f"{count} selected for reference. Preview and Add path use the current file.")
 
     def search(self):
         if self._closed:
@@ -187,19 +197,30 @@ class WorkspaceFileSearchDialog(QDialog):
             self.results.addItem(QListWidgetItem(row["text"]))
         if self.results.count():
             self.results.setCurrentRow(0)
-            self.status.setText("Down focuses the results. Enter previews a file. Ctrl+L returns to the query.")
+            if self._multiple:
+                self.status.setText("Use Ctrl or Shift to select up to four references. Enter previews the current file.")
+            else:
+                self.status.setText("Down focuses the results. Enter previews a file. Ctrl+L returns to the query.")
         else:
             self.status.setText("No matching workspace files.")
 
     def has_selected_path(self, path):
-        return not self._closed and self._selected_path() == path
+        return not self._closed and self._reference_selection() == path
+
+    def _reference_selection(self):
+        items = sorted(self.results.selectedItems(), key=self.results.row)
+        if not 1 <= len(items) <= 4:
+            return None
+        if len(items) == 1:
+            return items[0].text()
+        return tuple(item.text() for item in items)
 
     def _selected_path(self):
         item = self.results.currentItem()
         return item.text() if item is not None else None
 
     def review_reference(self):
-        path = self._selected_path()
+        path = self._reference_selection()
         if self._closed or path is None or self._review_reference is None:
             return
         try:

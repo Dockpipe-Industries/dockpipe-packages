@@ -1503,8 +1503,8 @@ func runFakeCodex() error {
 			if strings.HasPrefix(prompt, fixtureQuestionForm+"\n\n[Agents] Optional:") {
 				prompt = fixtureQuestionForm
 			}
-			if prompt == fixtureFilePrompt {
-				if err := verifyFileSpan(request.Params); err != nil {
+			if prompt == fixtureFilePrompt || prompt == fixtureFilesPrompt {
+				if err := verifyFileSpan(request.Params, prompt); err != nil {
 					return err
 				}
 			} else if prompt == fixtureSkillPrompt {
@@ -1733,7 +1733,7 @@ func runFakeCodex() error {
 				itemNotice("item/completed", "agentMessage", "", prompt)
 				terminalNotice("completed")
 				continue
-			case fixtureFilePrompt:
+			case fixtureFilePrompt, fixtureFilesPrompt:
 				itemNotice("item/started", "agentMessage", "", "")
 				itemNotice("item/completed", "agentMessage", "", "file span received")
 				terminalNotice("completed")

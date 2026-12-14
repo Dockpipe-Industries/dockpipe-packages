@@ -34,11 +34,11 @@ type setupResult struct {
 }
 
 type turnPrompt struct {
-	fileReference string
-	skillIDs      []string
-	review        *appserversupervisor.ReviewTarget
-	text          string
-	images        appserversupervisor.InlineImages
+	fileReferences []string
+	skillIDs       []string
+	review         *appserversupervisor.ReviewTarget
+	text           string
+	images         appserversupervisor.InlineImages
 }
 
 type adapter struct {
@@ -99,8 +99,8 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		return terminal("failure", "Rate limit alerts require an ordinary prompt.")
 	}
 	var prompt turnPrompt
-	if request.FileReference != nil {
-		prompt.fileReference, err = request.selectedFile(line)
+	if request.FileReference != nil || request.FileReferences != nil {
+		prompt.fileReferences, err = request.selectedFiles(line)
 		if err != nil {
 			return terminal("failure", "Invalid Codex file reference.")
 		}
@@ -478,8 +478,8 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) (result setupRes
 		turn, err = a.supervisor.StartDetachedReviewWithClaim(ctx, *reviewParent, a.policy, *prompt.review, beforeWrite)
 	} else if prompt.review != nil {
 		turn, err = a.supervisor.StartReviewWithClaim(ctx, thread, a.policy, *prompt.review, beforeWrite)
-	} else if prompt.fileReference != "" {
-		turn, err = a.supervisor.StartFileReferenceTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.fileReference, beforeWrite)
+	} else if len(prompt.fileReferences) > 0 {
+		turn, err = a.supervisor.StartFileReferencesTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.fileReferences, beforeWrite)
 	} else if len(prompt.skillIDs) > 0 {
 		turn, err = a.supervisor.StartSkillsTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.skillIDs, beforeWrite)
 	} else {

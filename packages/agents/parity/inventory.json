@@ -2391,7 +2391,7 @@
       "id": "desktop:context",
       "operation": "turn/start text input",
       "ui": "+ > Find workspace file > Review send with @path, Add text or Attach text file",
-      "text_elements": "One reviewed workspace-relative @path can carry a Codex UTF-8 display span. This annotates text only and is not a provider file object.",
+      "text_elements": "One to four reviewed workspace-relative @paths can each carry a Codex UTF-8 display span. This annotates text only and is not a provider file object.",
       "test": "README.md native matrix: context",
       "anchors": [
         {

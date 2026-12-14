@@ -129,6 +129,38 @@ class WorkspaceFileSearchTests(unittest.TestCase):
             send.assert_called_once_with(self.chat_id, target.prompt, read_only=False, expected_file=target)
         self.backend.workspace_file_text.assert_not_called()
 
+    def test_review_multiple_references_checks_selection_after_confirmation(self):
+        self.provider["capabilities"].extend(["file_reference", "file_references"])
+        self.chat.composer.setPlainText("Compare")
+        self.chat.refresh()
+        dialog = self.open_dialog()
+        self.load_paths(dialog, ["a", "b", "c", "d", "e"])
+        dialog.results.selectAll()
+        self.assertFalse(dialog.reference_button.isEnabled())
+        dialog.results.clearSelection()
+        for index in (2, 0):
+            dialog.results.item(index).setSelected(True)
+        target = FileReferenceTarget(
+            Mock(id="fake"), ReviewHistory(self.chat_id, "fake", "", ""),
+            "", "", False, "a", "Compare", ("c",),
+        )
+        self.backend.file_reference_target = Mock(return_value=target)
+
+        def change_selection(*args):
+            dialog.results.item(1).setSelected(True)
+            return True
+
+        with patch.object(self.backend, "send") as send:
+            with patch("ui_main.confirm_text", side_effect=change_selection):
+                dialog.reference_button.click()
+            send.assert_not_called()
+            self.backend.file_reference_target.assert_called_once_with(self.chat_id, ("a", "c"), read_only=False)
+            dialog.results.item(1).setSelected(False)
+            with patch("ui_main.confirm_text", return_value=True):
+                dialog.reference_button.click()
+            send.assert_called_once_with(self.chat_id, target.prompt, read_only=False, expected_file=target)
+        self.backend.workspace_file_text.assert_not_called()
+
     def test_path_insertion_reads_no_file_and_preserves_existing_draft(self):
         self.chat.composer.setPlainText("Original draft")
         dialog = self.open_dialog()

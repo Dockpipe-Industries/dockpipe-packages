@@ -678,13 +678,13 @@ func (s *Supervisor) waitForIdlePublicationLocked(ctx context.Context) bool {
 }
 
 type turnStartInput struct {
-	fileReference string
-	items         []any
-	hasImage      bool
-	review        *ReviewTarget
-	compact       bool
-	detached      bool
-	skillIDs      []string
+	fileReferences []string
+	items          []any
+	hasImage       bool
+	review         *ReviewTarget
+	compact        bool
+	detached       bool
+	skillIDs       []string
 }
 
 // startTurn shares the ordered transport, claim, and correlation boundaries
@@ -707,8 +707,8 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
 	policy = resolved.policy
-	if input.fileReference != "" {
-		regular, err := workspaceRegularFile(ctx, policy.Workspace, input.fileReference)
+	for _, path := range input.fileReferences {
+		regular, err := workspaceRegularFile(ctx, policy.Workspace, path)
 		if ctx.Err() != nil {
 			return LifecycleReference{}, ctx.Err()
 		}

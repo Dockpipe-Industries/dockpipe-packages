@@ -2080,6 +2080,7 @@ class ConversationWindow(AgentsSurface):
         offer_reference = draft.strip() and "file_reference" in capabilities
         dialog = WorkspaceFileSearchDialog(
             self, lookup, read_text, add_context, review_reference if offer_reference else None,
+            multiple=bool(offer_reference and "file_references" in capabilities),
         )
         self._file_search = dialog
         self._file_search_target = target
@@ -2093,8 +2094,8 @@ class ConversationWindow(AgentsSurface):
         description = (
             f"{target.provider.name} · {mode} · {history}\n"
             f"Model · {target.model or 'Provider default'} · Reasoning · {target.reasoning or 'Provider default'}\n"
-            "This billable send includes the visible path, without attaching file contents. "
-            "The provider may read the file using its tools. Command output collection stays off for this send."
+            "This billable send includes the visible paths, without attaching file contents. "
+            "The provider may read the referenced files using its tools. Command output collection stays off for this send."
         )
         return confirm_text(dialog, "Review file reference and message", description, target.prompt, "Send with @path")
 
