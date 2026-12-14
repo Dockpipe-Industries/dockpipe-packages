@@ -140,7 +140,7 @@ func shutdownIdleContinuationFixture(t *testing.T) (*adapter, setupResult, input
 	}
 	request := inputMessage{Version: 1, Operation: "start", Prompt: "terminal preview", StateDir: state, Reasoning: "low"}
 	initial := scriptedTurn(t, request, func(outputMessage) (*inputMessage, bool) { return nil, false })
-	checkEvents(t, initial, "success", "thread", "tool", "tool", "done")
+	checkEvents(t, initial, "success", "thread", "tool", "tool", "tool", "tool", "done")
 	request.Thread = initial[0].Thread
 	request.Prompt = "resume with no deltas"
 	codex, err := codexExecutable()

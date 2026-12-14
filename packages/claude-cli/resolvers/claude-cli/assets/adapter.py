@@ -18,6 +18,7 @@ import time
 MAX_LINE_BYTES = 1024 * 1024
 MAX_STREAM_BYTES = 8 * 1024 * 1024
 MAX_STREAM_FRAMES = 50000
+MAX_TOOL_CALLS = 512
 PREFLIGHT_SECONDS = 5
 TURN_SECONDS = 300
 OUTPUT_IDLE_SECONDS = 2
@@ -502,6 +503,50 @@ class ClaudeEvents:
         self.reported_thread = False
         self.saw_delta = False
         self.result = None
+        self.tool_calls: dict[tuple[str | None, str], str | None] = {}
+
+    @staticmethod
+    def tool_key(record, call_id):
+        parent = record.get("parent_tool_use_id")
+        if parent is not None and (not isinstance(parent, str) or not 0 < len(parent) <= 256):
+            return None
+        if not isinstance(call_id, str) or not 0 < len(call_id) <= 256:
+            return None
+        return parent, call_id
+
+    def tool_request(self, record, block):
+        name = block.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", name):
+            name = "tool"
+        key = self.tool_key(record, block.get("id"))
+        if key is None or key in self.tool_calls or len(self.tool_calls) >= MAX_TOOL_CALLS:
+            if key in self.tool_calls:
+                self.tool_calls[key] = None
+            self.emit("tool", text=name)
+            return
+        self.tool_calls[key] = name
+        self.emit("tool", text=f"{name} · Requested")
+
+    def tool_results(self, record):
+        message = record.get("message")
+        if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+            return
+        for block in message["content"]:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            key = self.tool_key(record, block.get("tool_use_id"))
+            name = self.tool_calls.get(key)
+            if not name:
+                continue
+            # Keep a tombstone so a replay cannot complete another call.
+            self.tool_calls[key] = None
+            if block.get("is_error") is True:
+                outcome = "Failed"
+            elif block.get("is_error") is False:
+                outcome = "Completed"
+            else:
+                outcome = "Result received"
+            self.emit("tool", text=f"{name} · {outcome}")
 
     def accept(self, record):
         if not isinstance(record, dict) or not isinstance(record.get("type"), str):
@@ -535,8 +580,10 @@ class ClaudeEvents:
                     if isinstance(block.get("text"), str):
                         self.emit("delta", text=block["text"])
                 elif block.get("type") == "tool_use":
-                    self.emit("tool", text=str(block.get("name", "tool")))
+                    self.tool_request(record, block)
             self.saw_delta = False
+        elif event_type == "user":
+            self.tool_results(record)
         elif event_type == "result":
             if self.result is not None:
                 raise AdapterError("Duplicate Claude CLI terminal result")

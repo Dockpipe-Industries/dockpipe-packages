@@ -27,6 +27,14 @@ class Transcript(QTextBrowser):
         self.earlier_button.hide()
         self.earlier_button.clicked.connect(self._earlier)
 
+    def resizeEvent(self, event):
+        # Composer controls can shrink the viewport between streaming updates.
+        scroll = self.verticalScrollBar()
+        following = scroll.value() == scroll.maximum() and not self.textCursor().hasSelection()
+        super().resizeEvent(event)
+        if following:
+            scroll.setValue(scroll.maximum())
+
     def set_history_loader(self, loader):
         self._loader = loader
 
@@ -57,7 +65,7 @@ class Transcript(QTextBrowser):
         self.earlier_button.setVisible(bool(self._loader and messages and messages[0].get("has_earlier")))
         scroll = self.verticalScrollBar()
         position = scroll.value()
-        follow = position >= scroll.maximum() - 12
+        follow = position >= scroll.maximum() - 12 and not self.textCursor().hasSelection()
         self.updating_messages = True
         try:
             self._render_messages(messages, providers, same_view)

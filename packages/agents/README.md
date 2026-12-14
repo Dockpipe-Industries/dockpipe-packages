@@ -86,9 +86,11 @@ a model's ability to accept an image. The lookup grants no tools or permissions.
 
 Choose **Chat options → Provider catalog → Usage** to read the selected
 provider's current quota snapshot when supported. Codex shows the default
-quota windows together, including UTC reset times and a recognized reason
-for reaching a limit when reported. Reopen Usage to refresh. Other metered
-buckets and billing history are outside this view.
+windows first, followed by additional metered quotas with reported windows
+or recognized limit reasons. Reset times use UTC. Additional quota numbers
+apply only within this snapshot and may change on refresh. Provider labels,
+account identifiers, balances and billing history stay outside this view.
+Reopen Usage to refresh.
 
 **Chat options → Provider catalog → Account token history** requests
 account-wide statistics from a supporting provider. Codex requires an
@@ -166,6 +168,17 @@ elapsed seconds and last update. Select **View goal** again to refresh.
 The lookup neither resumes the thread nor changes its goal. A missing goal
 has a separate message from an unavailable preview.
 
+During a writable Codex turn, **Provider goal** in the transcript shows
+reported status changes. Repeated updates with the same status appear
+once. A clear appears only after a goal was reported in that turn. These
+labels omit the objective and usage. Goal completion does not establish
+whether the current turn succeeded.
+
+**Compacting context** and **Context compacted** show when Codex shortens
+the context it uses for the conversation. The local transcript stays in
+place. An older provider may report only completion. These notices do not
+start another request or confirm that the current reply finished.
+
 When the provider supports thread changes, use **Titles** to select an
 active thread and choose **Rename…** or **Archive with descendants…**. Turn on **Archived
 only** to **Restore…** a thread. Review the provider, thread ID, title or
@@ -229,6 +242,13 @@ Only the selected run receives this instruction. The chat draft stays intact.
 The same file limits apply. The provider may retain the images. A completed
 run cannot be steered. An unconfirmed delivery is never retried automatically.
 
+Codex labels command, file change and MCP tool requests in the transcript.
+**Requested** can appear before approval. **Completed** and **Failed** show
+the outcome Codex reported for that tool, independent of the turn result.
+If a turn stops before the tool reports an outcome, check the workspace
+before repeating the task. An MCP call can show **Progress reported** once.
+These labels omit output, arguments and progress text.
+
 Command output collection is off by default. For a capable lead, select
 **Collect the lead’s command output for this send** below the draft. This
 applies to one submission, including only the lead when sending to both.
@@ -265,13 +285,33 @@ patch nor sends a message. Archived chats retain read-only previews.
 
 Send with Ctrl+Enter, search the current
 transcript page with Ctrl+F and search thread names with Ctrl+Shift+F.
+Select text in the transcript to hold your reading position while replies
+stream in. **Chat options → Jump to latest message** (Ctrl+Alt+End) clears
+the selection and resumes following replies. Your search and draft stay in
+place. Use **All pages** in the find bar or **Chat options → Search this chat**
+(Ctrl+Alt+F) to search saved messages in this chat, including earlier pages.
+Press Enter to search, then open a result to see the match in context.
 Use **Workspace settings → Search workspace messages** (Ctrl+Shift+H)
-to search local text in open and archived chats.
-It returns up to 50 matches, newest first, and stops after 40,000 fragments,
+to include other open and archived chats.
+Each message search returns up to 50 matches, newest first, and stops after 40,000 fragments,
 16 million characters or two seconds. Search terms stay on this device.
 On first open, Agents indexes existing messages by conversation and sequence
 in a single transaction. Large histories can take longer to open during
 this upgrade. Older writers remain supported by an insert trigger.
+
+Choose **Workspace settings → Desktop notifications while chat is open**
+to receive generic system tray messages for new decisions, questions,
+provider limit alerts and observed live runs ending in this workspace. Alerts start off. Enabling them
+skips existing requests and alerts. Simultaneous changes share one message with requests
+taking priority. Short runs between refreshes can be missed. Desktop permissions
+and tray support determine delivery. Alerts contain no chat content and cannot
+answer requests. Hiding the chat surface or closing it turns tray alerts off.
+
+For normal chat prompts with a compatible Codex adapter, Activity also shows
+a generic notice when Codex explicitly reports an account limit during a turn.
+This account-wide signal does not establish why a run ended. Agents retains
+only the latest 100 affected run IDs in memory until the backend closes.
+The notice does not update usage counters or save account fields in history.
 
 The live view shows up to 4,000 stored fragments or two million characters. Use
 **View earlier text** to page through older local messages. Reviewing a
@@ -293,7 +333,17 @@ reports a process ID and boot/start token only for an XCB display. The host
 verifies window ownership. Other platforms use standalone Qt windows. A dashboard
 selection queues the exact conversation and run for chat to pick up when visible.
 One instance of each view is allowed per workspace. Chat titles are hidden in
-dashboard lists by default. Close views before uninstalling.
+dashboard lists by default.
+
+### Close Agents before removal
+
+Stop active tasks and close the chat and each dashboard window before
+uninstalling. On Linux/X11, releasing an embedded view returns it to a
+standalone window. If you remove the Agents resolver while chat is open,
+the desktop can return to Apps while the chat keeps running. Close the
+separate Agents window to end that session. Removing the resolver also
+leaves the individual workflow packages installed. Use **Packages → Installed**
+to review and remove any remaining optional workflows.
 
 ## Routing and permissions
 
@@ -372,11 +422,27 @@ has a separate read-only thread so it cannot inherit a writable conversation.
 A missing provider never causes automatic failover. A thread that cannot be
 verified may require a fresh conversation. An unknown outcome is never replayed.
 
+If the provider cannot resume, check what ran in the original thread.
+Choose **Chat options → Copy last prompt to new draft…** to review the
+last regular prompt and create a separate, unsent draft. The original
+draft stays in place. The new chat uses the workspace default lead.
+Check the recipient, access and model before sending. Images, skill
+selections, native history and earlier decisions do not carry over.
+**Restore last prompt** puts the text back in the current chat without
+sending it. Confirm before replacing a draft. If the conversation, routing,
+last prompt or draft changes during review, reopen the action and check
+the current text. Neither recovery action sends a provider request.
+
 Open **Activity** to compare each run's token counts and estimated cost in USD.
 Claude supplies an estimate when its final result includes usage and a cost.
 A dash means the provider did not report a usable amount. For example, Codex
 token counters alone give no dollar amount. Estimates are stored with the run
 and rounded to six decimal places. Actual charges may differ.
+
+When Codex reports the model's context window, Activity shows the last
+call's input as a share of that window, rounded down to a whole percent.
+This snapshot cannot predict the space available after compaction or
+measure cumulative worker usage.
 
 Use **Activity → Review decision…** to check the provider, role, conversation,
 run and request. Codex labels the exact command and working directory or the
@@ -633,6 +699,10 @@ Agents does not add these to the totals. An optional `cost_usd_micros` field
 gives the provider's estimate for this run in millionths of a US dollar, with
 the same nonnegative integer range. Each usage event replaces the previous
 snapshot for its run. Omitted fields revert to unknown.
+
+An optional `context_window` gives the model's reported capacity in tokens.
+Supply it only with the corresponding call's counters and only when
+`0 < context_window < 2**63`.
 
 An optional `run_tokens` is the cumulative input plus output for this run
 across all model calls, in the same integer range. It must cover the displayed

@@ -32,6 +32,31 @@ class ComposerAttachmentTests(unittest.TestCase):
         self.path = Path(directory.name) / "notes.txt"
         self.path.write_text("Reviewed context", encoding="utf-8")
 
+    def test_pasted_context_stays_with_the_original_chat(self):
+        from PySide6.QtWidgets import QPlainTextEdit
+
+        other = self.backend.create()
+        switched = []
+
+        def change_target():
+            dialog = self.app.activeModalWidget()
+            dialog.findChild(QPlainTextEdit).setPlainText("Private context")
+            switched.append(self.chat._open_thread(other))
+            dialog.accept()
+
+        QTimer.singleShot(0, change_target)
+        self.composer.add_context()
+        self.assertEqual(switched, [True])
+        self.assertEqual(self.chat.conversation_id, other)
+        self.assertEqual(self.composer.draft_text(), "")
+        self.assertTrue(self.chat._open_thread(self.conversation))
+        self.assertEqual(self.composer.draft_text(), "Original draft")
+
+    def test_pasted_context_can_be_added_to_the_current_draft(self):
+        with patch("ui_composer.request_context", return_value="Reviewed context"):
+            self.composer.add_context()
+        self.assertEqual(self.composer.draft_text(), "Original draft\n\nContext\nReviewed context")
+
     def _start_busy_reader(self):
         entered = Event()
         released = Event()

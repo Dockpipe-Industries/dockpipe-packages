@@ -38,6 +38,10 @@ class TranscriptSearch(QWidget):
         self.next.clicked.connect(self.find_next)
         layout.addWidget(self.next)
 
+        self.all_pages = QPushButton("All pages…")
+        self.all_pages.setAccessibleName("Search this chat across all saved pages")
+        layout.addWidget(self.all_pages)
+
         close = QPushButton("Close")
         close.setAccessibleName("Close transcript search")
         close.clicked.connect(self._close_search)
@@ -72,6 +76,16 @@ class TranscriptSearch(QWidget):
             self._find(backward=False, restart=True)
         else:
             self.status.clear()
+
+    def jump_to_latest(self):
+        """Resume following replies without losing the current query."""
+        self._selected_match = None
+        self._follow_selection = False
+        self.status.clear()
+        self.transcript.moveCursor(QTextCursor.MoveOperation.End)
+        scroll = self.transcript.verticalScrollBar()
+        scroll.setValue(scroll.maximum())
+        self.transcript.setFocus()
 
     def find_next(self):
         """Select the next match after the current cursor."""

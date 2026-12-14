@@ -1163,7 +1163,21 @@
     {
       "id": "ServerNotification:account/rateLimits/updated",
       "schema_file": "ServerNotification.json",
-      "operation": "account/rateLimits/updated"
+      "operation": "account/rateLimits/updated",
+      "status": "implemented",
+      "ui": "Activity and optional desktop notifications during ordinary chat",
+      "test": "packages/agents/tests/test_rate_limit_alert.py",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/protocol.go",
+          "literal": "account/rateLimits/updated"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_run_panel.py",
+          "literal": "rate_limit_reached"
+        }
+      ],
+      "limitation": "One generic alert for a recognized reason during a prompt. Live provider and desktop delivery qualification remain pending."
     },
     {
       "id": "ServerNotification:account/updated",
@@ -1283,7 +1297,7 @@
       "schema_file": "ServerNotification.json",
       "operation": "item/completed",
       "status": "implemented",
-      "ui": "Transcript completion fallback",
+      "ui": "Transcript completion fallback and tool outcomes",
       "anchors": [
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
@@ -1305,7 +1319,21 @@
     {
       "id": "ServerNotification:item/mcpToolCall/progress",
       "schema_file": "ServerNotification.json",
-      "operation": "item/mcpToolCall/progress"
+      "operation": "item/mcpToolCall/progress",
+      "status": "implemented",
+      "ui": "Transcript > MCP tool call > Progress reported",
+      "test": "cmd/agents-codex/bridge_test.go TestToolProgressIsBoundedAndIndependentOfTurnOutcome",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "MCP tool call · Progress reported"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_transcript.py",
+          "symbol": "Transcript"
+        }
+      ],
+      "limitation": "Only the first nonempty message per correlated call produces a generic marker. No raw progress text or percentages. Real-provider proof remains pending."
     },
     {
       "id": "ServerNotification:item/plan/delta",
@@ -1334,7 +1362,7 @@
       "schema_file": "ServerNotification.json",
       "operation": "item/started",
       "status": "implemented",
-      "ui": "Activity tool label",
+      "ui": "Transcript tool request label",
       "anchors": [
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
@@ -1437,7 +1465,21 @@
     {
       "id": "ServerNotification:thread/compacted",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/compacted"
+      "operation": "thread/compacted",
+      "status": "version-gated",
+      "ui": "Chat transcript > Codex tool > Context compacted",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestContextCompactionKeepsTheReplyAndSuppressesLegacyDuplicates",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "case \"thread/compacted\":"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "Compacting context"
+        }
+      ],
+      "limitation": "Deprecated in 0.144.1. The contextCompaction item supplies progress. A matching legacy notice can report completion once per turn. Manual compaction and live qualification remain open."
     },
     {
       "id": "ServerNotification:thread/deleted",
@@ -1447,12 +1489,40 @@
     {
       "id": "ServerNotification:thread/goal/cleared",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/goal/cleared"
+      "operation": "thread/goal/cleared",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Provider goal",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestGoalProgressShowsStatusOnlyAndCoalescesUpdates",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"thread/goal/cleared\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/goal_progress.go",
+          "literal": "Provider goal · "
+        }
+      ],
+      "limitation": "Status changes during a writable turn only. Clearing requires an observed goal in that turn. Signed-in native evidence pending."
     },
     {
       "id": "ServerNotification:thread/goal/updated",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/goal/updated"
+      "operation": "thread/goal/updated",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Provider goal",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestGoalProgressShowsStatusOnlyAndCoalescesUpdates",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "\"thread/goal/updated\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/goal_progress.go",
+          "literal": "Provider goal · "
+        }
+      ],
+      "limitation": "Status changes during a writable turn only. Clearing requires an observed goal in that turn. Signed-in native evidence pending."
     },
     {
       "id": "ServerNotification:thread/name/updated",
@@ -1738,7 +1808,7 @@
     {
       "id": "desktop:search",
       "operation": "thread/list + fuzzyFileSearch",
-      "ui": "Search chats, Find in transcript, Search workspace messages and Provider threads, Context > Find workspace file",
+      "ui": "Search chats, Find in transcript, Search this chat, Search workspace messages and Provider threads, Context > Find workspace file",
       "test": "README.md native matrix: search",
       "anchors": [
         {
@@ -1840,7 +1910,7 @@
           "symbol": "TerminalDialog"
         }
       ],
-      "supported_route": "Command output deltas and completed command summaries in a transient read-only viewer",
+      "supported_route": "Tool requests and results in chat, one MCP progress marker per call, command output deltas and completed command summaries in a transient read-only viewer",
       "limitation": "Output is bounded. No independent terminal session, resize or stdin controls."
     },
     {
@@ -1921,16 +1991,20 @@
     {
       "id": "desktop:notifications",
       "operation": "turn/completed + account/rateLimits/updated",
-      "ui": "Attention dashboard",
-      "test": "README.md native matrix: notifications",
+      "ui": "Workspace settings and Needs attention dashboard",
+      "test": "packages/agents/tests/test_ui_notifications.py",
       "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_notifications.py",
+          "symbol": "ChatNotifications"
+        },
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_activity.py",
           "symbol": "DashboardWidget"
         }
       ],
-      "supported_route": "Needs attention dashboard view",
-      "limitation": "Local attention views exist; desktop system notifications and upstream rate-limit notifications not qualified."
+      "supported_route": "Opt-in system tray alerts for observed run endings, reported Codex limits and pending requests while chat is open",
+      "limitation": "Delivery depends on desktop support and permissions. Short runs between snapshots can be missed. Live delivery and cross-platform qualification remain open."
     },
     {
       "id": "desktop:usage",
@@ -1943,8 +2017,8 @@
           "symbol": "RunPanel"
         }
       ],
-      "supported_route": "Reported token usage, Claude USD estimates, Codex account token history and default quota windows with UTC resets and recognized limit reasons",
-      "limitation": "Other metered buckets, rolling updates, Codex cost and complete billing history remain unavailable."
+      "supported_route": "Reported token usage, last input share of the model context window, Claude USD estimates, Codex account token history and default and additional quota windows with UTC resets and recognized limit reasons",
+      "limitation": "Additional quota numbers are snapshot-local. Provider labels, rolling updates, Codex cost and complete billing history remain unavailable."
     },
     {
       "id": "desktop:settings",

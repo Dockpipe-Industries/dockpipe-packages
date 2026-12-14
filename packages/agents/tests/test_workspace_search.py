@@ -51,6 +51,25 @@ class SearchFixture(unittest.TestCase):
 
 
 class LocalHistorySearchTests(SearchFixture):
+    def test_scoped_search_applies_limits_after_selecting_the_chat(self):
+        selected, run = self.add_chat("Selected")
+        self.append(run, "assistant", "Earlier nee")
+        self.append(run, "assistant", "dle")
+        self.history.edit(selected, archived=True)
+        _, other = self.add_chat("Other")
+        for index in range(SEARCH_LIMIT + 2):
+            self.append(other, "tool", f"needle {index}")
+
+        with patch("history.SEARCH_ROWS", 5):
+            result = self.history.search_messages("needle", conversation=selected)
+        self.assertFalse(result.limited)
+        hit, = result.hits
+        self.assertEqual(hit.conversation, selected)
+        self.assertTrue(hit.archived)
+        self.assertIn("Earlier needle", hit.excerpt)
+        self.assertEqual(self.history.search_messages("needle", conversation="").hits, ())
+        self.assertEqual(self.history.search_messages("needle", conversation="deleted").hits, ())
+
     def test_search_matches_literal_text_across_fragments_but_excludes_drafts_and_titles(self):
         archived, run = self.add_chat("<b>Archived chat</b>")
         other, other_run = self.add_chat("A [CAFÉ] result")
@@ -151,6 +170,40 @@ class WorkspaceSearchTests(SearchFixture):
         self.assertEqual(window.conversation_id, old)
         self.assertEqual(self.history.conversation(current)["draft"], "Private unsent work")
         self.assertNotIn("Earlier line", window.transcript.toPlainText())
+
+    def test_all_pages_reuses_find_query_and_rejects_a_changed_chat(self):
+        selected, run = self.add_chat("Selected")
+        self.append(run, "assistant", "Earlier needle")
+        other, other_run = self.add_chat("Other")
+        self.append(other_run, "assistant", "Unrelated needle")
+        window = ConversationWindow(self.history, selected)
+        self.addCleanup(window.close)
+        window.show()
+        window.transcript_search.open_search()
+        window.transcript_search.query.setText("needle")
+        observed = []
+
+        def inspect_search(dialog):
+            observed.append(dialog.query.text())
+            self.assertEqual(dialog.windowTitle(), "Search this chat")
+            self.assertIsNone(dialog._pending)
+            dialog.search_button.click()
+            for _ in range(100):
+                if dialog.results.count():
+                    break
+                QTest.qWait(20)
+            self.assertEqual(dialog.results.count(), 1)
+            self.assertIn("Earlier needle", dialog.results.item(0).text())
+            self.assertTrue(window._open_thread(other))
+            dialog.open_button.click()
+            self.assertIn("chat changed", dialog.status.text())
+            dialog.reject()
+            return 0
+
+        with patch.object(WorkspaceSearch, "exec", inspect_search):
+            window.transcript_search.all_pages.click()
+        self.assertEqual(observed, ["needle"])
+        self.assertEqual(window.conversation_id, other)
 
     def test_failed_draft_save_blocks_navigation(self):
         current, _ = self.add_chat()

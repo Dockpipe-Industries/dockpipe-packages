@@ -112,6 +112,64 @@ class AdapterTests(unittest.TestCase):
         self.assertNotIn(captured["prompt"], arguments)
         self.assertNotIn("--dangerously-skip-permissions", arguments)
 
+    def test_tool_outcomes_are_correlated_without_exposing_content(self):
+        events, _ = self.run_adapter("tools")
+        self.assertEqual(events[-1]["status"], "success")
+        self.assertNotIn("private", json.dumps(events))
+        labels = [event["text"] for event in events if event["type"] == "tool"]
+        self.assertEqual(labels, [
+            "Read", "Read · Requested", "Glob · Requested", "Grep · Requested",
+            "Grep · Failed", "Read · Result received", "Glob · Completed",
+        ])
+
+    def test_tool_result_requires_one_matching_request_within_parent(self):
+        labels = []
+        stream = adapter.ClaudeEvents(lambda kind, text: labels.append(text))
+
+        def request(parent, name):
+            block = {"type": "tool_use", "id": "a", "name": name}
+            stream.accept({
+                "type": "assistant", "parent_tool_use_id": parent,
+                "message": {"content": [block]},
+            })
+
+        def result(parent):
+            block = {"type": "tool_result", "tool_use_id": "a", "is_error": 0}
+            stream.accept({
+                "type": "user", "parent_tool_use_id": parent,
+                "message": {"content": [block]},
+            })
+
+        result(None)
+        request(None, "Read")
+        result("child")
+        request("child", "Glob")
+        request("child", "Grep")
+        result("child")
+        result(None)
+        result(None)
+        request(None, "Read")
+        result(None)
+        self.assertEqual(labels, [
+            "Read · Requested", "Glob · Requested", "Grep", "Read · Result received", "Read",
+        ])
+
+    def test_tool_tracking_is_bounded_and_names_are_plain_identifiers(self):
+        labels = []
+        stream = adapter.ClaudeEvents(lambda kind, text: labels.append(text))
+        with mock.patch.object(adapter, "MAX_TOOL_CALLS", 1):
+            stream.accept({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "a", "name": "Read"},
+                {"type": "tool_use", "id": "b", "name": "Glob"},
+                {"type": "tool_use", "id": [], "name": {"private": 1}},
+                {"type": "tool_use", "id": "c", "name": "Read · Completed"},
+            ]}})
+            stream.accept({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "b", "is_error": True},
+                {"type": "tool_result", "tool_use_id": "a", "is_error": False},
+            ]}})
+        self.assertEqual(labels, ["Read · Requested", "Glob", "tool", "tool", "Read · Completed"])
+
     def test_result_carries_rounded_usd_micros_with_token_counts(self):
         events, _ = self.run_adapter("cost")
         self.assertEqual(events[-1]["status"], "success")

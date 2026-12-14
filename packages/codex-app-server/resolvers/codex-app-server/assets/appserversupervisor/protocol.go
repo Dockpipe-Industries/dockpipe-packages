@@ -44,11 +44,24 @@ type InitializationConfig struct {
 	ReasoningEffort      string
 	StableWire           bool
 	Review               bool
-	inspectionOnly       bool
-	threadAction         *threadActionObservation
+	RateLimitAlert       bool
+	// ToolProgress adds safe lifecycle labels to the transient activity sink.
+	ToolProgress   bool
+	GoalProgress   bool
+	inspectionOnly bool
+	threadAction   *threadActionObservation
 }
 
 func (c InitializationConfig) validate() error {
+	if c.GoalProgress && (!c.StableWire || c.inspectionOnly || c.Review) {
+		return errors.New("goal progress requires a stable prompt session")
+	}
+	if c.ToolProgress && (!c.StableWire || c.inspectionOnly) {
+		return errors.New("tool progress requires a stable turn session")
+	}
+	if c.RateLimitAlert && (!c.StableWire || c.inspectionOnly || c.Review) {
+		return errors.New("rate limit alerts require a stable prompt session")
+	}
 	if c.Review && (!c.StableWire || c.inspectionOnly) {
 		return errors.New("inline review requires a stable turn session")
 	}
@@ -134,8 +147,11 @@ func (c *protocolClient) initialize(parent context.Context, deadline time.Durati
 	if !config.Review {
 		optOut = append(optOut, turnStartedNotification)
 	}
-	optOut = append(optOut, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification,
-		accountRateLimitsNotification, skillsChangedNotification)
+	optOut = append(optOut, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification)
+	if !config.RateLimitAlert {
+		optOut = append(optOut, accountRateLimitsNotification)
+	}
+	optOut = append(optOut, skillsChangedNotification)
 	if config.inspectionOnly {
 		optOut = append(optOut, "account/updated")
 	}

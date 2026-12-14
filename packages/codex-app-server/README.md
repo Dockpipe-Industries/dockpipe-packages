@@ -65,6 +65,25 @@ process-level recovery. Directory metadata syncing and power-loss durability
 remain unqualified on Windows. The bridge exits with a nonzero code when it cannot
 confirm that its native child stopped, even if it reports a confirmed turn result.
 
+The Agents bridge enables the supervisor's optional `ToolProgress` projection.
+For commands, file changes and MCP calls, the ordinary `tool` frames carry
+fixed request and outcome labels. A correlated MCP progress message produces
+at most one marker per item. No server-supplied progress text, command output,
+arguments or results enter these labels. Missing completion never implies
+success. Other supervisor consumers keep the original start-only labels by default.
+
+The same projection labels `contextCompaction` item start and completion.
+The deprecated `thread/compacted` notice requires the matching active thread
+and turn. It provides a fallback completion label once per turn when no
+compaction item has started or completed. It cannot close an active item.
+
+For writable prompts the bridge enables `GoalProgress`. A matching
+`thread/goal/updated` emits a fixed status label through the tool stream.
+Only changes within an active turn are shown. A matching
+`thread/goal/cleared` follows a reported goal in the same turn. Idle resume
+notifications do not create transcript entries. Neither event contributes
+to usage, confirms turn completion or enables the native goals feature.
+
 Interactive turns use Codex's workspace-write sandbox with network disabled,
 user-reviewed approvals, and the workspace as the writable root. The approval
 control shows the exact command and working directory or the complete bounded
@@ -148,12 +167,14 @@ the exit code when available. The preview stops at 64 KiB per turn plus a
 truncation marker. These events may contain private data. They bypass the
 supervisor audit and recovery stores. No command input is accepted through
 this channel. Usage events include the last call's reported `cached_input`
-and `reasoning_output` when available. For fresh threads only, `run_tokens`
+and `reasoning_output` when available. A positive `modelContextWindow`
+provides the optional `context_window` in tokens. For fresh threads only, `run_tokens`
 reports the cumulative thread input plus output across model calls.
 If a later update has only a total without an input and output breakdown,
-the bridge repeats the last call counters without `run_tokens` to clear the
-previous worker count. Without a prior breakdown, usage remains unknown.
-Resumed and forked threads omit it because their totals can include earlier turns.
+the bridge repeats the last call counters without `run_tokens` or
+`context_window` to clear both values. Without a prior breakdown, usage
+remains unknown. Resumed and forked threads omit `run_tokens` because
+their totals can include earlier turns.
 
 A writable turn can also emit a non-secret `question` with an opaque `id`,
 `text` and `options`. Reply once with `op: "answer"`, the matching `id` and
@@ -301,7 +322,7 @@ untouched.
 | `config_requirements` | Selected managed approval, sandbox, web search, hooks, remote control, appshot and residency requirements from `configRequirements/read`. Excludes profile names, model rules, feature maps and granular policy details. |
 | `model_provider_capabilities` | Provider-wide support for image generation, namespaced tools and web search |
 | `account` | Current sign-in status and a recognized ChatGPT plan |
-| `usage` | Remaining percentages, reported UTC reset times and recognized limit reasons for the default ChatGPT quota, using an existing sign-in |
+| `usage` | Remaining percentages, reported UTC reset times and recognized limit reasons for default and additional metered quotas, using an existing ChatGPT sign-in |
 | `account_tokens` | Account token totals, streaks, longest turn and daily counts from an existing ChatGPT sign-in |
 | `skills` | Skill names and enabled state for the current workspace |
 | `skill_choices` | Up to 64 enabled, unambiguous choices for a single prompt |
@@ -338,11 +359,20 @@ distinct daily entries into options of 64 dates each, newest first.
 Malformed, repeated or oversized histories fail as a whole. The result
 contains no account identity and has no effect on per-turn accounting.
 
+On ordinary chat starts, the optional `rate_limit_alert` flag enables
+`account/rateLimits/updated` during a turn. A recognized limit reason
+produces at most one fieldless `rate_limit_reached` event per run.
+The bridge drops account data and never infers limits from percentages.
+
 Inspection initializes a dedicated App Server and sends only the reads needed
 for the selected section. The bridge bounds response size, row count, and
 request time. Account reads disable proactive token refresh. Usage uses the
 provider's authenticated rate-limit API. Its snapshot excludes account identifiers,
-credit balances and other metered buckets. Missing reset times stay blank.
+credit balances, bucket IDs and provider labels. The default quota appears
+once. Additional quotas with displayable information are numbered in sorted
+key order within the snapshot. Neither the bucket map nor the combined
+display may exceed 64 entries. A conflicting default mirror or invalid
+window rejects the snapshot. Missing reset times stay blank.
 Only a reported limit reason produces a notice. A rounded percentage alone
 cannot establish why a request failed. MCP connection health, tool and
 resource discovery, marketplace inventory, and interactive sign-in are outside

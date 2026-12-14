@@ -34,7 +34,7 @@ model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
 not a negotiated runtime capability. The bridge descriptor currently advertises
 resume, cancel, model, reasoning, read_only, review, steer, image_steer, approval, question, question_forms, image,
-images, skill_input, thread_fork, fork_points, fork_recovery, thread_pages, thread_actions, archive_descendants, thread_search, thread_goal, workspace_files, account_tokens, model_provider_capabilities, config_requirements, permission_profiles, feature_flags and terminal_output. These capabilities cover part of the inventory.
+images, skill_input, thread_fork, fork_points, fork_recovery, thread_pages, thread_actions, archive_descendants, thread_search, thread_goal, workspace_files, account_tokens, model_provider_capabilities, config_requirements, permission_profiles, feature_flags, rate_limit_alert and terminal_output. These capabilities cover part of the inventory.
 
 The largest current differences are:
 
@@ -47,7 +47,10 @@ The largest current differences are:
   **View goal** reads a selected provider thread without resuming it.
   Check a paused goal and an empty thread. Switch selections during a
   pending read and verify that the previous objective never appears.
-  Goal changes and cross-workspace search remain open.
+  On a writable turn, verify active, repeated active, paused and cleared
+  goal reports produce three transcript labels and no objective or usage.
+  Check that a resume-time clear alone stays silent.
+  Goal editing and cross-workspace search remain open.
 - Model text input and capability-gated reasoning choices are validated by the
   adapter against the provider catalog. Filter by model ID and verify that
   a hidden selection cannot be applied. Check individual model inputs and
@@ -55,17 +58,24 @@ The largest current differences are:
   and verify the three reported flags without changing chat permissions.
 - Context supports reviewed UTF-8 text and up to four PNG or JPEG images for
   a capable lead. Image steering targets one selected active turn or worker.
-  Audio remains open.
+  Check automatic context compaction in a long turn. Verify that the
+  assistant reply follows the status labels and that legacy notices during
+  or after a compaction item never duplicate the completion. Manual
+  compaction and audio remain open.
 - Command output is opt-in for one lead send, read-only and transient. Interactive terminal, diff and
   plan editing remain open. Select a plan step, diff hunk or arbitrary passage
   in the update viewer to quote it in a draft.
 - Native inline reviews offer working tree, base branch, commit and
   custom targets on the lead's read-only thread. Detached delivery and
   the CLI command facade remain open. Reported token details include
-  cached input and reasoning output when available. Activity displays provider-reported USD estimates
+  cached input, reasoning output and the last input's share of the reported
+  model context window. Activity displays provider-reported USD estimates
   when available from Claude. Codex cost reporting remains open.
   Rate limits and account token history are separate on-demand reads for
-  supported accounts. In **Provider catalog → Account token history**, compare
+  supported accounts. In **Usage**, check that the default quota appears
+  once and additional quotas keep their own windows and limit reasons.
+  Verify that names, identifiers and credit balances stay private.
+  In **Provider catalog → Account token history**, compare
   the summary and newest-first daily counts with the fixture. Include a
   zero-token day and an omitted metric. Close and reopen the chat and check
   that the account results were never saved. Repeat with a signed-out

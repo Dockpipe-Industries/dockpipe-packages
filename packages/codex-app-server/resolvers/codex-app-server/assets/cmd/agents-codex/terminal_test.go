@@ -19,12 +19,20 @@ func TestTerminalOutputIsOptInAndTransient(t *testing.T) {
 			t.Fatalf("terminal turn did not complete: %+v", messages)
 		}
 		var text strings.Builder
+		var labels []string
 		for _, message := range messages {
+			if message.Type == "tool" {
+				labels = append(labels, message.Text)
+			}
 			if message.Type == "terminal" {
 				text.WriteString(message.Text)
 			} else if strings.Contains(message.Text, "private-") {
 				t.Fatal("command output entered the transcript")
 			}
+		}
+		const pair = "Command execution · Requested\nCommand execution · Completed"
+		if strings.Join(labels, "\n") != pair+"\n"+pair {
+			t.Fatalf("unexpected command phases: %v", labels)
 		}
 		if enabled {
 			if strings.Count(text.String(), "private-stream") != 1 || !strings.Contains(text.String(), "private-final") ||

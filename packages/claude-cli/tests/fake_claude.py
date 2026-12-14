@@ -74,6 +74,18 @@ event({"type": "assistant", "message": {"content": [
     {"type": "text", "text": "Hello"},
     {"type": "tool_use", "name": "Read", "input": {"file_path": "private"}},
 ]}})
+if scenario == "tools":
+    event({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "a", "name": "Read", "input": {"path": "private"}},
+        {"type": "tool_use", "id": "b", "name": "Glob"},
+        {"type": "tool_use", "id": "c", "name": "Grep"},
+    ]}})
+    event({"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "c", "is_error": True, "content": "private"},
+        {"type": "tool_result", "tool_use_id": "a", "content": "private"},
+        {"type": "tool_result", "tool_use_id": "b", "is_error": False, "content": "private"},
+        {"type": "text", "text": "private"},
+    ]}})
 result = {
     "type": "result", "subtype": "success", "session_id": "native-session-123",
     "is_error": scenario == "revoked", "usage": {"input_tokens": 12, "output_tokens": 3},

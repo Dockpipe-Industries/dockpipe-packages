@@ -229,7 +229,7 @@ def decode(line, inspection=False):
         raise ValueError("Expected a provider event.")
 
     kind = event.get("type")
-    allowed = ("thread", "delta", "tool", "terminal", "approval", "decision_received", "question", "answer_received", "usage", "done")
+    allowed = ("thread", "delta", "tool", "terminal", "approval", "decision_received", "question", "answer_received", "usage", "rate_limit_reached", "done")
     if inspection:
         allowed = ("option", "done")
     if not isinstance(kind, str) or kind not in allowed:
@@ -240,6 +240,9 @@ def decode(line, inspection=False):
             raise ValueError("Invalid event field.")
         if key in event:
             event[key].encode("utf-8")
+
+    if kind == "rate_limit_reached" and set(event) != {"type"}:
+        raise ValueError("Invalid rate limit alert.")
 
     if kind == "option":
         efforts = event.get("efforts", [])
@@ -267,13 +270,15 @@ def decode(line, inspection=False):
     if kind == "done" and (not isinstance(event.get("status"), str) or event["status"] not in TERMINAL):
         raise ValueError("Invalid terminal status.")
     if kind == "usage":
-        optional = ("cached_input", "reasoning_output", "cost_usd_micros", "run_tokens")
+        optional = ("cached_input", "reasoning_output", "cost_usd_micros", "run_tokens", "context_window")
         for field in ("input", "output", *optional):
             if field in optional and field not in event:
                 continue
             count = event.get(field)
             if type(count) is not int or not 0 <= count < 2**63:
                 raise ValueError("Invalid provider usage.")
+        if event.get("context_window") == 0:
+            raise ValueError("A reported context window must be positive.")
         if "run_tokens" in event and event["run_tokens"] < event["input"] + event["output"]:
             raise ValueError("Run usage cannot be lower than the reported call.")
     return event

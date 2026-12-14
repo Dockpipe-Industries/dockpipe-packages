@@ -37,19 +37,39 @@ func projectThreadGoal(raw json.RawMessage, threadID string) ([]InspectionOption
 	if string(response.Goal) == "null" {
 		return nil, nil
 	}
-	var goal struct {
-		ThreadID    string `json:"threadId"`
-		Objective   string `json:"objective"`
-		Status      string `json:"status"`
-		TokensUsed  *int64 `json:"tokensUsed"`
-		TokenBudget *int64 `json:"tokenBudget"`
-		TimeUsed    *int64 `json:"timeUsedSeconds"`
-		Created     *int64 `json:"createdAt"`
-		Updated     *int64 `json:"updatedAt"`
+	goal, err := parseThreadGoal(response.Goal, threadID)
+	if err != nil {
+		return nil, err
 	}
-	if !uniqueJSONObjectKeys(response.Goal, "threadId", "objective", "status", "tokensUsed",
-		"tokenBudget", "timeUsedSeconds", "createdAt", "updatedAt") || json.Unmarshal(response.Goal, &goal) != nil {
+	budget := "Not set"
+	if goal.TokenBudget != nil {
+		budget = fmt.Sprint(*goal.TokenBudget)
+	}
+	updated := time.Unix(*goal.Updated, 0).UTC().Format(time.RFC3339)
+	text := fmt.Sprintf("Provider goal · %s\nTokens used · %d\nToken budget · %s\nTime used (seconds) · %d\nUpdated · %s\n\nObjective\n%s",
+		goal.Status, *goal.TokensUsed, budget, *goal.TimeUsed, updated, goal.Objective)
+	if !validToolText(text, maxInspectionMessageBytes) {
 		return nil, errInspectionResponse
+	}
+	return []InspectionOption{{ID: threadID, Text: text}}, nil
+}
+
+type threadGoal struct {
+	ThreadID    string `json:"threadId"`
+	Objective   string `json:"objective"`
+	Status      string `json:"status"`
+	TokensUsed  *int64 `json:"tokensUsed"`
+	TokenBudget *int64 `json:"tokenBudget"`
+	TimeUsed    *int64 `json:"timeUsedSeconds"`
+	Created     *int64 `json:"createdAt"`
+	Updated     *int64 `json:"updatedAt"`
+}
+
+func parseThreadGoal(raw json.RawMessage, threadID string) (threadGoal, error) {
+	var goal threadGoal
+	if !utf8.Valid(raw) || !uniqueJSONObjectKeys(raw, "threadId", "objective", "status", "tokensUsed",
+		"tokenBudget", "timeUsedSeconds", "createdAt", "updatedAt") || json.Unmarshal(raw, &goal) != nil {
+		return threadGoal{}, errInspectionResponse
 	}
 
 	status := map[string]string{
@@ -61,25 +81,16 @@ func projectThreadGoal(raw json.RawMessage, threadID string) ([]InspectionOption
 		"complete":      "Complete",
 	}[goal.Status]
 	const lastUnixSecond = 253402300799
+	if goal.TokenBudget != nil && *goal.TokenBudget < 0 {
+		return threadGoal{}, errInspectionResponse
+	}
 	if goal.ThreadID != threadID || status == "" || strings.TrimSpace(goal.Objective) == "" ||
 		goal.TokensUsed == nil || *goal.TokensUsed < 0 || goal.TimeUsed == nil || *goal.TimeUsed < 0 ||
 		goal.Created == nil || goal.Updated == nil || *goal.Created < 0 ||
 		*goal.Updated < *goal.Created || *goal.Updated > lastUnixSecond {
-		return nil, errInspectionResponse
+		return threadGoal{}, errInspectionResponse
 	}
 
-	budget := "Not set"
-	if goal.TokenBudget != nil {
-		if *goal.TokenBudget < 0 {
-			return nil, errInspectionResponse
-		}
-		budget = fmt.Sprint(*goal.TokenBudget)
-	}
-	updated := time.Unix(*goal.Updated, 0).UTC().Format(time.RFC3339)
-	text := fmt.Sprintf("Provider goal · %s\nTokens used · %d\nToken budget · %s\nTime used (seconds) · %d\nUpdated · %s\n\nObjective\n%s",
-		status, *goal.TokensUsed, budget, *goal.TimeUsed, updated, goal.Objective)
-	if !validToolText(text, maxInspectionMessageBytes) {
-		return nil, errInspectionResponse
-	}
-	return []InspectionOption{{ID: threadID, Text: text}}, nil
+	goal.Status = status
+	return goal, nil
 }

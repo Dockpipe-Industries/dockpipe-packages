@@ -92,6 +92,9 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	if err != nil {
 		return terminal("failure", "Invalid Codex adapter request.")
 	}
+	if request.RateLimitAlert && (request.Operation != "start" || request.SkillID != nil || request.Review != nil || request.ForkThread != nil) {
+		return terminal("failure", "Rate limit alerts require an ordinary prompt.")
+	}
 	var prompt turnPrompt
 	var inspectionRequest appserversupervisor.InspectionRequest
 	var inspectionCursor string
@@ -259,7 +262,7 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	if request.Thread != "" {
 		reservation, err = reserveIdle(claimPath(state, workspace, request.Thread), process, request)
 		if err != nil {
-			return nil, errors.New("This thread has no verified idle state for the requested workspace and policy.")
+			return nil, errors.New("Codex did not send this request. It could not verify the idle thread for this workspace and policy. Check the original thread before starting a new chat.")
 		}
 		claim = reservation.claim
 		claim.Directory = process
@@ -295,8 +298,11 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	}
 	deadlines := appserversupervisor.Deadlines{Startup: 15 * time.Second, Request: providerRequestDeadline, Liveness: 3 * time.Minute, Shutdown: 1500 * time.Millisecond, Kill: 2 * time.Second}
 	initialization := appserversupervisor.InitializationConfig{
-		Review:        request.Review != nil,
-		SchemaVersion: "v2", RequiredCapabilities: []string{"stableV2"}, ClientName: "dockpipe-agents", ClientVersion: "0.1.0",
+		Review:         request.Review != nil,
+		RateLimitAlert: request.RateLimitAlert,
+		ToolProgress:   true,
+		GoalProgress:   !claim.ReadOnly && request.Review == nil,
+		SchemaVersion:  "v2", RequiredCapabilities: []string{"stableV2"}, ClientName: "dockpipe-agents", ClientVersion: "0.1.0",
 		Model: appserversupervisor.PinnedModel, ReasoningEffort: appserversupervisor.PinnedReasoningEffort, StableWire: true,
 	}
 	identity := appserversupervisor.DurableIdentity{RecoveryEvidence: claim.Evidence, ProcessIncarnationID: "process-" + process, ConnectionID: "connection-" + process}

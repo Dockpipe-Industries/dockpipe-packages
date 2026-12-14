@@ -25,7 +25,7 @@ except ModuleNotFoundError as error:
     QT_AVAILABLE = False
 else:
     QT_AVAILABLE = True
-    from ui_common import usage_label, usage_subset_label, usage_tooltip
+    from ui_common import context_window_label, usage_label, usage_subset_label, usage_tooltip
     from ui_run_panel import RunPanel
 
 
@@ -39,6 +39,13 @@ class UsageDecodeTests(unittest.TestCase):
         for invalid in (None, True, 59, 2**63, 120.0):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 usage_event(input=50, output=10, run_tokens=invalid)
+
+    def test_context_window_is_an_optional_positive_int64(self):
+        for invalid in (None, 0, -1, "100", 1.0, True, 2**63):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                usage_event(input=50, output=10, context_window=invalid)
+        event = usage_event(input=50, output=10, context_window=2**63 - 1)
+        self.assertEqual(event["context_window"], 2**63 - 1)
 
     def test_existing_and_optional_counters_are_compatible(self):
         self.assertEqual(usage_event(input=12, output=3), {"type": "usage", "input": 12, "output": 3})
@@ -111,6 +118,17 @@ class UsageHistoryTests(unittest.TestCase):
         self.backend._event(rid, usage_event(input=20, output=5))
         self.assertIsNone(self.backend.run(rid)["cost_usd_micros"])
 
+    def test_window_survives_restart_and_is_cleared_by_a_partial_update(self):
+        with self.backend.db:
+            rid = self.backend.add_run(self.cid, "first", "usage fixture")
+        self.backend._event(rid, usage_event(input=40, output=4, context_window=80, run_tokens=110))
+        self.assertEqual(self.backend.run(rid)["run_tokens"], 110)
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.assertEqual(self.backend.snapshot()["runs"][0]["context_window"], 80)
+        self.backend._event(rid, usage_event(input=2, output=1))
+        self.assertIsNone(self.backend.run(rid)["context_window"])
+
     def test_subset_counts_survive_reopening_history(self):
         with self.backend.db:
             rid = self.backend.add_run(self.cid, "first", "usage fixture")
@@ -146,6 +164,7 @@ class UsageHistoryTests(unittest.TestCase):
             self.assertEqual((run["input"], run["output"]), (120, 45))
             self.assertIsNone(run["cached_input"])
             self.assertIsNone(run["reasoning_output"])
+            self.assertIsNone(run["context_window"])
             self.assertIsNone(run["cost_usd_micros"])
         finally:
             migrated.close()
@@ -165,6 +184,14 @@ class UsagePresentationTests(unittest.TestCase):
         self.assertEqual(usage_label({"input": None, "output": 0}), "— in · 0 out")
         self.assertEqual(usage_subset_label({}), "")
         self.assertNotIn("cost", usage_tooltip(run).lower())
+
+    def test_context_window_uses_only_latest_input_and_preserves_unknown(self):
+        for count, share in ((0, "0%"), (11, "<1%"), (64000, "50%"), (127999, "99%"), (128000, "100%")):
+            run = {"input": count, "output": 140, "context_window": 128000, "run_tokens": 800000}
+            self.assertEqual(context_window_label(run), f"Last input · {share} of 128,000-token context window")
+        self.assertIn("exceeded", context_window_label({"input": 101, "context_window": 100}))
+        self.assertEqual(context_window_label({"input": 30}), "")
+        self.assertEqual(context_window_label({"context_window": 123}), "")
 
     def test_run_cost_distinguishes_unknown_zero_and_precise_values(self):
         panel = RunPanel()
@@ -197,6 +224,11 @@ class UsagePresentationTests(unittest.TestCase):
         self.assertIn("60 cached included in input", item.toolTip(2))
         self.assertIn("15 reasoning included in output", panel.token_details.text())
         self.assertFalse(panel.token_details.isHidden())
+        run["context_window"] = 400
+        panel.update_runs({"id": "chat"}, [run], {}, False, [], False)
+        self.assertIn("25% of 400-token context window", panel.token_details.text())
+        self.assertIn("Compaction", panel.runs.currentItem().toolTip(2))
+        run.pop("context_window")
         run.pop("cached_input")
         run.pop("reasoning_output")
         panel.update_runs({"id": "chat"}, [run], {}, False, [], False)

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSplitter,
     QVBoxLayout,
@@ -44,6 +45,7 @@ from ui_file_search import WorkspaceFileSearchDialog
 from ui_find import TranscriptSearch
 from ui_image import ImageSendTarget, confirm_image, confirm_images, load_image, load_images
 from ui_native_fork import NativeForkDialog
+from ui_notifications import ChatNotifications
 from ui_review import CodeReviewDialog, review_scope_text
 from ui_run_panel import RunPanel
 from ui_search import WorkspaceSearch
@@ -58,6 +60,15 @@ INTERRUPTED_ACTION_NOTICE = (
     "New turns and provider thread changes are paused. Verify the interrupted provider action in Workspace settings."
 )
 UNCONFIRMED_FORK_NOTICE = "This fork is awaiting provider confirmation. New messages in this chat are paused."
+
+
+class ChatBody(QWidget):
+    """Let the scroll area shrink the editors before introducing overflow."""
+
+    def heightForWidth(self, width):
+        # Wrapped setup text gives the layout a preferred height for each
+        # width. Only its minimum should force a scrollbar in the host.
+        return self.layout().minimumHeightForWidth(width)
 
 
 class ConversationWindow(AgentsSurface):
@@ -140,6 +151,10 @@ class ConversationWindow(AgentsSurface):
 
         self.workspace_options = QPushButton("Workspace settings")
         settings = QMenu(self.workspace_options)
+        self.notifications = ChatNotifications(self)
+        self.notify_action = settings.addAction("Desktop notifications while chat is open")
+        self.notify_action.setCheckable(True)
+        self.notify_action.triggered.connect(self._toggle_notifications)
         settings.addAction("Search workspace messages…", self._open_workspace_search)
         settings.addSeparator()
         self.provider_setup = settings.addAction("Provider setup…", self._open_provider_setup)
@@ -154,11 +169,18 @@ class ConversationWindow(AgentsSurface):
         layout.addWidget(self.workspace_options)
         return layout
 
+    def _toggle_notifications(self, enabled):
+        if not enabled:
+            self.notifications.disable()
+        elif not self.notifications.enable(self._snapshot.get("runs", [])):
+            self.notify_action.setChecked(False)
+            self._show_error("Desktop notifications require a system tray with message support.")
+
     def _chat_panel(self):
         widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(5, 0, 0, 0)
-        layout.setSpacing(8)
+        panel_layout = QVBoxLayout(widget)
+        panel_layout.setContentsMargins(5, 0, 0, 0)
+        panel_layout.setSpacing(8)
 
         toolbar = QHBoxLayout()
         self.title = plain_label("", "threadTitle")
@@ -174,6 +196,12 @@ class ConversationWindow(AgentsSurface):
         menu.setToolTipsVisible(True)
         self.find_transcript = menu.addAction("Find in transcript", self._focus_transcript_search)
         self.find_transcript.setShortcut(QKeySequence.StandardKey.Find)
+        self.find_chat = menu.addAction("Search this chat…", self._open_chat_search)
+        self.find_chat.setShortcut(QKeySequence("Ctrl+Alt+F"))
+        self.addAction(self.find_chat)
+        self.jump_latest = menu.addAction("Jump to latest message")
+        self.jump_latest.setShortcut(QKeySequence("Ctrl+Alt+End"))
+        self.addAction(self.jump_latest)
         self.fork = menu.addAction("Fork selected text into new draft…", self._fork_selection)
         self.fork_native_thread = menu.addAction("Fork provider thread…", self._fork_provider_thread)
         self.recover_native_fork = menu.addAction("Recover provider fork…", self._recover_provider_fork)
@@ -205,10 +233,23 @@ class ConversationWindow(AgentsSurface):
             action.triggered.connect(lambda checked=False, selected=section: self._open_catalog(selected))
             self.catalog_actions[section] = action
         self.retry = menu.addAction("Restore last prompt", self._restore_prompt)
+        self.copy_prompt = menu.addAction("Copy last prompt to new draft…", self._copy_last_prompt)
         self.summarize = menu.addAction("Summarize worker results…", self._summarize)
         self.thread_options.setMenu(menu)
         toolbar.addWidget(self.thread_options)
-        layout.addLayout(toolbar)
+        panel_layout.addLayout(toolbar)
+
+        # The host can shrink an embedded chat below the content minimum.
+        # Keep navigation and Stop visible while the body scrolls.
+        self.chat_scroll = QScrollArea()
+        self.chat_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.chat_scroll.setWidgetResizable(True)
+        body = ChatBody()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self.chat_scroll.setWidget(body)
+        panel_layout.addWidget(self.chat_scroll, 1)
 
         self.setup = plain_label("", "muted")
         self.setup.setWordWrap(True)
@@ -219,6 +260,8 @@ class ConversationWindow(AgentsSurface):
         self.transcript.setMinimumHeight(90)
         self.transcript.selectionChanged.connect(self._refresh_fork_action)
         self.transcript_search = TranscriptSearch(self.transcript)
+        self.jump_latest.triggered.connect(self.transcript_search.jump_to_latest)
+        self.transcript_search.all_pages.clicked.connect(self._open_chat_search)
         layout.addWidget(self.transcript_search)
         layout.addWidget(self.transcript.earlier_button)
         layout.addWidget(self.transcript, 1)
@@ -230,6 +273,7 @@ class ConversationWindow(AgentsSurface):
         self.run_panel.delegate.connect(self._delegate)
         self.run_panel.hide()
         self.show_activity.toggled.connect(self.run_panel.setVisible)
+        self.show_activity.toggled.connect(self._size_activity_controls)
         layout.addWidget(self.run_panel)
 
         routing = QHBoxLayout()
@@ -292,8 +336,12 @@ class ConversationWindow(AgentsSurface):
         self.send.setToolTip("Send to the lead agent (Ctrl+Enter)")
         self.send.clicked.connect(self._send)
         composer_toolbar.addWidget(self.send)
-        layout.addLayout(composer_toolbar)
+        panel_layout.addLayout(composer_toolbar)
         return widget
+
+    def _size_activity_controls(self, expanded):
+        self.transcript.setMinimumHeight(64 if expanded else 90)
+        self.composer.setMinimumHeight(44 if expanded else 72)
 
     def _bind_shortcuts(self):
         shortcuts = (
@@ -338,7 +386,11 @@ class ConversationWindow(AgentsSurface):
         super().closeEvent(event)
 
     def hideEvent(self, event):
-        self._poll.stop()
+        # A window manager may unmap a minimized chat without closing the surface.
+        if not event.spontaneous() or not self.notify_action.isChecked():
+            self._poll.stop()
+            self.notifications.disable()
+            self.notify_action.setChecked(False)
         self._close_catalog()
         self._close_file_search()
         self._close_skill_picker()
@@ -366,6 +418,7 @@ class ConversationWindow(AgentsSurface):
             self._show_error(str(error))
             return False
 
+        self.notifications.observe(self._snapshot.get("runs", []))
         self._conversations = {item["id"]: item for item in self._snapshot.get("conversations", [])}
         self._providers = {item["id"]: item for item in self._snapshot.get("providers", [])}
         selected = False
@@ -877,6 +930,8 @@ class ConversationWindow(AgentsSurface):
         self.stop.setVisible(any(self._can_cancel(run) for run in self._runs))
         self.thread_options.setEnabled(bool(conversation))
         self.find_transcript.setEnabled(bool(conversation))
+        self.find_chat.setEnabled(bool(conversation))
+        self.jump_latest.setEnabled(bool(conversation))
         self.view_terminal.setVisible(any(
             "terminal_output" in provider.get("capabilities", ()) for provider in self._providers.values()
         ))
@@ -902,8 +957,10 @@ class ConversationWindow(AgentsSurface):
             editable and not live and (conversation.get("both") or len(self._ready_providers()) >= 2)
         )
         self.retry.setEnabled(
-            editable and not live and bool(self._last_prompt) and not conversation.get("native_fork_blocked")
+            editable and not live and self._transcript_available
+            and bool(self._last_prompt) and not conversation.get("native_fork_blocked")
         )
+        self.copy_prompt.setEnabled(self.retry.isEnabled())
         summary_blocked = summary.blocked_reason if summary else ""
         self.summarize.setText(
             "Summarize worker results… (workspace writes blocked)" if summary_blocked else "Summarize worker results…"
@@ -1270,6 +1327,25 @@ class ConversationWindow(AgentsSurface):
         self.show_threads.setChecked(True)
         self.sidebar.search.setFocus()
         self.sidebar.search.selectAll()
+
+    def _open_chat_search(self):
+        conversation = self.conversation_id
+        if not conversation:
+            return
+
+        def open_hit(hit):
+            if self.conversation_id != conversation or hit.conversation != conversation:
+                return "The selected chat changed. Reopen search in the current chat."
+            return self._open_message_match(hit)
+
+        dialog = WorkspaceSearch(self, self.backend.search_messages, open_hit, conversation=conversation)
+        try:
+            if self.transcript_search.isVisible():
+                dialog.query.setText(self.transcript_search.query.text())
+                dialog.query.selectAll()
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _open_workspace_search(self):
         dialog = WorkspaceSearch(self, self.backend.search_messages, self._open_message_match)
@@ -1854,20 +1930,38 @@ class ConversationWindow(AgentsSurface):
         if not confirm_text(self, "Review context for new draft", description, selection, "Create draft"):
             return
 
-        if not self._save_draft() or not self._save_model():
+        self._create_draft(selection)
+
+    def _copy_last_prompt(self):
+        if not self.copy_prompt.isEnabled():
+            return
+        source = self._quote_target()
+        prompt = self._last_prompt
+        description = (
+            "Check whether the original request ran before sending again. "
+            "Only this text will be copied. Images, thread history and routing settings stay behind. "
+            "The new draft uses the workspace default lead. Check the recipient and access before sending."
+        )
+        if not confirm_text(self, "Review last prompt", description, prompt, "Create draft"):
             return
 
-        identity = None
+        if self._prompt_still_current(source, prompt):
+            self._create_draft(prompt)
+
+    def _prompt_still_current(self, source, prompt):
+        if not self.refresh():
+            return False
+        if not source or source != self._quote_target() or prompt != self._last_prompt or not self.retry.isEnabled():
+            self._show_error("The original chat or prompt changed. Review it again.")
+            return False
+        return True
+
+    def _create_draft(self, text):
+        if not self._save_draft() or not self._save_model():
+            return
         try:
-            identity = self.backend.create()
-            self.backend.edit(identity, draft=selection)
+            identity = self.backend.create(draft=text)
         except BACKEND_ERRORS as error:
-            if identity:
-                try:
-                    self.backend.delete(identity)
-                except BACKEND_ERRORS:
-                    self._show_error(f"The new chat was created without its draft · {error}")
-                    return
             self._show_error(str(error))
             return
 
@@ -2131,17 +2225,23 @@ class ConversationWindow(AgentsSurface):
             self._edit_thread(both=True)
 
     def _restore_prompt(self):
-        last_prompt = self._last_prompt
-        if not last_prompt:
+        if not self.retry.isEnabled():
             return
-
-        if self.composer.draft_text().strip() and not self._confirm(
+        source = self._quote_target()
+        last_prompt = self._last_prompt
+        draft = self.composer.draft_text()
+        if draft and not self._confirm(
             "Replace draft",
-            "Replace the current draft with the last sent message?",
+            "Replace the current draft with the last prompt? Check what ran before sending again.",
             "Replace draft",
         ):
             return
 
+        if not self._prompt_still_current(source, last_prompt):
+            return
+        if draft != self.composer.draft_text():
+            self._show_error("The draft changed. Review it before replacing it.")
+            return
         self.composer.setPlainText(last_prompt)
         self.composer.setFocus()
 

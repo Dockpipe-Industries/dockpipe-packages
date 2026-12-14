@@ -47,6 +47,7 @@ type inputMessage struct {
 	QuestionForms  bool            `json:"question_forms,omitempty"`
 	Answers        json.RawMessage `json:"answers,omitempty"`
 	TerminalOutput bool            `json:"terminal_output,omitempty"`
+	RateLimitAlert bool            `json:"rate_limit_alert,omitempty"`
 	StateDir       string          `json:"state_dir"`
 	ID             string          `json:"id"`
 	Text           *string         `json:"text,omitempty"`
@@ -82,7 +83,7 @@ func (message inputMessage) validImageSteer(line []byte) bool {
 }
 
 func (message inputMessage) invalidControlPayload() bool {
-	return message.ForkPoint != nil || message.ForkAttempt != nil || message.ForkThread != nil || message.SkillID != nil || message.Review != nil || message.Image != nil || message.Images != nil || message.TerminalOutput ||
+	return message.ForkPoint != nil || message.ForkAttempt != nil || message.ForkThread != nil || message.SkillID != nil || message.Review != nil || message.Image != nil || message.Images != nil || message.TerminalOutput || message.RateLimitAlert ||
 		message.Search != nil || message.Cursor != nil || message.Thread != "" ||
 		message.QuestionForms || (message.Answers != nil && message.Operation != "answer")
 }
@@ -183,6 +184,7 @@ type outputMessage struct {
 	CachedInput         *uint64           `json:"cached_input,omitempty"`
 	ReasoningOutput     *uint64           `json:"reasoning_output,omitempty"`
 	RunTokens           *uint64           `json:"run_tokens,omitempty"`
+	ContextWindow       *uint64           `json:"context_window,omitempty"`
 	Status              string            `json:"status,omitempty"`
 	Efforts             []string          `json:"efforts,omitempty"`
 	NextCursor          string            `json:"next_cursor,omitempty"`
@@ -355,7 +357,15 @@ func (s *outputStream) terminal(text string) {
 func (s *outputStream) activitySink(freshThread bool) func(appserversupervisor.TransientActivity) {
 	// The protocol reader delivers snapshots serially for this invocation.
 	var lastCall appserversupervisor.TransientActivity
+	alerted := false
 	return func(activity appserversupervisor.TransientActivity) {
+		if activity.RateLimitReached {
+			if !alerted {
+				alerted = true
+				s.write(outputMessage{Type: "rate_limit_reached"})
+			}
+			return
+		}
 		// Resumed and forked threads may include earlier turns in their totals.
 		if !freshThread {
 			activity.ThreadTokens = nil
@@ -363,8 +373,9 @@ func (s *outputStream) activitySink(freshThread bool) func(appserversupervisor.T
 		if activity.UsageTotalOnly {
 			// Reissue the last display counts without run_tokens to revoke
 			// the previous estimate. Never invent counts for a first update.
-			if lastCall.ThreadTokens != nil {
+			if lastCall.ThreadTokens != nil || lastCall.ModelContextWindow != nil {
 				lastCall.ThreadTokens = nil
+				lastCall.ModelContextWindow = nil
 				s.activity(lastCall)
 			}
 			return
@@ -386,7 +397,7 @@ func (s *outputStream) activity(activity appserversupervisor.TransientActivity) 
 		s.write(outputMessage{
 			Type: "usage", Input: activity.InputTokens, Output: activity.OutputTokens,
 			CachedInput: activity.CachedInputTokens, ReasoningOutput: activity.ReasoningOutputTokens,
-			RunTokens: activity.ThreadTokens,
+			RunTokens: activity.ThreadTokens, ContextWindow: activity.ModelContextWindow,
 		})
 	}
 }
