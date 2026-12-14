@@ -192,6 +192,38 @@ print(json.dumps({"type": "done", "status": "success"}))
             chat.deleteLater()
             app.processEvents()
 
+    def test_tool_heading_opens_only_the_originating_runs_output(self):
+        try:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtWidgets import QApplication
+        except ModuleNotFoundError:
+            self.skipTest("PySide6 unavailable")
+        from ui_main import create_window
+
+        app = QApplication.instance() or QApplication([])
+        first = self.send()
+        with self.backend.lock, self.backend.db:
+            self.backend.append(first, "tool", "Command · Requested")
+            self.backend.append(first, "tool", "Command · Completed")
+        second = self.send()
+        self.assertNotEqual(first, second)
+        chat = create_window(self.backend, "chat", self.cid)
+        self.addCleanup(chat.close)
+        chat.show()
+        app.processEvents()
+        title = chat.transcript.document().find("Fixture · Tool")
+        self.assertTrue(title.charFormat().isAnchor())
+        chat.transcript.anchorClicked.emit(QUrl(title.charFormat().anchorHref()))
+        transcript = chat._run_transcript
+        self.assertEqual(transcript.run_id, first)
+        self.assertIsNone(chat._command_output)
+        self.assertNotIn("private output", transcript.transcript.toPlainText())
+        self.assertFalse(transcript.transcript.document().find("Fixture · Tool").charFormat().isAnchor())
+        transcript.command_output.click()
+        self.assertEqual(chat._command_output.runs.currentData(), first)
+        self.assertIn("private output", chat._command_output.output.toPlainText())
+        self.assertNotIn("private output", chat.transcript.toPlainText())
+
     def test_run_output_stays_bound_during_streaming_eviction_and_chat_switch(self):
         try:
             from PySide6.QtWidgets import QApplication

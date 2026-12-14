@@ -20,10 +20,10 @@ from ui_common import (
 class Transcript(QTextBrowser):
     """Render attributed messages while keeping the reader's scroll position."""
 
-    def __init__(self, *, open_run=None, open_worker=None, open_preview=None, fold_diffs=True):
+    def __init__(self, *, open_run=None, open_heading=None, open_preview=None, fold_diffs=True):
         super().__init__()
         self._open_run = open_run
-        self._open_worker = open_worker or open_run
+        self._open_heading = open_heading or open_run
         self._run_links = {}
         self._open_preview = open_preview
         self._fold_diffs = fold_diffs
@@ -136,7 +136,7 @@ class Transcript(QTextBrowser):
         cursor.insertText(label, anchor)
 
     def _insert_worker_heading(self, cursor, message, sender, title):
-        anchor = self._run_link(message["run"], self._open_worker, title)
+        anchor = self._run_link(message["run"], self._open_heading, title)
         anchor.setToolTip("Open this worker’s transcript")
         # Keep the whole heading clickable. Only underline the worker name,
         # which precedes the provider for objectives and follows it for replies.
@@ -210,12 +210,12 @@ class Transcript(QTextBrowser):
             return
         dialog = EarlierMessages(
             self, self._loader, self._conversation, self._messages[0]["first_sequence"],
-            self._provider_details, link_workers=self._open_worker is not None,
+            self._provider_details, link_headings=self._open_heading is not None,
         )
         try:
             dialog.exec()
-            if dialog.worker_run and self._conversation == dialog.conversation:
-                self._open_worker(dialog.worker_run)
+            if dialog.selected_run and self._conversation == dialog.conversation:
+                self._open_heading(dialog.selected_run)
         finally:
             dialog.deleteLater()
 
@@ -352,42 +352,64 @@ class Transcript(QTextBrowser):
         if not self._conversation:
             cursor.insertText("Select a conversation or start a new chat.", self._body_format())
 
+    @staticmethod
+    def _continues_tool_activity(previous, message):
+        if not previous or message.get("role") != "tool" or previous.get("role") != "tool":
+            return False
+        if not message.get("run") or activity_heading(previous) or activity_heading(message):
+            return False
+        identity = ("run", "provider", "parent", "worker_number")
+        return all(previous.get(key) == message.get(key) for key in identity)
+
+    def _insert_heading(self, cursor, message, providers, role, prompt, title):
+        sender = self._sender(message, providers)
+        if message.get("has_earlier") and role == "assistant":
+            sender += " · Earlier text may be on the preceding page"
+        title_block = QTextBlockFormat()
+        title_block.setTopMargin(22 if cursor.position() else 3)
+        if role == "tool":
+            title_block.setTopMargin(14 if cursor.position() else 3)
+        if role == "user":
+            title_block.setAlignment(Qt.AlignmentFlag.AlignRight)
+            if prompt:
+                title_block.setRightMargin(12)
+                title_block.setBottomMargin(13)
+        if cursor.position():
+            cursor.insertBlock(title_block, title)
+        else:
+            cursor.setBlockFormat(title_block)
+        run_id = message.get("run")
+        if self._open_heading and run_id and self._is_worker(message):
+            self._insert_worker_heading(cursor, message, sender, title)
+        elif self._open_heading and run_id and role == "tool":
+            anchor = self._run_link(run_id, self._open_heading, title)
+            anchor.setToolTip("Open this run’s transcript")
+            anchor.setFontUnderline(True)
+            cursor.insertText(sender, anchor)
+        else:
+            cursor.insertText(sender, title)
+
     def _append_messages(self, cursor, messages, providers):
+        # Streaming appends can continue the group at the end of the prior batch.
+        previous = self._messages[-1] if self._body_starts else None
         cursor.beginEditBlock()
         for index, message in enumerate(messages, start=len(self._body_starts)):
             role = message.get("role", "system")
             prompt = role == "user" and self._open_run is not None and not self._has_request_link(message)
-            sender = self._sender(message, providers)
-            if message.get("has_earlier") and role == "assistant":
-                sender += " · Earlier text may be on the preceding page"
             title = QTextCharFormat()
             title.setFontWeight(QFont.Weight.DemiBold)
             title.setForeground(self.palette().color(QPalette.ColorRole.Text))
-
-            title_block = QTextBlockFormat()
-            title_block.setTopMargin(22 if cursor.position() else 3)
             if role == "tool":
-                title_block.setTopMargin(14 if cursor.position() else 3)
                 title.setForeground(QColor(text_color(
                     self.palette(), QPalette.ColorRole.Text, QPalette.ColorRole.Base, 0.74
                 )))
-            if role == "user":
-                title_block.setAlignment(Qt.AlignmentFlag.AlignRight)
-                if prompt:
-                    title_block.setRightMargin(12)
-                    title_block.setBottomMargin(13)
-            if cursor.position():
-                cursor.insertBlock(title_block, title)
-            else:
-                cursor.setBlockFormat(title_block)
-            run_id = message.get("run")
-            if self._open_worker and run_id and self._is_worker(message):
-                self._insert_worker_heading(cursor, message, sender, title)
-            else:
-                cursor.insertText(sender, title)
+            continued = self._continues_tool_activity(previous, message)
+            if not continued:
+                self._insert_heading(cursor, message, providers, role, prompt, title)
+            previous = message
 
             body_block = QTextBlockFormat()
-            body_block.setTopMargin(6)
+            body_block.setTopMargin(3 if continued else 6)
             if role == "assistant" and not message.get("has_earlier"):
                 body_block.setProperty(ReplyHighlighter.REPLY, True)
             if prompt:
@@ -689,7 +711,7 @@ class RunTranscript(QDialog):
 class EarlierMessages(QDialog):
     """Browse earlier local history without growing the live transcript."""
 
-    def __init__(self, parent, loader, conversation, before, providers, match=None, *, link_workers=False):
+    def __init__(self, parent, loader, conversation, before, providers, match=None, *, link_headings=False):
         super().__init__(parent)
         self.setWindowTitle("Message match" if match else "Earlier messages")
         self.resize(720, 540)
@@ -701,8 +723,8 @@ class EarlierMessages(QDialog):
         layout = QVBoxLayout(self)
         self.status = plain_label("", "muted")
         layout.addWidget(self.status)
-        self.worker_run = None
-        self.page = Transcript(open_worker=self._choose_worker if link_workers else None)
+        self.selected_run = None
+        self.page = Transcript(open_heading=self._choose_run if link_headings else None)
         layout.addWidget(self.page, 1)
         controls = QHBoxLayout()
         self.older = QPushButton("Earlier")
@@ -723,8 +745,8 @@ class EarlierMessages(QDialog):
             self.open_error = "The matched message is no longer available."
             self.status.setText(self.open_error)
 
-    def _choose_worker(self, run_id):
-        self.worker_run = run_id
+    def _choose_run(self, run_id):
+        self.selected_run = run_id
         self.accept()
 
     def _older(self):

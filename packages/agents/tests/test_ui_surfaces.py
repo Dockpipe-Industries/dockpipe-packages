@@ -2583,6 +2583,78 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("Could not load", usage.status.text())
         self.assertNotIn("sensitive", usage.status.text())
 
+    def test_tool_activity_groups_only_adjacent_updates_from_the_same_run(self):
+        from PySide6.QtCore import QUrl
+
+        cid = self.backend.create(draft="Unsent")
+        lead = self.backend.add_run(cid, status="success")
+        first = self.backend.add_run(cid, parent=lead["id"], worker_number=1)
+        second = self.backend.add_run(cid, parent=lead["id"], worker_number=2)
+
+        def event(run, text):
+            return dict(run, run=run["id"], role="tool", text=text)
+
+        rows = self.backend.history[cid] = [event(first, "Command · Requested")]
+        chat = self.show_view("chat", cid)
+        transcript = chat.transcript
+        document = transcript.document()
+        first_link = document.find("Worker 1").charFormat().anchorHref()
+        selected = document.find("Requested")
+        transcript.setTextCursor(selected)
+        rows.append(event(first, "Command · Completed"))
+        chat.refresh()
+        self.assertEqual(transcript.textCursor().selectedText(), "Requested")
+        self.assertIn("Command · Requested\nCommand · Completed", transcript.toPlainText())
+        self.assertEqual(document.find("Worker 1").charFormat().anchorHref(), first_link)
+        rows.extend([
+            event(second, "File change · Requested"),
+            event(second, "File change · Failed"),
+            event(first, "Another command"),
+            dict(first, run=first["id"], role="assistant", text="Report"),
+            event(first, "After the reply"),
+            event(lead, "Lead only"),
+        ])
+        chat.refresh()
+        text = transcript.toPlainText()
+        self.assertEqual(text.count("Worker 1 · Tool"), 3)
+        self.assertEqual(text.count("Worker 2 · Tool"), 1)
+        self.assertIn("File change · Requested\nFile change · Failed", text)
+        self.assertFalse(document.find("File change · Failed").charFormat().isAnchor())
+        transcript.anchorClicked.emit(QUrl(first_link))
+        self.assertEqual(chat._run_transcript.run_id, first["id"])
+        self.assertNotIn("File change · Failed", chat._run_transcript.transcript.toPlainText())
+        self.assertEqual(chat.composer.toPlainText(), "Unsent")
+        self.assertFalse(self.backend.calls)
+
+    def test_tool_updates_keep_plan_and_patch_links_separate_during_streaming(self):
+        from PySide6.QtCore import QUrl
+
+        cid = self.backend.create()
+        run = self.backend.add_run(cid, provider="codex")
+        event = dict(run, run=run["id"], role="tool")
+        rows = self.backend.history[cid] = [
+            dict(event, text="First"),
+            dict(event, text="Second"),
+            dict(event, text="Plan update\nRead docs"),
+            dict(event, text="Third"),
+            dict(event, text="Diff update\n" + "+line\n" * 12),
+            dict(event, text="Fourth"),
+        ]
+        chat = self.show_view("chat", cid)
+        transcript = chat.transcript
+        self.assertIn("First\nSecond", transcript.toPlainText())
+        self.assertIn("Review patch", transcript.toPlainText())
+        for searching in (True, False):
+            transcript.set_searching(searching)
+            rows.append(dict(event, text="More"))
+            chat.refresh()
+            self.assertIn("Fourth\nMore", transcript.toPlainText())
+            with patch.object(chat, "_open_activity_previews") as open_preview:
+                for label, index in (("Plan update", 1), ("Diff update", 0)):
+                    link = transcript.document().find(label).charFormat().anchorHref()
+                    transcript.anchorClicked.emit(QUrl(link))
+                    open_preview.assert_called_with(selected=index, run_dialog=None)
+
     def test_worker_headings_open_the_exact_run_without_linking_message_text(self):
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QTextCursor

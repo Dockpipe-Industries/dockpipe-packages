@@ -2178,14 +2178,14 @@ class ConversationWindow(AgentsSurface):
 
         dialog = EarlierMessages(
             self, self.backend.messages, hit.conversation, hit.sequence + 1, self._providers,
-            match=hit, link_workers=True,
+            match=hit, link_headings=True,
         )
         try:
             if dialog.open_error:
                 return dialog.open_error
             dialog.exec()
-            if dialog.worker_run and self.conversation_id == dialog.conversation:
-                self._open_run_transcript(dialog.worker_run)
+            if dialog.selected_run and self.conversation_id == dialog.conversation:
+                self._open_run_transcript(dialog.selected_run)
         finally:
             dialog.deleteLater()
         return ""

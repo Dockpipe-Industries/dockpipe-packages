@@ -487,6 +487,11 @@ Only the selected run receives this instruction. The chat draft stays intact.
 The same file limits apply. The provider may retain the images. A completed
 run cannot be steered. An unconfirmed delivery is never retried automatically.
 
+Consecutive tool updates from the same run share a heading. Each event
+remains visible in order. Plans and diffs keep their own review links.
+Click a **Tool** heading to open that run’s transcript from chat, an earlier
+page or a search result. This opens no file and reveals no captured output.
+
 Codex labels command, file change and MCP tool requests in the transcript.
 **Requested** can appear before approval. **Completed** and **Failed** show
 the outcome Codex reported for that tool, independent of the turn result.
