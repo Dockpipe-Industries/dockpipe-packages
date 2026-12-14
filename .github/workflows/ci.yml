@@ -187,7 +187,7 @@ jobs:
           - platform: windows-amd64
             runner: windows-2025-vs2026
           - platform: darwin-arm64
-            runner: macos-15
+            runner: macos-26
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:

@@ -3,7 +3,7 @@
   "platform": "darwin-arm64",
   "compiler": {
     "id": "AppleClang",
-    "version": "17.0.0.17000013",
+    "version": "17.0.0.17000603",
     "os_id": "macos",
     "os_version": "15.0"
   },
