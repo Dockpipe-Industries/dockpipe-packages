@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QPushButton, Q
 
 from ui_activity_preview import activity_heading, activity_previews
 from ui_reply_highlight import ReplyHighlighter
+from ui_steering import SteerButton
 from ui_common import (
     BACKEND_ERRORS, STOPPABLE_STATUSES, plain_label, provider_name, requested_settings_label,
     status_label, text_color, worker_label,
@@ -537,6 +538,9 @@ class RunTranscript(QDialog):
         layout.addWidget(self.transcript.earlier_button)
         layout.addWidget(self.transcript, 1)
         actions = QHBoxLayout()
+        self.steer = SteerButton(parent)
+        self.finished.connect(self.steer.suspend)
+        actions.addWidget(self.steer)
         self.stop_worker = QPushButton("Stop worker")
         self.stop_worker.setAutoDefault(False)
         self.stop_worker.setToolTip("Stop only this worker. Changes already made will remain.")
@@ -570,6 +574,7 @@ class RunTranscript(QDialog):
             scope = "Read-only · " + scope
         elif run.get("parent") and run.get("read_only") == 0:
             scope = "Workspace write · " + scope
+        self.steer.update_target(self.conversation, run, providers)
         self.stop_worker.setVisible(bool(run.get("parent")) and run["status"] in STOPPABLE_STATUSES)
         self.command_output.setVisible(bool(run.get("has_command_output")))
         if run.get("parent"):

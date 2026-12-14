@@ -3538,6 +3538,77 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat = self.show_view("chat", conversation_id)
         self.assertFalse(chat.run_panel.delegate_button.isEnabled())
 
+    def test_transcript_steering_follows_the_open_worker_when_activity_moves(self):
+        identity = self.backend.create(draft="Unsent")
+        parent = self.backend.add_run(identity, status="success")
+        worker = self.backend.add_run(identity, parent=parent["id"], worker_number=1, read_only=True)
+        chat = self.show_view("chat", identity)
+        chat.show_activity.setChecked(True)
+        chat._open_run_transcript(worker["id"])
+        transcript = chat._run_transcript
+        self.assertTrue(transcript.steer.isVisible())
+        self.assertFalse(transcript.steer.autoDefault())
+        instructions = "Check the second example."
+        observations = []
+
+        def steer_worker():
+            dialog = QApplication.activeModalWidget()
+            try:
+                editor = dialog.findChild(QPlainTextEdit)
+                editor.setPlainText(instructions)
+                sibling = self.backend.add_run(
+                    identity, parent=parent["id"], worker_number=2, status="question", question_id="question",
+                )
+                chat.refresh()
+                observations.append((chat.run_panel.selected_run_id(), sibling["id"]))
+                dialog.findChild(QPushButton, "confirmText").click()
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+
+        QTimer.singleShot(0, steer_worker)
+        transcript.steer.click()
+        self.assertEqual(len(observations), 1)
+        selected, sibling = observations[0]
+        self.assertEqual(selected, sibling)
+        self.assertEqual(self.backend.calls, [("steer", worker["id"], instructions)])
+        self.assertEqual(chat.composer.toPlainText(), "Unsent")
+        self.assertTrue(transcript.isVisible())
+
+    def test_transcript_steering_expires_on_status_change_or_lost_history(self):
+        identity = self.backend.create()
+        worker = self.backend.add_run(identity, parent="parent", worker_number=1, read_only=True)
+        chat = self.show_view("chat", identity)
+        for change in ("finished", "revision", "deleted"):
+            with self.subTest(change=change):
+                worker["status"] = "running"
+                chat.refresh()
+                chat._open_run_transcript(worker["id"])
+                transcript = chat._run_transcript
+                observations = []
+
+                def expire_target():
+                    dialog = QApplication.activeModalWidget()
+                    try:
+                        editor = dialog.findChild(QPlainTextEdit)
+                        editor.setPlainText("Keep this for copying")
+                        if change == "deleted":
+                            self.backend.state["runs"].remove(worker)
+                        elif change == "revision":
+                            worker["status_revision"] += 2
+                        else:
+                            worker["status"] = "success"
+                        chat.refresh()
+                        send = dialog.findChild(QPushButton, "confirmText")
+                        observations.append((send.isEnabled(), editor.isReadOnly(), editor.toPlainText()))
+                    finally:
+                        dialog.accept()
+
+                QTimer.singleShot(0, expire_target)
+                transcript.steer.click()
+                self.assertEqual(observations, [(False, True, "Keep this for copying")])
+                self.assertFalse(self.backend.calls)
+
     def test_worker_steering_expires_when_selection_changes_or_refresh_fails(self):
         identity = self.backend.create()
         parent = self.backend.add_run(identity)

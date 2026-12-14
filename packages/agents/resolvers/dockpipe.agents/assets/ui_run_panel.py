@@ -4,9 +4,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
     QDialog,
-    QDialogButtonBox,
     QHBoxLayout,
     QPushButton,
     QVBoxLayout,
@@ -27,18 +25,8 @@ from ui_common import (
     usage_tooltip,
     worker_label,
 )
-from ui_composer import _text_dialog, editor_text
 from ui_question import QuestionDialog
-
-
-@dataclass(frozen=True)
-class SteeringScope:
-    conversation: str
-    run_id: str
-    provider: str
-    parent: str
-    label: str
-    supports_images: bool
+from ui_steering import SteerButton
 
 
 @dataclass(frozen=True)
@@ -68,8 +56,6 @@ class RunPanel(QWidget):
         self._conversation = None
         self._request_keys = []
         self._pressed_request = None
-        self._steer_scope = None
-        self._expire_steer = None
         self._approval_dialog = None
         self._question_dialog = None
         self._question_key = None
@@ -122,8 +108,8 @@ class RunPanel(QWidget):
         for button in (self.review, self.answer_button):
             button.pressed.connect(self._remember_request)
             button.clicked.connect(self._open_pressed_request)
-        self.steer = QPushButton("Steer…")
-        self.steer.clicked.connect(self._steer)
+        self.steer = SteerButton(self)
+        self.steer.execute.connect(self.execute.emit)
         self.stop = QPushButton("Stop run")
         self.stop.setAccessibleName("Stop selected run")
         self.stop.setToolTip("Stop only the selected run.")
@@ -285,10 +271,7 @@ class RunPanel(QWidget):
         self.answer_button.setVisible(bool(run.get("question_id")) and status == "question")
         question_fields = run.get("question_fields") or ()
         self.answer_button.setText("Answer questions…" if len(question_fields) > 1 else "Answer question…")
-        scope = self._steering_scope()
-        self.steer.setVisible(scope is not None)
-        if self._expire_steer and self._steer_scope != scope:
-            self._expire_steer()
+        self.steer.update_target(self._conversation, run, self._providers)
         selected, tree = self._stop_targets(run)
         self.stop.setVisible(bool(selected))
         self.stop_tree.setVisible(bool(tree))
@@ -316,9 +299,7 @@ class RunPanel(QWidget):
         self.next_request.setEnabled(False)
         if self._approval_dialog is not None:
             self._approval_dialog.expire()
-        self.steer.setEnabled(False)
-        if self._expire_steer:
-            self._expire_steer()
+        self.steer.suspend()
         self.review.setEnabled(False)
         self.answer_button.setEnabled(False)
         if self._question_dialog is not None:
@@ -413,74 +394,6 @@ class RunPanel(QWidget):
                 self._question_dialog = None
                 self._question_key = None
                 dialog.accept()
-
-    def _steering_scope(self):
-        run = self._selected_run()
-        provider = self._providers.get(run.get("provider"), {})
-        capabilities = provider.get("capabilities", ())
-        if (
-            run.get("status") != "running" or run.get("source") in ("review", "compact")
-            or run.get("detached_review") or provider.get("error") or "steer" not in capabilities
-        ):
-            return None
-
-        name = provider_name(self._providers, run["provider"])
-        role = worker_label(run) if run.get("parent") else "Turn"
-        access = "Read-only" if run.get("read_only") else "Workspace write"
-        label = f"{name} · {role} · {access}\nRun {run['id']}"
-        return SteeringScope(
-            self._conversation, run["id"], run["provider"], run.get("parent", ""), label,
-            "image_steer" in capabilities,
-        )
-
-    def _steer(self):
-        scope = self._steering_scope()
-        if scope is None or self._expire_steer or not self.steer.isEnabled():
-            return
-        dialog, editor = _text_dialog(
-            self, "Steer agent", scope.label, "", "Send instructions", read_only=False,
-        )
-        editor.setAccessibleName("Additional instructions")
-        warning = plain_label("This selection expired. Copy your instructions and reopen Steer.", "muted")
-        warning.setWordWrap(True)
-        warning.hide()
-        dialog.layout().insertWidget(1, warning)
-        buttons = dialog.findChild(QDialogButtonBox)
-        send = next(
-            button for button in buttons.buttons()
-            if buttons.buttonRole(button) == QDialogButtonBox.ButtonRole.AcceptRole
-        )
-        attachments = None
-        if scope.supports_images:
-            attachments = QCheckBox("Include images with these instructions")
-            dialog.layout().insertWidget(dialog.layout().count() - 1, attachments)
-            attachments.toggled.connect(
-                lambda enabled: send.setText("Choose images…" if enabled else "Send instructions")
-            )
-
-        def expire():
-            send.setEnabled(False)
-            editor.setReadOnly(True)
-            if attachments is not None:
-                attachments.setEnabled(False)
-            warning.show()
-
-        self._steer_scope = scope
-        self._expire_steer = expire
-        try:
-            if dialog.exec() != QDialog.DialogCode.Accepted:
-                return
-            if not send.isEnabled() or self._steering_scope() != scope:
-                return
-            text = editor_text(editor)
-            with_images = attachments is not None and attachments.isChecked()
-        finally:
-            self._steer_scope = None
-            self._expire_steer = None
-            dialog.deleteLater()
-        if text.strip():
-            operation = "steer_images" if with_images else "steer"
-            self.execute.emit(operation, (scope.run_id, text))
 
     def _stop_targets(self, run):
         """Keep a completed lead selectable while its workers are running."""

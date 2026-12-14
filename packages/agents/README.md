@@ -469,16 +469,18 @@ else during review leaves the preview unchanged. Cancel and reopen to use
 the new image. Clipboard text, links and file paths are ignored by this
 action. If the format is unavailable, use the file picker.
 
-To steer a running turn or worker, select it in **Activity** and choose
-**Steer…** when supported. Check the provider, worker number when shown,
+Choose **Steer…** in a running turn or worker’s transcript when supported.
+The transcript stays with that run even if another worker needs attention.
+You can also select a run in **Activity** and steer it there.
+Check the provider, worker number when shown,
 access mode and run ID before choosing **Send instructions**. If the
-selection changes, the run finishes or history becomes unavailable, the
+target changes state, you switch the selected target or history becomes unavailable, the
 dialog keeps your text for copying and disables sending. Reopen it for
 the intended run. Agents rechecks the resolver installation before queuing
 text or images. Stop remains available independently of steering.
 
-To send images to an active turn or worker, select it in **Activity** and
-choose **Steer…**. Enter instructions, check **Include images with these
+To send images, choose **Steer…** in either view. Enter instructions,
+check **Include images with these
 instructions** and choose **Choose images…**. Check the provider, run ID,
 access mode, images and message before choosing **Steer selected run**.
 Only the selected run receives this instruction. The chat draft stays intact.
