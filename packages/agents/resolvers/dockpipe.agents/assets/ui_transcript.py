@@ -4,9 +4,10 @@ from bisect import bisect_left, bisect_right
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QTextBrowser, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QPushButton, QTextBrowser, QVBoxLayout
 
 from ui_activity_preview import activity_heading
+from ui_reply_highlight import ReplyHighlighter
 from ui_common import (
     BACKEND_ERRORS, STOPPABLE_STATUSES, plain_label, provider_name, requested_settings_label,
     status_label, text_color, worker_label,
@@ -32,6 +33,7 @@ class Transcript(QTextBrowser):
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
         self.document().setDocumentMargin(14)
+        self._replies = ReplyHighlighter(self)
         self.greeting = plain_label("What are we working on?", "chatGreeting")
         self.greeting.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.greeting.setWordWrap(True)
@@ -52,6 +54,25 @@ class Transcript(QTextBrowser):
         self.earlier_button.hide()
         self.earlier_button.clicked.connect(self._earlier)
 
+    def contextMenuEvent(self, event):
+        if event.reason() == event.Reason.Keyboard:
+            cursor = self.textCursor()
+        else:
+            cursor = self.cursorForPosition(event.pos())
+        sample = self._replies.code_at(cursor.block())
+        if not sample:
+            super().contextMenuEvent(event)
+            return
+
+        menu = self.createStandardContextMenu()
+        try:
+            copy_code = menu.addAction("Copy code")
+            menu.insertAction(menu.actions()[0], copy_code)
+            if menu.exec(event.globalPos()) == copy_code:
+                QApplication.clipboard().setText(sample)
+        finally:
+            menu.deleteLater()
+
     def _open_link(self, url):
         index = self._preview_links.get(url.toString())
         if index is not None and self._open_preview:
@@ -71,6 +92,7 @@ class Transcript(QTextBrowser):
         )
 
     def paintEvent(self, event):
+        self._replies.paint_samples(self)
         if self._prompt_ranges:
             self._paint_prompts()
         super().paintEvent(event)
@@ -298,6 +320,8 @@ class Transcript(QTextBrowser):
 
             body_block = QTextBlockFormat()
             body_block.setTopMargin(6)
+            if role == "assistant" and not message.get("has_earlier"):
+                body_block.setProperty(ReplyHighlighter.REPLY, True)
             if prompt:
                 body_block.setTopMargin(0)
                 body_block.setLeftMargin(44)

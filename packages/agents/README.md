@@ -664,6 +664,12 @@ Choose **New chat** or use the system New shortcut (Ctrl+N on Linux) to start
 a chat. Switching chats clears the filter only if it hides the destination.
 If a new chat was saved but could not be opened, check Chats before
 creating another. The previous draft stays in its original chat.
+Assistant replies highlight headings and code fenced with backticks. Right-click
+inside a complete code block and choose **Copy code** to copy the sample without
+the fences. Copying preserves indentation and leaves your selection in place.
+The fences remain visible and searchable. A block split across history pages
+or still waiting for its closing fence has no copy shortcut.
+
 Use Ctrl+F to search the current transcript page.
 Select text in the transcript to hold your reading position while replies
 stream in. Scroll back and choose **↓ Latest** in the chat header (**↓** in a

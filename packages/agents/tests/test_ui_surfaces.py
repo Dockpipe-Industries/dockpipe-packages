@@ -1249,6 +1249,74 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(chat.stop.mapTo(chat, chat.stop.rect().topLeft()), stop_position)
         self.assertLess(chat.composer.mapTo(chat, chat.composer.rect().bottomRight()).y(), stop_position.y())
 
+    def test_reply_code_follows_streaming_without_changing_text_or_selection(self):
+        cid = self.backend.create()
+        sample = "    print('🌊')\n\n```\n<b>literal</b>\n    return 42"
+        reply = {"role": "assistant", "provider": "fake", "text": "## Example\n````python\n" + sample}
+        rows = self.backend.history[cid] = [reply]
+        chat = self.show_view("chat", cid)
+        transcript = chat.transcript
+        document = transcript.document()
+        passage = document.find("🌊")
+        transcript.setTextCursor(passage)
+        self.assertIsNone(transcript._replies.code_at(passage.block()))
+        reply["text"] += "\n````\nDone"
+        chat.refresh()
+        self.app.processEvents()
+
+        self.assertTrue(transcript.toPlainText().endswith(reply["text"]))
+        self.assertEqual(transcript.textCursor().selectedText(), "🌊")
+        self.assertTrue(document.find("## Example").block().layout().formats())
+        self.assertTrue(passage.block().layout().formats())
+        for word in ("python", "🌊", "literal", "return"):
+            self.assertEqual(transcript._replies.code_at(document.find(word).block()), sample)
+        self.assertEqual(transcript._replies.code_at(document.find("Done").block().previous()), sample)
+        self.assertIsNone(transcript._replies.code_at(document.find("Done").block()))
+
+        reply["text"] = "Ordinary text"
+        chat.refresh()
+        self.app.processEvents()
+        self.assertIsNone(transcript._replies.code_at(document.lastBlock()))
+        self.assertFalse(document.lastBlock().layout().formats())
+
+    def test_reply_code_menu_copies_only_the_sample_without_changing_the_selection(self):
+        from PySide6.QtGui import QContextMenuEvent
+
+        cid = self.backend.create()
+        self.backend.history[cid] = [{"role": "assistant", "text": "Intro\n```py\n  x = 1\n```"}]
+        transcript = self.show_view("chat", cid).transcript
+        passage = transcript.document().find("x = 1")
+        transcript.setTextCursor(passage)
+        point = transcript.cursorRect(passage).center()
+        for reason in (QContextMenuEvent.Reason.Mouse, QContextMenuEvent.Reason.Keyboard):
+            event = QContextMenuEvent(reason, point, transcript.viewport().mapToGlobal(point))
+            menu = transcript.createStandardContextMenu()
+            with (
+                patch.object(transcript, "createStandardContextMenu", return_value=menu),
+                patch.object(menu, "exec", side_effect=lambda pos: menu.actions()[0]),
+                patch("ui_transcript.QApplication") as application,
+            ):
+                transcript.contextMenuEvent(event)
+                self.assertEqual(menu.actions()[0].text(), "Copy code")
+                application.clipboard().setText.assert_called_once_with("  x = 1")
+                self.assertEqual(transcript.textCursor().selectedText(), "x = 1")
+
+    def test_reply_code_never_spans_messages_or_formats_user_and_tool_text(self):
+        cid = self.backend.create()
+        self.backend.history[cid] = [
+            {"role": "assistant", "text": "```\npartial page\n```", "has_earlier": True, "first_sequence": 2},
+            {"role": "assistant", "text": "```py\nunfinished"},
+            {"role": "assistant", "text": "next reply\n```"},
+            {"role": "tool", "text": "```\ncommand\n```"},
+            {"role": "user", "text": "```\nprompt\n```"},
+        ]
+        transcript = self.show_view("chat", cid).transcript
+        for word in ("partial page", "unfinished", "next reply", "command", "prompt"):
+            block = transcript.document().find(word).block()
+            self.assertTrue(block.isValid())
+            self.assertIsNone(transcript._replies.code_at(block))
+        self.assertFalse(transcript.document().find("next reply").block().layout().formats())
+
     def test_chat_prompt_layout_preserves_multiline_selection_across_resize_and_streaming(self):
         cid = self.backend.create()
         prompt = "Check both changes:\n  1. Keep café ☕\n  2. Preserve <b>literal</b> text."
