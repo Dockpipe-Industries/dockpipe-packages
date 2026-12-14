@@ -1074,6 +1074,7 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("Inspect the layout", dialog.transcript.toPlainText())
         self.assertNotIn("Private lead text", dialog.transcript.toPlainText())
 
+        QTest.mousePress(dialog.stop_worker, Qt.MouseButton.LeftButton)
         sibling = self.backend.add_run(
             identity, parent=parent["id"], status="question", question_id="request", worker_number=2,
         )
@@ -1086,9 +1087,36 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertNotIn("Sibling output", dialog.transcript.toPlainText())
         self.assertEqual(chat.composer.toPlainText(), "Unsent")
         self.assertFalse(self.backend.calls)
+        QTest.mouseRelease(dialog.stop_worker, Qt.MouseButton.LeftButton)
+        self.assertEqual(self.backend.calls, [("cancel", worker["id"])])
         chat._open_thread(other)
+        dialog.stop_worker.click()
+        self.assertEqual(self.backend.calls, [("cancel", worker["id"])])
         self.assertIsNone(chat._run_transcript)
         self.assertFalse(dialog.isVisible())
+
+    def test_run_transcript_returns_to_the_worker_in_activity(self):
+        identity = self.backend.create(draft="Unsent")
+        lead = self.backend.add_run(identity)
+        worker = self.backend.add_run(identity, parent=lead["id"], read_only=0)
+        chat = self.show_view("chat", identity)
+        chat._open_run_transcript(worker["id"])
+        dialog = chat._run_transcript
+        self.assertIn("Workspace write", dialog.scope.text())
+        self.assertFalse(dialog.stop_worker.autoDefault())
+        for status in ("running", "question", "approval", "cancelling", "success", "cancelled", "failure"):
+            worker["status"] = status
+            chat.refresh()
+            self.assertEqual(dialog.stop_worker.isVisible(), status in ("running", "question", "approval"))
+        dialog.stop_worker.click()
+        chat.run_panel.select_run(lead["id"])
+        chat.show_activity.setChecked(False)
+        dialog.show_activity.click()
+        self.assertIsNone(chat._run_transcript)
+        self.assertTrue(chat.show_activity.isChecked())
+        self.assertEqual(chat.run_panel.selected_run_id(), worker["id"])
+        self.assertEqual(chat.composer.toPlainText(), "Unsent")
+        self.assertFalse(self.backend.calls)
 
     def test_run_transcript_closes_when_its_run_disappears(self):
         identity = self.backend.create()
@@ -1097,6 +1125,9 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.show_activity.setChecked(True)
         chat.view_run.trigger()
         self.assertTrue(chat._run_transcript.isVisible())
+        self.assertTrue(chat._run_transcript.stop_worker.isHidden())
+        chat._run_transcript.stop_worker.click()
+        self.assertFalse(self.backend.calls)
         self.backend.state["runs"].clear()
         chat.refresh()
         self.assertIsNone(chat._run_transcript)

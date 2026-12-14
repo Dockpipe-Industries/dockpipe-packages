@@ -972,9 +972,11 @@ effort requested for this run, even after a restart. **Provider default**
 means Agents sent no override. Older runs without this information show
 **Model and reasoning not recorded**. These values describe the request
 and cannot confirm which model the provider actually used.
-The window stays with the same run when
-another worker asks for input. Switch conversations to close it. Opening
-the transcript does not send a message or answer a request.
+The window stays with the same run when another worker asks for input.
+**Stop worker** stops only the worker in this window and leaves any file
+edits in place. **Show in Activity** closes the window and selects that run
+without sending a message or answering a request. Switching conversations
+also closes the window.
 
 In a narrow chat, **Activity** scrolls a new question or approval into
 view without moving keyboard focus. You can scroll back to the transcript

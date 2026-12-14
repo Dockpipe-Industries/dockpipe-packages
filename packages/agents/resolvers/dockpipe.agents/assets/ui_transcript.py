@@ -8,7 +8,8 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QTextBrowser, Q
 
 from ui_activity_preview import activity_heading
 from ui_common import (
-    BACKEND_ERRORS, plain_label, provider_name, requested_settings_label, status_label, text_color, worker_label,
+    BACKEND_ERRORS, STOPPABLE_STATUSES, plain_label, provider_name, requested_settings_label,
+    status_label, text_color, worker_label,
 )
 
 
@@ -470,9 +471,20 @@ class RunTranscript(QDialog):
         self.transcript.set_history_loader(self._load)
         layout.addWidget(self.transcript.earlier_button)
         layout.addWidget(self.transcript, 1)
+        actions = QHBoxLayout()
+        self.stop_worker = QPushButton("Stop worker")
+        self.stop_worker.setAutoDefault(False)
+        self.stop_worker.setToolTip("Stop only this worker. Changes already made will remain.")
+        self.stop_worker.hide()
+        actions.addWidget(self.stop_worker)
+        actions.addStretch()
+        self.show_activity = QPushButton("Show in Activity")
+        self.show_activity.setAutoDefault(False)
+        actions.addWidget(self.show_activity)
         close = QPushButton("Close")
         close.clicked.connect(self.close)
-        layout.addWidget(close)
+        actions.addWidget(close)
+        layout.addLayout(actions)
 
     def _load(self, conversation, before=None):
         return self.backend.messages(conversation, before=before, run_id=self.run_id)
@@ -486,6 +498,9 @@ class RunTranscript(QDialog):
         scope = f"Run {self.run_id}"
         if run.get("read_only"):
             scope = "Read-only · " + scope
+        elif run.get("parent") and run.get("read_only") == 0:
+            scope = "Workspace write · " + scope
+        self.stop_worker.setVisible(bool(run.get("parent")) and run["status"] in STOPPABLE_STATUSES)
         if run.get("parent"):
             scope += f"\nParent run {run['parent']}"
         settings = requested_settings_label(run.get("requested_model"), run.get("requested_reasoning"))

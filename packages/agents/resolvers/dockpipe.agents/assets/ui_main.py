@@ -847,10 +847,25 @@ class ConversationWindow(AgentsSurface):
         self._close_run_transcript()
         dialog = RunTranscript(self, self.backend, self.conversation_id, run_id)
         self._run_transcript = dialog
+        dialog.stop_worker.clicked.connect(lambda: self._stop_transcript_worker(dialog))
+        dialog.show_activity.clicked.connect(lambda: self._show_transcript_activity(dialog))
         dialog.finished.connect(self._run_transcript_finished)
         self._refresh_run_transcript()
         if self._run_transcript is dialog:
             dialog.show()
+
+    def _stop_transcript_worker(self, dialog):
+        if self._run_transcript is not dialog or dialog.conversation != self.conversation_id:
+            return
+        if not dialog.stop_worker.isHidden():
+            self._perform(self.backend.cancel, dialog.run_id)
+
+    def _show_transcript_activity(self, dialog):
+        if self._run_transcript is not dialog or dialog.conversation != self.conversation_id:
+            return
+        self._pending_focus = (dialog.conversation, dialog.run_id)
+        self._close_run_transcript()
+        self.refresh()
 
     def _run_transcript_finished(self):
         dialog = self.sender()
