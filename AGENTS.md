@@ -68,3 +68,11 @@ Apply this rule to authored code, tests, fixtures, and build tooling.
   input, exact wire bytes, protocol framing, or a size or streaming limit.
   Document the property or threshold under test and why the fixture needs
   control of the raw input.
+
+## External Code Reviews
+
+- Always create pull requests in draft mode.
+- Never mark a pull request as ready for review.
+- Never trigger CodeRabbit reviews or re-reviews.
+- Address existing CodeRabbit findings when instructed.
+- Only a human may authorize an external review.
