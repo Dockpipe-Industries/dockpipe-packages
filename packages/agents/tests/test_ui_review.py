@@ -268,6 +268,9 @@ class CodeReviewTests(unittest.TestCase):
         send.assert_called_once_with(
             self.cid, "Prompt after review", model="", broadcast=False, read_only=False, capture_output_from="fake",
             expected_lead_route=("fake", 0),
+            expected_lead_settings=("", ""),
+            expected_draft="Prompt after review",
+            expected_writable_history=self.history,
         )
 
     def test_command_output_opt_in_clears_when_chat_changes(self):

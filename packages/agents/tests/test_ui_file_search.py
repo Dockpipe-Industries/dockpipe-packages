@@ -34,13 +34,35 @@ class WorkspaceFileSearchTests(unittest.TestCase):
         self.assertTrue(dialog.isVisible())
         return dialog
 
-    def load_paths(self, dialog, paths):
-        dialog.query.setText("readme")
+    def load_paths(self, dialog, paths, query="readme"):
+        dialog.query.setText(query)
         dialog.search_button.click()
         pending = dialog._future
         self.assertIsNotNone(pending)
         pending.set_result([{"id": str(index), "text": path} for index, path in enumerate(paths)])
         dialog.poll_result()
+
+    def test_read_only_reference_opens_separate_history_and_preserves_mode(self):
+        self.provider["capabilities"].extend(("file_reference", "read_only"))
+        self.chat.composer.setPlainText("Review notes")
+        self.chat.refresh()
+        self.assertTrue(self.chat.read_only_reference.isEnabled())
+        self.chat.read_only_reference.trigger()
+        dialog = self.chat._file_search
+        self.assertIn("Read-only", dialog.windowTitle())
+        self.load_paths(dialog, ["notes.md"])
+        target = FileReferenceTarget(
+            Mock(id="fake"), ReviewHistory(self.chat_id, "fake", "read-history", "last"),
+            "", "", True, "notes.md", "Review notes",
+            workspace=Path("/workspaces/sample"), state_dir=Path("/history/provider-fake"),
+        )
+        self.backend.file_reference_target = Mock(return_value=target)
+        with patch("ui_main.confirm_text", return_value=True) as confirm, patch.object(self.backend, "send") as send:
+            dialog.reference_button.click()
+        self.backend.file_reference_target.assert_called_once_with(self.chat_id, "notes.md", read_only=True)
+        self.assertIn("read-only", confirm.call_args.args[2])
+        self.assertIn("Resume thread read-history", confirm.call_args.args[2])
+        send.assert_called_once_with(self.chat_id, target.prompt, read_only=True, expected_file=target)
 
     def test_keyboard_search_previews_only_the_chosen_file_and_preserves_draft(self):
         self.provider["capabilities"].append("file_reference")
@@ -107,6 +129,7 @@ class WorkspaceFileSearchTests(unittest.TestCase):
         target = FileReferenceTarget(
             Mock(id="fake"), ReviewHistory(self.chat_id, "fake", "test-thread", "old-run"),
             "selected", "high", False, "docs/résumé notes.md", "Review café",
+            workspace=Path("/workspaces/sample"), state_dir=Path("/history/provider-fake"),
         )
         self.backend.file_reference_target = Mock(return_value=target)
 
@@ -118,6 +141,7 @@ class WorkspaceFileSearchTests(unittest.TestCase):
             with patch("ui_main.confirm_text", return_value=False) as confirm:
                 dialog.reference_button.click()
                 self.assertIn("Resume thread test-thread", confirm.call_args.args[2])
+                self.assertIn(f"Workspace · {target.workspace}", confirm.call_args.args[2])
                 self.assertEqual(confirm.call_args.args[3], "Review café\n\n@docs/résumé notes.md")
             with patch("ui_main.confirm_text", side_effect=change_selection):
                 dialog.reference_button.click()
@@ -128,6 +152,33 @@ class WorkspaceFileSearchTests(unittest.TestCase):
                 dialog.reference_button.click()
             send.assert_called_once_with(self.chat_id, target.prompt, read_only=False, expected_file=target)
         self.backend.workspace_file_text.assert_not_called()
+
+    def test_workspace_change_during_reference_review_closes_stale_search(self):
+        self.provider["capabilities"].append("file_reference")
+        self.chat.composer.setPlainText("Review")
+        self.chat.refresh()
+        dialog = self.open_dialog()
+        self.load_paths(dialog, ["README.md"])
+        target = FileReferenceTarget(
+            Mock(id="fake"), ReviewHistory(self.chat_id, "fake", "", ""),
+            "", "", False, "README.md", "Review",
+            workspace=Path("/workspaces/sample"), state_dir=Path("/history/provider-fake"),
+        )
+        self.backend.file_reference_target = Mock(return_value=target)
+
+        def change_location(*args):
+            self.backend.state["workspace"] = "/workspaces/other"
+            return True
+
+        with (
+            patch("ui_main.confirm_text", side_effect=change_location) as confirm,
+            patch.object(self.backend, "send") as send,
+        ):
+            dialog.reference_button.click()
+        confirm.assert_called_once()
+        send.assert_not_called()
+        self.assertIsNone(self.chat._file_search)
+        self.assertEqual(self.chat.composer.draft_text(), "Review")
 
     def test_review_multiple_references_checks_selection_after_confirmation(self):
         self.provider["capabilities"].extend(["file_reference", "file_references"])
@@ -143,6 +194,7 @@ class WorkspaceFileSearchTests(unittest.TestCase):
         target = FileReferenceTarget(
             Mock(id="fake"), ReviewHistory(self.chat_id, "fake", "", ""),
             "", "", False, "a", "Compare", ("c",),
+            workspace=Path("/workspaces/sample"), state_dir=Path("/history/provider-fake"),
         )
         self.backend.file_reference_target = Mock(return_value=target)
 
@@ -159,6 +211,89 @@ class WorkspaceFileSearchTests(unittest.TestCase):
             with patch("ui_main.confirm_text", return_value=True):
                 dialog.reference_button.click()
             send.assert_called_once_with(self.chat_id, target.prompt, read_only=False, expected_file=target)
+        self.backend.workspace_file_text.assert_not_called()
+
+    def test_kept_paths_span_searches_and_recheck_exact_review_before_send(self):
+        self.provider["capabilities"].extend(["file_reference", "file_references"])
+        self.chat.composer.setPlainText("Compare")
+        self.chat.refresh()
+        dialog = self.open_dialog()
+        self.load_paths(dialog, ["docs/README.md", "README.md"])
+        dialog.results.selectAll()
+        dialog.keep_button.click()
+        self.assertEqual(dialog.kept.count(), 2)
+        self.assertFalse(dialog.keep_button.isEnabled())
+        self.load_paths(dialog, ["unrelated.py", "docs/README.md", "résumé.py"], query="py")
+        QTest.keyClick(dialog.query, Qt.Key.Key_Down)
+        self.assertTrue(dialog.has_selected_path(("docs/README.md", "README.md")))
+        QTest.keyClick(dialog.results, Qt.Key.Key_Space)
+        self.assertTrue(dialog.has_selected_path(("docs/README.md", "README.md", "unrelated.py")))
+        dialog.results.clearSelection()
+        dialog.results.item(1).setSelected(True)
+        self.assertFalse(dialog.keep_button.isEnabled())
+        dialog.results.item(2).setSelected(True)
+        self.assertTrue(dialog.keep_button.isEnabled())
+        dialog.keep_button.click()
+        self.load_paths(dialog, ["a", "b"], query="other")
+        dialog.results.selectAll()
+        self.assertFalse(dialog.keep_button.isEnabled())
+        self.assertFalse(dialog.reference_button.isEnabled())
+        dialog.results.item(1).setSelected(False)
+        self.assertTrue(dialog.reference_button.isEnabled())
+        dialog.kept.setCurrentRow(1)
+        dialog.remove_button.click()
+        paths = ("docs/README.md", "résumé.py", "a")
+        self.assertTrue(dialog.has_selected_path(paths))
+        target = FileReferenceTarget(
+            Mock(id="fake"), ReviewHistory(self.chat_id, "fake", "", ""),
+            "", "", False, paths[0], "Compare", paths[1:],
+            workspace=Path("/workspaces/sample"), state_dir=Path("/history/provider-fake"),
+        )
+        self.backend.file_reference_target = Mock(return_value=target)
+
+        def remove_during_review(*args):
+            dialog.kept.setCurrentRow(0)
+            dialog.remove_button.click()
+            return True
+
+        with patch.object(self.backend, "send") as send:
+            with patch("ui_main.confirm_text", return_value=False) as confirm:
+                dialog.reference_button.click()
+                self.assertEqual(confirm.call_args.args[3], "Compare\n\n@docs/README.md\n@résumé.py\n@a")
+            self.backend.file_reference_target.assert_called_once_with(self.chat_id, paths, read_only=False)
+            with patch("ui_main.confirm_text", side_effect=remove_during_review):
+                dialog.reference_button.click()
+            send.assert_not_called()
+            self.assertIn("selection changed", dialog.status.text())
+            self.assertEqual(self.chat.composer.draft_text(), "Compare")
+            dialog.reject()
+            self.assertEqual(dialog.kept.count(), 0)
+        self.backend.workspace_file_text.assert_not_called()
+
+    def test_kept_paths_survive_empty_search_without_including_unselected_matches(self):
+        self.provider["capabilities"].extend(["file_reference", "file_references"])
+        self.chat.composer.setPlainText("Compare")
+        self.chat.refresh()
+        dialog = self.open_dialog()
+        self.load_paths(dialog, ["README.md"])
+        dialog.keep_button.click()
+        self.load_paths(dialog, [], query="missing")
+        self.assertTrue(dialog.has_selected_path("README.md"))
+        self.load_paths(dialog, ["unrelated", "notes"], query="notes")
+        dialog.results.setCurrentRow(1)
+        target = FileReferenceTarget(
+            Mock(id="fake"), ReviewHistory(self.chat_id, "fake", "", ""),
+            "", "", False, "README.md", "Compare", ("notes",),
+            workspace=Path("/workspaces/sample"), state_dir=Path("/history/provider-fake"),
+        )
+        self.backend.file_reference_target = Mock(return_value=target)
+        with patch.object(self.backend, "send") as send, patch("ui_main.confirm_text", return_value=True):
+            dialog.reference_button.click()
+            self.backend.file_reference_target.assert_called_once_with(
+                self.chat_id, ("README.md", "notes"), read_only=False,
+            )
+            send.assert_called_once_with(self.chat_id, target.prompt, read_only=False, expected_file=target)
+        self.assertEqual(dialog.kept.count(), 0)
         self.backend.workspace_file_text.assert_not_called()
 
     def test_path_insertion_reads_no_file_and_preserves_existing_draft(self):

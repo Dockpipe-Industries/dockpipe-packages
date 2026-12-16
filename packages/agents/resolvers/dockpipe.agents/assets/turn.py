@@ -346,7 +346,10 @@ class Turn:
         self.owns_group = os.name == "posix" and hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
         self.request = request
         self.terminal_conversation = None
-        self.received_thread = False
+        self.terminal_bytes_remaining = 0
+        self.terminal_wire_bytes = 0
+        self.terminal_ended_with_cr = False
+        self.received_thread = None
         self.review_thread = None
         self.fork_child = None
         self.inspection = request.get("op") in INSPECTIONS
@@ -360,6 +363,8 @@ class Turn:
         self.launch_failed = False
         self.cancelled_before_launch = False
         self.dispatch_started = False
+        self.blocked_request_id = None
+        self._expected_receipts = set()
         self.startup_failed_before_dispatch = False
         self.confirmed_action_shutdown = False
         self.writer_stopped = False
@@ -382,6 +387,7 @@ class Turn:
         self.writer_wakeup.set()
         self.writer = threading.Thread(target=self._write, daemon=True)
         self.start_gate = None
+        self.comparison_gate = None
         # Desktop shutdown can stop waiting before Popen returns. Keep an
         # inspection owner alive through interpreter shutdown to reap it.
         self.worker = threading.Thread(target=self._run, daemon=not self.inspection)
@@ -409,7 +415,29 @@ class Turn:
             elif operation != "cancel" and self._launch_stopped_locked():
                 # Stop may win after dequeue but before this writer claims input.
                 return False
+            if operation in ("answer", "decision"):
+                self._expected_receipts.add((operation + "_received", message["id"]))
             return True
+
+    def _verify_interactive_reply(self, message):
+        """Keep resolver lookup off the UI thread and outside the Stop lock."""
+        operation = message.get("op")
+        if operation != "answer" and not (operation == "decision" and message.get("allow") is True):
+            return True
+        if self.installation_current is None:
+            return True
+        with self.lock:
+            if self.writer_shutdown.is_set() or self.completion_received or self._launch_stopped_locked():
+                return False
+        if self.installation_current():
+            # _claim_write checks for completion and Stop again after discovery.
+            return True
+        with self.lock:
+            if self.writer_shutdown.is_set() or self.completion_received or self._launch_stopped_locked():
+                return False
+            self.blocked_request_id = message["id"]
+        self.cancel()
+        return False
 
     def _write(self):
         try:
@@ -422,6 +450,8 @@ class Turn:
                             message = self.commands.get_nowait()
                         except queue.Empty:
                             break
+                        if not self._verify_interactive_reply(message):
+                            continue
                         payload = json.dumps(message, ensure_ascii=False).encode("utf-8") + b"\n"
                         if not self._claim_write(message):
                             if message is self.request:
@@ -703,6 +733,14 @@ class Turn:
             if size > limit:
                 raise ValueError("Turn exceeded output budget.")
             event = decode(line, self.inspection)
+            if event["type"] in ("decision_received", "answer_received"):
+                # History records intent before the writer checks the resolver.
+                # Only an admitted reply can have a corresponding receipt.
+                receipt = (event["type"], event["id"])
+                with self.lock:
+                    if receipt not in self._expected_receipts:
+                        raise ValueError("Unexpected control receipt.")
+                    self._expected_receipts.remove(receipt)
             if self.request.get("op") == "compact":
                 if event["type"] not in ("thread", "tool", "usage", "done"):
                     raise ValueError("Unexpected event during context compaction.")
@@ -713,7 +751,7 @@ class Turn:
                 ):
                     raise ValueError("Context compaction was not confirmed.")
             if event["type"] == "thread":
-                self.received_thread = True
+                self.received_thread = event["thread"]
             if event["type"] == "done":
                 with self.lock:
                     self.completion_received = True
@@ -792,6 +830,22 @@ class Turn:
                 return False
             time.sleep(min(0.01, remaining))
 
+    def _verify_launch(self):
+        """Check installed routes in parallel before either comparison adapter starts."""
+        current = False
+        try:
+            current = self.installation_current is None or self.installation_current()
+        finally:
+            if not current and self.comparison_gate is not None:
+                self.comparison_gate.abort()
+        if not current or self.comparison_gate is None:
+            return current
+        try:
+            self.comparison_gate.wait()
+        except threading.BrokenBarrierError:
+            return False
+        return True
+
     def _run(self):
         if self.start_gate is not None and not self.start_gate():
             return
@@ -806,14 +860,17 @@ class Turn:
             try:
                 # Run the bounded resolver lookup off the UI thread. The launch
                 # methods recheck cancellation after the lookup returns.
-                if self.installation_current is not None and not self.installation_current():
+                if not self._verify_launch():
                     with self.lock:
                         self.cancelled_before_launch = self.stopping
                         self.launch_failed = not self.stopping
+                    message = "Cannot verify the selected provider. Reopen Agents before retrying."
+                    if self.comparison_gate is not None:
+                        message = "Could not verify both providers. Neither prompt was sent. Check provider setup."
                     terminal = {
                         "type": "done",
                         "status": "failure",
-                        "text": "Cannot verify the selected provider. Reopen Agents before retrying.",
+                        "text": message,
                     }
                     return
                 if self.inspection:

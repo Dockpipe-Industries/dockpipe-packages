@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QCheckBox, QDialog, QPushButton
+from PySide6.QtWidgets import QComboBox, QDialog, QPushButton
 
 from ui_common import plain_label, provider_name, worker_label
 from ui_composer import _text_dialog, editor_text
@@ -88,11 +88,23 @@ class SteerButton(QPushButton):
         send = dialog.findChild(QPushButton, "confirmText")
         attachments = None
         if scope.supports_images:
-            attachments = QCheckBox("Include images with these instructions")
+            attachments = QComboBox()
+            attachments.setAccessibleName("Steering attachment")
+            attachments.addItem("Instructions only", "steer")
+            attachments.addItem("Image files", "steer_images")
+            attachments.addItem("Clipboard image", "steer_clipboard")
             dialog.layout().insertWidget(dialog.layout().count() - 1, attachments)
-            attachments.toggled.connect(
-                lambda enabled: send.setText("Choose images…" if enabled else "Send instructions")
-            )
+
+            def update_action():
+                send.setDown(False)
+                labels = {
+                    "steer": "Send instructions",
+                    "steer_images": "Choose images…",
+                    "steer_clipboard": "Review clipboard image…",
+                }
+                send.setText(labels[attachments.currentData()])
+
+            attachments.currentIndexChanged.connect(update_action)
 
         def expire():
             send.setEnabled(False)
@@ -108,10 +120,9 @@ class SteerButton(QPushButton):
             if not send.isEnabled() or self._scope != scope:
                 return
             text = editor_text(editor)
-            with_images = attachments is not None and attachments.isChecked()
+            operation = attachments.currentData() if attachments is not None else "steer"
         finally:
             self._expire_steer = None
             dialog.deleteLater()
         if text.strip():
-            operation = "steer_images" if with_images else "steer"
-            self.execute.emit(operation, (scope.run_id, text))
+            self.execute.emit(operation, (scope.run_id, text, scope.status_revision))

@@ -33,7 +33,8 @@ def emit(kind, **fields):
 
 
 if "fork_thread" not in request:
-    emit("thread", thread=request.get("thread", "parent"))
+    initial_thread = "writable" if request["prompt"].startswith("First edit") else "parent"
+    emit("thread", thread=request.get("thread", initial_thread))
     emit("done", status="success")
 else:
     mode = request["prompt"]
@@ -192,6 +193,31 @@ class NativeForkTests(unittest.TestCase):
             self.backend.fork_thread(target, "Stale")
         self.assertEqual(len(self.backend.snapshot()["conversations"]), 1)
         self.assertEqual(len(self.requests()), 2)
+
+    def test_writable_review_expires_after_another_send_in_the_same_thread(self):
+        child = self.backend.fork_thread(self.prepare(read_only=True), "Look around")
+        self.wait_for(child, "success")
+        self.backend.edit(child, draft="First edit")
+        fresh = self.backend.review_history(child, "fixture", read_only=False)
+        self.assertEqual(fresh.thread, "")
+        self.backend.send(child, "First edit", expected_writable_history=fresh)
+        self.wait_for(child, "success")
+        self.assertFalse(self.requests()[-1]["read_only"])
+        self.assertNotIn("thread", self.requests()[-1])
+
+        reviewed = self.backend.review_history(child, "fixture", read_only=False)
+        self.backend.send(child, "Another edit")
+        self.wait_for(child, "success")
+        self.assertEqual(self.requests()[-1]["thread"], reviewed.thread)
+        self.backend.edit(child, draft="Reviewed edit")
+        before = self.requests()
+        with self.assertRaisesRegex(ValueError, "writable history"):
+            self.backend.send(child, "Reviewed edit", expected_writable_history=reviewed)
+        self.assertEqual(self.requests(), before)
+        self.assertEqual(self.backend.conversation(child)["draft"], "Reviewed edit")
+        self.backend.send(child, "Inspect again", read_only=True)
+        self.wait_for(child, "success")
+        self.assertEqual(self.requests()[-1]["thread"], "child")
 
     def test_read_only_child_remains_resumable_when_first_run_leaves_activity(self):
         child = self.backend.fork_thread(self.prepare(read_only=True), "Look around")

@@ -65,6 +65,18 @@ def register(state, view, platform):
         record.unlink(missing_ok=True)
 
 
+def notify_chat_closed():
+    """Release a pending GUI launch even when the platform could not register a display."""
+    launch = os.environ.get("DOCKPIPE_SURFACE_LAUNCH_ID", "")
+    if not LAUNCH_ID.fullmatch(launch):
+        return
+    try:
+        print(f"::dockpipe-display-closed::{launch}", flush=True)
+    except (OSError, ValueError):
+        # A detached launcher cannot receive the optional notification.
+        pass
+
+
 def snapshot(state):
     resources = []
     for view, title in VIEWS.items():

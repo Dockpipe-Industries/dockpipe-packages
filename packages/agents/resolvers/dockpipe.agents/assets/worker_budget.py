@@ -14,6 +14,7 @@ class WorkerBudget:
     threshold: int = 0
     reported: int = 0
     blocked_reason: str = ""
+    unconfirmed_run: str = ""
 
     @classmethod
     def evaluate(cls, threshold, workers):
@@ -30,10 +31,24 @@ class WorkerBudget:
             return cls(blocked_reason="Worker token threshold enabled. Wait for the current worker to finish.")
 
         reported = 0
-        for worker in workers:
+        for number, worker in enumerate(workers, start=1):
             count = worker["run_tokens"]
             if worker["status"] != "success" or type(count) is not int or count < 0:
-                return cls(blocked_reason="Worker usage is unconfirmed. Start a new lead turn to delegate again.")
+                if worker["source"] == "unsent_worker":
+                    reason = "The task was not sent."
+                else:
+                    reason = {
+                        "success": "No run total was reported.",
+                        "cancelled": "The task was cancelled.",
+                        "failure": "The task failed.",
+                    }.get(worker["status"], "The task outcome is unknown.")
+                return cls(
+                    blocked_reason=(
+                        f"Worker {number} usage is unconfirmed. {reason} "
+                        "Start a new lead turn to delegate again."
+                    ),
+                    unconfirmed_run=worker["id"],
+                )
             reported += count
         if reported >= threshold:
             return cls(blocked_reason=(

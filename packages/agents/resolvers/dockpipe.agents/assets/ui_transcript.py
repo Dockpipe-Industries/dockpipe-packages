@@ -1,20 +1,29 @@
 """Read-only conversation transcript with incremental streaming updates."""
 
 from bisect import bisect_left, bisect_right
-import json
 
 from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor
+from PySide6.QtGui import (
+    QColor, QFont, QKeySequence, QPainter, QPalette, QShortcut, QTextBlockFormat, QTextCharFormat, QTextCursor,
+)
 from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QPushButton, QTextBrowser, QVBoxLayout
 
-from ui_activity_preview import ActivityPreview, activity_heading, activity_previews
+from backend import parse_worker_proposal
+from ui_activity_preview import activity_heading, activity_previews, diff_preview, plan_preview
 from ui_reply_highlight import ReplyHighlighter
 from ui_request import PendingRequest, question_label
 from ui_steering import SteerButton
 from ui_common import (
-    BACKEND_ERRORS, STOPPABLE_STATUSES, plain_label, provider_name, requested_settings_label,
-    status_label, text_color, worker_label,
+    BACKEND_ERRORS, DIFF_UNAVAILABLE, LIVE_STATUSES, STOPPABLE_STATUSES, plain_label, provider_name, requested_settings_label,
+    REVIEW_ESCAPE_NOTICE, review_escapes, status_label, text_color, worker_label,
 )
+
+
+def unavailable_diff(message):
+    return (
+        message.get("provider") == "codex" and message.get("role") == "tool"
+        and message.get("text") == "Diff update\n"
+    )
 
 
 class Transcript(QTextBrowser):
@@ -109,7 +118,7 @@ class Transcript(QTextBrowser):
         text = message["text"].rstrip()
         start = max(text.rfind("\n"), text.rfind("\r")) + 1
         try:
-            proposal = json.loads(text[start:])
+            proposal = parse_worker_proposal(text[start:])
         except (ValueError, RecursionError):
             return None
         if not isinstance(proposal, dict):
@@ -121,6 +130,9 @@ class Transcript(QTextBrowser):
 
         name = provider_name(providers, provider)
         access = "Workspace write" if proposal.get("access") == "workspace_write" else "Read-only"
+        escapes = review_escapes(objective)
+        if escapes:
+            objective = f"{REVIEW_ESCAPE_NOTICE}\n{objective.translate(escapes)}"
         return f"{text[:start]}Proposed worker · {name} · {access}\n{objective}"
 
     def _run_link(self, identity, callback, style):
@@ -321,6 +333,8 @@ class Transcript(QTextBrowser):
             if last_message == previous:
                 self._append_messages(cursor, messages[count:], providers)
                 appended = True
+            elif unavailable_diff(previous) or unavailable_diff(last_message):
+                self._rebuild(messages, providers)
             elif previous.get("worker_proposal") or last_message.get("worker_proposal"):
                 self._rebuild(messages, providers)
             elif self._open_preview and (activity_heading(previous) or activity_heading(last_message)):
@@ -471,6 +485,8 @@ class Transcript(QTextBrowser):
                             continue
                 cursor.insertText(heading, anchor)
                 cursor.insertText(content, body)
+            elif unavailable_diff(message):
+                cursor.insertText(DIFF_UNAVAILABLE, body)
             elif self._has_request_link(message):
                 self._insert_run_link(cursor, message["run"], "View synthesis request")
             else:
@@ -521,6 +537,9 @@ class Transcript(QTextBrowser):
                 return f"Synthesis request · To {name}"
             if role == "assistant":
                 return f"{name} · Worker synthesis"
+        if role == "user" and message.get("source") == "unsent_prompt":
+            access = " · Read-only" if message.get("read_only") else ""
+            return f"Not sent · {name}{access}"
         if not is_worker and message.get("read_only") and message.get("source") in ("prompt", "fork"):
             if role == "user":
                 return f"You · To {name} · Read-only"
@@ -528,6 +547,10 @@ class Transcript(QTextBrowser):
                 return f"{name} · Read-only"
         if role == "user":
             if is_worker:
+                if message.get("source") == "unsent_worker":
+                    return f"{worker_label(message)} objective not sent · {name}"
+                if message.get("worker_steering"):
+                    return f"{worker_label(message)} steering request · {name}"
                 return f"{worker_label(message)} objective · {name}"
             return f"You · To {name}" if provider_id else "You"
         if is_worker:
@@ -581,6 +604,7 @@ class RunTranscript(QDialog):
 
     preview_requested = Signal(int)
     request_selected = Signal(object)
+    return_to_chat = Signal()
 
     def __init__(self, parent, backend, conversation, run_id):
         super().__init__(parent)
@@ -601,7 +625,21 @@ class RunTranscript(QDialog):
         self.request_button.hide()
         self.request_button.pressed.connect(self._remember_request)
         self.request_button.clicked.connect(self._open_request)
+        header.addWidget(self.request_button)
+        layout.addLayout(header)
+        reviews = QHBoxLayout()
+        self._latest_plan = None
+        self._pressed_plan = None
+        self.review_plan = QPushButton("Review plan…")
+        self.review_plan.setAutoDefault(False)
+        self.review_plan.setToolTip("Review the latest recorded plan from this run.")
+        self.review_plan.hide()
+        self.review_plan.pressed.connect(self._remember_plan)
+        self.review_plan.clicked.connect(self._open_plan)
+        reviews.addWidget(self.review_plan)
         self._latest_diff = None
+        self._earlier_diff_unavailable = False
+        self._preview_status = None
         self._pressed_diff = None
         self.review_diff = QPushButton("Review diff…")
         self.review_diff.setAutoDefault(False)
@@ -609,9 +647,13 @@ class RunTranscript(QDialog):
         self.review_diff.hide()
         self.review_diff.pressed.connect(self._remember_diff)
         self.review_diff.clicked.connect(self._open_diff)
-        header.addWidget(self.review_diff)
-        header.addWidget(self.request_button)
-        layout.addLayout(header)
+        reviews.addWidget(self.review_diff)
+        self.worker_reports = QPushButton("Worker reports…")
+        self.worker_reports.setAutoDefault(False)
+        self.worker_reports.hide()
+        reviews.addWidget(self.worker_reports)
+        reviews.addStretch()
+        layout.addLayout(reviews)
         self.scope = plain_label("", "muted")
         self.scope.setWordWrap(True)
         layout.addWidget(self.scope)
@@ -630,22 +672,39 @@ class RunTranscript(QDialog):
         self.stop_worker.setToolTip("Stop only this worker. Changes already made will remain.")
         self.stop_worker.hide()
         actions.addWidget(self.stop_worker)
+        actions.addStretch()
+        layout.addLayout(actions)
+        navigation = QHBoxLayout()
         self.command_output = QPushButton("Command output…")
         self.command_output.setAutoDefault(False)
         self.command_output.setToolTip("View captured output for this run. May contain sensitive text.")
         self.command_output.hide()
-        actions.addWidget(self.command_output)
-        actions.addStretch()
+        navigation.addWidget(self.command_output)
+        navigation.addStretch()
         self.show_activity = QPushButton("Show in Activity")
         self.show_activity.setAutoDefault(False)
-        actions.addWidget(self.show_activity)
-        close = QPushButton("Close")
-        close.clicked.connect(self.close)
-        actions.addWidget(close)
-        layout.addLayout(actions)
+        navigation.addWidget(self.show_activity)
+        self.back_to_chat = QPushButton("Back to chat")
+        self.back_to_chat.setAutoDefault(False)
+        self.back_to_chat.setToolTip("Return to chat (F6). Esc closes only this transcript.")
+        self.back_to_chat.clicked.connect(self.return_to_chat.emit)
+        navigation.addWidget(self.back_to_chat)
+        layout.addLayout(navigation)
+        leave_transcript = QShortcut(QKeySequence("F6"), self)
+        leave_transcript.setAutoRepeat(False)
+        leave_transcript.activated.connect(self.return_to_chat.emit)
 
     def _load(self, conversation, before=None):
         return self.backend.messages(conversation, before=before, run_id=self.run_id)
+
+    def _remember_plan(self):
+        self._pressed_plan = self._latest_plan
+
+    def _open_plan(self):
+        pressed = self._pressed_plan
+        self._pressed_plan = None
+        if pressed and pressed == self._latest_plan and self.isVisible():
+            self.preview_requested.emit(pressed.message_index)
 
     def _remember_diff(self):
         self._pressed_diff = self._latest_diff
@@ -664,22 +723,38 @@ class RunTranscript(QDialog):
             return None
         sequence, body = previous
         # A newer event can arrive between the page read and this lookup.
-        if not body or sequence >= first["first_sequence"]:
+        if sequence >= first["first_sequence"]:
+            return None
+        if not body:
+            self._earlier_diff_unavailable = True
             return None
 
         title = f"Earlier diff · {provider_name(providers, run['provider'])}"
         if run.get("parent"):
             title += f" · {worker_label(run)}"
-        writable = self.run_id if run.get("read_only", True) == 0 else ""
-        return ActivityPreview(title, "diff", body, writable_run=writable)
+        return diff_preview(title, body, self.run_id, run.get("read_only"), run["status"], sequence=sequence)
 
     def _update_previews(self, messages, providers, run):
         self.previews = activity_previews(messages, providers)
+        earlier = []
+        self._latest_plan = next((item for item in self.previews if item.kind == "plan"), None)
+        if not self._latest_plan and messages and messages[0].get("has_earlier") and run["provider"] == "codex":
+            row = self.backend.latest_run_plan(self.conversation, self.run_id)
+            if row and row["first_sequence"] < messages[0]["first_sequence"]:
+                # Page links use nonnegative positions. The earlier diff already uses -1.
+                self._latest_plan = plan_preview(row, providers, index=-2)
+                earlier.append(self._latest_plan)
+        self.review_plan.setVisible(self._latest_plan is not None)
+        self._earlier_diff_unavailable = False
         self._latest_diff = next((item for item in self.previews if item.kind == "diff"), None)
-        if self._latest_diff is None and messages:
+        if self._latest_diff is not None:
+            if messages[self._latest_diff.message_index].get("diff_status") == "superseded":
+                self._latest_diff = None
+        elif messages and not any(unavailable_diff(message) for message in messages):
             self._latest_diff = self._earlier_diff(run, providers, messages[0])
             if self._latest_diff:
-                self.previews.append(self._latest_diff)
+                earlier.append(self._latest_diff)
+        self.previews.extend(sorted(earlier, key=lambda item: item.sequence, reverse=True))
         self.review_diff.setVisible(self._latest_diff is not None)
 
     def _remember_request(self):
@@ -709,21 +784,40 @@ class RunTranscript(QDialog):
             self.request_button.setText(label)
         self.steer.update_target(self.conversation, run, providers)
         self.stop_worker.setVisible(bool(run.get("parent")) and run["status"] in STOPPABLE_STATUSES)
+        synthesis = run.get("source") in ("summary", "unsent_summary")
+        finished_worker = bool(run.get("parent")) and run["status"] not in LIVE_STATUSES
+        self.worker_reports.setVisible(synthesis or finished_worker)
+        if synthesis:
+            self.worker_reports.setToolTip("Inspect the local worker reports behind this synthesis request.")
+        else:
+            self.worker_reports.setToolTip("Inspect local reports from the same lead turn, starting with this worker.")
         self.command_output.setVisible(bool(run.get("has_command_output")))
         if run.get("parent"):
             scope += f"\nParent run {run['parent']}"
         settings = requested_settings_label(run.get("requested_model"), run.get("requested_reasoning"))
-        self.scope.setText(f"{scope}\n{settings}")
-        if self.transcript.update_messages(self.conversation, messages, providers, set()):
+        changed = self.transcript.update_messages(self.conversation, messages, providers, set())
+        if changed or self._preview_status != run["status"]:
             self._update_previews(messages, providers, run)
+            self._preview_status = run["status"]
+        if self._earlier_diff_unavailable:
+            settings += "\n" + DIFF_UNAVAILABLE
+        self.scope.setText(f"{scope}\n{settings}")
 
 
 class EarlierMessages(QDialog):
     """Browse earlier local history without growing the live transcript."""
 
-    def __init__(self, parent, loader, conversation, before, providers, match=None, *, link_headings=False):
+    def __init__(
+        self, parent, loader, conversation, before, providers, match=None, *, link_headings=False,
+        run_title=None, return_label="Return to chat",
+    ):
         super().__init__(parent)
-        self.setWindowTitle("Message match" if match else "Earlier messages")
+        title = run_title or "Earlier messages"
+        if match:
+            title = "Message match"
+            if match.role == "tool":
+                title += f" #{match.sequence}"
+        self.setWindowTitle(title)
         self.resize(720, 540)
         self.loader = loader
         self.conversation = conversation
@@ -734,26 +828,38 @@ class EarlierMessages(QDialog):
         self.status = plain_label("", "muted")
         layout.addWidget(self.status)
         self.selected_run = None
-        self.page = Transcript(open_heading=self._choose_run if link_headings else None)
+        self.selected_diff = None
+        self._match = match
+        self._matched_diff = None
+        self.review_diff = None
+        self.page = Transcript(open_heading=self._choose_run if link_headings else None, fold_diffs=not run_title)
         layout.addWidget(self.page, 1)
         controls = QHBoxLayout()
         self.older = QPushButton("Earlier")
         self.newer = QPushButton("Newer")
-        close = QPushButton("Return to chat")
+        close = QPushButton(return_label)
         self.older.clicked.connect(self._older)
         self.newer.clicked.connect(self._newer)
         close.clicked.connect(self.accept)
         controls.addWidget(self.older)
         controls.addWidget(self.newer)
+        if match:
+            self.review_diff = QPushButton("Review diff")
+            self.review_diff.setAutoDefault(False)
+            self.review_diff.clicked.connect(self._choose_diff)
+            self.review_diff.hide()
+            controls.addWidget(self.review_diff)
         controls.addStretch()
         controls.addWidget(close)
         layout.addLayout(controls)
         self.older.setEnabled(False)
         self.newer.setEnabled(False)
         self.open_error = self._show_page([before])
-        if match and not self.open_error and not self.page.select_last_message_match(match):
-            self.open_error = "The matched message is no longer available."
-            self.status.setText(self.open_error)
+
+    def _choose_diff(self):
+        if self._matched_diff is not None:
+            self.selected_diff = self._matched_diff
+            self.accept()
 
     def _choose_run(self, run_id):
         self.selected_run = run_id
@@ -786,4 +892,16 @@ class EarlierMessages(QDialog):
         self.older.setEnabled(self.next_cursor is not None)
         self.newer.setEnabled(len(self.cursors) > 1)
         self.status.setText("Replies can continue across page boundaries.")
+        if self.review_diff is not None:
+            self._matched_diff = None
+            self.review_diff.setDown(False)
+            self.review_diff.hide()
+            if len(cursors) == 1:
+                if not self.page.select_last_message_match(self._match):
+                    problem = "The matched message is no longer available."
+                    self.status.setText(problem)
+                    return problem
+                if activity_heading(messages[-1]) == "Diff update":
+                    self._matched_diff = messages[-1]
+                    self.review_diff.show()
         return ""

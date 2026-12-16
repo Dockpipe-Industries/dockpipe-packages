@@ -22,6 +22,24 @@ from ui_find import TranscriptSearch
 from ui_transcript import EarlierMessages, Transcript
 
 
+def assistant_hit(match, trailing_characters=0):
+    return MessageSearchHit(
+        conversation="chat",
+        title="Chat",
+        archived=False,
+        run="run",
+        sequence=11,
+        trailing_characters=trailing_characters,
+        match=match,
+        excerpt="",
+        provider="codex",
+        role="assistant",
+        source="legacy",
+        read_only=True,
+        worker_number=None,
+    )
+
+
 class TranscriptPagesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -82,7 +100,7 @@ class TranscriptPagesTests(unittest.TestCase):
     def test_search_match_normalizes_line_breaks_in_both_endpoints(self):
         raw_text = "A\r\n😀a\r\nbXX"
         messages = [{"role": "assistant", "text": raw_text, "last_sequence": 11, "run": "run"}]
-        hit = MessageSearchHit("chat", "Chat", False, "run", 11, 2, "a\r\nb", "")
+        hit = assistant_hit("a\r\nb", trailing_characters=2)
         dialog = EarlierMessages(None, lambda *args, **kwargs: messages, "chat", 12, {}, match=hit)
         self.addCleanup(dialog.close)
         self.assertEqual(dialog.open_error, "")
@@ -90,14 +108,14 @@ class TranscriptPagesTests(unittest.TestCase):
 
     def test_search_match_includes_break_when_starting_with_second_half_of_crlf(self):
         messages = [{"role": "assistant", "text": "A\r\nB", "last_sequence": 11, "run": "run"}]
-        hit = MessageSearchHit("chat", "Chat", False, "run", 11, 0, "\nB", "")
+        hit = assistant_hit("\nB")
         dialog = EarlierMessages(None, lambda *args, **kwargs: messages, "chat", 12, {}, match=hit)
         self.addCleanup(dialog.close)
         self.assertEqual(dialog.open_error, "")
         self.assertEqual(dialog.page.textCursor().selectedText(), "\u2029B")
 
     def test_search_preview_reports_failed_reads_separately_from_stale_results(self):
-        hit = MessageSearchHit("chat", "Chat", False, "run", 11, 0, "needle", "")
+        hit = assistant_hit("needle")
 
         def failed_read(cid, before=None):
             raise sqlite3.OperationalError("database is locked")

@@ -1,12 +1,26 @@
 """Temporary review and confirmation for a provider's questions."""
 
 from copy import deepcopy
+import re
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QPlainTextEdit, QScrollArea, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QCheckBox, QDialog, QDialogButtonBox, QPlainTextEdit, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+)
 
-from ui_common import plain_label, worker_label
+from ui_common import RequestContext, plain_label, review_escapes, worker_label
 from ui_question_field import QuestionField
+
+
+def _inspectable_text(text):
+    """Reveal nonprinting characters and spaces at line boundaries."""
+    escapes = review_escapes(text)
+    edges = re.compile(r"^ +| +$", re.MULTILINE)
+    if not escapes and not edges.search(text):
+        return ""
+    if not escapes:
+        escapes = str.maketrans({"\\": "\\\\"})
+    return edges.sub(lambda match: r"\u0020" * len(match.group()), text.translate(escapes))
 
 
 class QuestionDialog(QDialog):
@@ -38,15 +52,11 @@ class QuestionDialog(QDialog):
         self.fields = []
 
         layout = QVBoxLayout(self)
-        heading = plain_label(f"{name} · {conversation}", "threadTitle")
-        heading.setWordWrap(True)
-        layout.addWidget(heading)
-        source = f"Conversation {run['conversation']}\nRun {run['id']} · Request {run['question_id']}"
-        if run.get("parent"):
-            source += f"\n{worker_label(run)} · Parent run {run['parent']}"
-        origin = plain_label(source, "muted")
-        origin.setWordWrap(True)
-        layout.addWidget(origin)
+        provider = f"{name} · {worker_label(run)}" if run.get("parent") else name
+        self.heading = RequestContext(f"{provider} · {conversation}", "Provider and conversation", lines=2)
+        layout.addWidget(self.heading)
+        self.origin = RequestContext.for_run(run["conversation"], run, run["question_id"], "Question origin")
+        layout.addWidget(self.origin)
         self.question_body = QWidget()
         body = QVBoxLayout(self.question_body)
         body.setContentsMargins(0, 0, 0, 0)
@@ -61,6 +71,7 @@ class QuestionDialog(QDialog):
             body.addWidget(plain_label("Question"))
             prompt = QPlainTextEdit(run["question_text"])
             prompt.setReadOnly(True)
+            prompt.setTabChangesFocus(True)
             prompt.setAccessibleName("Agent question")
             self._prompt_widgets.append(prompt)
             body.addWidget(prompt, 1)
@@ -75,10 +86,19 @@ class QuestionDialog(QDialog):
         self.pages.addWidget(self.entry)
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
+        self.preview.setUndoRedoEnabled(False)
+        self.preview.setTabChangesFocus(True)
         preview_label = "Review the answers before sending" if self._multiple else "Review the answer before sending"
         self.preview.setAccessibleName(preview_label)
         self.pages.addWidget(self.preview)
         body.addWidget(self.pages, 1)
+        self._review_text = ""
+        self._escaped_text = ""
+        self.show_hidden = QCheckBox("Show hidden characters")
+        self.show_hidden.setToolTip("Show Unicode escapes and double literal backslashes in this review only.")
+        self.show_hidden.toggled.connect(self._display_review)
+        self.show_hidden.hide()
+        body.addWidget(self.show_hidden)
 
         self.status = plain_label("", "muted")
         self.status.setWordWrap(True)
@@ -98,7 +118,9 @@ class QuestionDialog(QDialog):
         self.back_button = buttons.addButton("Back", QDialogButtonBox.ButtonRole.ActionRole)
         self.back_button.clicked.connect(self._edit)
         send_label = "Send answers" if self._multiple else "Send answer"
-        self.send_button = buttons.addButton(send_label, QDialogButtonBox.ButtonRole.AcceptRole)
+        # An AcceptRole button can become the default when shown, causing
+        # Enter in the preview to send answers without choosing Send.
+        self.send_button = buttons.addButton(send_label, QDialogButtonBox.ButtonRole.ActionRole)
         self.send_button.clicked.connect(self._submit)
         self.dismiss_button = buttons.addButton("Review later", QDialogButtonBox.ButtonRole.RejectRole)
         self.dismiss_button.clicked.connect(self.reject)
@@ -143,7 +165,7 @@ class QuestionDialog(QDialog):
         return (
             run.get("conversation"), run.get("id"), run.get("provider"), run.get("parent"),
             run.get("question_id"), run.get("question_text"), run.get("question_options"),
-            run.get("question_fields"),
+            run.get("question_fields"), run.get("status_revision"),
         )
 
     def verify(self, run):
@@ -173,7 +195,7 @@ class QuestionDialog(QDialog):
         self._identity = None
         self._reviewed = None
         self.question_body.hide()
-        self.preview.clear()
+        self._clear_review()
         for widget in self._prompt_widgets:
             widget.clear()
         for field in self.fields:
@@ -235,6 +257,8 @@ class QuestionDialog(QDialog):
             message = "The reviewed answers will be sent together." if self._multiple else (
                 "The reviewed answer will be sent to the provider."
             )
+            if self.show_hidden.isChecked():
+                message += " Unicode escapes and doubled backslashes are for display only."
         elif self._multiple:
             message = f"{answered} of {len(self.fields)} questions answered"
         elif self.editor is not None:
@@ -253,15 +277,28 @@ class QuestionDialog(QDialog):
             if self._form_response:
                 answer = f"{field.label}\n{field.prompt}\n\n{answer}"
             entries.append(answer)
-        self.preview.setPlainText("\n\n".join(entries))
+        self._review_text = "\n\n".join(entries)
+        self._escaped_text = _inspectable_text(self._review_text)
+        self.show_hidden.setVisible(bool(self._escaped_text))
         self.pages.setCurrentWidget(self.preview)
+        self._display_review()
+        self.preview.setFocus()
+
+    def _display_review(self):
+        self.preview.setPlainText(self._escaped_text if self.show_hidden.isChecked() else self._review_text)
         self._update_controls()
-        self.send_button.setFocus()
+
+    def _clear_review(self):
+        self._review_text = ""
+        self._escaped_text = ""
+        self.show_hidden.hide()
+        self.show_hidden.setChecked(False)
+        self.preview.clear()
 
     def _edit(self):
         self._reviewed = None
         self._submission_failed = False
-        self.preview.clear()
+        self._clear_review()
         self.pages.setCurrentWidget(self.entry)
         self._update_controls()
         self.fields[0].focus_input()

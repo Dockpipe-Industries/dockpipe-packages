@@ -38,6 +38,7 @@ FILTERABLE_SNAPSHOTS = {
 SNAPSHOT_SECTIONS = {
     *FILTERABLE_SNAPSHOTS,
     "windows_readiness",
+    "workspace_messages",
     "usage", "account_tokens", "model_provider_capabilities", "config_requirements", "permission_profiles", "hooks", "mcp_status", "mcp_resources",
 }
 
@@ -53,6 +54,7 @@ CATALOG_SECTIONS = {
     "threads": "Provider threads…",
     "usage": "Usage",
     "account_tokens": "Account token history",
+    "workspace_messages": "Workspace messages",
     "skills": "Skills",
     "skill_settings": "Skill settings…",
     "plugins": "Plugins",
@@ -86,6 +88,7 @@ class ProviderCatalogDialog(QDialog):
     """Show an asynchronous catalog response and let users apply a listed model."""
 
     apply_model = Signal(str, object)
+    usage_requested = Signal()
 
     def __init__(self,
         provider_name,
@@ -96,8 +99,11 @@ class ProviderCatalogDialog(QDialog):
         reasoning_enabled,
         default_effort,
         parent,
+        *,
+        worker_only=False,
     ):
         super().__init__(parent)
+        self.worker_only = worker_only
         self.section = section
         self.future = future
         self.current_model = current_model
@@ -209,6 +215,20 @@ class ProviderCatalogDialog(QDialog):
             )
             scope.setWordWrap(True)
             layout.insertWidget(1, scope)
+        if section == "workspace_messages":
+            self.details.setAccessibleName("Workspace messages")
+            scope = plain_label(
+                "Messages from your provider account’s workspace. These stay out of chat history.", "muted"
+            )
+            scope.setWordWrap(True)
+            layout.insertWidget(1, scope)
+        if section == "usage":
+            scope = plain_label(
+                "Additional quota numbers apply only to this snapshot and may change on refresh. "
+                "Refresh contacts the provider.", "muted"
+            )
+            scope.setWordWrap(True)
+            layout.insertWidget(1, scope)
         if section == "account_tokens":
             self.details.setAccessibleName("Account token history")
             scope = plain_label("Account-wide totals and daily counts include other workspaces.", "muted")
@@ -229,9 +249,15 @@ class ProviderCatalogDialog(QDialog):
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)
+        if section == "usage":
+            self.refresh_usage = buttons.addButton("Refresh usage", QDialogButtonBox.ButtonRole.ActionRole)
+            self.refresh_usage.setAutoDefault(False)
+            self.refresh_usage.setEnabled(False)
+            self.refresh_usage.clicked.connect(self.usage_requested.emit)
         self.apply = None
         if section == "models":
-            self.apply = buttons.addButton("Apply settings", QDialogButtonBox.ButtonRole.AcceptRole)
+            action = "Use for this worker" if worker_only else "Apply settings"
+            self.apply = buttons.addButton(action, QDialogButtonBox.ButtonRole.AcceptRole)
             self.apply.setEnabled(False)
             self.apply.setAutoDefault(False)
             self.apply.clicked.connect(self._apply)
@@ -241,6 +267,22 @@ class ProviderCatalogDialog(QDialog):
         self._poll.setInterval(50)
         self._poll.timeout.connect(self.poll_result)
         self.finished.connect(self.cancel_loading)
+        self._poll.start()
+
+    def reload_usage(self, inspect):
+        if self.section != "usage" or self.future is not None or not self.isVisible():
+            return
+        self.refresh_usage.setEnabled(False)
+        self._entries.clear()
+        self.details.clear()
+        self.status.setText("Refreshing provider usage…")
+        self.status.show()
+        try:
+            self.future = inspect()
+        except BACKEND_ERRORS:
+            self.show_error("Could not refresh usage. Check the provider setup and sign-in.")
+            self.refresh_usage.setEnabled(True)
+            return
         self._poll.start()
 
     def cancel_loading(self, *_):
@@ -259,6 +301,8 @@ class ProviderCatalogDialog(QDialog):
 
         self._poll.stop()
         self.future = None
+        if self.section == "usage":
+            self.refresh_usage.setEnabled(True)
         try:
             records = future.result()
         except CancelledError:
@@ -309,7 +353,10 @@ class ProviderCatalogDialog(QDialog):
             )
             self.entries.setCurrentRow(current)
             if current < 0:
-                self.show_error("The saved model was absent from these results. Select a model to change it.")
+                if self.worker_only:
+                    self.show_error("The worker model was absent from these results. Choose a listed model.")
+                else:
+                    self.show_error("The saved model was absent from these results. Select a model to change it.")
         elif self._entries:
             self.entries.setCurrentRow(0)
 
@@ -383,14 +430,20 @@ class ProviderCatalogDialog(QDialog):
         if unknown_default:
             notice = "The default model’s supported efforts are unknown. Choose a listed model and a compatible effort."
         elif review_saved_effort and self.effort.count():
-            notice = "Choose a reasoning effort for this model before replacing your saved setting."
+            if self.worker_only:
+                notice = "Choose a reasoning effort for this worker. Chat settings stay unchanged."
+            else:
+                notice = "Choose a reasoning effort for this model before replacing your saved setting."
         elif self._effort_required:
             if self.effort.count():
                 notice = "This model lacks the provider default effort. Choose an advertised effort."
             else:
                 notice = "This model has no selectable reasoning effort."
         elif entry and not real_model and self.current_effort:
-            notice = "Your saved reasoning effort will be kept. Use Chat options to reset it."
+            if self.worker_only:
+                notice = "The worker’s current reasoning effort will be kept."
+            else:
+                notice = "Your saved reasoning effort will be kept. Use Chat options to reset it."
         self.reasoning_notice.setText(notice)
         self.reasoning_notice.setVisible(bool(notice))
         self._update_apply()
@@ -399,7 +452,10 @@ class ProviderCatalogDialog(QDialog):
         if self.apply is not None:
             item = self.entries.currentItem()
             selected = item is not None and not item.isHidden()
-            self.apply.setEnabled(selected and (not self._effort_required or self.effort.currentIndex() >= 0))
+            needs_effort = self._effort_required and self.effort.currentIndex() < 0
+            if self._effort_required:
+                self.reasoning_notice.setVisible(needs_effort)
+            self.apply.setEnabled(selected and not needs_effort)
 
     def _apply(self):
         index = self.entries.currentRow()

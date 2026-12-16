@@ -1,10 +1,11 @@
 """Transient enabled-skill selection for one lead message."""
 
 from concurrent.futures import CancelledError
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QListWidget, QListWidgetItem, QVBoxLayout
+from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, QTimer
+from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout
 
 from backend import skill_option
 from ui_common import BACKEND_ERRORS, plain_label
@@ -20,6 +21,7 @@ class SkillSendTarget:
     model: str
     reasoning: str
     read_only: bool
+    state_dir: Path = field(repr=False)
 
 
 class SkillPicker(QDialog):
@@ -31,16 +33,22 @@ class SkillPicker(QDialog):
         self.setWindowTitle("Choose skills for this message" if multiple else "Choose a skill for this message")
         self.resize(520, 360)
         self._future = future
+        self._catalog = []
         self.selected = None
         layout = QVBoxLayout(self)
         layout.addWidget(plain_label(f"Enabled skills · {provider}", "threadTitle"))
+        self.search = QLineEdit()
+        self.search.setAccessibleName("Filter enabled skills by name")
+        self.search.setPlaceholderText("Filter by skill name")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._update_selection)
+        layout.addWidget(self.search)
         self.skills = QListWidget()
         self.skills.setAccessibleName("Enabled provider skills")
+        self.skills.itemSelectionChanged.connect(self._update_selection)
         if multiple:
             self.skills.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
-            self.skills.itemSelectionChanged.connect(self._update_selection)
         else:
-            self.skills.currentItemChanged.connect(self._update_selection)
             self.skills.itemActivated.connect(self._choose)
         layout.addWidget(self.skills, 1)
         self.status = plain_label("Loading enabled skills…", "muted")
@@ -55,7 +63,7 @@ class SkillPicker(QDialog):
         self.review_button.setEnabled(False)
         self.review_button.clicked.connect(self._choose)
         cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
-        cancel.setDefault(True)
+        cancel.setAutoDefault(False)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
@@ -85,28 +93,54 @@ class SkillPicker(QDialog):
         for option in options:
             item = QListWidgetItem(option["text"])
             item.setData(Qt.ItemDataRole.UserRole, option["id"])
-            self.skills.addItem(item)
+            self._catalog.append(item)
         if not options:
             self.status.setText("This provider returned no enabled skills.")
-        elif self.multiple:
-            self._update_selection()
         else:
-            self.status.setText("Choose one skill for this message.")
+            self._update_selection()
 
     def _update_selection(self):
+        if not self._catalog:
+            self.review_button.setEnabled(False)
+            return
+        query = self.search.text().strip().casefold()
+        matches = 0
+        # Qt keyboard navigation can still land on hidden rows. Keep only
+        # matching choices and explicit multi-selection picks in the list.
+        row = 0
+        with QSignalBlocker(self.skills):
+            for item in self._catalog:
+                matched = query in item.text().casefold()
+                if matched:
+                    matches += 1
+                if matched or (self.multiple and item.isSelected()):
+                    if item.listWidget() is None:
+                        self.skills.insertItem(row, item)
+                    row += 1
+                elif item.listWidget() is not None:
+                    if item is self.skills.currentItem():
+                        self.skills.setCurrentRow(-1, QItemSelectionModel.SelectionFlag.NoUpdate)
+                    if item.isSelected():
+                        self.skills.clearSelection()
+                    self.skills.takeItem(row)
+
+        prefix = ""
+        if query:
+            prefix = f"Matches: {matches}. " if matches else "No matches. "
         if self.multiple:
             count = len(self.skills.selectedItems())
             self.review_button.setEnabled(1 <= count <= 4)
-            self.status.setText(f"{count} selected. Choose up to four skills. Click or press Space to toggle.")
+            self.status.setText(
+                f"{prefix}{count} selected. Choose up to four skills. Click or press Space to toggle."
+            )
         else:
-            self.review_button.setEnabled(self.skills.currentItem() is not None)
+            self.review_button.setEnabled(bool(self.skills.selectedItems()))
+            self.status.setText(prefix + "Choose one skill for this message.")
 
     def _choose(self):
-        if self.multiple:
-            items = sorted(self.skills.selectedItems(), key=self.skills.row)
-        else:
-            items = [self.skills.currentItem()] if self.skills.currentItem() else []
-        if 1 <= len(items) <= 4:
+        items = sorted(self.skills.selectedItems(), key=self.skills.row)
+        limit = 4 if self.multiple else 1
+        if 1 <= len(items) <= limit:
             self.selected = tuple((item.data(Qt.ItemDataRole.UserRole), item.text()) for item in items)
             self.accept()
 
@@ -116,4 +150,5 @@ class SkillPicker(QDialog):
         self._future = None
         if pending is not None:
             pending.cancel()
+        self._catalog.clear()
         self.skills.clear()

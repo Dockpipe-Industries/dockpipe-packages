@@ -59,7 +59,7 @@ class UnsentJournal:
                     continue
                 result = history.db.execute("""
                     UPDATE runs SET status=?, source='unsent_' || source
-                    WHERE id=? AND status='unknown' AND source IN ('prompt','summary')
+                    WHERE id=? AND status='unknown' AND source IN ('prompt','summary','worker')
                 """, (status, rid))
                 if not result.rowcount:
                     continue
