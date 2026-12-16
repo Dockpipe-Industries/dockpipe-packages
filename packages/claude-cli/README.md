@@ -9,6 +9,18 @@ Install and sign in to Claude Code separately in a terminal. The adapter checks
 `claude --version`, required options in `claude --help`, and the JSON result from
 `claude auth status` before each turn. It accepts 2.x versions with the required
 options and rejects missing or incompatible dependencies before sending a prompt.
+If the executable is missing or a probe or turn process cannot start,
+the adapter reports that it withheld the prompt. Restore the CLI and
+retry explicitly. A failure after launch can leave delivery uncertain.
+The version reply must contain one complete version such as `2.1.99` or
+`2.1.99 (Claude Code)`. Prerelease and build suffixes are supported.
+Conflicting version lines or malformed numbers stop new and resumed turns
+before the adapter sends the prompt or thread ID.
+Each required option must appear under its complete name in the help text.
+If the status command fails or returns invalid JSON or a non-boolean
+`loggedIn` value, the adapter cannot verify sign-in. Only an explicit
+false value indicates a signed-out CLI. In both cases the adapter withholds
+the prompt and omits the status output.
 `CLAUDE_CLI_BIN` may select an absolute installed executable outside the workspace.
 The adapter resolves and launches its canonical target, so changing a workspace
 alias after dependency selection cannot redirect later probes or the turn. Authentication,
@@ -18,8 +30,9 @@ a failed turn. CLI stderr is deliberately excluded from the host event stream.
 Claude Code can encode an API failure as a structured assistant error
 followed by a result whose subtype is `success`. The adapter discards the
 error content and subsequent assistant and tool output, preserves reported
-token counts, and reports failure. For authentication failures, check
-`claude auth status` in a terminal before deciding whether to send again.
+token counts, and reports failure. If authentication fails during a turn,
+the CLI may already have received the prompt. Check `claude auth status`
+in a terminal and review what ran before deciding whether to send again.
 The installed CLI can retry requests internally within the turn deadline.
 
 The canonical adapter and descriptor live in `resolvers/claude-cli/assets/` so a
@@ -30,6 +43,12 @@ for one turn, plus bounded version/help/auth probes. The model is optional; omit
 models use the provider's configured default. A returned native session ID can be
 sent in the next turn's `thread` field to resume. Session recovery depends on
 Claude's native storage remaining available under the same user and workspace.
+Each reported session ID must satisfy the same format accepted by `thread` on
+resume. The adapter rejects conflicting or malformed IDs and a session first
+identified after the terminal result. A result may omit `is_error` and
+`permission_denials`. When present, they must be a boolean and an array,
+respectively. Further conversation events after the result fail the turn
+without displaying the late content.
 
 The protocol is one JSON object per line. Start with:
 
@@ -63,6 +82,18 @@ calls per turn, Agents pairs a request and its first result by parent and
 call ID. Explicit error flags give Failed or Completed. A result without a
 boolean flag gives Result received. Untracked requests show only the name.
 Tool failures are separate from the final turn status.
+Only top-level assistant text and text deltas form the reply. Text associated
+with a parent tool call stays out of the reply and worker synthesis. Nested
+tool names and outcomes still use their own parent and call IDs for pairing.
+A nested message cannot suppress or duplicate a top-level reply.
+
+Empty text fragments produce no delta. Spaces and line breaks are preserved.
+Long replies are split at Unicode character boundaries to fit the Agents
+256 KiB event limit after JSON escaping. Each fragment still counts toward
+the host's total byte and event limits.
+If streaming produced only empty fragments, the complete assistant message
+can still supply the reply. A turn without reply text still requires session,
+terminal result and process exit evidence.
 
 The final Claude result reports
 [three input categories](https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
