@@ -2920,7 +2920,7 @@
         "platform": "darwin-arm64",
         "compiler": {
           "id": "AppleClang",
-          "version": "17.0.0.17000013",
+          "version": "17.0.0.17000603",
           "os_id": "macos",
           "os_version": "15.0"
         },
@@ -3362,7 +3362,7 @@
       },
       "toolchain_recipe": {
         "path": "release/native-toolchain/darwin-arm64.json",
-        "sha256": "fbba0da9f9744e60030704b2b79a5d7e1c93e877b10a43acca842a0be87a4f55"
+        "sha256": "5c33b44df67fa25822a0fbc0f560af2c0d6239c0d2db8e64bab2028fc3dc9882"
       },
       "compatibility_overlay": {
         "source_commit": "30859228a77ba20a23a4b69ab81aae133d6ccfe9",
