@@ -52,7 +52,7 @@ def validate_profile(profile, target):
         if not re.fullmatch('[0-9a-f]{64}', expected['acquisition_sha256'] or ''):
             raise ValueError('Windows toolchain requires the frozen MSVC acquisition digest')
     if target == 'darwin-arm64':
-        expected = {'id': 'AppleClang', 'version': '17.0.0.17000013', 'os_id': 'macos', 'os_version': '15.0'}
+        expected = {'id': 'AppleClang', 'version': '17.0.0.17000603', 'os_id': 'macos', 'os_version': '15.0'}
     if target not in {'linux-amd64', 'windows-amd64', 'darwin-arm64'} or profile['compiler'] != expected:
         raise ValueError('Toolchain compiler differs from its explicit native baseline')
     inputs = profile['inputs']
@@ -229,12 +229,12 @@ def prepare_windows(profile, prefix, cache, acquire, environment):
 def prepare_macos(profile, prefix, acquire, environment):
     """Use official tools and the explicitly selected native Xcode; never change selection."""
     import framework_extract
-    developer = Path('/Applications/Xcode_16.4.app/Contents/Developer')
+    developer = Path('/Applications/Xcode_26.2.app/Contents/Developer')
     if environment.get('DEVELOPER_DIR') != str(developer) or not developer.is_dir():
-        raise ValueError('Select the job-local Xcode16.4 developer directory explicitly')
+        raise ValueError('Select the job-local Xcode26.2 developer directory explicitly')
     sdk = run(['/usr/bin/xcrun', '--sdk', 'macosx', '--show-sdk-path'], environment)
-    if run(['/usr/bin/xcrun', '--sdk', 'macosx', '--show-sdk-version'], environment) != '15.5':
-        raise ValueError('Native Mac toolchain requires the exact SDK15.5 baseline')
+    if run(['/usr/bin/xcrun', '--sdk', 'macosx', '--show-sdk-version'], environment) != '26.2':
+        raise ValueError('Native Mac toolchain requires the exact SDK26.2 baseline')
     if not Path(sdk).is_absolute() or not Path(sdk).is_dir():
         raise ValueError('Selected macOS SDK path is unavailable')
     compilers = {}
@@ -388,7 +388,7 @@ target_compile_features(native-proof PRIVATE cxx_std_17)
     run([build / ('native-proof' + extension)], environment)
     if target == 'darwin-arm64':
         identity = json.loads((build / 'identity.json').read_text())
-        if identity != {'id': 'AppleClang', 'version': '17.0.0.17000013'}:
+        if identity != {'id': 'AppleClang', 'version': '17.0.0.17000603'}:
             raise ValueError('Native Mac toolchain compiler differs from the exact AppleClang17 baseline')
         if 'libc++.1.dylib' not in run(['/usr/bin/otool', '-L', build / 'native-proof'], environment):
             raise ValueError('Native Mac shared ABI fixture lacks the expected system libc++ dependency')
@@ -420,8 +420,8 @@ def prepare(source, reference, target, prefix, cache, fetch, environment):
         release = platform.freedesktop_os_release()
         if release.get('ID') != 'ubuntu' or release.get('VERSION_ID') != '22.04':
             raise ValueError('Toolchain preparation requires Ubuntu22.04; no host fallback')
-    if target == 'darwin-arm64' and (platform.machine() != 'arm64' or platform.mac_ver()[0].split('.')[0] != '15'):
-        raise ValueError('Mac toolchain preparation requires its native arm64/macOS15 baseline')
+    if target == 'darwin-arm64' and (platform.machine() != 'arm64' or platform.mac_ver()[0].split('.')[0] != '26'):
+        raise ValueError('Mac toolchain preparation requires its native arm64/macOS26 baseline')
     def acquire(entry):
         path = cache / entry['sha256']
         if not path.exists() and not fetch:
@@ -475,7 +475,7 @@ def prepare(source, reference, target, prefix, cache, fetch, environment):
         receipt['sdk_tools'] = {name: native_inputs.digest(Path(environment['DOCKPIPE_NATIVE_' + name.upper()]))
                                 for name in ('rc', 'mt')}
     if target == 'darwin-arm64':
-        receipt['native_sdk'] = {'xcode_version': '16.4', 'sdk_version': '15.5', 'deployment_target': '15.0',
+        receipt['native_sdk'] = {'xcode_version': '26.2', 'sdk_version': '26.2', 'deployment_target': '15.0',
                                  'compilers': {name: native_inputs.digest(Path(environment[name])) for name in ('CC', 'CXX')}}
     receipt_path = prefix.with_name(prefix.name + '-receipt.json')
     receipt_path.write_text(json.dumps(receipt, indent=2) + '\n')
@@ -538,7 +538,7 @@ def validate_receipt(receipt, target, reference):
     if target == 'darwin-arm64':
         sdk = receipt['native_sdk']
         if (not isinstance(sdk, dict) or set(sdk) != {'xcode_version', 'sdk_version', 'deployment_target', 'compilers'}
-                or sdk['xcode_version'] != '16.4' or sdk['sdk_version'] != '15.5' or sdk['deployment_target'] != '15.0'
+                or sdk['xcode_version'] != '26.2' or sdk['sdk_version'] != '26.2' or sdk['deployment_target'] != '15.0'
                 or not isinstance(sdk['compilers'], dict) or set(sdk['compilers']) != {'CC', 'CXX'}
                 or any(not isinstance(value, str) or not re.fullmatch('[0-9a-f]{64}', value)
                        for value in sdk['compilers'].values())):
