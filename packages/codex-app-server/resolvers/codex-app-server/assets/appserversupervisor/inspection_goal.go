@@ -28,25 +28,14 @@ func (s *Supervisor) inspectThreadGoal(ctx context.Context, client *protocolClie
 }
 
 func projectThreadGoal(raw json.RawMessage, threadID string) ([]InspectionOption, error) {
-	var response struct {
-		Goal json.RawMessage `json:"goal"`
-	}
+	var response threadGoalResponse
 	if !utf8.Valid(raw) || !uniqueJSONObjectKeys(raw, "goal") || json.Unmarshal(raw, &response) != nil {
 		return nil, errInspectionResponse
 	}
 	if string(response.Goal) == "null" {
 		return nil, nil
 	}
-	var goal struct {
-		ThreadID    string `json:"threadId"`
-		Objective   string `json:"objective"`
-		Status      string `json:"status"`
-		TokensUsed  *int64 `json:"tokensUsed"`
-		TokenBudget *int64 `json:"tokenBudget"`
-		TimeUsed    *int64 `json:"timeUsedSeconds"`
-		Created     *int64 `json:"createdAt"`
-		Updated     *int64 `json:"updatedAt"`
-	}
+	var goal threadGoal
 	if !uniqueJSONObjectKeys(response.Goal, "threadId", "objective", "status", "tokensUsed",
 		"tokenBudget", "timeUsedSeconds", "createdAt", "updatedAt") || json.Unmarshal(response.Goal, &goal) != nil {
 		return nil, errInspectionResponse
