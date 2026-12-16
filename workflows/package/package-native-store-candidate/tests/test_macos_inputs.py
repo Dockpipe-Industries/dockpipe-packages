@@ -133,7 +133,7 @@ class MacInputTest(unittest.TestCase):
                 mock.patch.object(native.platform, 'machine', return_value='arm64'), \
                 mock.patch.object(native.platform, 'mac_ver', return_value=('27.0.1', (), '')):
             acquire = mock.Mock()
-            with self.assertRaisesRegex(ValueError, 'macos-15'):
+            with self.assertRaisesRegex(ValueError, 'macos-26'):
                 native.prepare(self.profile, self.root / 'out', self.root / 'tools', self.root / 'cache', False, acquire, {})
             acquire.assert_not_called()
         self.assertFalse((self.root / 'out').exists())

@@ -10,7 +10,7 @@ import urllib.parse
 import native_store
 from publish_candidate import command
 
-RUNNERS = {'linux-amd64': 'ubuntu-24.04', 'windows-amd64': 'windows-2022', 'darwin-arm64': 'macos-15'}
+RUNNERS = {'linux-amd64': 'ubuntu-24.04', 'windows-amd64': 'windows-2022', 'darwin-arm64': 'macos-26'}
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
 
 
