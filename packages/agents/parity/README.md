@@ -20,6 +20,18 @@ interactions. Desktop reference version and native captures have not been obtain
 those rows are an explicit acceptance checklist, not a complete verified inventory
 of a particular Codex Desktop release. Add evidence-driven rows during that pass.
 
+Follow a protocol row’s `review_workflow` to the matching workflow ID in the
+JSON report. Its `native_check` gives the steps and failure cases to review.
+The reverse list, `related_protocol`, groups operations by their primary
+review workflow. A workflow can use additional operations or have only local
+behavior. The checker requires each protocol ID to match its direction and
+method and each review link to resolve to a known workflow.
+
+These links identify where to investigate gaps. For example,
+`ClientRequest:command/exec/write` belongs with `desktop:tools-terminal`.
+Typing into Dockpipe’s workspace terminal does not exercise that App Server
+method. Verify the operation separately before changing its status.
+
 The default server notification union includes twelve methods marked experimental
 in the [0.144.1 protocol declarations](https://github.com/openai/codex/blob/rust-v0.144.1/codex-rs/app-server-protocol/src/protocol/common.rs#L1626-L1699).
 These cover thread settings, process events, moderation metadata and realtime
@@ -51,6 +63,12 @@ pending. `missing` means the complete intended interaction is absent, including
 partially implemented workflows. `unavailable-upstream` means no operation for
 that workflow was found in the captured stable method unions, not that the Codex
 product lacks the feature. This currently applies to automation CRUD.
+
+Each workflow with a `supported_route` links to both resolver code and a
+test of that route. An anchor names one file and either a Python symbol
+or a nonempty literal. The checker verifies the references. The portable
+inventory tests also check that both kinds of evidence are present.
+Run the linked tests separately to confirm behavior.
 
 The supervisor negotiates initialize/initialized and validates provider-backed
 model, reasoning and native-policy catalogs. Optional capability planning is
@@ -99,13 +117,37 @@ The largest current differences are:
   history and draft survive. Close the pane and check focus returns to
   chat. Open Dashboards separately and verify the saved widget layout.
   Repeat on a host without side tools and verify chat still works.
-- Command output is opt-in for one lead send, read-only and transient.
+- With two workers on one turn, select the one still running in Active
+  agents. Finish the other and check that the count changes to 1/2
+  succeeded. Interrupt the selected worker without a confirmed outcome.
+  Verify Needs attention reports one success and one unknown outcome,
+  without exposing either worker's prompt or answer.
+- Command output is opt-in for one lead send or one manual or proposed worker, read-only and transient.
+  With capture off, check that repeated Codex polls and output chunks
+  produce one **Command execution · In progress** label on the correct
+  run. Check that the preview stays empty.
+  With Claude leading, request a Codex worker preview. Check that the
+  worker is identified, the edit decision stays separate and the next
+  worker starts with capture off. Verify the summary excludes preview text.
+  Pause the display while the lead streams output. Check that the text
+  stays fixed and **New output** appears. Resume and check the last line.
+  Pause again, then switch runs, clear output or let the preview expire.
+  Verify the previous text disappears in each case.
+  Send to both with Codex leading and capture enabled. Pause the preview,
+  focus **Stop run** and press Space. Verify the Codex turn stops while
+  Claude finishes independently. Check the status changes while paused.
   Confirm terminal input never goes to the provider command. Test Codex
   command/exec independently when that route is implemented.
 - In a disposable workspace, capture the final diff of a successful
   writable turn. Apply one hunk, verify untouched bytes and revert it.
   Repeat for a whole file, creation, deletion, an empty file and a rename.
   Include a zero-context insertion and deletion with both full Git blob IDs.
+  Apply only the deletion and check the insertion stays absent. Revert it
+  and compare the original bytes. From the final file, revert just the
+  insertion and apply it again. Check the preview shows one hunk each time.
+  With three independent indexed changes, apply the first, reopen the chat,
+  then apply the other two. Revert in a different order. Check each
+  intermediate file and confirm that ambiguous repeated insertions block saving.
   Verify that an unrelated byte change outside those lines blocks the write.
   Supply a pure rename fixture explicitly when the provider omits it.
   For a move with edits use full Git blob IDs and verify both paths after
@@ -140,16 +182,29 @@ The largest current differences are:
   Rate limits and account token history are separate on-demand reads for
   supported accounts. In **Usage**, check that the default quota appears
   once and additional quotas keep their own windows and limit reasons.
+  Select **Refresh usage** twice while the first refresh is pending. Expect
+  one lookup and no stale numbers. Check retry after failure and cancellation
+  on close or a change of lead.
   Verify that names, identifiers and credit balances stay private.
   In **Provider catalog → Account token history**, compare
   the summary and newest-first daily counts with the fixture. Include a
   zero-token day and an omitted metric. Close and reopen the chat and check
   that the account results were never saved. Repeat with a signed-out
   fixture and with a provider lacking `account_tokens`.
+- Open Workspace messages from the provider catalog. Verify that the
+  signed-in workspace's active messages appear as plain text, archived
+  notices are absent and the draft and history stay unchanged. Repeat
+  with the feature disabled and with no active messages.
 - Approval review distinguishes one-time commands, workspace patches and
   worker proposals. Stale requests lose their details and decision buttons.
-  A writable MCP tool call supports a single required enum, explicit
-  decline and cancel. Other MCP forms, URLs and richer permission requests
+  A writable MCP tool call supports up to eight required string enums or
+  Booleans. Check that a two-value enum plus a Boolean offers all four
+  combinations and both whole-request actions. Reject more than 14
+  combinations without offering a partial list.
+  Check that no choice is preselected. Compare the reviewed Boolean false
+  with the string "false" in separate fixtures. Decline and cancel must
+  each send the selected action without content.
+  Other MCP forms, URLs and richer permission requests
   remain open. A writable turn
   can present up to eight non-secret questions in one reviewed submission.
   Choice fields can explicitly allow custom answers. Secret prompts remain unsupported.
@@ -178,6 +233,13 @@ confirm. Release the response and check that the next model input contains
 the exact prepared data URLs in order and the new instructions. Check that
 the draft is unchanged and the history database contains no image data or
 paths. Repeat with a text-only model and stop while a steer is pending.
+
+With two parallel workers, open the first worker’s transcript and select
+**Steer… → Clipboard image**. Review a synthetic screenshot. Run once with
+PNG data and once with native Qt pixels without a PNG or JPEG flavor. Replace the
+clipboard contents during review, then confirm. Verify that only the first
+worker received the prepared original image and that clipboard text and
+image data are absent from local history after restart.
 
 ## Native thread fork
 
@@ -255,9 +317,14 @@ effort list leaves choices to the provider and model. The report omits
 Both schema arguments are required together. The checker never starts a model,
 reads authentication, modifies configuration or updates pins. It fails on version
 changes, added/removed methods and any canonical schema structure change, including
-method definitions and separately pinned responses for model listing and
-thread startup, listing and reading, plus fuzzy file search. JSON object key/whitespace changes alone do not
-change the digest. Synthetic tests exercise additions, removals, parameter drift,
+the four method unions and all 97 standalone response schemas in 0.144.1.
+These include initialization, thread resume, steering, interruption, tool answers
+and approval decisions. The checker discovers files ending in `Response.json` at
+the schema root and directly under numbered version directories such as `v2`.
+Adding, removing or moving a response requires review even when the method
+list stays unchanged. Use a fresh output directory so stale files cannot
+mask a removal. JSON object key order and whitespace alone do not change
+the digest. Synthetic tests exercise additions, removals, parameter drift,
 version changes, malformed unions and missing source anchors.
 
 For an upgrade, generate schemas using the exact reviewed installed executable
@@ -276,7 +343,10 @@ can reveal an API change, but a matching schema cannot establish desktop UI pari
 ## Native acceptance matrix
 
 Each workflow identifier below matches the `README.md native matrix` test field
-in `inventory.json`. For every missing protocol row, first add a method-specific
+in `inventory.json`. The checker requires one entry per workflow and includes
+its steps and failure cases in the JSON report under `native_check`. A
+`portable_test` names a separate local test file. Neither field records a
+successful native run. For every missing protocol row, first add a method-specific
 fake App Server fixture with capability-present/absent cases, then demonstrate its
 mapped native workflow. The existing drift command checks operation coverage;
 it does not substitute for an interaction that has not been implemented.
@@ -289,14 +359,22 @@ it does not substitute for an interaction that has not been implemented.
 | projects, threads, search, archive, local-fork, local-retention, transcript-search | Open two workspaces; list/read/fork, search, archive/unarchive provider threads | Cross-workspace isolation, stale IDs, local versus provider state clearly identified |
 | multimodal, context | Preview and submit text, image and supported context; verify exact provider inputs | Unsupported MIME, size bound, cancelled preview, attachment revoked |
 | plans, review, plan-preview, diff-preview | Start plan/review, stream updates, inspect final state and follow up | Capability absent, invalid review scope, cancellation midstream |
-| tools-terminal, files-diffs, diff-apply, exec-review | Inspect tool output and diff; review an explicit apply action; verify resulting files | Approval refusal, changed files, failed command, truncated output, duplicate events |
-| approvals | Present origin/session/action/scope; allow or deny exactly once | Duplicate, late, expired and concurrent decisions; unknown request type |
+| tools-terminal | Opt into command output for one turn. Open Terminal beside chat, enter a command, resize and reopen the terminal. Verify shell state and the unsent draft survive. | Switch between two captured runs and check each shows only its own output. Clear one preview and verify later events for that run stay hidden. Check that terminal input goes only to the workspace shell. |
+| files-diffs | After a successful writable turn, review a two-hunk file. Revert one hunk, restart, then Apply that hunk. Compare both hunks and file permissions after each action. | Change the file after review. Check that the edit stops. Cancel a writer and inspect why its patch is preview only. Repeat with a superseded patch and a text-only permission change review. |
+| diff-apply, exec-review | Inspect command output and review an explicit apply action. Compare resulting files with the reviewed patch. | Approval refusal, changed files, failed command, truncated output and duplicate events |
+| approvals | Check the origin, session, action and scope. Allow or deny once. Use Tab to review a worker form, press Enter in the preview and verify the request stays pending. Focus Send answers and press Space to submit once. | Duplicate, late, expired and concurrent decisions, unknown request type, changed prompt and private labels left behind after expiry |
 | skills, plugins, mcp, extensions | List/configure supported extensions and observe effective runtime state | Missing capability, auth/elicitation cancellation, install failure, removed extension |
 | automations | Create and inspect a separately authorized scheduler-backed task | No upstream method, unsupported provider, cancellation and permission refusal |
 | remote, cloud-remote | Connect through a supported scoped remote route; reconnect to exact session | Lost connection, invalid endpoint, expired token, experimental capability absent |
-| subagents | Delegate read-only work, separately authorize one writer and follow its live transcript with Enter while another request arrives. Interrupt and inspect the attributed result. Check provider-native delegation separately. | Denied or reused write grant, busy workspace, wrong worker, missing capability, worker failure, implicit context sharing |
-| notifications, usage | Trigger attention and system notifications; compare token/quota values to provider evidence | Rate limit, no notification permission, unknown usage, interrupted accounting |
+| subagents | Delegate read-only work, separately authorize one writer and follow its transcript with Enter while another request arrives. Interrupt one worker. Choose Summarize worker results, inspect each attributed report and verify the reviewed prompt reaches the original lead thread only. Check provider-native delegation separately. | Deny a write, retry an expired grant and try a busy workspace. Check warnings for failed turns and for successful turns with a declined Codex change or failed Claude file tool. Change lead during review and confirm nothing is sent. |
+| notifications | Enable alerts and trigger a worker question. Open it from Active agents and Needs attention. Check the exact workspace, worker and question. Confirm system notification delivery separately. | Remove notification permission. Queue an alert, then trigger a replacement question on the same worker before chat opens. Verify that it requires a new selection. |
+| usage | Compare per-worker and conversation token counts and quota windows with provider evidence. | Rate limit, unknown usage versus reported zero and interrupted accounting |
 | settings | Read/edit supported settings and verify managed constraints | Managed refusal, schema mismatch, invalid edit, restart persistence |
+
+For settings on Windows, compare the provider-reported sandbox setup outcome
+in chat with a separate Windows sandbox readiness check. Replay duplicate
+failures with private error text. Check for one fixed label, no raw details
+and no automatic setup or readiness request.
 
 Run every supported workflow with Codex-only installation, then verify degraded
 controls with Claude-only and a fake provider. Run native Linux, macOS and Windows
@@ -461,5 +539,7 @@ provider and check that only the singular wire field is used.
    original draft and plan. Repeat and choose **Add revision to draft**.
    Confirm that only the proposed steps follow the draft and no provider
    request was made. Send and compare the follow-up with the reviewed text.
+   Repeat with a completed text plan containing blank lines and markup.
+   Verify the editor preserves them and only the draft receives your edits.
 5. While editing, deliver a newer plan. Verify insertion is refused and that
    the original proposal remains visible. Repeat with a changed draft.
