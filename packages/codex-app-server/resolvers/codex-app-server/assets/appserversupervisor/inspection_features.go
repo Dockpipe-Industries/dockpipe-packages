@@ -24,10 +24,7 @@ func featureState(enabled bool) string {
 }
 
 func projectFeatureFlags(raw json.RawMessage) ([]InspectionOption, error) {
-	var response struct {
-		Data       []json.RawMessage `json:"data"`
-		NextCursor json.RawMessage   `json:"nextCursor"`
-	}
+	var response inspectionPage
 	if !uniqueJSONObjectKeys(raw, "data", "nextCursor") || json.Unmarshal(raw, &response) != nil ||
 		response.Data == nil || len(response.Data) > maxFeatureFlags || catalogHasNextPage(response.NextCursor) {
 		return nil, errInspectionResponse
@@ -43,12 +40,7 @@ func projectFeatureFlags(raw json.RawMessage) ([]InspectionOption, error) {
 	seen := make(map[string]bool, len(response.Data))
 	lines := make([]string, 0, len(response.Data))
 	for _, entry := range response.Data {
-		var flag struct {
-			Name           string `json:"name"`
-			Stage          string `json:"stage"`
-			Enabled        *bool  `json:"enabled"`
-			DefaultEnabled *bool  `json:"defaultEnabled"`
-		}
+		var flag inspectedFeatureFlag
 		if !uniqueJSONObjectKeys(entry, "name", "stage", "enabled", "defaultEnabled") ||
 			json.Unmarshal(entry, &flag) != nil || !featureKey.MatchString(flag.Name) || seen[flag.Name] ||
 			stages[flag.Stage] == "" || flag.Enabled == nil || flag.DefaultEnabled == nil {
