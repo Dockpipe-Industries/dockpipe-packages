@@ -80,7 +80,7 @@ merely because the VM SDK pin changes.
 
 The source template requires Linux amd64, Windows amd64 and Darwin arm64.
 Each target must pass its real native preparation, build, tests and immutable
-publisher checks. The Mac release baseline is macOS 15/Xcode 16.4/SDK 15.5;
+publisher checks. The Mac release baseline is macOS 26/Xcode 26.2/SDK 26.2;
 prior paired-host macOS 27 evidence does not qualify that lane. Linux arm64 and
 Darwin Intel have no admitted catalog profiles. No cross-build or other host's
 store silently fills a missing target.
@@ -161,19 +161,19 @@ additional immutable asset. Every native run must produce a successful ABI
 probe receipt before package artifacts may enter publication.
 
 The Darwin arm64 dispatcher pins official Go/CMake/Ninja bytes and builds the same
-pkgconf source with the explicitly selected Xcode 16.4 compiler and SDK 15.5.
-It requires the macos-15 arm64 runner, AppleClang 17.0.0.17000013 and deployment
+pkgconf source with the explicitly selected Xcode 26.2 compiler and SDK 26.2.
+It requires the macos-26 arm64 runner, AppleClang 17.0.0.17000603 and deployment
 floor 15.0. Job-local `DEVELOPER_DIR` selects Xcode without changing machine
 selection. Exact compiler paths/hashes, SDK identity, dynamic libc++ admission
 and the native shared-library consumer are recorded. The CMake application is
 extracted with bounded regular files and graph-validated contained framework
 aliases; no ambient Homebrew compiler/tools or source siblings substitute.
-Each run must produce native macOS 15 recipe/ABI and installed-product receipts.
+Each run must produce native macOS 26 recipe/ABI and installed-product receipts.
 Evidence from another macOS baseline does not satisfy those gates.
 
 The private GIO pkg-config graph includes exact official Homebrew libffi3.8.0
 and zlib1.3.2 bottles from the same pinned formula commit as GLib. Their actual
-metadata, headers, libraries and licenses are hash-bound inputs. SDK15.5 remains
+metadata, headers, libraries and licenses are hash-bound inputs. SDK26.2 remains
 the selected compiler/system-library boundary; it is not assumed to ship `.pc`
 files. Before broker or display builds, the recipe admits the complete private
 GIO flags graph with ambient pkg-config search disabled. Existing Apple system
@@ -268,7 +268,7 @@ publication planner requires `--qualification native|source-only`.
 The example's `accepted_platforms` is the intended required build/publication
 set and exactly equals its three profile keys: Linux amd64, Windows amd64 and
 Darwin arm64. This field is not evidence of successful qualification. Selecting
-Darwin requires its real Mac15/Xcode16.4/SDK15.5 native job and publisher result;
+Darwin requires its real Mac26/Xcode26.2/SDK26.2 native job and publisher result;
 missing, failed or partial platform output cannot publish that candidate. The
 example still contains unresolved dependency slots and is not an admitted lock.
 Choose a smaller candidate only by explicitly removing both the profile and its

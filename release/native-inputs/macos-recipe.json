@@ -1,12 +1,12 @@
 {
   "schema": 1,
   "platform": "darwin-arm64",
-  "runner": "macos-15",
+  "runner": "macos-26",
   "deployment_target": "15.0",
-  "sdk_version": "15.5",
+  "sdk_version": "26.2",
   "compiler": {
     "id": "AppleClang",
-    "version": "17.0.0.17000013",
+    "version": "17.0.0.17000603",
     "os_id": "macos",
     "os_version": "15.0"
   },
@@ -187,11 +187,11 @@
     "sha256": null,
     "required_compiler": {
       "id": "AppleClang",
-      "version": "17.0.0.17000013",
+      "version": "17.0.0.17000603",
       "os_id": "macos",
       "os_version": "15.0"
     }
   },
   "native_qualification": false,
-  "prior_native_host_proof_scope": "Earlier MacOS27/AppleClang21 functional proof; not this OS15/compiler17/bottle profile qualification"
+  "prior_native_host_proof_scope": "Earlier MacOS27/AppleClang21 functional proof; not this OS26/compiler17/bottle profile qualification"
 }
