@@ -223,12 +223,7 @@ func sameQuotaWindows(left, right []InspectionOption) bool {
 }
 
 func projectQuotaWindows(raw json.RawMessage) ([]InspectionOption, error) {
-	var limits struct {
-		ReachedType string           `json:"rateLimitReachedType"`
-		Primary     *json.RawMessage `json:"primary"`
-		Secondary   *json.RawMessage `json:"secondary"`
-		Individual  *json.RawMessage `json:"individualLimit"`
-	}
+	var limits accountRateLimits
 	if !uniqueJSONObjectKeys(raw, "limitId", "rateLimitReachedType", "primary", "secondary", "individualLimit") ||
 		json.Unmarshal(raw, &limits) != nil {
 		return nil, errInspectionResponse
