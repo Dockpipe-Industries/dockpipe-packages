@@ -6,7 +6,7 @@ from catalog_transaction import PublicationStopped
 REPOSITORY = 'Dockpipe-Industries/dockpipe-packages'
 PLATFORMS = {'linux-amd64', 'windows-amd64', 'darwin-arm64'}
 JOBS = {'inputs', 'publish', 'native (linux-amd64, ubuntu-22.04)',
-        'native (windows-amd64, windows-2025-vs2026)', 'native (darwin-arm64, macos-15)'}
+        'native (windows-amd64, windows-2025-vs2026)', 'native (darwin-arm64, macos-26)'}
 
 
 def admit_candidate(pin, api):
