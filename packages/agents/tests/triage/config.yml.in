@@ -1,0 +1,8 @@
+name: fixture.triage
+description: Exercise an installed execution resolver without the chat package.
+docker_preflight: false
+steps:
+  - id: classify
+    kind: host
+    cwd: repo
+    run: launch.sh
