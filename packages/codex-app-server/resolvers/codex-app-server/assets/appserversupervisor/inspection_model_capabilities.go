@@ -22,22 +22,14 @@ func inspectionModelDetails(model modelCatalogEntry) string {
 // The provider's capability flags are descriptive. They do not change
 // tool configuration, the selected model, or the permissions for a turn.
 func projectModelProviderCapabilities(raw json.RawMessage) ([]InspectionOption, error) {
-	var capabilities struct {
-		ImageGeneration *bool `json:"imageGeneration"`
-		NamespaceTools  *bool `json:"namespaceTools"`
-		WebSearch       *bool `json:"webSearch"`
-	}
+	var capabilities modelCapabilities
 	if !uniqueJSONObjectKeys(raw, "imageGeneration", "namespaceTools", "webSearch") ||
 		json.Unmarshal(raw, &capabilities) != nil {
 		return nil, errInspectionResponse
 	}
 
 	var rows []InspectionOption
-	for _, feature := range []struct {
-		id        string
-		label     string
-		supported *bool
-	}{
+	for _, feature := range []modelFeature{
 		{"imageGeneration", "Image generation", capabilities.ImageGeneration},
 		{"namespaceTools", "Namespaced tools", capabilities.NamespaceTools},
 		{"webSearch", "Web search", capabilities.WebSearch},

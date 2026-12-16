@@ -13,10 +13,7 @@ import (
 const accountDaysPerOption = 64
 
 func projectAccountTokens(raw json.RawMessage) ([]InspectionOption, error) {
-	var response struct {
-		Summary json.RawMessage   `json:"summary"`
-		Days    []json.RawMessage `json:"dailyUsageBuckets"`
-	}
+	var response accountTokenResponse
 	if !uniqueJSONObjectKeys(raw, "summary", "dailyUsageBuckets") || json.Unmarshal(raw, &response) != nil ||
 		len(response.Days) > (maxInspectionRows-1)*accountDaysPerOption {
 		return nil, errInspectionResponse
@@ -34,10 +31,7 @@ func projectAccountTokens(raw json.RawMessage) ([]InspectionOption, error) {
 	counts := make(map[string]int64, len(response.Days))
 	dates := make([]string, 0, len(response.Days))
 	for _, item := range response.Days {
-		var day struct {
-			Date   string `json:"startDate"`
-			Tokens *int64 `json:"tokens"`
-		}
+		var day dailyTokenUsage
 		if !uniqueJSONObjectKeys(item, "startDate", "tokens") || json.Unmarshal(item, &day) != nil ||
 			day.Tokens == nil || *day.Tokens < 0 {
 			return nil, errInspectionResponse
@@ -66,23 +60,14 @@ func projectAccountTokens(raw json.RawMessage) ([]InspectionOption, error) {
 }
 
 func accountTokenSummary(raw json.RawMessage) (string, error) {
-	var summary struct {
-		Lifetime      *int64 `json:"lifetimeTokens"`
-		Peak          *int64 `json:"peakDailyTokens"`
-		CurrentStreak *int64 `json:"currentStreakDays"`
-		LongestStreak *int64 `json:"longestStreakDays"`
-		LongestTurn   *int64 `json:"longestRunningTurnSec"`
-	}
+	var summary tokenSummaryFields
 	if !uniqueJSONObjectKeys(raw, "lifetimeTokens", "peakDailyTokens", "currentStreakDays",
 		"longestStreakDays", "longestRunningTurnSec") || json.Unmarshal(raw, &summary) != nil {
 		return "", errInspectionResponse
 	}
 
 	var lines []string
-	for _, metric := range []struct {
-		label string
-		value *int64
-	}{
+	for _, metric := range []tokenMetric{
 		{"Lifetime tokens", summary.Lifetime},
 		{"Peak daily tokens", summary.Peak},
 		{"Current streak (days)", summary.CurrentStreak},
