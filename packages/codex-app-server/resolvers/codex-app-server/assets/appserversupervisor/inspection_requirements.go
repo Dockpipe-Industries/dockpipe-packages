@@ -27,11 +27,7 @@ func projectConfigRequirements(raw json.RawMessage) ([]InspectionOption, error) 
 	}
 
 	var rows []InspectionOption
-	for _, policy := range []struct {
-		key    string
-		label  string
-		values []string
-	}{
+	for _, policy := range []policyRequirement{
 		{"allowedApprovalPolicies", "Approval policies", []string{"untrusted", "on-request", "never"}},
 		{"allowedSandboxModes", "Sandbox modes", []string{"read-only", "workspace-write", "danger-full-access"}},
 		{"allowedWebSearchModes", "Web search modes", []string{"disabled", "cached", "indexed", "live"}},
@@ -48,7 +44,7 @@ func projectConfigRequirements(raw json.RawMessage) ([]InspectionOption, error) 
 		rows = append(rows, InspectionOption{ID: policy.key, Text: policy.label + " · " + description})
 	}
 
-	for _, flag := range []struct{ key, label string }{
+	for _, flag := range []flagRequirement{
 		{"allowManagedHooksOnly", "Managed hooks only"},
 		{"allowRemoteControl", "Remote control allowed"},
 		{"allowAppshots", "Appshots allowed"},
