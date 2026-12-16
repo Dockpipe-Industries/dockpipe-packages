@@ -9,6 +9,14 @@ import (
 	"testing"
 )
 
+func checkTerminalPreviewWithoutCapture(t *testing.T, messages []outputMessage) {
+	t.Helper()
+	checkEvents(t, messages, "success", "thread",
+		"tool", "tool", "tool",
+		"tool", "tool", "tool",
+		"done")
+}
+
 func TestTerminalOutputIsOptInAndTransient(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		_, state := fakeEnvironment(t)
@@ -30,17 +38,21 @@ func TestTerminalOutputIsOptInAndTransient(t *testing.T) {
 				t.Fatal("command output entered the transcript")
 			}
 		}
-		const pair = "Command execution · Requested\nCommand execution · Completed"
-		if strings.Join(labels, "\n") != pair+"\n"+pair {
+		const phases = "Command execution · Requested\nCommand execution · In progress\nCommand execution · Completed"
+		if strings.Join(labels, "\n") != phases+"\n"+phases {
 			t.Fatalf("unexpected command phases: %v", labels)
 		}
 		if enabled {
+			if !strings.Contains(text.String(), "private-stream�[31m\n10%\n20%\nDone") {
+				t.Fatalf("unexpected streamed line breaks: %q", text.String())
+			}
 			if strings.Contains(text.String(), "private-stdin") || strings.Contains(text.String(), "12345") ||
-				strings.Count(text.String(), "[Waiting for command]") != 1 ||
+				strings.Count(text.String(), "[Waiting for command]") != 3 ||
+				!strings.Contains(text.String(), "Done\n\n[Waiting for command]\nFinishing\n[Waiting for command]\n") ||
 				strings.Count(text.String(), "[Provider sent input]") != 1 {
 				t.Fatalf("unexpected terminal interaction: %q", text.String())
 			}
-			if strings.Count(text.String(), "private-stream") != 1 || !strings.Contains(text.String(), "private-final") ||
+			if strings.Count(text.String(), "private-stream") != 1 || strings.Count(text.String(), "private-aggregate") != 1 ||
 				strings.Contains(text.String(), "\x1b") || strings.Count(text.String(), "exit 0") != 2 {
 				t.Fatalf("unexpected terminal content: %q", text.String())
 			}

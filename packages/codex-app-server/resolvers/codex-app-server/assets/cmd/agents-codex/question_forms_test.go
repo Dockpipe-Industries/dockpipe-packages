@@ -20,7 +20,7 @@ func sendFakeQuestionForm(encoder *json.Encoder, threadID, turnID string, id uin
 		{
 			"id": "native-mode", "isOther": true, "header": "Mode", "question": "Which mode?",
 			"options": []map[string]string{
-				{"label": "Summary", "description": "List main points"},
+				{"label": "Details", "description": "List main points"},
 				{"label": "  Details ", "description": "Include examples"},
 			},
 		},
@@ -67,7 +67,8 @@ func TestBridgeQuestionForm(t *testing.T) {
 		}
 		mode, source := message.Fields[0], message.Fields[1]
 		if !mode.AllowOther || source.AllowOther || mode.ID == "" || mode.ID == source.ID || source.ID == "" || mode.Header != "Mode" || mode.Text != "Which mode?" ||
-			len(mode.Options) != 2 || mode.Options[1].Label != "Details" || mode.Options[1].Description != "Include examples" ||
+			len(mode.Options) != 2 || mode.Options[0].Label != "Details" || mode.Options[0].ID == mode.Options[1].ID ||
+			mode.Options[1].Label != `Quoted: "\u0020\u0020Details\u0020"` || mode.Options[1].Description != "Include examples" ||
 			source.Header != "Source" || source.Text != "Which file?" || source.Options == nil || len(source.Options) != 0 {
 			t.Fatalf("unexpected fields: %+v", message.Fields)
 		}

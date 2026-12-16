@@ -32,6 +32,7 @@ const (
 	InspectAccount               InspectionSection = "account"
 	InspectUsage                 InspectionSection = "usage"
 	InspectAccountTokens         InspectionSection = "account_tokens"
+	InspectWorkspaceMessages     InspectionSection = "workspace_messages"
 	InspectThreadGoal            InspectionSection = "thread_goal"
 	InspectSkills                InspectionSection = "skills"
 	InspectSkillChoices          InspectionSection = "skill_choices"
@@ -53,7 +54,7 @@ const (
 var (
 	errInspectionResponse            = errors.New("codex inspection returned unsupported metadata")
 	ErrInspectionCursor              = errors.New("codex inspection cursor is invalid or stale")
-	ErrInspectionNeedsAccount        = errors.New("codex usage inspection needs an existing ChatGPT account")
+	ErrInspectionNeedsAccount        = errors.New("codex inspection needs an existing ChatGPT account")
 	ErrInspectionShutdownUnconfirmed = errors.New("codex inspection child termination could not be confirmed")
 )
 
@@ -62,7 +63,7 @@ func (s InspectionSection) Supported() bool {
 	switch s {
 	case InspectModels, InspectModelProvider, InspectConfigRequirements, InspectPermissionProfiles,
 		InspectWindowsReadiness, InspectFeatureFlags, InspectHooks,
-		InspectAccount, InspectUsage, InspectAccountTokens, InspectThreadGoal,
+		InspectAccount, InspectUsage, InspectAccountTokens, InspectWorkspaceMessages, InspectThreadGoal,
 		InspectSkills, InspectSkillChoices, InspectSkillSettings, InspectMCP, InspectMCPStatus, InspectMCPResources, InspectPlugins,
 		InspectThreads, InspectArchivedThreads, InspectThreadMessages, InspectForkPoints,
 		InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages, InspectWorkspaceFiles:
@@ -365,7 +366,7 @@ func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient
 			return nil, err
 		}
 		return projectInspectionModels(result)
-	case InspectAccount, InspectUsage, InspectAccountTokens:
+	case InspectAccount, InspectUsage, InspectAccountTokens, InspectWorkspaceMessages:
 		account, err := s.inspectAccount(ctx, client)
 		if err != nil {
 			return nil, err
@@ -375,6 +376,13 @@ func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient
 		}
 		if account.Type != "chatgpt" {
 			return nil, ErrInspectionNeedsAccount
+		}
+		if section == InspectWorkspaceMessages {
+			result, err := s.lifecycleRequest(ctx, client, "account/workspaceMessages/read", nil)
+			if err != nil {
+				return nil, err
+			}
+			return projectWorkspaceMessages(result)
 		}
 		if section == InspectAccountTokens {
 			result, err := s.lifecycleRequest(ctx, client, "account/usage/read", nil)

@@ -55,6 +55,7 @@ const (
 	DisconnectPolicyMismatch         DisconnectReason = "policy_mismatch"
 	DisconnectLifecycleRejected      DisconnectReason = "lifecycle_rejected"
 	DisconnectAccountNotice          DisconnectReason = "account_notice"
+	DisconnectNativeDelegation       DisconnectReason = "native_delegation"
 	DisconnectThreadClosed           DisconnectReason = "thread_closed"
 	DisconnectThreadDeleted          DisconnectReason = "thread_deleted"
 	DisconnectUnsupportedLifecycle   DisconnectReason = "unsupported_lifecycle_state"
@@ -278,10 +279,13 @@ type Supervisor struct {
 	lastNotification       string
 	configurationWarning   noticeState
 	skillsChanged          noticeState
+	remoteStatus           remoteStatusNotice
 	sessionWarning         noticeState
 	threadWarningShown     bool
 	guardianWarningShown   bool
 	windowsWarning         noticeState
+	windowsSetupSuccess    noticeState
+	windowsSetupFailure    noticeState
 	mcpStartup             mcpStartupProgress
 	deprecationNotice      noticeState
 	activitySink           func(TransientActivity)

@@ -39,7 +39,7 @@ func TestBridgeRelaysBoundedQuestionsAndExactAnswers(t *testing.T) {
 		wrongChoice := "missing-choice"
 		if firstID == "" {
 			if message.Text != "Choose one option." || len(options) != 2 ||
-				options[0].Label != "View details" || options[1].Label != "Beta" ||
+				options[0].Label != "Quoted: \"\\u0020View\\u200b\\u0020details\\u0020\\u0020\"" || options[1].Label != "Beta" ||
 				options[0].Description != "" || options[1].Description != "" ||
 				options[0].ID == "" || options[1].ID == "" || options[0].ID == options[1].ID {
 				t.Fatalf("incorrect choice projection: %+v", message)

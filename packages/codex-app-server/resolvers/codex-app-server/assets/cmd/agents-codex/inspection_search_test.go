@@ -44,6 +44,9 @@ func TestInspectContentSearchListsReadScopedCandidatesBeforeProjection(t *testin
 			if row.ID != contentSearchFirst || !strings.HasPrefix(row.Text, "Content title\n2025-01-01T00:00:00Z\n") {
 				t.Fatalf("search lost title or update metadata: %+v", row)
 			}
+			if !strings.Contains(row.Text, "\n2 messages · Assistant · ") {
+				t.Fatalf("missing count or latest speaker: %q", row.Text)
+			}
 			if !strings.Contains(row.Text, "Newest ος context") || strings.Contains(row.Text, "Old match") {
 				t.Fatal("search did not select the newest Unicode-folded match before truncation")
 			}

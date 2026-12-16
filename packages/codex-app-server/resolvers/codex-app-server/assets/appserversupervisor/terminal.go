@@ -37,6 +37,9 @@ func terminalCompletion(params eventParams, streamed bool) string {
 // controls. The bridge renders output as text and offers no input channel.
 func emitTerminal(sink func(string), text string) {
 	text = strings.Map(func(value rune) rune {
+		if value == '\r' {
+			return '\n'
+		}
 		if value == '\n' || value == '\t' {
 			return value
 		}

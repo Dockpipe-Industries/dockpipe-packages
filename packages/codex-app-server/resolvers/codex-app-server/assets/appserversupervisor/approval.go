@@ -156,8 +156,12 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 		}
 		params.ItemID = s.lifecycle.itemID
 		question := &inputQuestions[0]
+		fieldLabel := " · Field "
+		if strings.Contains(question.id, ", ") {
+			fieldLabel = " · Fields "
+		}
 		question.summary = "MCP server " + mcpServer + " · Tool " + s.lifecycle.mcpTool +
-			" · Field " + question.id + ". Sending a value shares it with this server. Server message: " + question.summary
+			fieldLabel + question.id + ". Sending a value shares it with this server. Server message: " + question.summary
 	}
 	if !validID(params.ThreadID) || !validID(params.TurnID) || !validID(params.ItemID) {
 		s.mu.Unlock()
@@ -476,6 +480,12 @@ func parseProviderUserInputQuestion(raw json.RawMessage, stableWire bool) (provi
 		if !ok {
 			return providerUserInputQuestion{}, false
 		}
+		if stableWire {
+			label, ok = nativeChoiceLabel(option.Label, label, parsed.options)
+			if !ok {
+				return providerUserInputQuestion{}, false
+			}
+		}
 		if _, duplicate := displayLabels[label]; duplicate {
 			return providerUserInputQuestion{}, false
 		}
@@ -484,6 +494,32 @@ func parseProviderUserInputQuestion(raw json.RawMessage, stableWire bool) (provi
 		parsed.options = append(parsed.options, providerUserInputOption{answer: option.Label, label: label, description: option.Description})
 	}
 	return parsed, true
+}
+
+// The provider receives the original label. Make whitespace and nonprinting
+// characters survive the single-line display without changing that answer.
+func nativeChoiceLabel(value, normalized string, previous []providerUserInputOption) (string, bool) {
+	const prefix = "Quoted: "
+	reserved := len(value) >= len(prefix) && strings.EqualFold(value[:len(prefix)], prefix)
+	hidden := strings.IndexFunc(value, func(r rune) bool {
+		return !unicode.IsPrint(r)
+	})
+	if !reserved && value == normalized && hidden < 0 {
+		return value, true
+	}
+
+	label := prefix + strings.ReplaceAll(strconv.Quote(value), " ", "\\u0020")
+	if len(label) > 128 {
+		return "", false
+	}
+	// The bridge may shorten a case-insensitive duplicate to add a number.
+	// Never allow that to truncate a quoted answer.
+	for _, option := range previous {
+		if strings.EqualFold(option.label, label) {
+			return "", false
+		}
+	}
+	return label, true
 }
 
 func normalizeUserInputDisplayText(value string, maximum int) (string, bool) {
@@ -1099,7 +1135,9 @@ func (s *Supervisor) approvalPresentationLocked(kind pendingKind, params serverR
 			}
 		}
 	case pendingFileChange:
-		if s.lifecycle.itemType != "fileChange" {
+		// The stable request refers to the latest file item by ID. A second
+		// patch has no defined binding to that item's paths or revision.
+		if s.lifecycle.itemType != "fileChange" || params.Patch != "" {
 			return ""
 		}
 		return presentFileChanges(s.lifecycle.itemChanges, s.lifecycle.declaredRoots)

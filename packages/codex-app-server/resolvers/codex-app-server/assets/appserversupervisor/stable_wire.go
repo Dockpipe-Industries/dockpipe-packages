@@ -15,6 +15,9 @@ const (
 	providerSandboxReadOnly     = "read-only"
 )
 
+// ErrReadOnlyVersion identifies a version mismatch before any turn is sent.
+var ErrReadOnlyVersion = errors.New("Read-only mode requires Codex CLI 0.144.1. Check the installed version before retrying.")
+
 var readOnlyLaunchOptions = []string{
 	"-c", `sandbox_mode="read-only"`,
 	"-c", `approval_policy="never"`,
@@ -34,8 +37,11 @@ func (s *Supervisor) verifyReadOnlyConfig(ctx context.Context, workspace string)
 }
 
 func (s *Supervisor) checkReadOnlyConfig(ctx context.Context, workspace string, review *LifecyclePolicy) error {
-	if !s.initialization.StableWire || s.Initialization().ProviderVersion != "0.144.1" {
-		return errors.New("read-only policy requires Codex CLI 0.144.1")
+	if !s.initialization.StableWire {
+		return errors.New("read-only policy requires the stable protocol")
+	}
+	if s.Initialization().ProviderVersion != "0.144.1" {
+		return ErrReadOnlyVersion
 	}
 	client, ready := s.lifecycleReady()
 	if !ready {

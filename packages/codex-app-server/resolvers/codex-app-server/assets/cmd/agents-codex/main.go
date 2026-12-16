@@ -750,6 +750,8 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 					completed = terminal("unknown", "The turn outcome could not be confirmed.")
 				case cancelRequested:
 					completed = terminal("cancelled", "")
+				case errors.Is(result.err, appserversupervisor.ErrReadOnlyVersion):
+					completed = terminal("failure", appserversupervisor.ErrReadOnlyVersion.Error())
 				case errors.Is(result.err, appserversupervisor.ErrFileReferenceUnavailable):
 					completed = terminal("failure", "The selected file reference could not be verified. Select the file again.")
 				case errors.Is(result.err, appserversupervisor.ErrSkillUnavailable):
@@ -895,10 +897,15 @@ func drainStopHandoff(events <-chan providersession.Event,
 
 func disconnectedTurn(reason string, cancelRequested bool, automaticDenialReason string) outputMessage {
 	switch appserversupervisor.DisconnectReason(reason) {
+	case appserversupervisor.DisconnectEventOrdering:
+		return terminal("unknown", "Agents received Codex updates in an unsupported event order and disconnected before confirming the turn outcome. Check the original thread and workspace before retrying.")
 	case appserversupervisor.DisconnectModelRerouted:
 		return terminal("unknown", "Codex reported a model routing change. The turn outcome is unknown. Check the original thread and workspace before retrying.")
 	case appserversupervisor.DisconnectAccountNotice:
 		return terminal("unknown", "Codex sent an account notice. The turn outcome is unknown. Check Provider catalog → Account and the original thread before retrying.")
+	case appserversupervisor.DisconnectNativeDelegation:
+		return terminal("unknown", "Codex reported native subagent activity. The resolver disconnected because native delegation is disabled. "+
+			"The turn outcome is unknown. Check the original thread and workspace before retrying. Review each worker’s task and access separately.")
 	case appserversupervisor.DisconnectThreadClosed:
 		return terminal("unknown", "Codex reported that this thread closed. The turn outcome is unknown. Check the original thread before retrying.")
 	case appserversupervisor.DisconnectThreadDeleted:

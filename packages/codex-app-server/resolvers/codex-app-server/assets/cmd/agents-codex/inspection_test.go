@@ -46,6 +46,7 @@ func TestInspectProjectsOnlyAllowedMetadata(t *testing.T) {
 			"Web search · Supported",
 		}},
 		{section: "account", labels: []string{"Signed in to ChatGPT (Plus)"}},
+		{section: "workspace_messages", labels: []string{"Headline · Maintenance", "Announcement · New hours"}},
 		{section: "account_tokens", labels: []string{
 			"Lifetime tokens · 3456\nPeak daily tokens · 1234\nCurrent streak (days) · 0\nLongest streak (days) · 3\nLongest turn (seconds) · 120",
 			"2026-05-30 · 0 tokens\n2026-05-29 · 1234 tokens",
@@ -112,6 +113,8 @@ func TestInspectRejectsPromptAuthAndOverLimitMetadata(t *testing.T) {
 		{section: "usage", mode: "usage-signed-out"},
 		{section: "account_tokens", mode: "usage-signed-out"},
 		{section: "account_tokens", mode: "usage-api-key"},
+		{section: "workspace_messages", mode: "usage-signed-out"},
+		{section: "workspace_messages", mode: "usage-api-key"},
 	}
 	for _, test := range cases {
 		t.Run(test.mode+"-"+test.section, func(t *testing.T) {
@@ -221,7 +224,8 @@ func runFakeInspection() error {
 		"incomplete-capabilities":     {"modelProvider/capabilities/read"},
 		"models":                      {"model/list"}, "models-oversized": {"model/list"}, "auth-request": {"model/list"}, "cancel-wait": {"model/list"},
 		"account": {"account/read"}, "usage": {"account/read", "account/rateLimits/read"}, "usage-signed-out": {"account/read"},
-		"account_tokens": {"account/read", "account/usage/read"}, "usage-api-key": {"account/read"},
+		"workspace_messages": {"account/read", "account/workspaceMessages/read"},
+		"account_tokens":     {"account/read", "account/usage/read"}, "usage-api-key": {"account/read"},
 		"skill_choices": {"skills/list"}, "skills": {"skills/list"}, "mcp": {"config/read"}, "plugins": {"config/read"},
 		"threads": {"thread/list"}, "archived_threads": {"thread/list"}, "threads-malformed": {"thread/list"},
 		"threads-malformed-cursor": {"thread/list"}, "threads-repeated-cursor": {"thread/list"},
@@ -426,6 +430,18 @@ func fakeInspectionReply(request fakeRequest, mode, privateMarker string) (any, 
 			account = map[string]string{"type": "chatgpt", "planType": "plus", "email": privateMarker, "token": privateMarker}
 		}
 		return map[string]any{"account": account, "requiresOpenaiAuth": true}, nil
+	case "account/workspaceMessages/read":
+		if len(request.Params) != 0 && string(request.Params) != "null" {
+			return nil, errors.New("expected workspace messages read without parameters")
+		}
+		return map[string]any{
+			"featureEnabled": true,
+			"messages": []map[string]any{
+				{"messageId": privateMarker, "messageType": "headline", "messageBody": "Maintenance", "author": privateMarker},
+				{"messageId": "old", "messageType": "unknown", "messageBody": privateMarker, "archivedAt": 0},
+				{"messageId": "new", "messageType": "announcement", "messageBody": "New hours"},
+			},
+		}, nil
 	case "account/usage/read":
 		if len(request.Params) != 0 && string(request.Params) != "null" {
 			return nil, errors.New("expected account usage read without parameters")

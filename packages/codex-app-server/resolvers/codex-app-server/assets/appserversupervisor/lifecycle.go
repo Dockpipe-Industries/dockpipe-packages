@@ -134,6 +134,8 @@ type lifecycleState struct {
 	itemStreamed           bool
 	commandProcess         string
 	commandWaiting         bool
+	commandEndedWithCR     bool
+	commandReported        bool
 	active                 bool
 	steerable              bool
 	threadNotified         bool

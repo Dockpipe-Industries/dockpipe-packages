@@ -315,6 +315,47 @@ func TestConfigurationNoticesAreBoundedAndPrivate(t *testing.T) {
 	}
 }
 
+func TestCompletedPlanUsesOnlyFinalText(t *testing.T) {
+	for _, prompt := range []string{
+		"completed plan", "oversized plan", "invalid plan text", "blank plan", "failed plan", "misdirected plan", "empty plan delta",
+	} {
+		t.Run(prompt, func(t *testing.T) {
+			_, state := fakeEnvironment(t)
+			start := inputMessage{Version: 1, Operation: "start", Prompt: prompt, StateDir: state}
+			messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) {
+				return nil, false
+			})
+			switch prompt {
+			case "misdirected plan":
+				checkEvents(t, messages, "unknown", "thread", "done")
+				return
+			case "empty plan delta":
+				checkEvents(t, messages, "success", "thread", "tool", "delta", "done")
+				if !strings.HasPrefix(messages[1].Text, "Plan update\n") {
+					t.Fatal("empty fragment should leave only the final preview")
+				}
+			default:
+				checkEvents(t, messages, "success", "thread", "tool", "tool", "delta", "done")
+				if messages[1].Text != "Drafting plan" {
+					t.Fatal("expected one fixed plan progress notice before completion")
+				}
+				expected := "Plan completed · Preview unavailable"
+				if prompt == "completed plan" {
+					expected = "Plan update\n- [pending] Inspect <sample>\nVerify"
+				} else if prompt == "failed plan" {
+					expected = "Plan failed"
+				}
+				if messages[2].Text != expected {
+					t.Fatal("expected a single literal preview or the unavailable notice")
+				}
+			}
+			if messages[len(messages)-2].Text != "Final answer" {
+				t.Fatal("plan replaced the assistant answer")
+			}
+		})
+	}
+}
+
 func TestReasoningProgressKeepsTextPrivate(t *testing.T) {
 	for _, prompt := range []string{
 		"reasoning content", "reasoning summary", "reasoning part",
@@ -417,6 +458,35 @@ func TestToolProgressIsBoundedAndIndependentOfTurnOutcome(t *testing.T) {
 	}
 }
 
+func TestDeclinedToolsDoNotEndTheTurn(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{
+		Version:        1,
+		Operation:      "start",
+		Prompt:         "declined tools",
+		StateDir:       state,
+		TerminalOutput: true,
+	}
+	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) {
+		return nil, false
+	})
+
+	checkEvents(t, messages, "success", "thread", "tool", "terminal", "tool", "terminal", "tool", "tool", "done")
+	expected := []string{
+		"Command execution · Requested",
+		"\n[Command started]\n",
+		"Command execution · Declined",
+		"\n[Command declined]\n",
+		"File change · Requested",
+		"File change · Declined",
+	}
+	for index, label := range expected {
+		if messages[index+1].Text != label {
+			t.Fatalf("event %d: got %q, want %q", index, messages[index+1].Text, label)
+		}
+	}
+}
+
 func TestRateLimitAlertIsCoalesced(t *testing.T) {
 	_, state := fakeEnvironment(t)
 	start := inputMessage{
@@ -449,6 +519,18 @@ func TestTotalOnlyUpdateInvalidatesWorkerUsage(t *testing.T) {
 	}
 	if last.RunTokens != nil || last.Input == nil || *last.Input != 11 || last.Output == nil || *last.Output != 2 {
 		t.Fatal("expected last call counters without a confirmed worker count")
+	}
+}
+
+func TestBridgeInvalidatesEarlierDiffWhenReplacementCannotBeShown(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "replace diff", StateDir: state}
+	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
+	checkEvents(t, messages, "success", "thread", "tool", "tool", "tool", "tool", "tool", "delta", "done")
+	for index, body := range []string{"+first", "", "", "", "+last"} {
+		if messages[index+1].Text != "Diff update\n"+body {
+			t.Fatalf("unexpected diff projection at position %d", index)
+		}
 	}
 }
 
@@ -606,8 +688,17 @@ func TestLegacyFileOutputCannotAttachToAnotherTool(t *testing.T) {
 	}
 }
 
+func revisedPatchFixture(prompt string) bool {
+	switch prompt {
+	case "revised patch", "unavailable patch", "conflicting patch":
+		return true
+	default:
+		return false
+	}
+}
+
 func TestBridgeReviewsOnlyTheLatestPatch(t *testing.T) {
-	for _, prompt := range []string{"revised patch", "unavailable patch"} {
+	for _, prompt := range []string{"revised patch", "unavailable patch", "conflicting patch"} {
 		t.Run(prompt, func(t *testing.T) {
 			_, state := fakeEnvironment(t)
 			start := inputMessage{Version: 1, Operation: "start", Prompt: prompt, StateDir: state}
@@ -618,7 +709,7 @@ func TestBridgeReviewsOnlyTheLatestPatch(t *testing.T) {
 				}
 				return nil, false
 			})
-			if prompt == "unavailable patch" {
+			if prompt == "unavailable patch" || prompt == "conflicting patch" {
 				checkEvents(t, messages, "failure", "thread", "tool", "tool", "done")
 				if !strings.HasPrefix(messages[3].Text, "Agents automatically declined a workspace change") {
 					t.Fatal("missing automatic workspace denial")
@@ -794,6 +885,10 @@ func TestBridgeReportsActiveThreadLossWithoutResume(t *testing.T) {
 		prompt  string
 		message string
 	}{
+		{"native delegation", "Codex reported native subagent activity."},
+		{"native completion", "Codex reported native subagent activity."},
+		{"foreign delegation", "Codex disconnected before confirming the turn outcome."},
+		{"stale delegation", "Codex disconnected before confirming the turn outcome."},
 		{"thread closed", "Codex reported that this thread closed."},
 		{"thread deleted", "Codex reported that this thread was deleted."},
 		{"foreign thread deleted", "Codex disconnected before confirming the turn outcome."},
@@ -1178,12 +1273,26 @@ func waitForFixtureMarker(path string) error {
 	}
 }
 
+func TestReadOnlyBridgeIdentifiesIncompatibleCLI(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	t.Setenv("AGENTS_CODEX_FIXTURE_VERSION", "0.143.0")
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "inspect files", StateDir: state, ReadOnly: true}
+	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
+	checkEvents(t, messages, "failure", "done")
+	if !strings.Contains(messages[0].Text, "requires Codex CLI 0.144.1") {
+		t.Fatalf("missing read-only version guidance: %q", messages[0].Text)
+	}
+}
+
 func TestReadOnlyBridgeRejectsInheritedMCP(t *testing.T) {
 	_, state := fakeEnvironment(t)
 	t.Setenv("AGENTS_CODEX_FIXTURE_MCP", "enabled")
 	start := inputMessage{Version: 1, Operation: "start", Prompt: "inspect files", StateDir: state, ReadOnly: true}
 	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
 	checkEvents(t, messages, "failure", "done")
+	if strings.Contains(messages[0].Text, "requires Codex CLI") {
+		t.Fatal("a configuration failure was reported as a version mismatch")
+	}
 }
 
 type fakeRequest struct {
@@ -1273,7 +1382,11 @@ func runFakeCodex() error {
 				return errors.New("missing MCP startup subscription")
 			}
 			quotaEnabled = !slices.Contains(settings.Capabilities.OptOut, "account/rateLimits/updated")
-			response(map[string]string{"userAgent": "codex/0.144.1", "codexHome": "/fixture", "platformFamily": "unix", "platformOs": "linux"})
+			version := os.Getenv("AGENTS_CODEX_FIXTURE_VERSION")
+			if version == "" {
+				version = "0.144.1"
+			}
+			response(map[string]string{"userAgent": "codex/" + version, "codexHome": "/fixture", "platformFamily": "unix", "platformOs": "linux"})
 		case "initialized":
 			if os.Getenv("AGENTS_CODEX_FIXTURE_WINDOWS_WARNING") != "" {
 				notice("windows/worldWritableWarning", map[string]any{
@@ -1716,6 +1829,28 @@ func runFakeCodex() error {
 					"success": prompt == "login completed", "loginId": "private-login", "error": "private-detail",
 				})
 				continue
+			case "native delegation", "native completion", "foreign delegation", "stale delegation":
+				method := "item/started"
+				item := map[string]any{
+					"id": "private-item", "type": "collabAgentToolCall", "tool": "spawnAgent",
+					"senderThreadId": threadID, "receiverThreadIds": []string{"private-child"},
+					"status": "inProgress", "prompt": "private-instruction",
+					"agentsStates": map[string]any{"private-child": map[string]string{
+						"status": "running", "message": "private-report",
+					}},
+				}
+				params := map[string]any{"threadId": threadID, "turnId": turnID, "item": item}
+				switch prompt {
+				case "native completion":
+					method = "item/completed"
+					item["status"] = "completed"
+				case "foreign delegation":
+					item["senderThreadId"] = "private-foreign"
+				case "stale delegation":
+					params["turnId"] = "private-stale"
+				}
+				notice(method, params)
+				continue
 			case "thread closed":
 				notice("thread/closed", map[string]string{"threadId": threadID})
 				continue
@@ -1851,6 +1986,37 @@ func runFakeCodex() error {
 				itemNotice("item/completed", "agentMessage", "", "Reply after notices")
 				terminalNotice("completed")
 				continue
+			case "completed plan", "oversized plan", "invalid plan text", "blank plan", "failed plan", "misdirected plan", "empty plan delta":
+				kind := "plan"
+				status := ""
+				text := "- [pending] Inspect <sample>\nVerify"
+				switch prompt {
+				case "oversized plan":
+					text = strings.Repeat("a", 8192)
+				case "invalid plan text":
+					text = "hidden\u202Etext"
+				case "blank plan":
+					text = " \t"
+				case "failed plan":
+					status = "failed"
+				case "misdirected plan":
+					kind = "agentMessage"
+				}
+				itemNotice("item/started", kind, "", "")
+				fragments := []string{"discarded draft", "revised draft"}
+				if prompt == "empty plan delta" {
+					fragments = []string{""}
+				}
+				for _, fragment := range fragments {
+					notice("item/plan/delta", map[string]string{
+						"threadId": threadID, "turnId": turnID, "itemId": itemID, "delta": fragment,
+					})
+				}
+				itemNotice("item/completed", kind, status, text)
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", "Final answer")
+				terminalNotice("completed")
+				continue
 			case "reasoning content", "reasoning summary", "reasoning part",
 				"misdirected reasoning", "stale reasoning", "invalid reasoning", "empty reasoning":
 				kind := "reasoning"
@@ -1948,25 +2114,49 @@ func runFakeCodex() error {
 				itemNotice("item/completed", "fileChange", "completed", "")
 				terminalNotice("completed")
 				continue
+			case "declined tools":
+				for _, kind := range []string{"commandExecution", "fileChange"} {
+					itemNotice("item/started", kind, "inProgress", "")
+					itemNotice("item/completed", kind, "declined", "")
+				}
+				terminalNotice("completed")
+				continue
 			case "terminal preview":
-				notice("item/started", map[string]any{
-					"threadId": threadID, "turnId": turnID,
-					"item": map[string]string{
-						"id": itemID, "type": "commandExecution", "status": "inProgress", "processId": "12345",
-					},
-				})
-				for _, input := range []string{"", "", "private-stdin"} {
+				interaction := func(input string) {
 					notice("item/commandExecution/terminalInteraction", map[string]string{
 						"threadId": threadID, "turnId": turnID, "itemId": itemID,
 						"processId": "12345", "stdin": input,
 					})
 				}
-				notice("item/commandExecution/outputDelta", map[string]string{
-					"threadId": threadID, "turnId": turnID, "itemId": itemID, "delta": "private-stream\x1b[31m",
-				})
-				for _, output := range []string{"private-stream", "private-final"} {
-					if output == "private-final" {
-						itemNotice("item/started", "commandExecution", "inProgress", "")
+				for _, output := range []string{"private-aggregate", "private-stream"} {
+					notice("item/started", map[string]any{
+						"threadId": threadID, "turnId": turnID,
+						"item": map[string]string{
+							"id": itemID, "type": "commandExecution", "status": "inProgress", "processId": "12345",
+						},
+					})
+					emitOutput := func(delta string) {
+						notice("item/commandExecution/outputDelta", map[string]string{
+							"threadId": threadID, "turnId": turnID, "itemId": itemID, "delta": delta,
+						})
+					}
+					if output == "private-aggregate" {
+						interaction("")
+						interaction("")
+						emitOutput("")
+						interaction("")
+						interaction("private-stdin")
+					} else {
+						emitOutput("private-")
+						emitOutput("stream\x1b[31m\r")
+						emitOutput("")
+						emitOutput("\n10%\r20%\r\nDone\r")
+						interaction("")
+						emitOutput("\n")
+						interaction("")
+						emitOutput("Finishing")
+						interaction("")
+						interaction("")
 					}
 					notice("item/completed", map[string]any{
 						"threadId": threadID, "turnId": turnID,
@@ -1979,6 +2169,9 @@ func runFakeCodex() error {
 				terminalNotice("completed")
 				continue
 			case "MCP accept", "MCP decline", "MCP cancel", "MCP other server", "MCP other turn", "MCP no tool",
+				"MCP pair accept", "MCP pair decline", "MCP pair cancel", "MCP unknown dialect",
+				"MCP list accept", "MCP list empty", "MCP list omit", "MCP list decline", "MCP list cancel",
+				"MCP boolean true", "MCP boolean false", "MCP boolean decline", "MCP boolean cancel", "MCP string false",
 				"stop MCP", "stop MCP wrong ID", "stop MCP duplicate", "stop MCP no terminal", "stop MCP late resolution":
 				if prompt != "MCP no tool" {
 					notice("item/started", map[string]any{
@@ -2017,7 +2210,7 @@ func runFakeCodex() error {
 				}
 				continue
 			}
-			if prompt == "request patch" || prompt == "revised patch" || prompt == "unavailable patch" {
+			if prompt == "request patch" || revisedPatchFixture(prompt) {
 				change := map[string]any{
 					"path": filepath.Join(workspace, "example.txt"),
 					"kind": map[string]string{"type": "add"},
@@ -2042,7 +2235,13 @@ func runFakeCodex() error {
 					}
 				}
 				id := uint64(0)
-				params := map[string]string{"threadId": threadID, "turnId": turnID, "itemId": itemID}
+				params := map[string]any{
+					"threadId": threadID, "turnId": turnID, "itemId": itemID,
+					"startedAtMs": 1710000000000,
+				}
+				if prompt == "conflicting patch" {
+					params["patch"] = "+different change\n"
+				}
 				if err := encoder.Encode(fakeEnvelope{ID: &id, Method: "item/fileChange/requestApproval", Params: params}); err != nil {
 					return err
 				}
@@ -2070,6 +2269,15 @@ func runFakeCodex() error {
 					params["availableDecisions"] = []string{"decline", "cancel"}
 				}
 				_ = encoder.Encode(fakeEnvelope{ID: &id, Method: "item/commandExecution/requestApproval", Params: params})
+				continue
+			}
+			if prompt == "replace diff" {
+				for _, diff := range []string{"+first", "", strings.Repeat("x", 8193), "+hidden\u202e", "+last"} {
+					notice("turn/diff/updated", map[string]string{"threadId": threadID, "turnId": turnID, "diff": diff})
+				}
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", "finished")
+				terminalNotice("completed")
 				continue
 			}
 			if prompt == "stream and steer" {
@@ -2302,7 +2510,7 @@ func runFakeCodex() error {
 				terminalNotice("completed")
 				continue
 			}
-			if (prompt == "restricted approval" || prompt == "revised patch" || prompt == "unavailable patch") && result.Decision == "decline" {
+			if (prompt == "restricted approval" || revisedPatchFixture(prompt)) && result.Decision == "decline" {
 				continue
 			}
 			if prompt == "approval before steer reply" && waitingSteerReply != nil && result.Decision == "accept" {
