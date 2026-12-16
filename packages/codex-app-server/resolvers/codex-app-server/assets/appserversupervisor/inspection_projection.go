@@ -148,11 +148,7 @@ func projectInspectionUsage(raw json.RawMessage) ([]InspectionOption, error) {
 	if !uniqueJSONObjectKeys(raw, "rateLimits") || json.Unmarshal(raw, &response) != nil {
 		return nil, errInspectionResponse
 	}
-	var limits struct {
-		ReachedType string           `json:"rateLimitReachedType"`
-		Primary     *json.RawMessage `json:"primary"`
-		Secondary   *json.RawMessage `json:"secondary"`
-	}
+	var limits accountRateLimits
 	if !uniqueJSONObjectKeys(response.RateLimits, "rateLimitReachedType", "primary", "secondary") ||
 		json.Unmarshal(response.RateLimits, &limits) != nil {
 		return nil, errInspectionResponse
