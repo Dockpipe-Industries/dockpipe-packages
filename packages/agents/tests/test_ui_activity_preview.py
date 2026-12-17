@@ -181,6 +181,14 @@ class ActivityPreviewTests(unittest.TestCase):
             return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}"
 
         self.assertEqual(comparison_path(section("src/🌱 notes")), "src/🌱 notes")
+        # Git terminates unquoted file names containing spaces with one tab.
+        spaced = (
+            "diff --git a/src/my file.py b/src/my file.py\n"
+            "--- a/src/my file.py\t\n+++ b/src/my file.py\t\n"
+            "@@ -1 +1 @@\n-old\n+new\n"
+        )
+        self.assertEqual(comparison_path(spaced), "src/my file.py")
+        self.assertIsNone(comparison_path(spaced.replace("\t\n", "\t\t\n")))
         self.assertEqual(comparison_path(section("added").replace("--- a/added", "--- /dev/null")), "added")
         for path in ("../secret", "/absolute", "dir\\name", "a//b", "a\u202eb", "a\tb", "C:/file"):
             with self.subTest(path=path):
