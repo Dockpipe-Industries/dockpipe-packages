@@ -19,9 +19,16 @@ spec.loader.exec_module(parity)
 
 
 class ParityTests(unittest.TestCase):
+    response_files = (
+        "CommandExecutionRequestApprovalResponse.json",
+        "v1/InitializeResponse.json",
+        "v2/ThreadResumeResponse.json",
+        "v2/TurnSteerResponse.json",
+    )
+
     def make_schema(self, directory, extra_method=None, include_initialize=True, definition_type="string"):
         """Create a tiny synthetic union to test detection, not a vendor schema copy."""
-        for filename in parity.SCHEMA_FILES:
+        for filename in parity.METHOD_FILES + self.response_files:
             names = ["initialize"] if include_initialize else ["other"]
             if extra_method:
                 names.append(extra_method)
@@ -41,7 +48,7 @@ class ParityTests(unittest.TestCase):
             "reference": {"codex_version": "fixture-1"},
             "schema": {
                 name: {"sha256": snapshot.digests[name], "methods": list(snapshot.methods[name])}
-                for name in parity.SCHEMA_FILES
+                for name in snapshot.digests
             },
         }
 
@@ -53,6 +60,39 @@ class ParityTests(unittest.TestCase):
         for row in inventory["protocol"] + inventory["workflows"]:
             if row["status"] == "implemented":
                 self.assertTrue(row["anchors"], row["id"])
+
+    def test_supported_workflows_link_to_production_code_and_tests(self):
+        inventory = parity.load_inventory()
+        for row in inventory["workflows"]:
+            if not row.get("supported_route"):
+                continue
+            with self.subTest(workflow=row["id"]):
+                anchors = row.get("anchors", [])
+                self.assertTrue(any(
+                    "/resolvers/" in item["path"] and not item["path"].endswith("_test.go")
+                    for item in anchors
+                ))
+                self.assertTrue(any(
+                    item["path"].endswith("_test.go")
+                    or ("/tests/" in item["path"] and item.get("symbol", "").startswith("test_"))
+                    for item in anchors
+                ))
+
+    def test_evidence_rejects_empty_or_ambiguous_source_references(self):
+        inventory = parity.load_inventory()
+        row = inventory["workflows"][0]
+        path = row["anchors"][0]["path"]
+        row["anchors"] = [
+            {"path": path},
+            {"path": path, "literal": ""},
+            {"path": path, "symbol": "  "},
+            {"path": path, "symbol": "_send", "literal": "def _send"},
+            {"path": "fixture.go", "symbol": "_send"},
+            {"literal": "def _send"},
+            None,
+        ]
+        errors = parity.check_evidence(inventory)
+        self.assertEqual(errors.count(f"{row['id']}: invalid source anchor"), len(row["anchors"]))
 
     def test_partial_workflows_preserve_local_test_evidence_and_open_gaps(self):
         inventory = parity.load_inventory()
@@ -68,6 +108,74 @@ class ParityTests(unittest.TestCase):
                     and anchor.get("symbol", "").startswith("test_")
                     for anchor in row["anchors"]
                 ))
+
+    def test_native_matrix_covers_every_workflow_without_claiming_execution(self):
+        inventory = parity.load_inventory()
+        report = parity.qualification_report(inventory, schema_checked=False)
+        for row in report["workflows"]:
+            with self.subTest(workflow=row["id"]):
+                self.assertTrue(row["native_check"]["steps"])
+                self.assertTrue(row["native_check"]["failure_cases"])
+                self.assertEqual(row["native_evidence"], "pending")
+        workflows = {row["id"]: row for row in report["workflows"]}
+        self.assertIn("Revert", workflows["desktop:files-diffs"]["native_check"]["steps"])
+        self.assertIn("attributed", workflows["desktop:subagents"]["native_check"]["steps"])
+        self.assertIn("replacement", workflows["desktop:notifications"]["native_check"]["failure_cases"])
+        self.assertNotIn("native_check", inventory["workflows"][0])
+
+    def test_protocol_review_links_resolve_in_both_directions_without_claiming_coverage(self):
+        inventory = parity.load_inventory()
+        report = parity.qualification_report(inventory, schema_checked=False)
+        workflows = {row["id"]: row for row in report["workflows"]}
+        protocol = {row["id"]: row for row in report["protocol"]}
+        for row in report["protocol"]:
+            workflow = workflows[row["review_workflow"]]
+            self.assertIn(row["id"], workflow["related_protocol"])
+            self.assertTrue(workflow["native_check"]["failure_cases"])
+            self.assertEqual(row["native_evidence"], "pending")
+        self.assertEqual(sum(len(row["related_protocol"]) for row in workflows.values()), len(protocol))
+        self.assertEqual(protocol["ClientRequest:command/exec/write"]["status"], "missing")
+        self.assertIn("ClientRequest:command/exec/write", workflows["desktop:tools-terminal"]["related_protocol"])
+        self.assertIn("ServerNotification:turn/diff/updated", workflows["desktop:files-diffs"]["related_protocol"])
+        self.assertIn("ServerRequest:item/fileChange/requestApproval", workflows["desktop:approvals"]["related_protocol"])
+        self.assertNotIn("related_protocol", inventory["workflows"][0])
+
+    def test_protocol_evidence_rejects_swapped_identities_and_invalid_workflows(self):
+        inventory = parity.load_inventory()
+        first, second = inventory["protocol"][:2]
+        first["id"], second["id"] = second["id"], first["id"]
+        first["review_workflow"] = "desktop:removed"
+        second["review_workflow"] = ["desktop:accounts"]
+        inventory["protocol"][2].pop("review_workflow", None)
+        errors = parity.check_evidence(inventory)
+        for row in (first, second):
+            self.assertIn(f"{row['id']}: mismatched protocol identity", errors)
+        for row in inventory["protocol"][:3]:
+            self.assertIn(f"{row['id']}: invalid review workflow", errors)
+
+    def test_workflow_cannot_point_to_another_native_check_or_a_missing_portable_test(self):
+        inventory = parity.load_inventory()
+        row = inventory["workflows"][0]
+        row["test"] = "README.md native matrix: subagents"
+        row["portable_test"] = "packages/agents/tests/test_no_such_route.py"
+        inventory["workflows"][1]["portable_test"] = None
+        errors = parity.check_evidence(inventory)
+        self.assertIn(f"{row['id']}: incorrect native matrix reference", errors)
+        self.assertIn(f"{row['id']}: missing portable test {row['portable_test']}", errors)
+        self.assertIn(f"{inventory['workflows'][1]['id']}: invalid portable test reference", errors)
+
+    def test_native_matrix_rejects_missing_duplicate_or_incomplete_checks(self):
+        workflows = [{"id": "desktop:chat"}, {"id": "cli:resume"}]
+        header = "## Native acceptance matrix\n\n| Workflow IDs | Steps | Failure cases |\n| --- | --- | --- |\n"
+        for rows in (
+            "| chat | Send | Cancel |",
+            "| chat, resume | Send | Cancel |\n| chat | Repeat | Cancel |",
+            "| chat, resume | Send |  |",
+            "| chat, resume || Send | Cancel |",
+            "| chat, resume, obsolete | Send | Cancel |",
+        ):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                parity.native_checks(workflows, header + rows)
 
     def test_report_separates_declarations_from_native_evidence(self):
         inventory = parity.load_inventory()
@@ -286,7 +394,7 @@ class ParityTests(unittest.TestCase):
             baseline = self.baseline(parity.SchemaSnapshot.read(directory))
             self.make_schema(directory, definition_type="integer")
             changes = parity.compare_schema(parity.SchemaSnapshot.read(directory), baseline, "fixture-1")
-            self.assertEqual(len(changes), len(parity.SCHEMA_FILES))
+            self.assertEqual(len(changes), len(baseline["schema"]))
             self.assertTrue(all("schema structure changed" in change for change in changes))
 
     def test_response_only_change_is_detected(self):
@@ -294,7 +402,7 @@ class ParityTests(unittest.TestCase):
             directory = Path(temporary)
             self.make_schema(directory)
             baseline = self.baseline(parity.SchemaSnapshot.read(directory))
-            for filename in parity.RESPONSE_FILES:
+            for filename in self.response_files:
                 with self.subTest(filename=filename):
                     path = directory / filename
                     original = path.read_bytes()
@@ -304,12 +412,51 @@ class ParityTests(unittest.TestCase):
                     self.assertEqual(changes, [f"{filename}: schema structure changed"])
                     path.write_bytes(original)
 
+    def test_new_response_version_and_missing_response_are_both_reported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            self.make_schema(directory)
+            baseline = self.baseline(parity.SchemaSnapshot.read(directory))
+            (directory / "v3").mkdir()
+            (directory / "v2/TurnSteerResponse.json").rename(directory / "v3/TurnSteerResponse.json")
+            (directory / "v3/OtherParams.json").write_text("{}")
+            changes = parity.compare_schema(parity.SchemaSnapshot.read(directory), baseline, "fixture-1")
+            self.assertCountEqual(changes, [
+                "v2/TurnSteerResponse.json: removed schema file",
+                "v3/TurnSteerResponse.json: added schema file",
+            ])
+
+    def test_response_pins_include_both_request_directions_and_initialization(self):
+        schema = parity.load_inventory()["schema"]
+        responses = {name for name in schema if name.endswith("Response.json")}
+        self.assertEqual(len(responses), 97)
+        self.assertTrue(set(self.response_files).issubset(responses))
+        for name in responses:
+            self.assertRegex(schema[name]["sha256"], r"^[a-f0-9]{64}$")
+            self.assertEqual(schema[name]["methods"], [])
+
+    def test_response_directory_and_file_links_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            self.make_schema(directory)
+            try:
+                (directory / "v3").symlink_to(directory / "v2", target_is_directory=True)
+            except OSError:
+                self.skipTest("Creating symbolic links is unavailable")
+            with self.assertRaisesRegex(ValueError, "Invalid schema directory"):
+                parity.SchemaSnapshot.read(directory)
+            (directory / "v3").unlink()
+            (directory / "ExtraResponse.json").symlink_to(directory / "v1/InitializeResponse.json")
+            with self.assertRaisesRegex(ValueError, "Expected regular schema file"):
+                parity.SchemaSnapshot.read(directory)
+
     def test_duplicate_and_malformed_methods_are_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             self.make_schema(directory, extra_method="initialize")
             with self.assertRaisesRegex(ValueError, "Duplicate methods"):
                 parity.SchemaSnapshot.read(directory)
+            self.make_schema(directory)
             (directory / "ClientRequest.json").write_text(json.dumps({"oneOf": []}))
             with self.assertRaisesRegex(ValueError, "Missing method union"):
                 parity.SchemaSnapshot.read(directory)

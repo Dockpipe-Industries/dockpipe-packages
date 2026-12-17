@@ -8,16 +8,28 @@ import (
 	"unicode/utf8"
 )
 
+func TestDeclinedStatusIsLimitedToStableCommandAndPatchCompletion(t *testing.T) {
+	for _, kind := range []string{"commandExecution", "fileChange", "mcpToolCall", "agentMessage", "plan"} {
+		want := kind == "commandExecution" || kind == "fileChange"
+		if validItemCompleted(kind, "declined", true) != want {
+			t.Errorf("unexpected stable completion for %s", kind)
+		}
+		if validItemCompleted(kind, "declined", false) || validItemStarted(kind, "declined") {
+			t.Errorf("accepted declined outside stable completion for %s", kind)
+		}
+	}
+}
+
 func TestTerminalOutputIsPlainBoundedText(t *testing.T) {
 	var text strings.Builder
-	input := strings.Repeat("z", maxTransientToolBytes-1) + "🙂\r\n\x1b\x00\u202e"
+	input := strings.Repeat("z", maxTransientToolBytes-1) + "🙂\r\n\x1b\x00\u202e\rnext"
 	emitTerminal(func(fragment string) {
 		if len(fragment) > maxTransientToolBytes || !utf8.ValidString(fragment) {
 			t.Fatal("invalid terminal frame")
 		}
 		text.WriteString(fragment)
 	}, input)
-	if text.String() != strings.Repeat("z", maxTransientToolBytes-1)+"🙂\n���" {
+	if text.String() != strings.Repeat("z", maxTransientToolBytes-1)+"🙂\n���\nnext" {
 		t.Fatal("terminal formatting controls were not handled safely")
 	}
 }
@@ -51,6 +63,11 @@ func TestTerminalInteractionRequiresMatchingCommand(t *testing.T) {
 		}
 	}
 	s.lifecycle.itemType = "fileChange"
+	s.terminalSink = nil
+	const delta = `{"threadId":"t1","turnId":"u1","itemId":"i1","delta":"private-output"}`
+	if reason := s.handleNotification("item/commandExecution/outputDelta", []byte(delta)); reason != DisconnectUnsupportedEvent {
+		t.Fatalf("command output for a file change without capture: %s", reason)
+	}
 	if reason := s.handleNotification(terminalInteraction, []byte(raw)); reason != DisconnectUnsupportedEvent {
 		t.Fatalf("wrong tool: %s", reason)
 	}

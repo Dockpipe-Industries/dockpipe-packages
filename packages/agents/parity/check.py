@@ -11,15 +11,7 @@ import re
 import sys
 import tarfile
 
-RESPONSE_FILES = (
-    "v2/ModelListResponse.json",
-    "v2/ThreadStartResponse.json",
-    "v2/ThreadListResponse.json",
-    "v2/ThreadReadResponse.json",
-    "v2/ThreadForkResponse.json",
-    "FuzzyFileSearchResponse.json",
-)
-SCHEMA_FILES = RESPONSE_FILES + (
+METHOD_FILES = (
     "ClientRequest.json",
     "ServerRequest.json",
     "ClientNotification.json",
@@ -72,6 +64,26 @@ def has_method_warning(branch, document):
     return False
 
 
+def schema_files(directory: Path):
+    """Inspect the generator's root and version folders without following links."""
+    files = set(METHOD_FILES)
+    folders = [directory]
+    for entry in directory.iterdir():
+        if re.fullmatch(r"v[0-9]+", entry.name):
+            if entry.is_symlink() or not entry.is_dir():
+                raise ValueError(f"Invalid schema directory: {entry.name}")
+            folders.append(entry)
+    for folder in folders:
+        for entry in folder.iterdir():
+            if entry.name.endswith("Response.json"):
+                files.add(entry.relative_to(directory).as_posix())
+    for filename in sorted(files):
+        path = directory / filename
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Expected regular schema file: {filename}")
+        yield filename
+
+
 @dataclass(frozen=True)
 class SchemaSnapshot:
     """Digests and operation names only; no vendor schema payload is retained."""
@@ -86,11 +98,13 @@ class SchemaSnapshot:
         digests = {}
         methods = {}
         warned_methods = set()
-        for filename in SCHEMA_FILES:
+        for filename in schema_files(directory):
             document = json.loads((directory / filename).read_text(encoding="utf-8"))
+            if not isinstance(document, dict):
+                raise ValueError(f"Expected schema object in {filename}")
             canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
             digests[filename] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-            if filename in RESPONSE_FILES:
+            if filename not in METHOD_FILES:
                 methods[filename] = ()
                 continue
             branches = document.get("oneOf")
@@ -125,8 +139,13 @@ def compare_schema(snapshot: SchemaSnapshot, baseline, version: str):
     differences = []
     if version != baseline["reference"]["codex_version"]:
         differences.append("Codex version differs from reviewed reference")
-    for filename in SCHEMA_FILES:
-        expected = baseline["schema"][filename]
+    pins = baseline["schema"]
+    for filename in sorted(snapshot.digests.keys() - pins.keys()):
+        differences.append(f"{filename}: added schema file")
+    for filename in sorted(pins.keys() - snapshot.digests.keys()):
+        differences.append(f"{filename}: removed schema file")
+    for filename in sorted(pins.keys() & snapshot.digests.keys()):
+        expected = pins[filename]
         previous = set(expected["methods"])
         actual = set(snapshot.methods[filename])
         for method in sorted(actual - previous):
@@ -165,13 +184,82 @@ def check_notification_gates(inventory):
     return errors
 
 
+def native_checks(workflows, readme):
+    """Match each desktop and CLI workflow to one manual acceptance check."""
+    section = readme.partition("## Native acceptance matrix\n")[2].split("\n## ", 1)[0]
+    table = section.partition("| Workflow IDs |")[2].splitlines()
+    checks = {}
+    for line in table[2:]:
+        if not line.startswith("|"):
+            break
+        cells = [cell.strip() for cell in line.rstrip()[1:].removesuffix("|").split("|")]
+        if len(cells) != 3 or not all(cells):
+            raise ValueError(f"Incomplete native acceptance check: {line}")
+        names, steps, failure_cases = cells
+        for name in names.split(","):
+            name = name.strip()
+            if name in checks:
+                raise ValueError(f"Duplicate native acceptance check: {name}")
+            checks[name] = {"steps": steps, "failure_cases": failure_cases}
+
+    expected = {row["id"].partition(":")[2] for row in workflows}
+    if expected != checks.keys() or len(expected) != len(workflows):
+        raise ValueError(
+            f"Native matrix mismatch: missing {sorted(expected - checks.keys())}, "
+            f"unexpected {sorted(checks.keys() - expected)}. Workflow names must be unique."
+        )
+    return checks
+
+
+def workflow_checks(inventory, repository_root):
+    readme = repository_root / "packages/agents/parity/README.md"
+    return native_checks(inventory["workflows"], readme.read_text(encoding="utf-8"))
+
+
+def valid_source_anchor(anchor):
+    """Require a source path and one specific lookup within that file."""
+    if not isinstance(anchor, dict):
+        return False
+    if set(anchor) not in ({"path", "literal"}, {"path", "symbol"}):
+        return False
+    if not all(isinstance(value, str) and value.strip() for value in anchor.values()):
+        return False
+    return "symbol" not in anchor or anchor["path"].endswith(".py")
+
+
 def check_evidence(inventory, repository_root=REPOSITORY_ROOT):
     """Verify source anchors still exist; presence never proves runtime behavior."""
     errors = check_notification_gates(inventory)
+    try:
+        workflow_checks(inventory, repository_root)
+    except (ValueError, OSError) as error:
+        errors.append(str(error))
+    for row in inventory["workflows"]:
+        key = row["id"]
+        name = key.partition(":")[2]
+        if row.get("test") != f"README.md native matrix: {name}":
+            errors.append(f"{key}: incorrect native matrix reference")
+        if "portable_test" in row:
+            filename = row["portable_test"]
+            if not isinstance(filename, str) or not filename.strip():
+                errors.append(f"{key}: invalid portable test reference")
+                continue
+            path = (repository_root / filename).resolve()
+            if not path.is_relative_to(repository_root.resolve()) or not path.is_file():
+                errors.append(f"{key}: missing portable test {row['portable_test']}")
     if inventory["reference"].get("native_ui_parity") != "unqualified":
         errors.append("Native parity requires a reviewed qualification artifact")
     statuses = {"implemented", "missing", "version-gated", "unavailable-upstream"}
+    workflow_ids = {workflow["id"] for workflow in inventory["workflows"]}
+    for row in inventory["protocol"]:
+        direction = row["schema_file"].removesuffix(".json")
+        if row["id"] != f"{direction}:{row['operation']}":
+            errors.append(f"{row['id']}: mismatched protocol identity")
+        workflow = row.get("review_workflow")
+        if not isinstance(workflow, str) or workflow not in workflow_ids:
+            errors.append(f"{row['id']}: invalid review workflow")
     keys = set()
+    source_symbols = {}
     for row in inventory["protocol"] + inventory["workflows"]:
         key = row["id"]
         if key in keys:
@@ -196,20 +284,23 @@ def check_evidence(inventory, repository_root=REPOSITORY_ROOT):
         if row["status"] == "implemented" and not row.get("anchors"):
             errors.append(f"{key}: implemented route has no source anchor")
         for evidence in row.get("anchors", []):
+            if not valid_source_anchor(evidence):
+                errors.append(f"{key}: invalid source anchor")
+                continue
             path = (repository_root / evidence["path"]).resolve()
             if not path.is_relative_to(repository_root.resolve()) or not path.is_file():
                 errors.append(f"{key}: missing source {evidence['path']}")
                 continue
-            content = path.read_text(encoding="utf-8")
             if "symbol" in evidence:
-                tree = ast.parse(content)
-                symbols = {
-                    node.name for node in ast.walk(tree)
-                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-                }
-                if evidence["symbol"] not in symbols:
+                if path not in source_symbols:
+                    tree = ast.parse(path.read_text(encoding="utf-8"))
+                    source_symbols[path] = {
+                        node.name for node in ast.walk(tree)
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    }
+                if evidence["symbol"] not in source_symbols[path]:
                     errors.append(f"{key}: missing symbol {evidence['symbol']}")
-            if "literal" in evidence and evidence["literal"] not in content:
+            if "literal" in evidence and evidence["literal"] not in path.read_text(encoding="utf-8"):
                 errors.append(f"{key}: missing literal {evidence['literal']}")
     protocol = {(row["schema_file"], row["operation"]) for row in inventory["protocol"]}
     expected = {
@@ -286,6 +377,10 @@ def qualification_report(inventory, *, schema_checked, repository_root=REPOSITOR
         descriptors[provider] = declaration
 
     rows = inventory["protocol"] + inventory["workflows"]
+    checks = workflow_checks(inventory, repository_root)
+    related_protocol = {row["id"]: [] for row in inventory["workflows"]}
+    for row in inventory["protocol"]:
+        related_protocol[row["review_workflow"]].append(row["id"])
     counts = {}
     for surface in ("protocol", "desktop", "cli"):
         counts[surface] = dict(Counter(row["status"] for row in rows if row["surface"] == surface))
@@ -298,7 +393,14 @@ def qualification_report(inventory, *, schema_checked, repository_root=REPOSITOR
         "source_status_counts": counts,
         "native_evidence_counts": dict(Counter(row["native_evidence"] for row in rows)),
         "protocol": inventory["protocol"],
-        "workflows": inventory["workflows"],
+        "workflows": [
+            {
+                **row,
+                "native_check": checks[row["id"].partition(":")[2]],
+                "related_protocol": related_protocol[row["id"]],
+            }
+            for row in inventory["workflows"]
+        ],
     }
 
 

@@ -125,6 +125,38 @@ func validNoticePosition(raw json.RawMessage) bool {
 		json.Unmarshal(fields["column"], &column) == nil && column != nil
 }
 
+func (s *Supervisor) handleWindowsSetupNotice(raw json.RawMessage) DisconnectReason {
+	var notice struct {
+		Mode    *string `json:"mode"`
+		Success *bool   `json:"success"`
+		Error   *string `json:"error"`
+	}
+	if _, ok := objectFields(raw, "mode", "success", "error"); !ok ||
+		json.Unmarshal(raw, &notice) != nil || notice.Mode == nil || notice.Success == nil {
+		return DisconnectMalformedEnvelope
+	}
+	if *notice.Mode != "elevated" && *notice.Mode != "unelevated" {
+		return DisconnectUnsupportedSchema
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result, previous := &s.windowsSetupFailure, &s.windowsSetupSuccess
+	if *notice.Success {
+		result, previous = previous, result
+	}
+	// Before the first turn, retain only the latest result. A provider
+	// report never establishes readiness or changes the session policy.
+	if *previous == noticePending {
+		*previous = noticeUnseen
+	}
+	if *result == noticeUnseen {
+		*result = noticePending
+		s.publishConfigurationNoticesLocked()
+	}
+	return ""
+}
+
 func (s *Supervisor) handleConfigurationNotice(method string, raw json.RawMessage) DisconnectReason {
 	if reason := validateConfigurationNotice(method, raw); reason != "" {
 		return reason
@@ -150,7 +182,71 @@ func (s *Supervisor) handleConfigurationNotice(method string, raw json.RawMessag
 	return ""
 }
 
+// Remote status belongs to the server process. Keep only fixed display labels,
+// never the native host, installation or environment identity.
+type remoteStatusNotice struct {
+	current string
+	shown   string
+	count   int
+}
+
+func (s *Supervisor) handleRemoteStatus(raw json.RawMessage) DisconnectReason {
+	var notice struct {
+		Status         *string `json:"status"`
+		ServerName     *string `json:"serverName"`
+		InstallationID *string `json:"installationId"`
+		EnvironmentID  *string `json:"environmentId"`
+	}
+	if _, ok := objectFields(raw, "status", "serverName", "installationId", "environmentId"); !ok ||
+		json.Unmarshal(raw, &notice) != nil || notice.Status == nil ||
+		notice.ServerName == nil || notice.InstallationID == nil {
+		return DisconnectMalformedEnvelope
+	}
+	var label string
+	switch *notice.Status {
+	case "disabled":
+		label = "Disabled"
+	case "connecting":
+		label = "Connecting"
+	case "connected":
+		label = "Connected"
+	case "errored":
+		label = "Connection error"
+	default:
+		return DisconnectUnsupportedSchema
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.remoteStatus.current = label
+	s.publishRemoteStatusLocked()
+	return ""
+}
+
+func (s *Supervisor) publishRemoteStatusLocked() {
+	status := &s.remoteStatus
+	if !s.lifecycle.active || s.state == providersession.StateDisconnected || s.activitySink == nil ||
+		status.current == "" || status.current == status.shown {
+		return
+	}
+	// Avoid adding a disabled banner to every local chat.
+	if status.current == "Disabled" && status.shown == "" {
+		return
+	}
+	const limit = 8
+	if status.count > limit {
+		return
+	}
+	status.shown = status.current
+	status.count++
+	message := "Codex remote control · " + status.shown
+	if status.count > limit {
+		message = "Codex remote control · Further status changes hidden"
+	}
+	s.publishTransientUpdateLocked(TransientActivity{Tool: message})
+}
+
 func (s *Supervisor) publishConfigurationNoticesLocked() {
+	s.publishRemoteStatusLocked()
 	if !s.lifecycle.active || s.state == providersession.StateDisconnected || s.activitySink == nil {
 		return
 	}
@@ -161,6 +257,14 @@ func (s *Supervisor) publishConfigurationNoticesLocked() {
 	if s.sessionWarning == noticePending {
 		s.sessionWarning = noticePublished
 		s.publishTransientUpdateLocked(TransientActivity{Tool: "Codex session warning · Details kept private"})
+	}
+	if s.windowsSetupSuccess == noticePending {
+		s.windowsSetupSuccess = noticePublished
+		s.publishTransientUpdateLocked(TransientActivity{Tool: "Codex reported Windows sandbox setup succeeded · Check readiness"})
+	}
+	if s.windowsSetupFailure == noticePending {
+		s.windowsSetupFailure = noticePublished
+		s.publishTransientUpdateLocked(TransientActivity{Tool: "Codex reported Windows sandbox setup failed · Check readiness"})
 	}
 	if s.windowsWarning == noticePending {
 		s.windowsWarning = noticePublished

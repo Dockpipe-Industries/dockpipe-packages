@@ -36,6 +36,9 @@ func inspect(parent context.Context,
 	case errors.Is(err, appserversupervisor.ErrInspectionCursor):
 		return terminal("failure", "The Codex inspection cursor is invalid or stale.")
 	case errors.Is(err, appserversupervisor.ErrInspectionNeedsAccount):
+		if request.Section == appserversupervisor.InspectWorkspaceMessages {
+			return terminal("failure", "Workspace messages require an existing ChatGPT sign-in.")
+		}
 		return terminal("failure", "Codex usage is available with an existing ChatGPT sign-in.")
 	default:
 		return terminal("failure", "Codex could not inspect the requested section.")

@@ -30,6 +30,7 @@ const (
 	globalWarningNotification       = "warning"
 	guardianWarningNotification     = "guardianWarning"
 	windowsWarningNotification      = "windows/worldWritableWarning"
+	windowsSetupNotification        = "windowsSandbox/setupCompleted"
 	accountRateLimitsNotification   = "account/rateLimits/updated"
 	skillsChangedNotification       = "skills/changed"
 	willRepeatField                 = "will" + "Re" + "try"
@@ -151,7 +152,11 @@ func (c *protocolClient) respond(ctx context.Context, id uint64, result map[stri
 func (c *protocolClient) initialize(parent context.Context, deadline time.Duration, config InitializationConfig) (InitializationInfo, error) {
 	ctx, cancel := context.WithTimeout(parent, deadline)
 	defer cancel()
-	optOut := []string{remoteControlStatusNotification, threadStartedNotification}
+	var optOut []string
+	if !config.StableWire || !config.ToolProgress || config.inspectionOnly {
+		optOut = append(optOut, remoteControlStatusNotification)
+	}
+	optOut = append(optOut, threadStartedNotification)
 	if !config.Review && !config.ManualCompaction {
 		optOut = append(optOut, turnStartedNotification)
 	}

@@ -34,11 +34,11 @@ type setupResult struct {
 }
 
 type turnPrompt struct {
-	fileReference string
-	skillID       string
-	review        *appserversupervisor.ReviewTarget
-	text          string
-	images        appserversupervisor.InlineImages
+	fileReferences []string
+	skillIDs       []string
+	review         *appserversupervisor.ReviewTarget
+	text           string
+	images         appserversupervisor.InlineImages
 }
 
 type adapter struct {
@@ -95,12 +95,12 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	if err != nil {
 		return terminal("failure", "Invalid Codex adapter request.")
 	}
-	if request.RateLimitAlert && (request.Operation != "start" || request.SkillID != nil || request.Review != nil || request.ForkThread != nil) {
+	if request.RateLimitAlert && (request.Operation != "start" || request.hasSkills() || request.Review != nil || request.ForkThread != nil) {
 		return terminal("failure", "Rate limit alerts require an ordinary prompt.")
 	}
 	var prompt turnPrompt
-	if request.FileReference != nil {
-		prompt.fileReference, err = request.selectedFile(line)
+	if request.FileReference != nil || request.FileReferences != nil {
+		prompt.fileReferences, err = request.selectedFiles(line)
 		if err != nil {
 			return terminal("failure", "Invalid Codex file reference.")
 		}
@@ -137,8 +137,8 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		}
 		prompt.text = request.Prompt
 		prompt.images = images
-		if request.SkillID != nil {
-			prompt.skillID, err = request.selectedSkill(line)
+		if request.hasSkills() {
+			prompt.skillIDs, err = request.selectedSkills(line)
 			if err != nil {
 				return terminal("failure", "Invalid Codex skill selection.")
 			}
@@ -153,7 +153,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		request.Image = nil
 		request.Images = nil
 	case "inspect":
-		if request.ForkPoint != nil || request.ForkAttempt != nil || request.ForkThread != nil || request.SkillID != nil || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
+		if request.ForkPoint != nil || request.ForkAttempt != nil || request.ForkThread != nil || request.hasSkills() || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
 			request.Reasoning != "" || request.ReadOnly || request.ID != "" ||
 			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.Images != nil || request.TerminalOutput {
 			return terminal("failure", "Invalid Codex inspection request.")
@@ -478,10 +478,10 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) (result setupRes
 		turn, err = a.supervisor.StartDetachedReviewWithClaim(ctx, *reviewParent, a.policy, *prompt.review, beforeWrite)
 	} else if prompt.review != nil {
 		turn, err = a.supervisor.StartReviewWithClaim(ctx, thread, a.policy, *prompt.review, beforeWrite)
-	} else if prompt.fileReference != "" {
-		turn, err = a.supervisor.StartFileReferenceTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.fileReference, beforeWrite)
-	} else if prompt.skillID != "" {
-		turn, err = a.supervisor.StartSkillTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.skillID, beforeWrite)
+	} else if len(prompt.fileReferences) > 0 {
+		turn, err = a.supervisor.StartFileReferencesTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.fileReferences, beforeWrite)
+	} else if len(prompt.skillIDs) > 0 {
+		turn, err = a.supervisor.StartSkillsTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.skillIDs, beforeWrite)
 	} else {
 		turn, err = a.supervisor.StartPromptImagesTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.images, beforeWrite)
 	}
@@ -750,6 +750,8 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 					completed = terminal("unknown", "The turn outcome could not be confirmed.")
 				case cancelRequested:
 					completed = terminal("cancelled", "")
+				case errors.Is(result.err, appserversupervisor.ErrReadOnlyVersion):
+					completed = terminal("failure", appserversupervisor.ErrReadOnlyVersion.Error())
 				case errors.Is(result.err, appserversupervisor.ErrFileReferenceUnavailable):
 					completed = terminal("failure", "The selected file reference could not be verified. Select the file again.")
 				case errors.Is(result.err, appserversupervisor.ErrSkillUnavailable):
@@ -895,10 +897,15 @@ func drainStopHandoff(events <-chan providersession.Event,
 
 func disconnectedTurn(reason string, cancelRequested bool, automaticDenialReason string) outputMessage {
 	switch appserversupervisor.DisconnectReason(reason) {
+	case appserversupervisor.DisconnectEventOrdering:
+		return terminal("unknown", "Agents received Codex updates in an unsupported event order and disconnected before confirming the turn outcome. Check the original thread and workspace before retrying.")
 	case appserversupervisor.DisconnectModelRerouted:
 		return terminal("unknown", "Codex reported a model routing change. The turn outcome is unknown. Check the original thread and workspace before retrying.")
 	case appserversupervisor.DisconnectAccountNotice:
 		return terminal("unknown", "Codex sent an account notice. The turn outcome is unknown. Check Provider catalog → Account and the original thread before retrying.")
+	case appserversupervisor.DisconnectNativeDelegation:
+		return terminal("unknown", "Codex reported native subagent activity. The resolver disconnected because native delegation is disabled. "+
+			"The turn outcome is unknown. Check the original thread and workspace before retrying. Review each worker’s task and access separately.")
 	case appserversupervisor.DisconnectThreadClosed:
 		return terminal("unknown", "Codex reported that this thread closed. The turn outcome is unknown. Check the original thread before retrying.")
 	case appserversupervisor.DisconnectThreadDeleted:

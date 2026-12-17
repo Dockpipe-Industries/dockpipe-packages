@@ -30,7 +30,9 @@ type inputMessage struct {
 	goalChange     *appserversupervisor.ThreadGoalChange
 	skillSetting   *appserversupervisor.SkillSettingRequest
 	SkillID        json.RawMessage `json:"skill_id,omitempty"`
+	SkillIDs       json.RawMessage `json:"skill_ids,omitempty"`
 	FileReference  json.RawMessage `json:"file_reference,omitempty"`
+	FileReferences json.RawMessage `json:"file_references,omitempty"`
 	Review         json.RawMessage `json:"review,omitempty"`
 	Version        int             `json:"v"`
 	Operation      string          `json:"op"`
@@ -86,54 +88,85 @@ func (message inputMessage) validImageSteer(line []byte) bool {
 }
 
 func (message inputMessage) invalidControlPayload() bool {
-	if message.FileReference != nil {
+	if message.FileReference != nil || message.FileReferences != nil {
 		return true
 	}
-	return message.ForkPoint != nil || message.ForkAttempt != nil || message.ForkThread != nil || message.SkillID != nil || message.Review != nil || message.Image != nil || message.Images != nil || message.TerminalOutput || message.RateLimitAlert ||
+	return message.ForkPoint != nil || message.ForkAttempt != nil || message.ForkThread != nil || message.hasSkills() || message.Review != nil || message.Image != nil || message.Images != nil || message.TerminalOutput || message.RateLimitAlert ||
 		message.Search != nil || message.Cursor != nil || message.Thread != "" ||
 		message.QuestionForms || (message.Answers != nil && message.Operation != "answer")
 }
 
-// A skill selection belongs to exactly one ordinary text turn. Accept only
-// the reviewed opaque ID and reject duplicate keys and case-folded aliases.
-func (message inputMessage) selectedSkill(line []byte) (string, error) {
+func (message inputMessage) hasSkills() bool {
+	return message.SkillID != nil || message.SkillIDs != nil
+}
+
+// A selection belongs to one ordinary text turn. Reject duplicate keys,
+// case-folded aliases and ambiguous combinations of single and list input.
+func (message inputMessage) selectedSkills(line []byte) ([]string, error) {
 	fields, err := uniqueRequestFields(line)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	for key := range fields {
 		switch key {
-		case "v", "op", "prompt", "read_only", "model", "reasoning", "state_dir", "thread", "question_forms", "skill_id":
+		case "v", "op", "prompt", "read_only", "model", "reasoning", "state_dir", "thread", "question_forms", "skill_id", "skill_ids":
 		default:
-			return "", errors.New("unexpected skill request field")
+			return nil, errors.New("unexpected skill request field")
 		}
 	}
-	var id string
-	if message.Operation != "start" || json.Unmarshal(message.SkillID, &id) != nil || !skillIdentifier.MatchString(id) {
-		return "", errors.New("invalid skill selection")
+	if message.Operation != "start" || (message.SkillID != nil && message.SkillIDs != nil) {
+		return nil, errors.New("invalid skill request")
 	}
-	return id, nil
+	var ids []string
+	if message.SkillID != nil {
+		var id string
+		if json.Unmarshal(message.SkillID, &id) != nil {
+			return nil, errors.New("invalid skill selection")
+		}
+		ids = []string{id}
+	} else if json.Unmarshal(message.SkillIDs, &ids) != nil || len(ids) < 2 || len(ids) > appserversupervisor.MaxTurnSkills {
+		return nil, errors.New("invalid skill list")
+	}
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if seen[id] || !skillIdentifier.MatchString(id) {
+			return nil, errors.New("invalid or repeated skill")
+		}
+		seen[id] = true
+	}
+	return ids, nil
 }
 
-func (message inputMessage) selectedFile(line []byte) (string, error) {
+func (message inputMessage) selectedFiles(line []byte) ([]string, error) {
 	fields, err := uniqueRequestFields(line)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	for key := range fields {
 		switch key {
 		case "v", "op", "prompt", "read_only", "model", "reasoning", "state_dir", "thread", "question_forms",
-			"rate_limit_alert", "file_reference":
+			"rate_limit_alert", "file_reference", "file_references":
 		default:
-			return "", errors.New("unexpected file reference field")
+			return nil, errors.New("unexpected file reference field")
 		}
 	}
-	var path string
-	if message.Operation != "start" || json.Unmarshal(message.FileReference, &path) != nil ||
-		path == "" || !strings.HasSuffix(message.Prompt, "\n\n@"+path) {
-		return "", errors.New("invalid file reference")
+	if message.Operation != "start" || (message.FileReference == nil) == (message.FileReferences == nil) {
+		return nil, errors.New("expected a single file reference or a list")
 	}
-	return path, nil
+	var paths []string
+	if message.FileReference != nil {
+		var path string
+		if json.Unmarshal(message.FileReference, &path) != nil {
+			return nil, errors.New("invalid file reference")
+		}
+		paths = []string{path}
+	} else if json.Unmarshal(message.FileReferences, &paths) != nil || len(paths) < 2 {
+		return nil, errors.New("invalid file reference list")
+	}
+	if !appserversupervisor.ValidFileReferences(message.Prompt, paths) {
+		return nil, errors.New("invalid file references")
+	}
+	return paths, nil
 }
 
 func (message inputMessage) inlineImages() (appserversupervisor.InlineImages, error) {

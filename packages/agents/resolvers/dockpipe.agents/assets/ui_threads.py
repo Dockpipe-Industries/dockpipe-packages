@@ -1,6 +1,6 @@
 """Searchable navigation for current and archived workspace conversations."""
 
-from PySide6.QtCore import QEvent, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import QCheckBox, QLineEdit, QListWidget, QListWidgetItem
 from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
 
@@ -31,12 +31,23 @@ class ThreadSidebar(QWidget):
         new.clicked.connect(self.create.emit)
         layout.addWidget(new)
 
+        self._request_count = 0
+        self.workspace_request = QPushButton()
+        self.workspace_request.hide()
+        layout.addWidget(self.workspace_request)
+
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search chats")
         self.search.setAccessibleName("Search conversations")
         self.search.setClearButtonEnabled(True)
-        self.search.setToolTip("Use Up or Down to choose a match, then Enter to open it.")
+        hint = (
+            "Search titles or providers. Start with is:draft to find saved drafts. "
+            "Use Up or Down to choose a match, then Enter to open it."
+        )
+        self.search.setToolTip(hint)
+        self.search.setAccessibleDescription(hint)
         self.search.installEventFilter(self)
+        self.workspace_request.installEventFilter(self)
         self.search.textChanged.connect(self._clear_target)
         self.search.textChanged.connect(self._refresh)
         layout.addWidget(self.search)
@@ -53,6 +64,25 @@ class ThreadSidebar(QWidget):
         self.empty = plain_label("", "muted")
         self.empty.setWordWrap(True)
         layout.addWidget(self.empty)
+
+    def set_request_count(self, count):
+        self._request_count = count
+        self.workspace_request.setVisible(bool(count))
+        self._fit_request_label()
+
+    def _fit_request_label(self):
+        count = self._request_count
+        button = self.workspace_request
+        if not count:
+            return
+        label = f"Next request ({count})" if count > 1 else "Find request"
+        button.setAccessibleName(label)
+        button.setText(label)
+        # Keep the action readable when the splitter returns to minimum width.
+        margins = self.layout().contentsMargins()
+        available = self.minimumWidth() - margins.left() - margins.right()
+        if button.minimumSizeHint().width() > available:
+            button.setText(f"{count} waiting")
 
     def set_threads(self, conversations, providers, active):
         """Refresh session navigation from the current workspace."""
@@ -71,6 +101,9 @@ class ThreadSidebar(QWidget):
                 self.list.scrollToItem(selected)
 
     def eventFilter(self, watched, event):
+        if watched is self.workspace_request and event.type() == QEvent.Type.FontChange:
+            # QPushButton updates its cached size after this event filter.
+            QTimer.singleShot(0, self, self._fit_request_label)
         if watched is self.search and event.type() == QEvent.Type.FocusOut:
             self._clear_target()
         return super().eventFilter(watched, event)
@@ -119,22 +152,33 @@ class ThreadSidebar(QWidget):
 
     def _refresh(self, *_):
         query = self.search.text().strip().casefold()
+        terms = query.split(maxsplit=1)
+        drafts_only = bool(terms) and terms[0] == "is:draft"
+        if drafts_only:
+            query = terms[1] if len(terms) > 1 else ""
         rows = []
         for item in sorted(self._conversations, key=lambda entry: entry.get("updated", 0), reverse=True):
             if item.get("archived") and not self.archived.isChecked() and item["id"] != self._active:
                 continue
 
+            has_draft = item.get("has_draft", bool(item.get("draft")))
+            if drafts_only and not has_draft:
+                continue
             name = provider_name(self._providers, item.get("lead"))
             title = item.get("title") or "New conversation"
             if query not in f"{title} {name}".casefold():
                 continue
 
             suffix = " · Archived" if item.get("archived") else ""
+            if has_draft:
+                name = f"Draft · {name}"
             row = (item["id"], f"{title}{suffix}", name)
             rows.append(row)
 
         if not rows:
-            if query:
+            if drafts_only:
+                self.empty.setText("No matching drafts.")
+            elif query:
                 self.empty.setText("No matching chats.")
             elif self._conversations:
                 self.empty.setText("All chats are archived.")

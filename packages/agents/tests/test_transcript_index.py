@@ -47,6 +47,49 @@ class TranscriptIndexTests(unittest.TestCase):
             self.assertEqual(chat["routing_revision"], 2)
             self.assertEqual(chat["draft"], "Saved text")
 
+    def test_dashboard_alert_upgrade_tracks_legacy_commits_and_rollbacks(self):
+        with closing(sqlite3.connect(self.state / "history.sqlite3")) as legacy:
+            legacy.executescript("""
+                CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, updated REAL NOT NULL,
+                    lead TEXT NOT NULL, both INTEGER DEFAULT 0, archived INTEGER DEFAULT 0,
+                    draft TEXT DEFAULT '', models TEXT DEFAULT '{}', reasoning TEXT DEFAULT '{}'
+                );
+                CREATE TABLE runs (
+                    id TEXT PRIMARY KEY, conversation TEXT, provider TEXT, status TEXT,
+                    parent TEXT, objective TEXT, input INTEGER, output INTEGER
+                );
+                INSERT INTO conversations (id,title,updated,lead,archived,draft)
+                VALUES ('a','Visible',1,'fake',0,'keep'), ('b','Hidden',2,'fake',1,'');
+                INSERT INTO runs VALUES ('first','a','fake','unknown','','',1,2);
+                INSERT INTO runs VALUES ('second','b','fake','failure','','',3,4);
+            """)
+            history = History(self.state, owner=False)
+            self.addCleanup(history.db.close)
+
+            def visible():
+                _, runs = history.dashboard_rows(recent=False, show_titles=False)
+                return [run["id"] for run in runs]
+
+            self.assertEqual(visible(), ["first"])
+            legacy.execute("UPDATE conversations SET archived=0 WHERE id='b'")
+            legacy.rollback()
+            self.assertEqual(visible(), ["first"])
+            with legacy:
+                legacy.execute("UPDATE conversations SET archived=0 WHERE id='b'")
+                legacy.execute("UPDATE runs SET status='success' WHERE id='first'")
+                legacy.execute("""
+                    INSERT INTO runs (id,conversation,provider,status,parent,objective)
+                    VALUES ('third','a','fake','failure','','')
+                """)
+            self.assertEqual(visible(), ["third", "second"])
+            with legacy:
+                legacy.execute("UPDATE conversations SET archived=1 WHERE id='b'")
+                legacy.execute("UPDATE runs SET conversation='b' WHERE id='third'")
+                legacy.execute("UPDATE runs SET status='unknown' WHERE id='first'")
+            self.assertEqual(visible(), ["first"])
+            self.assertEqual(history.conversation("a")["draft"], "keep")
+
     def test_legacy_history_and_writer_remain_visible_after_upgrade(self):
         with closing(sqlite3.connect(self.state / "history.sqlite3")) as legacy:
             legacy.executescript("""
@@ -130,6 +173,40 @@ class TranscriptIndexTests(unittest.TestCase):
                 ["Original café", "Newer entry", "Older writer"],
             )
             self.assertEqual(reopened.db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+    def test_latest_plan_seeks_across_tool_output_and_keeps_worker_identity(self):
+        history = History(self.state, owner=False)
+        self.addCleanup(history.db.close)
+        with history.db:
+            for cid in ("c", "other"):
+                history.db.execute(
+                    "INSERT INTO conversations (id,title,updated,lead) VALUES (?,'Chat',0,'codex')", (cid,),
+                )
+            lead = history.add_run("c", "claude", "lead")
+            history.add_run("c", "codex", "first", parent=lead, source="worker")
+            worker = history.add_run("c", "codex", "second", parent=lead, source="worker")
+            other = history.add_run("other", "codex", "private")
+            history.append(worker, "tool", "Plan update\nFirst")
+            history.append(worker, "tool", "Plan update v1\n- [pending] Verify")
+            history.append(lead, "tool", "Plan update\nWrong provider")
+            history.append(other, "tool", "Plan update\nWrong conversation")
+            history.append(worker, "assistant", "Plan update\nWrong role")
+            for _ in range(4001):
+                history.append(worker, "tool", "Progress")
+        first = history.messages("c")[0]
+        self.assertTrue(first["has_earlier"])
+        history.db.set_progress_handler(lambda: 1, 1000)
+        try:
+            plan = history.latest_plan("c")
+        finally:
+            history.db.set_progress_handler(None, 0)
+        self.assertLess(plan["first_sequence"], first["first_sequence"])
+        self.assertEqual(plan["text"], "Plan update v1\n- [pending] Verify")
+        self.assertEqual((plan["run"], plan["parent"], plan["worker_number"]), (worker, lead, 2))
+        self.assertIsNone(history.latest_plan("absent"))
+        with history.db:
+            history.db.execute("INSERT INTO messages (run,role,text) VALUES (?, 'tool', ?)", (worker, "Plan update\nFinal"))
+        self.assertEqual(history.latest_plan("c")["text"], "Plan update\nFinal")
 
     def test_run_pages_seek_past_other_workers_and_require_the_conversation(self):
         history = History(self.state, owner=False)

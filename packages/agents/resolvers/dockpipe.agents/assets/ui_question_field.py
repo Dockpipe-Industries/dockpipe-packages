@@ -49,6 +49,7 @@ class QuestionField(QWidget):
                 layout.addWidget(self.custom_answer)
         if self.choices is None or self.custom_answer is not None:
             self.editor = QPlainTextEdit()
+            self.editor.setTabChangesFocus(True)
             self.editor.setAccessibleName(f"{label} · Answer text")
             self.editor.setPlaceholderText("Answer without including secrets")
             layout.addWidget(self.editor)
@@ -103,6 +104,7 @@ class QuestionField(QWidget):
         """Release the field's private copy without modifying the provider snapshot."""
         if self.custom_answer is not None:
             self.custom_answer.setChecked(False)
+            self.custom_answer.setAccessibleName("")
         if self.choices is not None:
             self.choices.hidePopup()
             self.choices.clear()

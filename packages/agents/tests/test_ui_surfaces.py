@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import call, patch
 import unittest
 from concurrent.futures import Future
+from contextlib import nullcontext
 from pathlib import Path
 from textwrap import dedent
 
@@ -18,13 +19,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "resolvers" / "dock
 try:
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QLineEdit, QPlainTextEdit, QPushButton
+    from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QLabel, QLineEdit, QPlainTextEdit, QPushButton
 except ModuleNotFoundError as error:
     if error.name != "PySide6":
         raise
     raise unittest.SkipTest("PySide6 is required for Qt surface tests.") from error
 
-from backend import Backend, PartialStartError, SummaryAvailability, WorkerSettings
+from backend import Backend, DuplicateWorkerError, PartialStartError, ReviewHistory, SummaryAvailability, WorkerSettings
+from worker_budget import WorkerBudget
 from providers import Provider
 from ui_activity import ITEM_DATA
 from ui_common import LIVE_STATUSES
@@ -51,11 +53,26 @@ class FakeBackend:
             "runs": [],
         }
         self.history = {}
+        self.history_root = Path("/history")
+        self.saved_filters = {}
 
-    def dashboard_snapshot(self, *, recent, show_titles):
-        return self.snapshot()
+    def provider_state_dir(self, provider_id):
+        return self.history_root / ("provider-" + provider_id)
 
-    def snapshot(self):
+    def dashboard_filters(self, view):
+        return self.saved_filters.get(view, (None, None))
+
+    def save_dashboard_filters(self, view, provider, activity):
+        self.saved_filters[view] = provider, activity
+
+    def dashboard_snapshot(self, *, recent, show_titles, unchanged_since=None):
+        snapshot = self.snapshot()
+        if recent:
+            for chat in snapshot["conversations"]:
+                chat.setdefault("routing_revision", 0)
+        return snapshot
+
+    def snapshot(self, *, draft_targets=None):
         return copy.deepcopy(self.state)
 
     def take_focus(self, *, strict=False):
@@ -63,7 +80,7 @@ class FakeBackend:
         self.focused = None
         return focused
 
-    def focus(self, conversation_id, run_id="", *, alert_revision=None):
+    def focus(self, conversation_id, run_id="", *, alert_revision=None, widget=None, recent_revision=None):
         self.focused = (conversation_id, run_id)
 
     def messages(self, conversation_id, *, before=None, run_id=None):
@@ -71,6 +88,15 @@ class FakeBackend:
         if run_id is not None:
             rows = [row for row in rows if row["run"] == run_id]
         return copy.deepcopy(rows)
+
+    def latest_plan(self, conversation_id):
+        return None
+
+    def latest_run_plan(self, conversation_id, run_id):
+        return None
+
+    def latest_chat_diff(self, conversation_id):
+        return None
 
     def last_prompt(self, conversation_id):
         return next(
@@ -105,10 +131,10 @@ class FakeBackend:
     def worker_budget_reached(self, conversation_id):
         return conversation_id in self.exhausted_worker_budgets
 
-    def worker_budget_message(self, conversation_id):
+    def delegation_budget(self, conversation_id):
         if self.worker_budget_reached(conversation_id):
-            return "Worker budget reached. Start a new lead turn to delegate again."
-        return ""
+            return WorkerBudget(blocked_reason="Worker budget reached. Start a new lead turn to delegate again.")
+        return WorkerBudget()
 
     def can_summarize(self, conversation_id):
         return any(
@@ -127,51 +153,82 @@ class FakeBackend:
                 return copy.deepcopy(run)
         raise ValueError("Run was deleted.")
 
-    def create(self, *, draft=""):
+    def create(self, *, draft="", lead=None, displayed_default=None, comparison_pair=None):
+        if displayed_default is None:
+            displayed_default = self.state["default_lead"]
         conversation_id = "chat-" + str(len(self.state["conversations"]) + 1)
         self.state["conversations"].append({
             "id": conversation_id,
             "title": "New conversation",
-            "lead": self.state["default_lead"],
+            "lead": displayed_default if lead is None else lead,
             "models": {},
             "reasoning": {},
             "archived": False,
-            "both": False,
+            "both": comparison_pair is not None,
             "draft": draft,
             "updated": 0,
         })
         return conversation_id
 
-    def edit(self, conversation_id, **kwargs):
+    def edit(
+        self, conversation_id, *, expected_route=None, expected_thread=None, expected_draft=None,
+        expected_settings=None, expected_lead_histories=None, **kwargs,
+    ):
         conversation = next(item for item in self.state["conversations"] if item["id"] == conversation_id)
+        if expected_settings is not None and expected_settings != (conversation["models"], conversation["reasoning"]):
+            raise ValueError("The saved model or reasoning changed.")
+        if expected_thread is not None:
+            current = (conversation_id, conversation["title"], conversation.get("routing_revision", 0))
+            if expected_thread != current:
+                raise ValueError("The conversation changed.")
+        if expected_route is not None:
+            actual = (conversation_id, conversation["lead"], conversation.get("routing_revision", 0))
+            if expected_route != actual or conversation["archived"]:
+                raise ValueError("The chat or routing settings changed.")
+        if expected_lead_histories is not None:
+            current = tuple(
+                self.review_history(conversation_id, kwargs["lead"], read_only=mode)
+                for mode in (False, True)
+            )
+            if current != expected_lead_histories:
+                raise ValueError("The incoming lead’s history changed.")
         conversation.update(kwargs)
 
-    def read_only_target(self, cid):
+    def review_history(self, cid, provider, *, read_only=True):
+        chat = next(item for item in self.state["conversations"] if item["id"] == cid)
+        thread = getattr(self, "read_thread", "") if read_only else ""
+        return ReviewHistory(cid, provider, thread, "", chat.get("routing_revision", 0))
+
+    def read_only_target(self, cid, *, capture=False):
         chat = next(item for item in self.state["conversations"] if item["id"] == cid)
         lead = chat["lead"]
         provider = next(item for item in self.state["providers"] if item["id"] == lead)
         return SimpleNamespace(
             provider=SimpleNamespace(id=lead, name=provider["name"], read_only_tools=""),
-            history=SimpleNamespace(thread=getattr(self, "read_thread", "")),
+            workspace=self.state["workspace"],
+            history=SimpleNamespace(thread=getattr(self, "read_thread", ""), latest_run=""),
+            draft=chat["draft"], capture=capture,
             model=chat["models"].get(lead, ""), reasoning=chat["reasoning"].get(lead, ""),
         )
 
     def broadcast_target(self, cid, *, capture):
-        lead = self.read_only_target(cid)
+        lead = self.read_only_target(cid, capture=capture)
         peer = next(item for item in self.state["providers"] if item["id"] != lead.provider.id)
         other = SimpleNamespace(
             provider=SimpleNamespace(id=peer["id"], name=peer["name"], read_only_tools=""),
-            history=SimpleNamespace(thread=getattr(self, "peer_thread", "")), model="", reasoning="",
+            history=SimpleNamespace(thread=getattr(self, "peer_thread", ""), latest_run=""), model="", reasoning="",
         )
         return SimpleNamespace(lead=lead, peer=other, capture=capture)
 
     def send(
         self, conversation_id, prompt, model="", broadcast=False, read_only=False,
-        expected_read_only=None, expected_broadcast=None, expected_lead_route=None,
+        expected_read_only=None, expected_broadcast=None, expected_lead_route=None, capture_output_from=None,
+        expected_draft=None, expected_lead_settings=None, expected_writable_history=None,
     ):
-        if expected_broadcast is not None and expected_broadcast != self.broadcast_target(conversation_id, capture=False):
+        capture = capture_output_from is not None
+        if expected_broadcast is not None and expected_broadcast != self.broadcast_target(conversation_id, capture=capture):
             raise ValueError("Comparison changed.")
-        if expected_read_only is not None and expected_read_only != self.read_only_target(conversation_id):
+        if expected_read_only is not None and expected_read_only != self.read_only_target(conversation_id, capture=capture):
             raise ValueError("Read-only target changed.")
         self.calls.append((conversation_id, prompt, model, broadcast))
         if read_only:
@@ -179,10 +236,24 @@ class FakeBackend:
         self.history.setdefault(conversation_id, []).append({"role": "user", "text": prompt})
         self.edit(conversation_id, draft="")
 
-    def delete(self, conversation_id):
+    def preview_delete(self, conversation_id):
+        return next(chat.copy() for chat in self.state["conversations"] if chat["id"] == conversation_id)
+
+    def delete(self, conversation_id, *, expected=None):
+        if expected is not None and expected != self.preview_delete(conversation_id):
+            raise ValueError("The conversation changed. Review the deletion again.")
         self.state["conversations"] = [
             item for item in self.state["conversations"] if item["id"] != conversation_id
         ]
+
+    def retention_days(self):
+        return self.state.get("retention_days", 30)
+
+    def review_retention(self, days, *, expected_days):
+        if self.retention_days() != expected_days:
+            raise ValueError("The age filter changed.")
+        self.state["retention_days"] = days
+        return self.preview_retention(days)
 
     def preview_retention(self, days):
         return [
@@ -212,16 +283,16 @@ class FakeBackend:
     def set_default_lead(self, provider):
         self.state["default_lead"] = provider
 
-    def cancel(self, run_id):
+    def cancel(self, run_id, *, include_workers=True):
         self.calls.append(("cancel", run_id))
 
-    def decide(self, run_id, approval_id, allow):
+    def decide(self, run_id, approval_id, allow, expected_revision=None):
         self.calls.append(("decide", run_id, approval_id, allow))
 
-    def steer(self, run_id, text):
-        self.calls.append(("steer", run_id, text))
+    def steer(self, run_id, text, expected_revision):
+        self.calls.append(("steer", run_id, text, expected_revision))
 
-    def answer(self, run_id, question_id, *, choice="", text=""):
+    def answer(self, run_id, question_id, *, choice="", text="", expected_revision=None):
         run = next(item for item in self.state["runs"] if item["id"] == run_id)
         if run["status"] != "question" or run.get("question_id") != question_id:
             raise ValueError("This question has expired.")
@@ -311,6 +382,34 @@ class AgentsSurfaceTests(unittest.TestCase):
         QTest.keyClick(search, Qt.Key.Key_Escape)
         self.assertFalse(search.text())
         self.assertTrue(chat.composer.hasFocus())
+
+    def test_draft_search_filters_titles_and_archives_without_showing_private_text(self):
+        origin = self.backend.create()
+        saved = self.backend.create(draft="Private body")
+        archived = self.backend.create(draft="Hidden body")
+        self.backend.edit(origin, title="Orchard without notes")
+        self.backend.edit(saved, title="Orchard")
+        self.backend.edit(archived, title="Orchard archive", archived=True)
+        chat = self.show_view("chat", origin)
+        chat._focus_search()
+        sidebar = chat.sidebar
+        sidebar.search.setText("IS:DRAFT orchard")
+        self.assertEqual(sidebar.list.count(), 1)
+        item = sidebar.list.item(0)
+        self.assertEqual(item.data(ITEM_DATA), saved)
+        self.assertIn("Draft · ", item.text())
+        self.assertNotIn("Private body", item.toolTip())
+        sidebar.search.setText("is:draft Private body")
+        self.assertEqual(sidebar.list.count(), 0)
+        self.assertEqual(sidebar.empty.text(), "No matching drafts.")
+        sidebar.search.setText("is:draft")
+        sidebar.archived.setChecked(True)
+        self.assertEqual(sidebar.list.count(), 2)
+        sidebar.archived.setChecked(False)
+        QTest.keyClick(sidebar.search, Qt.Key.Key_Return)
+        self.assertEqual(chat.conversation_id, saved)
+        self.assertEqual(chat.composer.toPlainText(), "Private body")
+        self.assertEqual(self.backend.calls, [])
 
     def test_keyboard_search_opens_first_match_and_preserves_unsaved_input(self):
         origin = self.backend.create()
@@ -492,16 +591,285 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(self.backend.calls, [])
         self.assertEqual(self.backend.inspections, [])
 
+    def test_first_typing_keeps_displayed_lead_when_workspace_default_changes(self):
+        chat = self.show_view("chat")
+        self.assertEqual(chat.lead.currentData(), "fake")
+        self.backend.set_default_lead("peer")
+        QTest.keyClicks(chat.composer, "For fake only")
+        self.assertEqual(chat._conversation()["lead"], "fake")
+        self.assertEqual(chat.composer.toPlainText(), "For fake only")
+        chat._create_thread()
+        self.assertEqual(chat._conversation()["lead"], "peer")
+        self.assertEqual(self.backend.calls, [])
+
+    def test_first_typing_with_missing_lead_stays_local_after_default_change(self):
+        self.backend.state["default_lead"] = "missing"
+        chat = self.show_view("chat")
+        self.backend.set_default_lead("peer")
+        QTest.keyClicks(chat.composer, "Keep local")
+        self.assertEqual(chat._conversation()["lead"], "missing")
+        self.assertFalse(chat.send.isEnabled())
+        self.assertEqual(chat.composer.toPlainText(), "Keep local")
+        self.assertEqual(self.backend.calls, [])
+
+    def test_welcome_lead_choice_creates_one_unsent_chat_without_changing_default(self):
+        chat = self.show_view("chat")
+        selector = chat.lead
+        for width, height in ((1024, 660), (390, 490)):
+            chat.resize(width, height)
+            QTest.qWait(20)
+            self.assertTrue(selector.isVisible())
+            self.assertTrue(selector.isEnabled())
+            self.assertEqual(selector.currentData(), "fake")
+            self.assertEqual(chat.chat_scroll.horizontalScrollBar().maximum(), 0)
+            self.assertLess(chat.composer_actions.geometry().center().y(), height * 0.7)
+            self.assertEqual(self.backend.state["conversations"], [])
+        selector.setCurrentIndex(selector.findData("peer"))
+        selector.activated.emit(selector.currentIndex())
+        self.app.processEvents()
+        saved, = self.backend.state["conversations"]
+        self.assertEqual(saved["lead"], "peer")
+        self.assertEqual(self.backend.state["default_lead"], "fake")
+        self.assertIs(chat.lead, selector)
+        self.assertEqual(selector.currentData(), "peer")
+        self.assertTrue(chat.composer.hasFocus())
+        self.assertFalse(chat.send.isEnabled())
+        self.assertEqual(self.backend.calls, [])
+        self.assertEqual(self.backend.inspections, [])
+
+    def test_welcome_comparison_creates_only_the_confirmed_draft(self):
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        chat = self.show_view("chat")
+        for width in (1000, 320):
+            chat.resize(width, 510)
+            QTest.qWait(20)
+            self.assertTrue(chat.enable_both.isVisible())
+            self.assertFalse(chat.broadcast.isVisible())
+            self.assertEqual(chat.chat_scroll.horizontalScrollBar().maximum(), 0)
+        with patch.object(chat, "_confirm", return_value=False):
+            chat.enable_both.click()
+        self.assertEqual(self.backend.state["conversations"], [])
+
+        def switch_default(*args):
+            self.backend.state["default_lead"] = "peer"
+            return True
+
+        with patch.object(chat, "_confirm", side_effect=switch_default):
+            chat.enable_both.click()
+        self.assertEqual(self.backend.state["conversations"], [])
+        self.assertEqual(chat.lead.currentData(), "peer")
+        with patch.object(chat, "_confirm", return_value=True) as confirm:
+            chat.enable_both.click()
+        self.assertIn("Peer provider stays the lead", confirm.call_args.args[1])
+        self.assertEqual(len(self.backend.state["conversations"]), 1)
+        self.assertTrue(chat._conversation()["both"])
+        self.assertEqual(chat._conversation()["lead"], "peer")
+        self.assertTrue(chat.composer.hasFocus())
+        self.assertTrue(chat.broadcast.isVisible())
+        self.assertFalse(chat.send.isEnabled())
+        self.assertFalse(self.backend.calls)
+
+    def test_welcome_comparison_expires_when_a_chat_link_arrives(self):
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        chat = self.show_view("chat")
+
+        def open_incoming_chat(*args):
+            identity = self.backend.create(draft="Keep this draft")
+            self.backend.focus(identity)
+            return True
+
+        with patch.object(chat, "_confirm", side_effect=open_incoming_chat):
+            chat.enable_both.click()
+        self.assertEqual(len(self.backend.state["conversations"]), 1)
+        self.assertFalse(chat._conversation()["both"])
+        self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
+        self.assertFalse(self.backend.calls)
+
+    def test_first_draft_offers_comparison_only_with_two_compatible_providers(self):
+        chat = self.show_view("chat")
+        self.assertFalse(chat.enable_both.isVisible())
+        QTest.keyClicks(chat.composer, "Compare these ideas")
+        self.assertFalse(chat.enable_both.isVisible())
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        chat.refresh()
+        for width in (1024, 390):
+            chat.resize(width, 510)
+            QTest.qWait(20)
+            self.assertTrue(chat.enable_both.isVisible())
+            self.assertFalse(chat.broadcast.isVisible())
+            self.assertEqual(chat.chat_scroll.horizontalScrollBar().maximum(), 0)
+        with patch.object(chat, "_confirm", return_value=False) as confirm:
+            chat.enable_both.click()
+        description = confirm.call_args.args[1]
+        self.assertIn("Fake provider", description)
+        self.assertIn("Peer provider", description)
+        self.assertFalse(chat._conversation()["both"])
+        self.assertEqual(chat.composer.toPlainText(), "Compare these ideas")
+
+        def disconnect_peer(*args):
+            self.backend.state["providers"][1]["error"] = "Missing tool"
+            return True
+
+        with patch.object(chat, "_confirm", side_effect=disconnect_peer):
+            chat.enable_both.click()
+        self.assertIn("available providers changed", chat.flash.text())
+        self.assertFalse(chat._conversation()["both"])
+        self.assertFalse(chat.enable_both.isVisible())
+        self.assertFalse(self.backend.calls)
+
+    def test_held_enable_both_cannot_change_a_replacement_chat(self):
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        first = self.backend.create()
+        other = self.backend.create()
+        chat = self.show_view("chat", first)
+        QTest.mousePress(chat.enable_both, Qt.MouseButton.LeftButton)
+        self.assertTrue(chat._open_thread(other))
+        with patch.object(chat, "_confirm", return_value=True) as confirm:
+            QTest.mouseRelease(chat.enable_both, Qt.MouseButton.LeftButton)
+        confirm.assert_not_called()
+        self.assertFalse(chat._conversation()["both"])
+        self.assertFalse(self.backend.calls)
+
+    def test_welcome_and_setup_identify_providers_with_matching_names(self):
+        first, second = self.backend.state["providers"]
+        first["name"] = "Review"
+        second["name"] = "review"
+        chat = self.show_view("chat")
+        self.assertEqual(chat.welcome_hint.text(), "Choose Review (fake) or review (peer) to lead your chat.")
+
+        second["error"] = "Missing tool"
+        chat.refresh()
+        self.assertIn("Chat with Review (fake)", chat.welcome_hint.text())
+        first["error"] = "Update required"
+        chat.refresh()
+        self.assertIn("Review (fake) · Update required", chat.setup.text())
+        self.assertIn("review (peer) · Missing tool", chat.setup.text())
+        self.assertFalse(self.backend.state["conversations"])
+        self.assertFalse(self.backend.calls)
+
+    def test_lead_keys_skip_unavailable_choices_without_changing_the_default(self):
+        broken = {"id": "broken", "name": "Offline", "capabilities": [], "error": "Missing tool"}
+        self.backend.state["providers"].insert(1, broken)
+        chat = self.show_view("chat")
+        model = chat.lead.model()
+        self.assertFalse(model.item(chat.lead.findData("")).isEnabled())
+        self.assertFalse(model.item(chat.lead.findData("broken")).isEnabled())
+        self.assertEqual(chat.lead.currentData(), "fake")
+        QTest.keyClick(chat.lead, Qt.Key.Key_Down)
+        self.assertEqual(chat._conversation()["lead"], "peer")
+        self.assertEqual(self.backend.state["default_lead"], "fake")
+        self.assertEqual(len(self.backend.state["conversations"]), 1)
+
+        with patch.object(chat, "_confirm", return_value=False) as confirm:
+            QTest.keyClick(chat.lead, Qt.Key.Key_Up)
+        confirm.assert_called_once()
+        self.assertEqual(chat.lead.currentData(), "peer")
+        self.assertEqual(chat._conversation()["lead"], "peer")
+        del broken["error"]
+        chat.refresh()
+        self.assertTrue(model.item(chat.lead.findData("broken")).isEnabled())
+        self.assertEqual(chat.lead.currentData(), "peer")
+        self.assertFalse(self.backend.calls)
+
+    def test_welcome_keeps_missing_default_until_an_available_lead_is_chosen(self):
+        self.backend.state["default_lead"] = "missing"
+        self.backend.state["providers"] = self.backend.state["providers"][:1]
+        chat = self.show_view("chat")
+        self.assertEqual(chat.lead.currentData(), "missing")
+        self.assertFalse(chat.lead.model().item(chat.lead.currentIndex()).isEnabled())
+        self.assertIn("unavailable", chat.welcome_hint.text())
+        self.assertTrue(chat.setup_button.isVisible())
+        self.assertTrue(chat.lead.isEnabled())
+        self.assertFalse(self.backend.state["conversations"])
+        QTest.keyClick(chat.lead, Qt.Key.Key_Up)
+        self.assertEqual(chat._conversation()["lead"], "fake")
+        self.assertEqual(self.backend.state["default_lead"], "missing")
+        self.assertFalse(chat.setup_button.isVisible())
+        self.assertFalse(self.backend.calls)
+
     def test_first_click_uses_the_existing_editor_without_creating_a_chat_on_open(self):
         chat = self.show_view("chat")
         self.assertTrue(chat.composer.isVisible())
-        self.assertFalse(chat.new_chat.isVisible())
+        self.assertTrue(chat.new_chat.isVisible())
+        self.assertFalse(chat.sidebar.isVisible())
+        self.assertTrue(chat.composer.hasFocus())
         self.assertFalse(self.backend.state["conversations"])
         QTest.mouseClick(chat.composer.viewport(), Qt.MouseButton.LeftButton)
         self.assertTrue(chat.composer.hasFocus())
         self.assertEqual(len(self.backend.state["conversations"]), 1)
         self.assertFalse(self.backend.calls)
         self.assertFalse(self.backend.inspections)
+
+    def test_first_prompt_is_centered_until_the_first_message(self):
+        chat = self.show_view("chat")
+        chat.resize(1200, 700)
+        self.app.processEvents()
+        box = chat.composer_actions
+        self.assertLessEqual(box.width(), 760)
+        self.assertLess(abs(box.geometry().center().x() - chat.chat_panel.width() / 2), 12)
+        self.assertLess(abs(box.geometry().center().y() - chat.height() / 2), 95)
+        chat.show_threads.click()
+        self.assertTrue(chat.sidebar.isVisible())
+        self.assertFalse(chat.new_chat.isVisible())
+        chat.show_threads.click()
+        chat.composer.setFocus()
+        QTest.keyClicks(chat.composer, "First message")
+        self.app.processEvents()
+        self.assertLess(box.geometry().bottom(), chat.height() - 100)
+        greeting = chat.transcript.greeting
+        bottom = greeting.mapTo(chat.chat_panel, greeting.rect().bottomLeft()).y()
+        self.assertGreater(box.y(), bottom)
+        self.assertLess(box.y() - bottom, 50)
+        QTest.keyClick(chat.composer, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+        self.app.processEvents()
+        self.assertIn("First message", chat.transcript.toPlainText())
+        self.assertGreater(chat.transcript.height(), chat.height() * 0.6)
+        self.assertGreater(box.width(), 760)
+        self.assertLess(chat.height() - box.geometry().bottom(), 24)
+
+    def test_narrow_first_draft_stays_centered_until_send_and_gives_way_to_activity(self):
+        chat = self.show_view("chat")
+        chat.resize(420, 600)
+        QTest.qWait(30)
+        composer = chat.composer
+        before = composer.mapTo(chat, composer.rect().topLeft()).y()
+        composer.setFocus()
+        QTest.keyClicks(composer, "Review this")
+        QTest.qWait(30)
+        after = composer.mapTo(chat, composer.rect().topLeft()).y()
+        self.assertLess(abs(after - before), 65)
+        self.assertTrue(chat.transcript.greeting.isVisible())
+        self.assertTrue(composer.hasFocus())
+        self.assertTrue(chat.send.isEnabled())
+        self.assertEqual(chat.chat_scroll.verticalScrollBar().maximum(), 0)
+        self.assertFalse(self.backend.calls)
+        chat.show_activity.click()
+        self.assertFalse(chat.transcript.greeting.isVisible())
+        chat.show_activity.click()
+        self.assertTrue(chat.transcript.greeting.isVisible())
+        self.assertEqual(composer.draft_text(), "Review this")
+        QTest.keyClick(composer, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+        QTest.qWait(30)
+        self.assertFalse(chat.transcript.greeting.isVisible())
+        self.assertIn("Review this", chat.transcript.toPlainText())
+        self.assertLess(chat.height() - chat.composer_actions.geometry().bottom(), 24)
+
+    def test_unconnected_workspace_keeps_the_draft_and_setup_visible_together(self):
+        self.backend.state["providers"] = []
+        self.backend.state["default_lead"] = ""
+        chat = self.show_view("chat")
+        chat.resize(420, 600)
+        QTest.qWait(30)
+        self.assertLess(chat.composer_actions.geometry().center().y(), 420)
+        self.assertIn("draft", chat.composer.placeholderText().lower())
+        chat.composer.setFocus()
+        QTest.keyClicks(chat.composer, "Keep local")
+        QTest.qWait(30)
+        self.assertLess(chat.composer_actions.geometry().center().y(), 420)
+        self.assertTrue(chat.setup_button.isVisible())
+        self.assertFalse(chat.send.isEnabled())
+        self.assertEqual(chat.composer.draft_text(), "Keep local")
+        self.assertFalse(self.backend.calls)
 
     def test_first_keystroke_starts_one_local_draft_without_sending(self):
         chat = self.show_view("chat")
@@ -515,12 +883,32 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertTrue(chat.send.isEnabled())
         self.assertFalse(self.backend.calls)
 
+    def test_reopened_wrapped_draft_shows_two_full_lines_after_resize(self):
+        from PySide6.QtGui import QTextCursor
+
+        cid = self.backend.create()
+        draft = "Compare two offline notes. Check the same two threads. Keep this private."
+        self.backend.edit(cid, draft=draft)
+        chat = self.show_view("chat", cid)
+        composer = chat.composer
+        for width in (460, 940, 460):
+            with self.subTest(width=width):
+                chat.resize(width, 650)
+                # Allow the responsive controls and viewport to finish reflowing.
+                QTest.qWait(30)
+                self.assertEqual(composer.draft_text(), draft)
+                cursor = composer.textCursor()
+                cursor.movePosition(QTextCursor.MoveOperation.End)
+                self.assertTrue(composer.viewport().rect().contains(composer.cursorRect(cursor)))
+                self.assertEqual(composer.verticalScrollBar().maximum(), 0)
+        self.assertFalse(self.backend.calls)
+
     def test_message_box_grows_with_draft_and_returns_space_to_the_conversation(self):
         chat = self.show_view("chat", self.backend.create())
         chat.resize(966, 516)
         self.app.processEvents()
         self.assertTrue(chat.transcript.greeting.isVisible())
-        self.assertGreater(chat.transcript.height(), chat.height() * 0.6)
+        self.assertLess(chat.composer_actions.geometry().center().y(), chat.height() * 0.7)
         initial = chat.composer.height()
         chat.composer.setPlainText("one\ntwo\nthree")
         self.app.processEvents()
@@ -536,6 +924,7 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.backend.state["providers"] = []
         self.backend.state["default_lead"] = ""
         chat = self.show_view("chat")
+        self.assertFalse(chat.lead.isVisible())
         self.assertTrue(chat.setup_button.isVisible())
         self.assertIn("draft", chat.welcome_title.text())
         chat.show_threads.setChecked(False)
@@ -544,8 +933,42 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertTrue(chat.composer.hasFocus())
         self.assertFalse(chat.send.isEnabled())
         chat.composer.setPlainText("Draft for later")
+        self.assertFalse(chat.lead.isVisible())
+        self.assertFalse(chat.route_controls.isVisible())
+        self.assertTrue(chat.setup_button.isVisible())
         chat.close()
         self.assertEqual(self.backend.state["conversations"][0]["draft"], "Draft for later")
+        self.assertEqual(self.backend.calls, [])
+
+    def test_local_draft_shows_lead_only_for_a_choice_or_saved_destination(self):
+        providers = self.backend.state["providers"]
+        self.backend.state["providers"] = []
+        self.backend.state["default_lead"] = ""
+        cid = self.backend.create(draft="Unsent local draft")
+        chat = self.show_view("chat", cid)
+        chat.resize(460, 650)
+        self.app.processEvents()
+        self.assertFalse(chat.route_controls.isVisible())
+        self.assertTrue(chat.setup_button.isVisible())
+
+        self.backend.state["providers"] = [dict(providers[0], error="Missing tool")]
+        chat.refresh()
+        self.assertFalse(chat.route_controls.isVisible())
+        self.backend.state["providers"] = providers
+        chat.refresh()
+        self.assertTrue(chat.lead.isVisible())
+        self.assertTrue(chat.lead.isEnabled())
+        self.assertEqual(chat.lead.currentData(), "")
+        self.assertFalse(chat.send.isEnabled())
+
+        self.backend.edit(cid, lead="fake")
+        self.backend.state["providers"] = []
+        chat.refresh()
+        self.assertTrue(chat.lead.isVisible())
+        self.assertIn("unavailable", chat.lead.currentText())
+        self.assertFalse(chat.lead.isEnabled())
+        self.assertFalse(chat.send.isEnabled())
+        self.assertEqual(chat.composer.toPlainText(), "Unsent local draft")
         self.assertEqual(self.backend.calls, [])
 
     def test_welcome_reveals_archived_chats_without_opening_or_restoring_them(self):
@@ -581,6 +1004,24 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.close()
         reopened = self.show_view("chat", conversation_id)
         self.assertEqual(reopened.composer.toPlainText(), "Save my next draft")
+
+    def test_primary_send_stops_if_writable_history_or_pending_draft_cannot_be_checked(self):
+        cid = self.backend.create()
+        chat = self.show_view("chat", cid)
+        chat.composer.setPlainText("Keep this unsaved draft")
+        with patch.object(self.backend, "review_history", side_effect=ValueError("History unavailable")):
+            chat.send.click()
+            self.assertIn("History unavailable", chat.flash.text())
+            QTest.keyClick(chat.composer, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+            self.assertIn("History unavailable", chat.flash.text())
+        self.assertFalse(self.backend.calls)
+        with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("database is busy")):
+            chat.send.click()
+        self.assertIn("Draft could not be saved", chat.flash.text())
+        self.assertEqual(chat.composer.draft_text(), "Keep this unsaved draft")
+        self.assertFalse(self.backend.calls)
+        chat.send.click()
+        self.assertEqual(self.backend.calls, [(cid, "Keep this unsaved draft", "", False)])
 
     def test_close_keeps_unsaved_draft_until_retried(self):
         conversation_id = self.backend.create()
@@ -657,6 +1098,114 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(self.backend.state["conversations"][0]["models"], {})
         self.assertEqual(self.backend.calls, [(conversation_id, "Only send with the provider default", "", False)])
 
+    def test_inspect_previous_worker_preserves_draft_and_keeps_writes_paused(self):
+        original = self.backend.create()
+        other = self.backend.create()
+        lead = self.backend.add_run(original, status="success")
+        worker = self.backend.add_run(original, parent=lead["id"], status="unknown", worker_number=1)
+        self.backend.history[original] = [
+            dict(worker, role="user", run=worker["id"], text="Update the fixture"),
+        ]
+        self.backend.state["uncertain_writer"] = worker["id"]
+        self.backend.state["writer_details"] = {
+            "kind": "worker", "conversation": original, "source_run": worker["id"],
+        }
+        chat = self.show_view("chat", other)
+        chat.composer.setPlainText("Keep my draft")
+        self.assertTrue(chat.inspect_writer.isVisible())
+        self.assertTrue(chat.writer_run.isVisible())
+        chat.writer_run.setFocus()
+        QTest.keyClick(chat.writer_run, Qt.Key.Key_Space)
+        self.assertEqual(chat.conversation_id, original)
+        self.assertEqual(chat._run_transcript.run_id, worker["id"])
+        self.assertIn("Update the fixture", chat._run_transcript.transcript.toPlainText())
+        self.assertTrue(chat.confirm_writer.isEnabled())
+        self.assertEqual(self.backend.calls, [])
+
+        chat._open_thread(other)
+        self.assertEqual(chat.composer.toPlainText(), "Keep my draft")
+        self.backend.state["runs"].remove(worker)
+        chat.inspect_writer.trigger()
+        self.assertEqual(chat.conversation_id, other)
+        self.assertIsNone(chat._run_transcript)
+        self.assertTrue(chat.confirm_writer.isEnabled())
+
+    def test_previous_writer_changed_before_opening_the_transcript(self):
+        cid = self.backend.create()
+        run = self.backend.add_run(cid, status="unknown")
+        self.backend.state["uncertain_writer"] = run["id"]
+        self.backend.state["writer_details"] = {"conversation": cid}
+        chat = self.show_view("chat", cid)
+        self.assertTrue(chat.run_panel.select_run(run["id"]))
+        self.assertIn("before retrying", chat.run_panel.details.text())
+        self.backend.state["uncertain_writer"] = "replacement"
+        chat.inspect_writer.trigger()
+        self.assertIsNone(chat._run_transcript)
+        self.assertIn("previous writer changed", chat.flash.text())
+        self.assertEqual(self.backend.calls, [])
+
+    def test_narrow_pause_notice_keeps_setup_and_run_review_accessible_without_providers(self):
+        cid = self.backend.create()
+        run = self.backend.add_run(cid, status="unknown")
+        self.backend.state["uncertain_writer"] = run["id"]
+        self.backend.state["writer_details"] = {"conversation": cid}
+        self.backend.state["providers"] = []
+        chat = self.show_view("chat", cid)
+        chat.resize(320, 650)
+        self.app.processEvents()
+        self.assertTrue(chat.writer_run.isVisible())
+        self.assertTrue(chat.setup_button.isVisible())
+        self.assertGreater(chat.setup.width(), chat.writer_run.width())
+        self.assertLess(chat.writer_run.geometry().bottom(), chat.setup_button.geometry().top())
+        chat.writer_run.click()
+        self.assertEqual(chat._run_transcript.run_id, run["id"])
+        self.assertEqual(self.backend.calls, [])
+
+    def test_pause_notice_cannot_follow_a_replacement_writer_during_click(self):
+        original = self.backend.create()
+        other = self.backend.create()
+        first = self.backend.add_run(original, status="unknown")
+        second = self.backend.add_run(other, status="unknown")
+        self.backend.state["uncertain_writer"] = first["id"]
+        self.backend.state["writer_details"] = {"conversation": original}
+        chat = self.show_view("chat", original)
+        chat.composer.setPlainText("Still editing")
+        chat.writer_run.pressed.emit()
+        self.backend.state["uncertain_writer"] = second["id"]
+        self.backend.state["writer_details"] = {"conversation": other}
+        chat.refresh()
+        chat.writer_run.clicked.emit()
+        self.assertIsNone(chat._run_transcript)
+        self.assertEqual(chat.conversation_id, original)
+        self.assertEqual(chat.composer.toPlainText(), "Still editing")
+        self.assertIn("previous writer changed", chat.flash.text())
+        self.assertEqual(self.backend.calls, [])
+        chat.writer_run.click()
+        self.assertEqual(chat._run_transcript.run_id, second["id"])
+        self.assertTrue(chat.confirm_writer.isEnabled())
+
+    def test_interrupted_file_edit_inspects_source_but_confirms_only_the_operation(self):
+        cid = self.backend.create()
+        run = self.backend.add_run(cid, status="success")
+        self.backend.state["uncertain_writer"] = "file-operation"
+        self.backend.state["writer_details"] = {
+            "kind": "file_edit", "conversation": cid, "source_run": run["id"],
+        }
+        chat = self.show_view("chat", cid)
+        self.assertIn("interrupted file edit", chat.setup.text())
+        chat.writer_run.click()
+        self.assertEqual(chat._run_transcript.run_id, run["id"])
+        chat._run_transcript.close()
+        with patch.object(chat, "_confirm", return_value=True) as confirm:
+            chat.confirm_writer.trigger()
+        description = confirm.call_args.args[1]
+        self.assertIn("Dockpipe Files", description)
+        self.assertIn(f"Source run: {run['id']}", description)
+        self.assertNotIn("provider process", description)
+        self.assertEqual(self.backend.calls, [("confirm writer stopped", "file-operation")])
+        self.assertFalse(chat.inspect_writer.isVisible())
+        self.assertFalse(chat.writer_run.isVisible())
+
     def test_releasing_uncertain_writer_requires_explicit_review(self):
         conversation_id = self.backend.create()
         chat = self.show_view("chat", conversation_id)
@@ -674,6 +1223,9 @@ class AgentsSurfaceTests(unittest.TestCase):
             self.assertIn("previous-run-id", confirm.call_args.args[1])
             self.assertIn("have stopped", confirm.call_args.args[1])
             self.assertIn("Provider ID: Unavailable", confirm.call_args.args[1])
+            self.assertIn("unable to resume", confirm.call_args.args[1])
+            self.assertIn("does not resend", confirm.call_args.args[1])
+        self.assertFalse(chat.writer_run.isVisible())
         self.assertEqual(self.backend.calls, [])
 
         self.backend.state["writer_details"] = {
@@ -692,10 +1244,93 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertFalse(chat.confirm_writer.isEnabled())
         self.assertTrue(chat.send.isEnabled())
 
+    def test_dashboard_switch_during_routing_review_cannot_edit_another_chat(self):
+        def switch_chat(*args):
+            self.backend.focus(other)
+            chat.refresh()
+            return True
+
+        for action in ("lead", "dual"):
+            with self.subTest(action=action):
+                original = self.backend.create(draft="Original")
+                other = self.backend.create(draft="Other")
+                chat = self.show_view("chat", original)
+                with patch.object(chat, "_confirm", side_effect=switch_chat):
+                    if action == "lead":
+                        chat._change_lead(chat.lead.findData("peer"))
+                    else:
+                        chat.dual.trigger()
+                self.assertEqual(chat.conversation_id, other)
+                self.assertEqual(chat.composer.toPlainText(), "Other")
+                for saved in self.backend.state["conversations"][-2:]:
+                    self.assertEqual(saved["lead"], "fake")
+                    self.assertFalse(saved["both"])
+                self.assertIn("changed", chat.flash.text())
+                self.assertEqual(self.backend.calls, [])
+
+    def test_handoff_rechecks_incoming_lead_settings_and_availability(self):
+        cid = self.backend.create(draft="Keep my draft")
+        self.backend.edit(cid, models={"peer": "target-model"}, reasoning={"peer": "medium"})
+        self.backend.read_thread = "private-thread"
+        chat = self.show_view("chat", cid)
+
+        def change_model(title, description, action):
+            self.assertIn("target-model", description)
+            self.assertIn("medium", description)
+            self.assertIn("Read-only · Saved thread", description)
+            self.assertIn("Writable · No saved thread", description)
+            self.assertNotIn("private-thread", description)
+            self.assertNotIn("Keep my draft", description)
+            self.backend.edit(cid, models={"peer": "replacement"})
+            return True
+
+        def remove_provider(*args):
+            self.backend.state["providers"][1]["error"] = "Tool unavailable"
+            return True
+
+        for change in (change_model, remove_provider):
+            with patch.object(chat, "_confirm", side_effect=change):
+                chat._change_lead(chat.lead.findData("peer"))
+            self.assertEqual(chat._conversation()["lead"], "fake")
+            self.assertIn("changed", chat.flash.text())
+            self.assertEqual(chat.composer.draft_text(), "Keep my draft")
+            self.assertFalse(self.backend.calls)
+
+    def test_lead_handoff_keeps_pending_text_without_prior_selection_or_history(self):
+        cid = self.backend.create(draft="Original lead only")
+        chat = self.show_view("chat", cid)
+        chat.composer.selectAll()
+        chat.composer.insertPlainText("Current unsaved text")
+        chat.composer.selectAll()
+        chat.composer.insertPlainText("Discarded version")
+        chat.composer.undo()
+        chat.composer.selectAll()
+        document = chat.composer.document()
+        with patch.object(chat, "_confirm", return_value=False):
+            chat._change_lead(chat.lead.findData("peer"))
+        self.assertTrue(document.isUndoAvailable())
+        self.assertTrue(document.isRedoAvailable())
+        self.assertTrue(chat.composer.textCursor().hasSelection())
+        self.assertTrue(chat._draft_pending)
+
+        with patch.object(chat, "_confirm", return_value=True):
+            chat._change_lead(chat.lead.findData("peer"))
+        self.assertEqual(chat.lead.currentData(), "peer")
+        self.assertFalse(chat.composer.textCursor().hasSelection())
+        self.assertFalse(document.isUndoAvailable())
+        self.assertFalse(document.isRedoAvailable())
+        self.assertEqual(chat.composer.draft_text(), "Current unsaved text")
+        self.assertTrue(chat._save_draft())
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Current unsaved text")
+        self.assertFalse(self.backend.calls)
+
     def test_failed_model_save_blocks_thread_switch_and_lead_handoff(self):
         original = self.backend.create()
         other = self.backend.create()
         chat = self.show_view("chat", original)
+        chat.composer.insertPlainText("Current task")
+        chat.composer.selectAll()
+        self.assertTrue(chat._save_draft())
         chat.model.setText("unsaved-model")
         chat._mark_model_dirty("unsaved-model")
         next_lead = chat.lead.findData("peer")
@@ -708,6 +1343,8 @@ class AgentsSurfaceTests(unittest.TestCase):
                 chat._change_lead(next_lead)
             self.assertEqual(chat.lead.currentData(), "fake")
             self.assertEqual(chat.model.text(), "unsaved-model")
+            self.assertTrue(chat.composer.document().isUndoAvailable())
+            self.assertTrue(chat.composer.textCursor().hasSelection())
             self.assertIn("Model could not be saved", chat.flash.text())
 
         with patch.object(chat, "_confirm", return_value=True):
@@ -727,6 +1364,83 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("You · To Fake provider · Read-only", text)
         self.assertIn("Fake provider · Read-only\nFound", text)
         self.assertIn("You · To Fake provider\nChange", text)
+
+    def test_only_confirmed_unsent_prompts_lose_the_recipient_heading(self):
+        cid = self.backend.create()
+        messages = [
+            {"role": "user", "text": "Edit", "provider": "fake", "source": "prompt", "read_only": False},
+            {"role": "user", "text": "Inspect", "provider": "fake", "source": "prompt", "read_only": True},
+        ]
+        self.backend.history[cid] = messages
+        chat = self.show_view("chat", cid)
+        self.assertNotIn("Not sent", chat.transcript.toPlainText())
+
+        self.backend.history[cid] = [dict(messages[0], source="unsent_prompt"), messages[1]]
+        chat.refresh()
+        text = chat.transcript.toPlainText()
+        self.assertIn("Not sent · Fake provider\nEdit", text)
+        self.assertIn("You · To Fake provider · Read-only\nInspect", text)
+        self.assertEqual(text.count("Not sent"), 1)
+        self.assertFalse(self.backend.calls)
+
+    def test_read_only_recovery_tracks_provider_availability_and_selected_run(self):
+        cid = self.backend.create(draft="Leave this here")
+        failed = self.backend.add_run(cid, provider="peer", status="failure", source="prompt", read_only=True)
+        success = self.backend.add_run(cid, status="success", source="prompt", read_only=True)
+        chat = self.show_view("chat", cid)
+        panel = chat.run_panel
+        panel.select_run(failed["id"])
+        self.assertIn("make it the lead", panel.details.text())
+        peer = self.backend.state["providers"][1]
+        peer["capabilities"].remove("read_only")
+        chat.refresh()
+        self.assertIn("no longer offers read-only", panel.details.text())
+        self.backend.state["providers"].remove(peer)
+        chat.refresh()
+        self.assertIn("Provider setup", panel.details.text())
+        self.assertNotIn("Send read-only", panel.details.text())
+        panel.select_run(success["id"])
+        self.assertFalse(panel.details.text())
+        self.assertEqual(chat.composer.draft_text(), "Leave this here")
+        self.assertEqual(self.backend.calls, [])
+
+    def test_failed_prompt_retry_cannot_follow_a_changed_activity_selection(self):
+        cid = self.backend.create(draft="Keep private")
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        failed = self.backend.add_run(cid, status="failure", source="prompt", read_only=True)
+        other = self.backend.add_run(cid, status="success", source="prompt", read_only=False)
+        chat = self.show_view("chat", cid)
+        chat.show_activity.setChecked(True)
+        panel = chat.run_panel
+        panel.select_run(failed["id"])
+        self.assertTrue(panel.retry_text.isVisible())
+        with patch("ui_main.confirm_text") as confirm:
+            QTest.mousePress(panel.retry_text, Qt.MouseButton.LeftButton)
+            self.assertTrue(panel.retry_text.isDown())
+            panel.select_run(other["id"])
+            self.assertFalse(panel.retry_text.isVisible())
+            panel.select_run(failed["id"])
+            QTest.mouseRelease(panel.retry_text, Qt.MouseButton.LeftButton)
+            confirm.assert_not_called()
+
+        target = self.backend.read_only_target(cid)
+        target.source_draft = target.draft
+        target.draft = "Only this text"
+
+        def change_selection(*args):
+            panel.select_run(other["id"])
+            return True
+
+        with (
+            patch.object(self.backend, "read_only_target", return_value=target),
+            patch("ui_main.confirm_text", side_effect=change_selection) as confirm,
+        ):
+            panel.retry_text.setFocus()
+            QTest.keyClick(panel.retry_text, Qt.Key.Key_Space)
+        confirm.assert_called_once()
+        self.assertEqual(confirm.call_args.args[3], "Only this text")
+        self.assertFalse(self.backend.calls)
+        self.assertEqual(chat.composer.draft_text(), "Keep private")
 
     def test_ordinary_read_only_send_reviews_history_and_rechecks_output_choice(self):
         cid = self.backend.create(draft="Inspect only")
@@ -750,6 +1464,7 @@ class AgentsSurfaceTests(unittest.TestCase):
         with patch("ui_main.confirm_text", return_value=False) as confirm:
             chat.read_only_action.trigger()
         self.assertIn("New read-only thread", confirm.call_args.args[2])
+        self.assertIn("Workspace · /workspaces/sample", confirm.call_args.args[2])
         self.assertEqual(confirm.call_args.args[3], "Inspect only")
         self.assertFalse(self.backend.calls)
         self.backend.read_thread = "existing-thread"
@@ -758,6 +1473,25 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("existing-thread", confirm.call_args.args[2])
         self.assertEqual(self.backend.read_only_calls, [cid])
         self.assertEqual(self.backend.calls, [(cid, "Inspect only", "", False)])
+
+    def test_held_read_only_and_comparison_buttons_recheck_message_before_review(self):
+        cid = self.backend.create(draft="First draft")
+        self.backend.edit(cid, both=True)
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        self.backend.state["uncertain_writer"] = "previous-run-id"
+        chat = self.show_view("chat", cid)
+        for button in (chat.send_read_only, chat.broadcast):
+            with self.subTest(button=button.text()), patch("ui_main.confirm_text", return_value=False) as review:
+                self.assertTrue(button.isEnabled())
+                QTest.mousePress(button, Qt.MouseButton.LeftButton)
+                self.assertTrue(button.isDown())
+                chat.composer.insertPlainText("New text ")
+                QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+                review.assert_not_called()
+                self.assertIn("Review the message", chat.flash.text())
+                QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+                review.assert_called_once()
+        self.assertFalse(self.backend.calls)
 
     def test_single_ready_lead_can_send_read_only_while_writes_are_paused(self):
         conversation_id = self.backend.create()
@@ -894,6 +1628,39 @@ class AgentsSurfaceTests(unittest.TestCase):
                 self.assertEqual(chat.composer.toPlainText(), "Keep this")
                 self.assertLess(chat.send.mapTo(chat, chat.send.rect().bottomRight()).y(), chat.height())
 
+    def test_split_fork_shows_full_send_choices_and_capture_notice_at_large_sizes(self):
+        original = self.app.font()
+        self.addCleanup(self.app.setFont, original)
+        for provider, name in zip(self.backend.state["providers"], ("Codex", "Claude")):
+            provider["name"] = name
+            provider["capabilities"].extend(["read_only", "terminal_output"])
+            provider["inspect"] = ["models"]
+        cid = self.backend.create(draft="Keep my fork draft")
+        self.backend.edit(cid, both=True, native_fork_provider="fake", native_fork_mode="read_only")
+        for size in (14, 18, 10):
+            font = self.app.font()
+            font.setPointSize(size)
+            self.app.setFont(font)
+            chat = self.show_view("chat", cid)
+            chat.capture_action.trigger()
+            for width in (380, 540, 810, 420):
+                with self.subTest(size=size, width=width):
+                    chat.resize(width, 620)
+                    QTest.qWait(30)
+                    self.assertEqual(chat.width(), width)
+                    for button in (chat.send, chat.send_read_only, chat.broadcast, chat.capture_output):
+                        self.assertTrue(button.isVisible())
+                        self.assertGreaterEqual(button.width(), button.minimumSizeHint().width(), button.text())
+                        self.assertGreaterEqual(button.height(), button.minimumSizeHint().height(), button.text())
+                        self.assertTrue(chat.rect().contains(button.mapTo(chat, button.rect().bottomRight())))
+                    self.assertEqual(" ".join(chat.send.text().split()), "Send (separate history)…")
+                    self.assertIn("may contain sensitive text", " ".join(chat.capture_output.text().split()))
+                    self.assertTrue(chat.capture_output.isChecked())
+                    self.assertEqual(chat.composer.toPlainText(), "Keep my fork draft")
+                    self.assertEqual(chat.lead.currentData(), "fake")
+            chat.close()
+        self.assertFalse(self.backend.calls)
+
     def test_short_split_preserves_full_send_choices_and_draft_when_browsing_history(self):
         provider = self.backend.state["providers"][0]
         provider["capabilities"].extend(["read_only", "terminal_output"])
@@ -1019,6 +1786,106 @@ class AgentsSurfaceTests(unittest.TestCase):
                 self.assertTrue(viewport.rect().contains(action.mapTo(viewport, action.rect().bottomRight())))
                 scroll.setValue(0)
 
+    def test_large_text_worker_decision_keeps_stop_controls_and_wrapped_usage_reachable(self):
+        original = self.app.font()
+        enlarged = self.app.font()
+        if original.pixelSize() > 0:
+            enlarged.setPixelSize(round(original.pixelSize() * 1.25))
+        else:
+            enlarged.setPointSizeF(original.pointSizeF() * 1.25)
+        self.app.setFont(enlarged)
+        self.addCleanup(self.app.setFont, original)
+        identity = self.backend.create(draft="Keep this")
+        self.backend.edit(identity, both=True)
+        parent = self.backend.add_run(identity)
+        chat = self.show_view("chat", identity)
+        chat.resize(380, 380)
+        chat.show_activity.setChecked(True)
+        self.app.processEvents()
+        self.backend.add_run(
+            identity, provider="peer", parent=parent["id"], status="question",
+            question_id="question", worker_number=8, rate_limit_reached=True,
+            input=110000, output=12345, run_tokens=1234567, cached_input=84256,
+            reasoning_output=5555, context_window=128000, has_command_output=True,
+        )
+        chat.refresh()
+        QTest.qWait(30)
+        panel = chat.run_panel
+        viewport = chat.chat_scroll.viewport()
+        self.assertEqual(chat.chat_scroll.horizontalScrollBar().maximum(), 0)
+        for button in (panel.answer_button, panel.stop, panel.stop_tree):
+            self.assertTrue(button.isVisible())
+            self.assertTrue(viewport.rect().contains(button.mapTo(viewport, button.rect().bottomRight())))
+        scroll = chat.chat_scroll.verticalScrollBar()
+        scroll.setValue(scroll.maximum())
+        label = panel.token_details
+        self.assertIn("1,234,567", label.text())
+        self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
+        output = panel.command_output
+        self.assertTrue(output.isVisible())
+        self.assertTrue(viewport.rect().contains(output.mapTo(viewport, output.rect().topLeft())))
+        self.assertEqual(chat.composer.toPlainText(), "Keep this")
+        self.assertFalse(self.backend.answers)
+
+    def test_run_transcript_answers_its_worker_without_moving_activity(self):
+        identity = self.backend.create(draft="Unsent")
+        worker = self.backend.add_run(
+            identity, parent="lead", worker_number=1, status="question",
+            question_id="same", question_text="Which example?", question_options=[],
+        )
+        chat = self.show_view("chat", identity)
+        chat._open_run_transcript(worker["id"])
+        transcript = chat._run_transcript
+        self.assertTrue(transcript.request_button.isVisible())
+        self.assertEqual(transcript.request_button.text(), "Answer question…")
+        sibling = self.backend.add_run(
+            identity, parent="lead", worker_number=2, status="question",
+            question_id="same", question_text="Which directory?", question_options=[],
+        )
+        chat.refresh()
+        self.assertEqual(chat.run_panel.selected_run_id(), sibling["id"])
+        before_send = []
+
+        def answer():
+            dialog = QApplication.activeModalWidget()
+            try:
+                dialog.editor.setPlainText("The first example.")
+                dialog.review_button.click()
+                before_send.append(list(self.backend.answers))
+                dialog.send_button.click()
+            finally:
+                if QApplication.activeModalWidget() is dialog:
+                    dialog.reject()
+
+        QTimer.singleShot(0, answer)
+        transcript.request_button.click()
+        self.assertEqual(before_send, [[]])
+        self.assertEqual(self.backend.answers, [(worker["id"], "same", "", "The first example.")])
+        self.assertEqual(chat.run_panel.selected_run_id(), sibling["id"])
+        self.assertTrue(transcript.isVisible())
+        self.assertEqual(chat.composer.toPlainText(), "Unsent")
+
+    def test_run_transcript_rejects_a_held_click_on_a_replaced_request(self):
+        identity = self.backend.create()
+        run = self.backend.add_run(identity, status="approval", approval_id="first")
+        chat = self.show_view("chat", identity)
+        chat._open_run_transcript(run["id"])
+        button = chat._run_transcript.request_button
+        self.assertEqual(button.text(), "Review decision…")
+        self.assertFalse(button.autoDefault())
+        with patch.object(chat.run_panel, "_review") as review:
+            button.pressed.emit()
+            run["approval_id"] = "second"
+            chat.refresh()
+            button.clicked.emit()
+            review.assert_not_called()
+            button.click()
+            review.assert_called_once()
+        run.update(status="running", approval_id=None)
+        chat.refresh()
+        self.assertFalse(button.isVisible())
+        self.assertFalse(self.backend.calls)
+
     def test_run_transcript_stays_with_one_worker_across_another_request(self):
         identity = self.backend.create(draft="Unsent")
         other = self.backend.create()
@@ -1045,6 +1912,7 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("Inspect the layout", dialog.transcript.toPlainText())
         self.assertNotIn("Private lead text", dialog.transcript.toPlainText())
 
+        QTest.mousePress(dialog.stop_worker, Qt.MouseButton.LeftButton)
         sibling = self.backend.add_run(
             identity, parent=parent["id"], status="question", question_id="request", worker_number=2,
         )
@@ -1057,9 +1925,36 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertNotIn("Sibling output", dialog.transcript.toPlainText())
         self.assertEqual(chat.composer.toPlainText(), "Unsent")
         self.assertFalse(self.backend.calls)
+        QTest.mouseRelease(dialog.stop_worker, Qt.MouseButton.LeftButton)
+        self.assertEqual(self.backend.calls, [("cancel", worker["id"])])
         chat._open_thread(other)
+        dialog.stop_worker.click()
+        self.assertEqual(self.backend.calls, [("cancel", worker["id"])])
         self.assertIsNone(chat._run_transcript)
         self.assertFalse(dialog.isVisible())
+
+    def test_run_transcript_returns_to_the_worker_in_activity(self):
+        identity = self.backend.create(draft="Unsent")
+        lead = self.backend.add_run(identity)
+        worker = self.backend.add_run(identity, parent=lead["id"], read_only=0)
+        chat = self.show_view("chat", identity)
+        chat._open_run_transcript(worker["id"])
+        dialog = chat._run_transcript
+        self.assertIn("Workspace write", dialog.scope.text())
+        self.assertFalse(dialog.stop_worker.autoDefault())
+        for status in ("running", "question", "approval", "cancelling", "success", "cancelled", "failure"):
+            worker["status"] = status
+            chat.refresh()
+            self.assertEqual(dialog.stop_worker.isVisible(), status in ("running", "question", "approval"))
+        dialog.stop_worker.click()
+        chat.run_panel.select_run(lead["id"])
+        chat.show_activity.setChecked(False)
+        dialog.show_activity.click()
+        self.assertIsNone(chat._run_transcript)
+        self.assertTrue(chat.show_activity.isChecked())
+        self.assertEqual(chat.run_panel.selected_run_id(), worker["id"])
+        self.assertEqual(chat.composer.toPlainText(), "Unsent")
+        self.assertFalse(self.backend.calls)
 
     def test_run_transcript_closes_when_its_run_disappears(self):
         identity = self.backend.create()
@@ -1068,6 +1963,9 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.show_activity.setChecked(True)
         chat.view_run.trigger()
         self.assertTrue(chat._run_transcript.isVisible())
+        self.assertTrue(chat._run_transcript.stop_worker.isHidden())
+        chat._run_transcript.stop_worker.click()
+        self.assertFalse(self.backend.calls)
         self.backend.state["runs"].clear()
         chat.refresh()
         self.assertIsNone(chat._run_transcript)
@@ -1188,6 +2086,95 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(chat.stop.mapTo(chat, chat.stop.rect().topLeft()), stop_position)
         self.assertLess(chat.composer.mapTo(chat, chat.composer.rect().bottomRight()).y(), stop_position.y())
+
+    def test_question_preserves_long_internal_spaces_and_reveals_line_edges(self):
+        from ui_question import _inspectable_text
+
+        answer = "left" + " " * 50000 + "right"
+        self.assertEqual(_inspectable_text(answer), "")
+        self.assertEqual(_inspectable_text(" " + answer + " "), r"\u0020" + answer + r"\u0020")
+
+    def test_streamed_inline_delimiter_clears_previous_fence_state(self):
+        cid = self.backend.create()
+        marker = "`" * 3
+        self.backend.history[cid] = [{"role": "assistant", "provider": "fake", "text": marker + "example"}]
+        transcript = self.show_view("chat", cid).transcript
+        document = transcript.document()
+        cursor = document.find("example")
+        transcript._replies.rehighlight()
+        self.assertEqual(cursor.block().userState(), 3)
+        cursor.insertText("example" + marker + "\nProse")
+        transcript._replies.rehighlight()
+        self.assertEqual(document.find("example").block().userState(), -1)
+        self.assertEqual(document.find("Prose").block().userState(), -1)
+
+    def test_reply_code_follows_streaming_without_changing_text_or_selection(self):
+        cid = self.backend.create()
+        sample = "    print('🌊')\n\n```\n<b>literal</b>\n    return 42"
+        reply = {"role": "assistant", "provider": "fake", "text": "## Example\n````python\n" + sample}
+        rows = self.backend.history[cid] = [reply]
+        chat = self.show_view("chat", cid)
+        transcript = chat.transcript
+        document = transcript.document()
+        passage = document.find("🌊")
+        transcript.setTextCursor(passage)
+        self.assertIsNone(transcript._replies.code_at(passage.block()))
+        reply["text"] += "\n````\nDone"
+        chat.refresh()
+        self.app.processEvents()
+
+        self.assertTrue(transcript.toPlainText().endswith(reply["text"]))
+        self.assertEqual(transcript.textCursor().selectedText(), "🌊")
+        self.assertTrue(document.find("## Example").block().layout().formats())
+        self.assertTrue(passage.block().layout().formats())
+        for word in ("python", "🌊", "literal", "return"):
+            self.assertEqual(transcript._replies.code_at(document.find(word).block()), sample)
+        self.assertEqual(transcript._replies.code_at(document.find("Done").block().previous()), sample)
+        self.assertIsNone(transcript._replies.code_at(document.find("Done").block()))
+
+        reply["text"] = "Ordinary text"
+        chat.refresh()
+        self.app.processEvents()
+        self.assertIsNone(transcript._replies.code_at(document.lastBlock()))
+        self.assertFalse(document.lastBlock().layout().formats())
+
+    def test_reply_code_menu_copies_only_the_sample_without_changing_the_selection(self):
+        from PySide6.QtGui import QContextMenuEvent
+
+        cid = self.backend.create()
+        self.backend.history[cid] = [{"role": "assistant", "text": "Intro\n```py\n  x = 1\n```"}]
+        transcript = self.show_view("chat", cid).transcript
+        passage = transcript.document().find("x = 1")
+        transcript.setTextCursor(passage)
+        point = transcript.cursorRect(passage).center()
+        for reason in (QContextMenuEvent.Reason.Mouse, QContextMenuEvent.Reason.Keyboard):
+            event = QContextMenuEvent(reason, point, transcript.viewport().mapToGlobal(point))
+            menu = transcript.createStandardContextMenu()
+            with (
+                patch.object(transcript, "createStandardContextMenu", return_value=menu),
+                patch.object(menu, "exec", side_effect=lambda pos: menu.actions()[0]),
+                patch("ui_transcript.QApplication") as application,
+            ):
+                transcript.contextMenuEvent(event)
+                self.assertEqual(menu.actions()[0].text(), "Copy code")
+                application.clipboard().setText.assert_called_once_with("  x = 1")
+                self.assertEqual(transcript.textCursor().selectedText(), "x = 1")
+
+    def test_reply_code_never_spans_messages_or_formats_user_and_tool_text(self):
+        cid = self.backend.create()
+        self.backend.history[cid] = [
+            {"role": "assistant", "text": "```\npartial page\n```", "has_earlier": True, "first_sequence": 2},
+            {"role": "assistant", "text": "```py\nunfinished"},
+            {"role": "assistant", "text": "next reply\n```"},
+            {"role": "tool", "text": "```\ncommand\n```"},
+            {"role": "user", "text": "```\nprompt\n```"},
+        ]
+        transcript = self.show_view("chat", cid).transcript
+        for word in ("partial page", "unfinished", "next reply", "command", "prompt"):
+            block = transcript.document().find(word).block()
+            self.assertTrue(block.isValid())
+            self.assertIsNone(transcript._replies.code_at(block))
+        self.assertFalse(transcript.document().find("next reply").block().layout().formats())
 
     def test_chat_prompt_layout_preserves_multiline_selection_across_resize_and_streaming(self):
         cid = self.backend.create()
@@ -1314,6 +2301,76 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.transcript_search.find_next()
         self.assertEqual(transcript.textCursor().selectedText(), "Keep reading")
         self.assertLess(scroll.value(), scroll.maximum())
+
+    def test_chat_header_identifies_the_workspace_before_and_after_starting_a_draft(self):
+        root = Path("/projects") / ("project-" * 12) / "team" / "sample"
+        self.backend.state["workspace"] = str(root)
+        chat = self.show_view("chat")
+        label = chat.workspace_path
+        self.assertTrue(label.isVisible())
+        self.assertEqual(label.text(), str(Path("team") / "sample"))
+        self.assertEqual(label.toolTip(), str(root))
+        self.assertIn(str(root), label.accessibleName())
+        self.assertFalse(chat.conversation_id)
+        self.assertFalse(self.backend.state["runs"])
+
+        QTest.keyClicks(chat.composer, "Keep this draft")
+        self.app.processEvents()
+        self.assertTrue(chat.title.isVisible())
+        self.assertTrue(label.isVisible())
+        self.assertEqual(label.text(), str(Path("team") / "sample"))
+        self.assertEqual(chat.composer.draft_text(), "Keep this draft")
+        self.assertFalse(self.backend.state["runs"])
+
+    def test_workspace_header_keeps_unusual_folder_names_literal_and_on_one_line(self):
+        root = Path("/projects") / "design" / "北極\nsample"
+        self.backend.state["workspace"] = str(root)
+        chat = self.show_view("chat")
+        label = chat.workspace_path
+        self.assertEqual(label.text(), str(Path("design") / "北極\\nsample"))
+        self.assertTrue(label.text().endswith("北極\\nsample"))
+        self.assertEqual(label.toolTip(), str(root).replace("\n", "\\n"))
+        self.assertEqual(label.textFormat(), Qt.TextFormat.PlainText)
+
+    def test_workspace_path_keeps_the_folder_end_in_a_narrow_chat(self):
+        root = Path("/projects") / ("team-" * 40) / "sample"
+        self.backend.state["workspace"] = str(root)
+        cid = self.backend.create(draft="Keep this draft")
+        chat = self.show_view("chat", cid)
+        label = chat.workspace_path
+        for width in (460, 1000, 460):
+            chat.resize(width, 600)
+            self.app.processEvents()
+            self.assertEqual(chat.width(), width)
+            self.assertTrue(label.text().endswith("sample"), label.text())
+            self.assertLessEqual(label.fontMetrics().horizontalAdvance(label.text()), label.width())
+            self.assertEqual(label.toolTip(), str(root))
+            self.assertEqual(chat.composer.draft_text(), "Keep this draft")
+
+    def test_chat_header_fits_the_conversation_pane_and_reuses_settings_menu(self):
+        cid = self.backend.create(draft="Keep this draft")
+        chat = self.show_view("chat", cid)
+        settings = chat.workspace_options
+        menu = settings.menu()
+        compact_label = "⚙" if settings.fontMetrics().inFontUcs4(ord("⚙")) else "Settings"
+        chat.resize(920, 600)
+        self.app.processEvents()
+        self.assertEqual(settings.text(), "Settings")
+        chat.splitter.setSizes([510, 410])
+        self.app.processEvents()
+        self.assertLess(chat.chat_panel.width(), 520)
+        self.assertEqual(settings.text(), compact_label)
+        self.assertEqual(chat.latest_button.text(), "↓")
+        self.assertEqual(settings.accessibleName(), "Workspace settings")
+        self.assertIn(chat.provider_setup, menu.actions())
+        self.assertIs(settings.menu(), menu)
+
+        chat.splitter.setSizes([220, 700])
+        self.app.processEvents()
+        self.assertEqual(settings.text(), "Settings")
+        self.assertEqual(chat.latest_button.text(), "↓ Latest")
+        self.assertIs(settings.menu(), menu)
+        self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
 
     def test_latest_button_tracks_scrolling_and_returns_to_live_replies(self):
         cid = self.backend.create(draft="Do not send")
@@ -1515,14 +2572,17 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.backend.edit(archived, archived=True, title="Archived chat")
         chat = self.show_view("chat")
 
-        with patch("ui_main.QInputDialog.getInt", return_value=(21, True)):
+        with patch("ui_main.QInputDialog.getInt", return_value=(21, True)) as age:
             with patch("ui_main.confirm_text", return_value=False) as reviewed:
                 chat._review_retention()
+                self.assertEqual(age.call_args.kwargs["value"], 30)
+                self.assertEqual(self.backend.retention_days(), 21)
                 self.assertIn("Archived chat", reviewed.call_args.args[3])
                 self.assertEqual(self.backend.calls, [])
 
             with patch("ui_main.confirm_text", return_value=True):
                 chat._review_retention()
+                self.assertEqual(age.call_args.kwargs["value"], 21)
         expected = [{"id": archived, "title": "Archived chat"}]
         self.assertEqual(self.backend.calls, [("purge", 21, expected)])
         self.assertEqual(len(self.backend.state["conversations"]), 1)
@@ -2310,6 +3370,29 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIsNone(chat._catalog)
         self.assertEqual(self.backend.state["conversations"][0]["models"], {})
 
+    def test_workspace_messages_require_explicit_lookup_and_close_on_capability_loss(self):
+        conversation_id = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        chat = self.show_view("chat", conversation_id)
+        action = chat.catalog_actions["workspace_messages"]
+        self.assertFalse(action.isVisible())
+        provider["capabilities"].append("workspace_messages")
+        chat.refresh()
+        self.assertTrue(action.isVisible())
+        self.assertFalse(self.backend.inspections)
+        action.trigger()
+        lead, section, future = self.backend.inspections[-1]
+        self.assertEqual((lead, section), ("fake", "workspace_messages"))
+        future.set_result([{"id": "private", "text": "<b>Notice</b>"}])
+        dialog = chat._catalog
+        dialog.poll_result()
+        self.assertTrue(dialog.details.isReadOnly())
+        self.assertEqual(dialog.details.toPlainText(), "<b>Notice</b>")
+        provider["capabilities"].remove("workspace_messages")
+        chat.refresh()
+        self.assertIsNone(chat._catalog)
+        self.assertFalse(action.isVisible())
+
     def test_account_history_is_opt_in_and_closes_when_capability_disappears(self):
         conversation_id = self.backend.create()
         provider = self.backend.state["providers"][0]
@@ -2360,6 +3443,106 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIsNone(usage.apply)
         self.assertEqual(len(self.backend.inspections), 1)
 
+    def test_chat_usage_is_local_and_keeps_the_draft(self):
+        from history import ChatUsage
+
+        identity = self.backend.create(draft="Keep this draft")
+        reads = []
+        reports = []
+
+        def usage(cid):
+            reads.append(cid)
+            return {"first": ChatUsage(runs=3, workers=1, tokens=1200, token_reports=2, cost_reports=1)}
+
+        def inspect(dialog):
+            editor = dialog.findChild(QPlainTextEdit)
+            reports.append((editor.isReadOnly(), editor.toPlainText()))
+
+        self.backend.chat_usage = usage
+        chat = self.show_view("chat", identity)
+        self.assertEqual(reads, [])
+        with patch("ui_main.QDialog.exec", new=inspect):
+            chat.chat_usage.trigger()
+        self.assertEqual(reads, [identity])
+        (read_only, text), = reports
+        self.assertTrue(read_only)
+        self.assertIn("Workers included · 1", text)
+        self.assertIn("1,200 (2 of 3 reported)", text)
+        self.assertIn("$0.000000 (1 of 3 reported)", text)
+        self.assertNotIn("Keep this draft", text)
+        self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
+        self.assertFalse(self.backend.inspections)
+
+    def test_usage_refresh_replaces_snapshot_once_and_cancels_on_close(self):
+        identity = self.backend.create(draft="Keep this draft")
+        self.backend.state["providers"][0]["inspect"] = ["usage"]
+        chat = self.show_view("chat", identity)
+        chat.catalog_actions["usage"].trigger()
+        usage = chat._catalog
+        self.assertFalse(usage.refresh_usage.isEnabled())
+        self.backend.inspections[0][2].set_result([{"id": "quota-1-primary", "text": "10% remaining"}])
+        usage.poll_result()
+        self.assertIn("10% remaining", usage.details.toPlainText())
+        self.assertTrue(usage.refresh_usage.isEnabled())
+        usage.refresh_usage.setFocus()
+        QTest.keyClick(usage.refresh_usage, Qt.Key.Key_Space)
+        usage.refresh_usage.click()
+        self.assertEqual(len(self.backend.inspections), 2)
+        self.assertEqual(self.backend.inspections[-1][:2], ("fake", "usage"))
+        self.assertFalse(usage.refresh_usage.isEnabled())
+        self.assertEqual(usage.details.toPlainText(), "")
+        self.backend.inspections[-1][2].set_exception(ValueError("private diagnostics"))
+        usage.poll_result()
+        self.assertNotIn("private", usage.status.text())
+        self.assertTrue(usage.refresh_usage.isEnabled())
+        usage.refresh_usage.click()
+        self.backend.inspections[-1][2].set_result([{"id": "primary", "text": "80% remaining"}])
+        usage.poll_result()
+        self.assertEqual(usage.details.toPlainText(), "80% remaining")
+        self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
+        usage.refresh_usage.click()
+        pending = self.backend.inspections[-1][2]
+        usage.reject()
+        self.assertTrue(pending.cancelled())
+        self.assertEqual(len(self.backend.inspections), 4)
+        self.assertFalse(self.backend.calls)
+
+    def test_usage_refresh_rechecks_lead_before_requesting_account_data(self):
+        identity = self.backend.create()
+        for provider in self.backend.state["providers"]:
+            provider["inspect"] = ["usage"]
+        chat = self.show_view("chat", identity)
+        chat.catalog_actions["usage"].trigger()
+        usage = chat._catalog
+        self.backend.inspections[0][2].set_result([])
+        usage.poll_result()
+        self.backend.edit(identity, lead="peer")
+        usage.refresh_usage.click()
+        self.assertIsNone(chat._catalog)
+        self.assertEqual(len(self.backend.inspections), 1)
+
+    def test_usage_refresh_cancelled_when_provider_changes_during_lookup(self):
+        identity = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        provider["inspect"] = ["usage"]
+        chat = self.show_view("chat", identity)
+        chat.catalog_actions["usage"].trigger()
+        usage = chat._catalog
+        self.backend.inspections[0][2].set_result([])
+        usage.poll_result()
+        with patch.object(self.backend, "inspect", side_effect=ValueError("private details")):
+            usage.refresh_usage.click()
+        self.assertTrue(usage.refresh_usage.isEnabled())
+        self.assertIn("Could not refresh", usage.status.text())
+        self.assertNotIn("private", usage.status.text())
+        usage.refresh_usage.click()
+        pending = self.backend.inspections[-1][2]
+        provider["name"] = "Replacement"
+        chat.refresh()
+        self.assertTrue(pending.cancelled())
+        self.assertIsNone(chat._catalog)
+        self.assertEqual(len(self.backend.inspections), 2)
+
     def test_catalog_read_only_and_errors_do_not_print_raw_diagnostics(self):
         conversation_id = self.backend.create()
         self.backend.state["providers"][0]["inspect"] = ["account", "usage"]
@@ -2378,6 +3561,181 @@ class AgentsSurfaceTests(unittest.TestCase):
         usage.poll_result()
         self.assertIn("Could not load", usage.status.text())
         self.assertNotIn("sensitive", usage.status.text())
+
+    def test_tool_activity_groups_only_adjacent_updates_from_the_same_run(self):
+        from PySide6.QtCore import QUrl
+
+        cid = self.backend.create(draft="Unsent")
+        lead = self.backend.add_run(cid, status="success")
+        first = self.backend.add_run(cid, parent=lead["id"], worker_number=1)
+        second = self.backend.add_run(cid, parent=lead["id"], worker_number=2)
+
+        def event(run, text):
+            return dict(run, run=run["id"], role="tool", text=text)
+
+        rows = self.backend.history[cid] = [event(first, "Command · Requested")]
+        chat = self.show_view("chat", cid)
+        transcript = chat.transcript
+        document = transcript.document()
+        first_link = document.find("Worker 1").charFormat().anchorHref()
+        selected = document.find("Requested")
+        transcript.setTextCursor(selected)
+        rows.append(event(first, "Command · Completed"))
+        chat.refresh()
+        self.assertEqual(transcript.textCursor().selectedText(), "Requested")
+        self.assertIn("Command · Requested\nCommand · Completed", transcript.toPlainText())
+        self.assertEqual(document.find("Worker 1").charFormat().anchorHref(), first_link)
+        rows.extend([
+            event(second, "File change · Requested"),
+            event(second, "File change · Failed"),
+            event(first, "Another command"),
+            dict(first, run=first["id"], role="assistant", text="Report"),
+            event(first, "After the reply"),
+            event(lead, "Lead only"),
+        ])
+        chat.refresh()
+        text = transcript.toPlainText()
+        self.assertEqual(text.count("Worker 1 · Tool"), 3)
+        self.assertEqual(text.count("Worker 2 · Tool"), 1)
+        self.assertIn("File change · Requested\nFile change · Failed", text)
+        self.assertFalse(document.find("File change · Failed").charFormat().isAnchor())
+        transcript.anchorClicked.emit(QUrl(first_link))
+        self.assertEqual(chat._run_transcript.run_id, first["id"])
+        self.assertNotIn("File change · Failed", chat._run_transcript.transcript.toPlainText())
+        self.assertEqual(chat.composer.toPlainText(), "Unsent")
+        self.assertFalse(self.backend.calls)
+
+    def test_tool_updates_keep_plan_and_patch_links_separate_during_streaming(self):
+        from PySide6.QtCore import QUrl
+
+        cid = self.backend.create()
+        run = self.backend.add_run(cid, provider="codex")
+        event = dict(run, run=run["id"], role="tool")
+        rows = self.backend.history[cid] = [
+            dict(event, text="First"),
+            dict(event, text="Second"),
+            dict(event, text="Plan update\nRead docs"),
+            dict(event, text="Third"),
+            dict(event, text="Diff update\n" + "+line\n" * 12),
+            dict(event, text="Fourth"),
+        ]
+        chat = self.show_view("chat", cid)
+        transcript = chat.transcript
+        self.assertIn("First\nSecond", transcript.toPlainText())
+        self.assertIn("Review patch", transcript.toPlainText())
+        for searching in (True, False):
+            transcript.set_searching(searching)
+            rows.append(dict(event, text="More"))
+            chat.refresh()
+            self.assertIn("Fourth\nMore", transcript.toPlainText())
+            with patch.object(chat, "_open_activity_previews") as open_preview:
+                for label, index in (("Plan update", 1), ("Diff update", 0)):
+                    link = transcript.document().find(label).charFormat().anchorHref()
+                    transcript.anchorClicked.emit(QUrl(link))
+                    open_preview.assert_called_with(selected=index, run_dialog=None)
+
+    def test_worker_headings_open_the_exact_run_without_linking_message_text(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QTextCursor
+
+        cid = self.backend.create(draft="Keep this")
+        parent = self.backend.add_run(cid, status="success")
+        first = self.backend.add_run(cid, parent=parent["id"], worker_number=1)
+        second = self.backend.add_run(cid, parent=parent["id"], worker_number=2)
+        rows = self.backend.history[cid] = [
+            dict(parent, run=parent["id"], role="user", text="Lead task"),
+            dict(first, run=first["id"], role="user", text="First objective"),
+            dict(second, run=second["id"], role="tool", text="Worker 1 objective · Fake provider"),
+            dict(second, run=second["id"], role="assistant", text="Second result"),
+            dict(first, run=first["id"], role="assistant", text="First"),
+        ]
+        chat = self.show_view("chat", cid)
+        chat.run_panel.select_run(second["id"])
+        transcript = chat.transcript
+        document = transcript.document()
+        self.assertFalse(document.find("You · To").charFormat().isAnchor())
+        objective = document.find("Worker 1 objective")
+        self.assertTrue(objective.charFormat().isAnchor())
+        self.assertFalse(document.find("Worker 1 objective", objective).charFormat().isAnchor())
+        transcript.setFocus()
+        transcript.setTextCursor(objective)
+        QTest.keyClick(transcript, Qt.Key.Key_Return)
+        self.assertEqual(chat._run_transcript.run_id, first["id"])
+        chat._close_run_transcript()
+        tool = document.find("Worker 2 · Tool")
+        self.assertTrue(tool.charFormat().isAnchor())
+        self.assertFalse(tool.charFormat().fontUnderline())
+        self.assertTrue(document.find("Worker 2").charFormat().fontUnderline())
+        transcript.anchorClicked.emit(QUrl(tool.charFormat().anchorHref()))
+        self.assertEqual(chat._run_transcript.run_id, second["id"])
+        chat._close_run_transcript()
+
+        rows[-1]["text"] += " result"
+        chat.refresh()
+        self.assertFalse(document.find("First result").charFormat().isAnchor())
+        label = document.find("Fake provider · Worker 1")
+        link = label.charFormat().anchorHref()
+        self.assertTrue(link)
+        label.setPosition(label.selectionStart() + 2, QTextCursor.MoveMode.MoveAnchor)
+        transcript.setTextCursor(label)
+        transcript.ensureCursorVisible()
+        self.app.processEvents()
+        QTest.mouseClick(transcript.viewport(), Qt.MouseButton.LeftButton, pos=transcript.cursorRect(label).center())
+        dialog = chat._run_transcript
+        self.assertEqual(dialog.run_id, first["id"])
+        self.assertIn("First result", dialog.transcript.toPlainText())
+        self.assertNotIn("Second result", dialog.transcript.toPlainText())
+        self.assertFalse(dialog.transcript.document().find("Worker 1 objective").charFormat().isAnchor())
+        self.assertEqual(chat.run_panel.selected_run_id(), second["id"])
+        chat._close_run_transcript()
+        self.assertEqual(chat.composer.toPlainText(), "Keep this")
+        self.backend.history[cid] = rows[:1]
+        chat.refresh()
+        transcript.anchorClicked.emit(QUrl(link))
+        self.assertIsNone(chat._run_transcript)
+        self.assertFalse(self.backend.calls)
+
+    def test_worker_links_on_earlier_pages_and_search_hits_keep_the_original_run(self):
+        from PySide6.QtCore import QUrl
+
+        cid = self.backend.create(draft="Unsent")
+        worker = self.backend.add_run(cid, parent="lead", worker_number=3, status="success")
+        previous = dict(worker, role="assistant", run=worker["id"], text="Earlier reply", last_sequence=21)
+        current = dict(worker, role="tool", run=worker["id"], text="Done", first_sequence=22, has_earlier=True)
+
+        def page(conversation, *, before=None, run_id=None):
+            if run_id:
+                return [previous, current]
+            return [previous] if before else [current]
+
+        self.backend.messages = page
+        chat = self.show_view("chat", cid)
+        selections = []
+
+        def open_worker():
+            dialog = QApplication.activeModalWidget()
+            try:
+                selections.append(dialog.page.textCursor().selectedText())
+                label = dialog.page.document().find("Worker 3")
+                dialog.page.anchorClicked.emit(QUrl(label.charFormat().anchorHref()))
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+
+        QTimer.singleShot(0, open_worker)
+        chat.transcript.earlier_button.click()
+        self.assertEqual(chat._run_transcript.run_id, worker["id"])
+        chat._close_run_transcript()
+        hit = SimpleNamespace(
+            conversation=cid, run=worker["id"], sequence=21, match="reply", trailing_characters=0,
+            role=previous["role"],
+        )
+        QTimer.singleShot(0, open_worker)
+        self.assertEqual(chat._open_message_match(hit), "")
+        self.assertEqual(chat._run_transcript.run_id, worker["id"])
+        self.assertEqual(selections, ["", "reply"])
+        self.assertEqual(chat.composer.toPlainText(), "Unsent")
+        self.assertFalse(self.backend.calls)
 
     def test_same_provider_workers_keep_dispatch_numbers_when_replies_arrive_in_reverse(self):
         cid = self.backend.create()
@@ -2407,6 +3765,41 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("Worker 2", chat.run_panel.runs.currentItem().text(0))
         active = self.show_view("active")
         self.assertIn("Worker 2", active.activity.topLevelItem(1).text(0))
+
+    @patch.dict(os.environ, DOCKPIPE_SURFACE_LAUNCH_ID="embedded-chat")
+    def test_return_to_dockpipe_menu_and_f6_request_only_the_embedded_launch(self):
+        with patch.object(QApplication, "platformName", return_value="xcb"):
+            chat = self.show_view("chat", self.backend.create())
+        chat.composer.setPlainText("private unsent draft")
+        menu = chat.thread_options.menu()
+        actions = menu.actions()
+        self.assertIs(actions[actions.index(chat.view_terminal) + 1], chat.return_to_host)
+        self.assertIn("Show beside → Terminal", chat.return_to_host.toolTip())
+        self.assertFalse(chat.return_to_host.autoRepeat())
+        with patch("builtins.print") as output:
+            menu.popup(chat.thread_options.mapToGlobal(chat.thread_options.rect().bottomLeft()))
+            QApplication.processEvents()
+            menu.setActiveAction(chat.return_to_host)
+            QTest.keyClick(menu, Qt.Key.Key_Return)
+            output.assert_called_once_with("::dockpipe-focus::embedded-chat", flush=True)
+            self.assertFalse(menu.isVisible())
+
+            output.reset_mock()
+            chat.composer.setFocus()
+            QApplication.processEvents()
+            QTest.keyClick(chat.composer, Qt.Key.Key_F6)
+            output.assert_called_once_with("::dockpipe-focus::embedded-chat", flush=True)
+        self.assertEqual(chat.composer.toPlainText(), "private unsent draft")
+        self.assertEqual(self.backend.calls, [])
+
+    def test_return_to_dockpipe_menu_requires_x11_and_a_valid_launch(self):
+        for platform, launch in (("offscreen", "chat"), ("xcb", ""), ("xcb", "invalid\nmarker")):
+            with self.subTest(platform=platform, launch=launch):
+                with patch.object(QApplication, "platformName", return_value=platform):
+                    with patch.dict(os.environ, DOCKPIPE_SURFACE_LAUNCH_ID=launch):
+                        chat = self.show_view("chat", self.backend.create())
+                self.assertNotIn(chat.return_to_host, chat.thread_options.menu().actions())
+                self.assertIn("Show beside → Terminal", chat.view_terminal.toolTip())
 
     def test_f6_requests_host_focus_without_sending_the_draft(self):
         chat = self.show_view("chat", self.backend.create())
@@ -2551,6 +3944,39 @@ class AgentsSurfaceTests(unittest.TestCase):
         attention.refresh()
         self.assertEqual(attention.activity.topLevelItemCount(), 0)
         self.assertFalse(chat.run_panel.answer_button.isVisible())
+
+    def test_mcp_boolean_review_expires_if_the_option_becomes_text(self):
+        cid = self.backend.create()
+        request = self.backend.add_run(
+            cid,
+            status="question",
+            question_id="compact-request",
+            question_text="MCP server local-tools · Tool format · Field compact. Use compact output?",
+            question_options=[
+                {"id": "a", "label": "Decline request"},
+                {"id": "b", "label": "Cancel request"},
+                {"id": "c", "label": "Send boolean: false"},
+                {"id": "d", "label": "Send boolean: true"},
+            ],
+        )
+        dialog = QuestionDialog("Codex", "Chat", request, None)
+        self.addCleanup(dialog.close)
+        sent = []
+        dialog.answer.connect(lambda choice, text: sent.append((choice, text)))
+        self.assertEqual(dialog.choices.currentIndex(), -1)
+        self.assertFalse(dialog.review_button.isEnabled())
+        dialog.choices.setCurrentIndex(2)
+        dialog.review_button.click()
+        self.assertEqual(dialog.preview.toPlainText(), "Send boolean: false")
+        self.assertTrue(dialog.send_button.isEnabled())
+        self.assertEqual(sent, [])
+
+        request["question_options"][2]["label"] = "Send value: false"
+        self.assertFalse(dialog.verify(request))
+        self.assertFalse(dialog.send_button.isEnabled())
+        self.assertEqual(dialog.preview.toPlainText(), "")
+        dialog.send_button.click()
+        self.assertEqual(sent, [])
 
     def test_question_text_limit_and_confirmed_text_stay_out_of_chat_draft(self):
         conversation_id = self.backend.create()
@@ -2707,6 +4133,61 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertFalse(panel.stop_tree.isVisible())
         self.assertFalse(panel.stop.isVisible())
 
+    def test_activity_stop_run_excludes_a_worker_started_before_refresh(self):
+        identity = self.backend.create()
+        lead = self.backend.add_run(identity)
+        chat = self.show_view("chat", identity)
+        chat.show_activity.setChecked(True)
+        panel = chat.run_panel
+        self.assertTrue(panel.select_run(lead["id"]))
+        with patch.object(self.backend, "cancel") as stop:
+            QTest.mousePress(panel.stop, Qt.MouseButton.LeftButton)
+            self.backend.add_run(identity, parent=lead["id"])
+            QTest.mouseRelease(panel.stop, Qt.MouseButton.LeftButton)
+            stop.assert_called_once_with(lead["id"], include_workers=False)
+            stop.reset_mock()
+            chat.refresh()
+            panel.stop_tree.click()
+            stop.assert_called_once_with(lead["id"])
+
+    def test_activity_presses_expire_across_selection_and_request_round_trips(self):
+        identity = self.backend.create()
+        lead = self.backend.add_run(identity)
+        worker = self.backend.add_run(
+            identity, parent=lead["id"], status="approval", approval_id="edit", has_command_output=True,
+        )
+        chat = self.show_view("chat", identity)
+        chat.show_activity.setChecked(True)
+        panel = chat.run_panel
+        opened = []
+        panel.output_requested.connect(opened.append)
+        with patch.object(panel, "_review") as review:
+            for button in (panel.stop, panel.stop_tree, panel.review, panel.command_output):
+                button.pressed.emit()
+                self.assertTrue(panel.select_run(lead["id"]))
+                self.assertTrue(panel.select_run(worker["id"]))
+                button.clicked.emit()
+            review.assert_not_called()
+        self.assertEqual(opened, [])
+        self.assertEqual(self.backend.calls, [])
+
+        panel.stop.pressed.emit()
+        worker["status_revision"] = worker.get("status_revision", 0) + 2
+        chat.refresh()
+        panel.stop.clicked.emit()
+        self.assertEqual(self.backend.calls, [])
+
+        panel.stop.pressed.emit()
+        panel.suspend_requests()
+        chat.refresh()
+        panel.stop.clicked.emit()
+        self.assertEqual(self.backend.calls, [])
+        panel.stop.pressed.emit()
+        self.backend.add_run(identity, provider="peer")
+        chat.refresh()
+        panel.stop.clicked.emit()
+        self.assertEqual(self.backend.calls, [("cancel", worker["id"])])
+
     def test_stop_tree_does_not_redirect_when_selection_changes_during_click(self):
         identity = self.backend.create()
         leads = [self.backend.add_run(identity) for _ in range(2)]
@@ -2720,6 +4201,33 @@ class AgentsSurfaceTests(unittest.TestCase):
             self.assertTrue(panel.select_run(workers[1]["id"]))
             QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
             self.assertEqual(self.backend.calls, [])
+
+    def test_stop_all_cannot_follow_a_switch_to_another_chat(self):
+        original = self.backend.create()
+        other = self.backend.create()
+        self.backend.add_run(original)
+        self.backend.add_run(other)
+        chat = self.show_view("chat", original)
+        with patch.object(self.backend, "cancel") as stop:
+            QTest.mousePress(chat.stop, Qt.MouseButton.LeftButton)
+            chat._open_thread(other)
+            self.assertEqual(chat.conversation_id, other)
+            QTest.mouseRelease(chat.stop, Qt.MouseButton.LeftButton)
+            stop.assert_not_called()
+
+    def test_stop_all_skips_replacement_turns_but_stops_surviving_workers(self):
+        identity = self.backend.create()
+        lead = self.backend.add_run(identity)
+        worker = self.backend.add_run(identity, parent=lead["id"])
+        peer = self.backend.add_run(identity, provider="peer")
+        chat = self.show_view("chat", identity)
+        with patch.object(self.backend, "cancel") as stop:
+            QTest.mousePress(chat.stop, Qt.MouseButton.LeftButton)
+            lead["status"] = "success"
+            self.backend.add_run(identity)
+            chat.refresh()
+            QTest.mouseRelease(chat.stop, Qt.MouseButton.LeftButton)
+            self.assertEqual(stop.call_args_list, [call(worker["id"]), call(peer["id"])])
 
     def test_stop_all_attempts_each_root_and_retains_earlier_errors(self):
         identity = self.backend.create()
@@ -2790,6 +4298,23 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(chat.composer.toPlainText(), "Draft for the second chat")
         self.assertEqual(self.backend.state["conversations"][0]["draft"], "Edit for the first chat only")
         self.assertEqual(self.backend.state["conversations"][1]["draft"], "Draft for the second chat")
+
+    def test_changed_draft_during_delete_requires_new_review(self):
+        cid = self.backend.create(draft="Saved")
+        chat = self.show_view("chat", cid)
+        chat.composer.setPlainText("Pending")
+
+        def change_draft(*_):
+            chat.composer.setPlainText("Keep this new draft")
+            return True
+
+        with patch.object(chat, "_confirm", side_effect=change_draft):
+            chat.delete.trigger()
+        self.assertEqual(chat.conversation_id, cid)
+        self.assertEqual(chat.composer.draft_text(), "Keep this new draft")
+        self.assertTrue(chat._draft_timer.isActive())
+        self.assertTrue(chat._save_draft())
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Keep this new draft")
 
     def test_committed_delete_clears_editor_even_when_snapshot_fails(self):
         deleted = self.backend.create()
@@ -2891,7 +4416,8 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.backend.focus(earlier)
         snapshot = self.backend.snapshot
 
-        def queue_new_link():
+        def queue_new_link(*, draft_targets):
+            self.assertEqual(draft_targets, (original, chosen))
             self.assertEqual(chat._pending_focus, (earlier, ""))
             self.assertIsNone(self.backend.focused)
             self.backend.focus(newer)
@@ -3031,6 +4557,43 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertTrue(chat._open_thread(original))
         self.assertTrue(chat.flash.isVisible())
         self.assertEqual(chat.flash.text(), "An independent action failed")
+
+    def test_dashboard_switch_isolates_equal_drafts_and_their_undo_history(self):
+        source = self.backend.create(draft="Only for the first lead")
+        target = self.backend.create(lead="peer", draft="Shared wording")
+        worker = self.backend.add_run(target, provider="peer", parent="lead")
+        chat = self.show_view("chat", source)
+        chat.composer.selectAll()
+        chat.composer.insertPlainText("Shared wording")
+        chat.composer.selectAll()
+        self.assertTrue(chat.composer.document().isUndoAvailable())
+
+        self.backend.focus(source)
+        chat.refresh()
+        self.assertTrue(chat.composer.document().isUndoAvailable())
+        self.assertTrue(chat.composer.textCursor().hasSelection())
+
+        self.backend.focus(target, worker["id"])
+        chat.refresh()
+        self.assertEqual(chat.conversation_id, target)
+        self.assertEqual(chat.run_panel.selected_run_id(), worker["id"])
+        chat.composer.undo()
+        self.assertEqual(chat.composer.draft_text(), "Shared wording")
+        self.assertFalse(chat.composer.textCursor().hasSelection())
+        self.assertFalse(chat.composer.document().isRedoAvailable())
+        self.assertFalse(self.backend.calls)
+
+    def test_empty_draft_does_not_carry_redo_into_another_chat(self):
+        source = self.backend.create()
+        target = self.backend.create()
+        chat = self.show_view("chat", source)
+        chat.composer.insertPlainText("Only for this chat")
+        chat.composer.undo()
+        self.assertTrue(chat.composer.document().isRedoAvailable())
+        self.assertTrue(chat._open_thread(target))
+        chat.composer.redo()
+        self.assertEqual(chat.composer.draft_text(), "")
+        self.assertFalse(self.backend.calls)
 
     def test_focus_retries_draft_save_then_direct_run_lookup(self):
         original = self.backend.create()
@@ -3335,7 +4898,9 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat._mark_model_dirty("pending")
         with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("busy")) as save:
             chat._toggle_archive()
-            save.assert_called_once_with(cid, models={"fake": "pending"})
+            save.assert_called_once_with(
+                cid, models={"fake": "pending"}, expected_route=(cid, "fake", 0), expected_settings=({}, {}),
+            )
         self.assertFalse(self.backend.state["conversations"][0]["archived"])
         self.assertTrue(chat._model_dirty)
 
@@ -3364,14 +4929,14 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.model.setText("model-b")
         chat._mark_model_dirty("model-b")
 
-        def change_model(*args):
+        def change_model(*args, **kwargs):
             self.assertIn("Model: model-b", args[2])
             self.backend.edit(cid, models={"fake": "model-c"})
             return True
 
         with (
             patch.object(chat, "_pick_provider", return_value="fake"),
-            patch.object(chat, "_worker_objective", return_value=("read files", False, None)),
+            patch.object(chat, "_worker_objective", return_value=nullcontext(lambda: ("read files", False, None))),
             patch.object(self.backend, "_start") as start,
         ):
             with patch("ui_main.confirm_text", side_effect=change_model):
@@ -3392,6 +4957,77 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.backend.add_run(conversation_id, status="failure")
         chat = self.show_view("chat", conversation_id)
         self.assertFalse(chat.run_panel.delegate_button.isEnabled())
+
+    def test_transcript_steering_follows_the_open_worker_when_activity_moves(self):
+        identity = self.backend.create(draft="Unsent")
+        parent = self.backend.add_run(identity, status="success")
+        worker = self.backend.add_run(identity, parent=parent["id"], worker_number=1, read_only=True, status_revision=4)
+        chat = self.show_view("chat", identity)
+        chat.show_activity.setChecked(True)
+        chat._open_run_transcript(worker["id"])
+        transcript = chat._run_transcript
+        self.assertTrue(transcript.steer.isVisible())
+        self.assertFalse(transcript.steer.autoDefault())
+        instructions = "Check the second example."
+        observations = []
+
+        def steer_worker():
+            dialog = QApplication.activeModalWidget()
+            try:
+                editor = dialog.findChild(QPlainTextEdit)
+                editor.setPlainText(instructions)
+                sibling = self.backend.add_run(
+                    identity, parent=parent["id"], worker_number=2, status="question", question_id="question",
+                )
+                chat.refresh()
+                observations.append((chat.run_panel.selected_run_id(), sibling["id"]))
+                dialog.findChild(QPushButton, "confirmText").click()
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+
+        QTimer.singleShot(0, steer_worker)
+        transcript.steer.click()
+        self.assertEqual(len(observations), 1)
+        selected, sibling = observations[0]
+        self.assertEqual(selected, sibling)
+        self.assertEqual(self.backend.calls, [("steer", worker["id"], instructions, worker["status_revision"])])
+        self.assertEqual(chat.composer.toPlainText(), "Unsent")
+        self.assertTrue(transcript.isVisible())
+
+    def test_transcript_steering_expires_on_status_change_or_lost_history(self):
+        identity = self.backend.create()
+        worker = self.backend.add_run(identity, parent="parent", worker_number=1, read_only=True)
+        chat = self.show_view("chat", identity)
+        for change in ("finished", "revision", "deleted"):
+            with self.subTest(change=change):
+                worker["status"] = "running"
+                chat.refresh()
+                chat._open_run_transcript(worker["id"])
+                transcript = chat._run_transcript
+                observations = []
+
+                def expire_target():
+                    dialog = QApplication.activeModalWidget()
+                    try:
+                        editor = dialog.findChild(QPlainTextEdit)
+                        editor.setPlainText("Keep this for copying")
+                        if change == "deleted":
+                            self.backend.state["runs"].remove(worker)
+                        elif change == "revision":
+                            worker["status_revision"] += 2
+                        else:
+                            worker["status"] = "success"
+                        chat.refresh()
+                        send = dialog.findChild(QPushButton, "confirmText")
+                        observations.append((send.isEnabled(), editor.isReadOnly(), editor.toPlainText()))
+                    finally:
+                        dialog.accept()
+
+                QTimer.singleShot(0, expire_target)
+                transcript.steer.click()
+                self.assertEqual(observations, [(False, True, "Keep this for copying")])
+                self.assertFalse(self.backend.calls)
 
     def test_worker_steering_expires_when_selection_changes_or_refresh_fails(self):
         identity = self.backend.create()
@@ -3460,7 +5096,60 @@ class AgentsSurfaceTests(unittest.TestCase):
         enter_text(" \u00a0\n")
         self.assertEqual(self.backend.calls, [])
         enter_text(instructions)
-        self.assertEqual(self.backend.calls, [("steer", run["id"], instructions)])
+        self.assertEqual(self.backend.calls, [("steer", run["id"], instructions, run["status_revision"])])
+
+    def test_keyboard_reaches_worker_scope_and_settings_before_review(self):
+        cid = self.backend.create(draft="Private draft. Quoted draft.")
+        self.backend.state["providers"][0].update(
+            capabilities=["read_only", "model", "reasoning"], reasoning_efforts=["low", "high"],
+        )
+        chat = self.show_view("chat", cid)
+        chat.transcript.setPlainText("Private text. Quoted notes.")
+        chat.transcript.setTextCursor(chat.transcript.document().find("Quoted notes."))
+        chat.composer.setTextCursor(chat.composer.document().find("Quoted draft."))
+        order = [
+            "workerReturnFormat", "workerContext", "workerDraftContext", "workerWriteAccess", "workerCustomSettings",
+            "workerModel", "workerReasoning", "confirmText",
+        ]
+        visited = []
+
+        def enter():
+            dialog = QApplication.activeModalWidget()
+            try:
+                editor = dialog.findChild(QPlainTextEdit)
+                editor.setFocus()
+                QTest.keyClicks(editor, "Update notes")
+                for name in order:
+                    QTest.keyClick(dialog.focusWidget(), Qt.Key.Key_Tab)
+                    control = dialog.focusWidget()
+                    if not control.objectName() and isinstance(control, QPushButton):
+                        QTest.keyClick(control, Qt.Key.Key_Tab)
+                        control = dialog.focusWidget()
+                    visited.append(control.objectName())
+                    if control.objectName() != name:
+                        return
+                    if isinstance(control, QComboBox):
+                        QTest.keyClick(control, Qt.Key.Key_Down)
+                    elif isinstance(control, QLineEdit):
+                        QTest.keyClicks(control, "worker-model")
+                    else:
+                        QTest.keyClick(control, Qt.Key.Key_Space)
+            finally:
+                if QApplication.activeModalWidget() is dialog:
+                    dialog.reject()
+
+        QTimer.singleShot(0, enter)
+        with chat._worker_objective("fake") as compose:
+            prompt, writable, settings = compose()
+        self.assertEqual(visited, order)
+        self.assertTrue(writable)
+        self.assertEqual(settings, WorkerSettings("worker-model", "low"))
+        self.assertTrue(prompt.startswith("Update notes\n\nReturn a short summary"))
+        self.assertIn("> Quoted notes.\n\nSelected draft text", prompt)
+        self.assertTrue(prompt.endswith("> Quoted draft."))
+        self.assertNotIn("Private text", prompt)
+        self.assertNotIn("Private draft", prompt)
+        self.assertNotIn("\t", prompt)
 
     def test_worker_settings_are_optional_and_use_only_the_selected_provider_choices(self):
         cid = self.backend.create()
@@ -3489,7 +5178,8 @@ class AgentsSurfaceTests(unittest.TestCase):
                     dialog.reject()
 
         QTimer.singleShot(0, customize)
-        self.assertEqual(chat._worker_objective("fake"), ("Inspect", False, WorkerSettings("worker-model", "low")))
+        with chat._worker_objective("fake") as compose:
+            self.assertEqual(compose(), ("Inspect", False, WorkerSettings("worker-model", "low")))
         self.assertEqual(observed, [(False, False, False), ("lead-model", "high", ["", "low", "high"])])
         self.assertEqual(chat.model.text(), "lead-model")
 
@@ -3499,8 +5189,191 @@ class AgentsSurfaceTests(unittest.TestCase):
             dialog.reject()
 
         QTimer.singleShot(0, unsupported)
-        self.assertEqual(chat._worker_objective("peer"), ("", False, None))
+        with chat._worker_objective("peer") as compose:
+            self.assertEqual(compose(), ("", False, None))
         self.assertIsNone(observed[-1])
+
+    def test_worker_model_lookup_cancels_and_rejects_a_replaced_provider(self):
+        cid = self.backend.create()
+        self.backend.edit(cid, both=True, models={"peer": "saved"})
+        provider = self.backend.state["providers"][1]
+        provider["inspect"] = ["models"]
+        provider["capabilities"].append("model")
+        chat = self.show_view("chat", cid)
+        observations = []
+
+        def cancel():
+            picker = QApplication.activeModalWidget()
+            picker.reject()
+
+        def replace_provider():
+            picker = QApplication.activeModalWidget()
+            try:
+                future = self.backend.inspections[-1][2]
+                future.set_result([{"id": "proposed", "text": "Worker model"}])
+                picker.poll_result()
+                picker.entries.setCurrentRow(1)
+                provider["resolver_version"] = "changed"
+                picker.apply.click()
+                observations.append(picker.status.text())
+            finally:
+                picker.reject()
+
+        def compose():
+            dialog = QApplication.activeModalWidget()
+            try:
+                dialog.findChild(QPlainTextEdit).setPlainText("Inspect")
+                dialog.findChild(QCheckBox, "workerCustomSettings").click()
+                browse = dialog.findChild(QPushButton, "workerBrowseModels")
+                observations.append(len(self.backend.inspections))
+                QTimer.singleShot(0, cancel)
+                browse.click()
+                observations.append(self.backend.inspections[-1][2].cancelled())
+                QTimer.singleShot(0, replace_provider)
+                browse.click()
+                observations.append(dialog.findChild(QLineEdit, "workerModel").text())
+            finally:
+                dialog.reject()
+
+        QTimer.singleShot(0, compose)
+        with chat._worker_objective("peer") as objective:
+            self.assertEqual(objective(), ("", False, None))
+        self.assertEqual(observations[:2], [0, True])
+        self.assertIn("worker changed", observations[2])
+        self.assertEqual(observations[3], "saved")
+        self.assertEqual([item[:2] for item in self.backend.inspections], [("peer", "models")] * 2)
+        self.assertFalse(self.backend.calls)
+
+    def test_edit_worker_objective_keeps_form_but_requires_new_write_consent(self):
+        identity = self.backend.create()
+        self.backend.state["providers"][0].update(capabilities=["read_only", "model"])
+        self.backend.add_run(identity, status="success")
+        chat = self.show_view("chat", identity)
+        chat.transcript.setPlainText("Private excerpt")
+        chat.transcript.selectAll()
+        route = {
+            "provider": "fake", "provider_name": "Fake provider", "workspace": "/workspaces/sample",
+            "model": "worker-model", "reasoning": "", "workspace_write": True,
+        }
+        revised = dict(route, write_objective="Update notes")
+        forms = []
+        reviews = []
+
+        def compose():
+            dialog = QApplication.activeModalWidget()
+            editor = dialog.findChild(QPlainTextEdit)
+            include = dialog.findChild(QCheckBox, "workerContext")
+            writable = dialog.findChild(QCheckBox, "workerWriteAccess")
+            result = dialog.findChild(QComboBox, "workerReturnFormat")
+            model = dialog.findChild(QLineEdit, "workerModel")
+            if not forms:
+                editor.setPlainText("Draft notes")
+                result.setCurrentText("Checklist")
+                include.click()
+                writable.click()
+                dialog.findChild(QCheckBox, "workerCustomSettings").click()
+                model.setText("worker-model")
+            forms.append((
+                editor.toPlainText(), result.currentText(), include.isChecked(), writable.isChecked(), model.text(),
+            ))
+            if len(forms) == 2:
+                include.click()
+                result.setCurrentIndex(0)
+                editor.setPlainText("Update notes")
+            dialog.findChild(QPushButton, "confirmText").click()
+            QTimer.singleShot(0, lambda: handle_dialog(review))
+
+        def review():
+            dialog = QApplication.activeModalWidget()
+            consent = dialog.findChild(QCheckBox, "reviewOptIn")
+            start = dialog.findChild(QPushButton, "confirmText")
+            preview = dialog.findChild(QPlainTextEdit).toPlainText()
+            reviews.append((preview, consent.isChecked(), start.isEnabled()))
+            consent.click()
+            if len(reviews) == 1:
+                dialog.findChild(QPushButton, "editReview").click()
+                QTimer.singleShot(0, lambda: handle_dialog(compose))
+            else:
+                start.click()
+
+        def handle_dialog(action):
+            dialog = QApplication.activeModalWidget()
+            try:
+                action()
+            finally:
+                if dialog is not None and QApplication.activeModalWidget() is dialog:
+                    dialog.reject()
+
+        with (
+            patch.object(chat, "_pick_provider", return_value="fake"),
+            patch.object(self.backend, "worker_route", side_effect=[route, revised], create=True) as prepare,
+            patch.object(self.backend, "delegate", create=True) as delegate,
+        ):
+            QTimer.singleShot(0, lambda: handle_dialog(compose))
+            chat._delegate()
+        self.assertEqual(forms, [("Draft notes", "Checklist", True, True, "worker-model")] * 2)
+        self.assertIn("> Private excerpt", reviews[0][0])
+        self.assertEqual(reviews[1], ("Update notes", False, False))
+        self.assertEqual(prepare.call_count, 2)
+        self.assertEqual(prepare.call_args.kwargs, {
+            "write_objective": "Update notes", "settings": WorkerSettings("worker-model", ""),
+        })
+        delegate.assert_called_once_with(identity, "fake", "Update notes", reviewed_route=revised)
+
+    def test_duplicate_worker_reopens_objective_without_reusing_capture_or_review(self):
+        identity = self.backend.create()
+        self.backend.state["providers"][0].update(capabilities=["read_only", "model", "terminal_output"])
+        self.backend.add_run(identity, status="success")
+        chat = self.show_view("chat", identity)
+        original = {"provider": "fake", "model": "worker-model", "capture_output": True}
+        revised = dict(original, capture_output=False)
+        restored = []
+
+        def enter():
+            dialog = QApplication.activeModalWidget()
+            try:
+                dialog.findChild(QPlainTextEdit).setPlainText("Inspect notes")
+                dialog.findChild(QCheckBox, "workerCustomSettings").click()
+                dialog.findChild(QLineEdit, "workerModel").setText("worker-model")
+                dialog.findChild(QCheckBox, "workerCaptureOutput").click()
+                dialog.accept()
+            finally:
+                if QApplication.activeModalWidget() is dialog:
+                    dialog.reject()
+
+        def revise():
+            dialog = QApplication.activeModalWidget()
+            try:
+                editor = dialog.findChild(QPlainTextEdit)
+                restored.append((
+                    editor.toPlainText(),
+                    dialog.findChild(QLineEdit, "workerModel").text(),
+                    dialog.findChild(QCheckBox, "workerCaptureOutput").isChecked(),
+                    any(label.isVisible() and "already active" in label.text() for label in dialog.findChildren(QLabel)),
+                ))
+                editor.setPlainText("Inspect examples")
+                dialog.accept()
+            finally:
+                if QApplication.activeModalWidget() is dialog:
+                    dialog.reject()
+
+        def dispatch(cid, provider, objective, *, reviewed_route):
+            if reviewed_route is original:
+                QTimer.singleShot(0, revise)
+                raise DuplicateWorkerError("This worker task is already active.")
+
+        with (
+            patch.object(chat, "_pick_provider", return_value="fake"),
+            patch.object(chat, "_confirm_worker", return_value=True) as confirm,
+            patch.object(self.backend, "worker_route", side_effect=[original, revised], create=True) as prepare,
+            patch.object(self.backend, "delegate", side_effect=dispatch, create=True) as delegate,
+        ):
+            QTimer.singleShot(0, enter)
+            chat._delegate()
+        self.assertEqual(restored, [("Inspect notes", "worker-model", False, True)])
+        self.assertEqual(confirm.call_args_list, [call(original, "Inspect notes"), call(revised, "Inspect examples")])
+        self.assertEqual(prepare.call_args.kwargs["settings"], WorkerSettings("worker-model", ""))
+        delegate.assert_called_with(identity, "fake", "Inspect examples", reviewed_route=revised)
 
     def test_worker_write_access_requires_a_separate_review(self):
         identity = self.backend.create()
@@ -3628,8 +5501,85 @@ class AgentsSurfaceTests(unittest.TestCase):
         prepare.assert_called_once_with(identity, "fake", write_objective=prompt)
         delegate.assert_called_once_with(identity, "fake", prompt, reviewed_route=route)
 
+    def test_worker_picker_rechecks_provider_before_reading_selected_text(self):
+        identity = self.backend.create()
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        self.backend.add_run(identity, status="success")
+        chat = self.show_view("chat", identity)
+
+        def remove_provider(*args):
+            self.backend.state["providers"].pop(0)
+            chat.refresh()
+            return "fake"
+
+        with (
+            patch.object(chat, "_pick_provider", side_effect=remove_provider),
+            patch.object(chat, "_show_error") as error,
+            patch("ui_main.worker_objective") as compose,
+        ):
+            chat._delegate()
+            compose.assert_not_called()
+            error.assert_called_once()
+
+    def test_worker_prompt_expires_when_the_lead_changes_during_composition(self):
+        identity = self.backend.create()
+        self.backend.edit(identity, both=True)
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        self.backend.add_run(identity, status="success")
+        self.backend.add_run(identity, provider="peer", status="success")
+        chat = self.show_view("chat", identity)
+
+        def change_lead():
+            self.backend.edit(identity, lead="peer", routing_revision=1)
+            return "Inspect this selection", False, None
+
+        route = {
+            "provider": "fake", "provider_name": "Fake provider", "workspace": "/workspaces/sample",
+            "model": "", "reasoning": "", "lead": "peer",
+        }
+        with (
+            patch.object(chat, "_pick_provider", return_value="fake"),
+            patch.object(chat, "_worker_objective", return_value=nullcontext(change_lead)),
+            patch.object(chat, "_show_error") as error,
+            patch.object(self.backend, "worker_route", return_value=route, create=True) as prepare,
+            patch("ui_main.confirm_text", return_value=False) as confirm,
+        ):
+            chat._delegate()
+            prepare.assert_not_called()
+            confirm.assert_not_called()
+            error.assert_called_once()
+
+    def test_worker_confirmation_expires_when_routing_is_restored(self):
+        identity = self.backend.create()
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        self.backend.add_run(identity, status="success")
+        chat = self.show_view("chat", identity)
+        route = {
+            "provider": "fake", "provider_name": "Fake provider", "workspace": "/workspaces/sample",
+            "model": "", "reasoning": "", "workspace_write": True,
+        }
+
+        def restore_routing(*args, **kwargs):
+            self.backend.edit(identity, both=True, routing_revision=1)
+            self.backend.edit(identity, both=False, routing_revision=2)
+            return True
+
+        with (
+            patch.object(chat, "_pick_provider", return_value="fake"),
+            patch.object(chat, "_worker_objective", return_value=nullcontext(lambda: ("Edit fixture", True, None))),
+            patch.object(self.backend, "worker_route", return_value=route, create=True),
+            patch("ui_main.confirm_text", side_effect=restore_routing) as confirm,
+            patch.object(self.backend, "delegate", create=True) as delegate,
+            patch.object(chat, "_show_error") as error,
+        ):
+            chat._delegate()
+            confirm.assert_called_once()
+            delegate.assert_not_called()
+            error.assert_called_once()
+
     def test_worker_prompt_selection_is_never_implicitly_shared(self):
-        chat = self.show_view("chat", self.backend.create())
+        chat = self.show_view("chat", self.backend.create(draft="Private unsent text"))
+        chat.composer.selectAll()
         chat.transcript.setPlainText("Keep private")
         chat.transcript.selectAll()
 
@@ -3639,7 +5589,39 @@ class AgentsSurfaceTests(unittest.TestCase):
             dialog.accept()
 
         QTimer.singleShot(0, enter)
-        self.assertEqual(chat._worker_objective("fake"), ("Only this", False, None))
+        with chat._worker_objective("fake") as compose:
+            self.assertEqual(compose(), ("Only this", False, None))
+
+    def test_worker_can_remove_draft_quote_to_fit_write_limit_and_keep_chat_quote(self):
+        draft = "é" * 4000
+        chat = self.show_view("chat", self.backend.create(draft=draft))
+        chat.composer.selectAll()
+        chat.transcript.setPlainText("Shared notes")
+        chat.transcript.selectAll()
+        states = []
+
+        def enter():
+            dialog = QApplication.activeModalWidget()
+            dialog.findChild(QPlainTextEdit).setPlainText("Update example")
+            dialog.findChild(QCheckBox, "workerContext").click()
+            dialog.findChild(QCheckBox, "workerWriteAccess").click()
+            include = dialog.findChild(QCheckBox, "workerDraftContext")
+            review = dialog.findChild(QPushButton, "confirmText")
+            states.append(review.isEnabled())
+            include.click()
+            states.append(review.isEnabled())
+            include.click()
+            states.append(review.isEnabled())
+            dialog.accept()
+
+        QTimer.singleShot(0, enter)
+        with chat._worker_objective("fake") as compose:
+            prompt, writable, _ = compose()
+        self.assertEqual(states, [True, False, True])
+        self.assertTrue(writable)
+        self.assertTrue(prompt.endswith("> Shared notes"))
+        self.assertNotIn("é", prompt)
+        self.assertEqual(chat.composer.draft_text(), draft)
 
     def test_workspace_worker_threshold_requires_confirmation(self):
         chat = self.show_view("chat", self.backend.create())
@@ -3654,6 +5636,130 @@ class AgentsSurfaceTests(unittest.TestCase):
             self.assertEqual(ask.call_args.args[3], 100)
             chat._set_worker_token_threshold()
             save.assert_called_once_with(150)
+
+    def test_matching_provider_names_identify_the_lead_before_and_after_handoff(self):
+        cid = self.backend.create(draft="Check this")
+        first, second = self.backend.state["providers"]
+        first["capabilities"].append("read_only")
+        first["name"] = "Review"
+        second["name"] = "Review"
+        chat = self.show_view("chat", cid)
+        self.assertEqual(chat.lead.currentText(), "Lead · Review (fake)")
+        self.assertEqual(chat.lead.itemText(chat.lead.findData("peer")), "Lead · Review (peer)")
+        with patch.object(chat, "_confirm", return_value=True) as enable:
+            chat.enable_both.click()
+        self.assertIn("Review (fake) and Review (peer)", enable.call_args.args[1])
+        self.assertEqual(chat.send.text(), "Send to fake")
+        self.assertTrue(chat.broadcast.isEnabled())
+        with patch.object(chat, "_confirm", return_value=True) as handoff:
+            chat._change_lead(chat.lead.findData("peer"))
+        self.assertIn("from Review (fake) to Review (peer)", handoff.call_args.args[1])
+        self.assertEqual(chat.send.text(), "Send to peer")
+        self.assertIn("Review (peer)", chat.send.accessibleName())
+        self.assertIn("Review (peer)", chat.send.toolTip())
+        self.assertEqual(chat.composer.draft_text(), "Check this")
+        self.assertEqual(self.backend.calls, [])
+        with patch.object(self.backend, "send", wraps=self.backend.send) as dispatch:
+            chat.send.click()
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.kwargs["expected_lead_route"][0], "peer")
+        self.assertFalse(dispatch.call_args.kwargs["broadcast"])
+
+    def test_dual_send_names_the_recipient_without_a_provider_keyboard_shortcut(self):
+        cid = self.backend.create(draft="For the lead")
+        self.backend.edit(cid, both=True)
+        first, second = self.backend.state["providers"]
+        first["capabilities"].append("read_only")
+        first["name"] = "R&D"
+        second["name"] = "Claude"
+        chat = self.show_view("chat", cid)
+        chat.resize(420, 600)
+        self.app.processEvents()
+        self.assertEqual(chat.send.text(), "Send to R&&D")
+        self.assertTrue(chat.send.shortcut().isEmpty())
+        self.assertIn("R&D", chat.send.accessibleName())
+        for name in ("Both", " BOTH… ", "Both ...", " ", "A\nB"):
+            with self.subTest(name=name):
+                first["name"] = name
+                chat.refresh()
+                self.assertEqual(chat.send.text(), "Send to fake")
+                self.assertEqual(chat.send.accessibleName(), "Send only to the lead (fake)")
+                self.assertEqual(chat.send.toolTip(), "Send only to the lead (fake) (Ctrl+Enter)")
+        first["name"] = "W" * 100
+        chat.refresh()
+        self.app.processEvents()
+        self.assertEqual(chat.send.text(), "Send to fake")
+        self.assertEqual(chat.width(), 420)
+        self.assertIn(first["name"], chat.send.toolTip())
+        self.backend.edit(cid, both=False)
+        chat.refresh()
+        self.assertEqual(chat.send.text(), "Send")
+        self.assertFalse(self.backend.calls)
+
+    def test_dual_chat_shows_eligible_worker_providers_without_a_second_picker(self):
+        cid = self.backend.create(draft="Keep this draft")
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        chat = self.show_view("chat", cid)
+        self.assertFalse(chat.worker_choices.isVisible())
+        self.backend.edit(cid, both=True)
+        chat.refresh()
+        self.assertTrue(chat.worker_choices.isVisible())
+        self.assertEqual(chat.worker_choices.text(), "Worker options · Fake provider, Peer provider")
+        self.assertTrue(chat.broadcast.isEnabled())
+        self.backend.state["providers"][1]["name"] = "Fake provider"
+        chat.refresh()
+        self.assertEqual(chat.worker_choices.text(), "Worker options · Fake provider (fake), Fake provider (peer)")
+        self.backend.state["providers"][1]["name"] = "Peer provider"
+        self.backend.state["providers"][1]["error"] = "Unavailable"
+        chat.refresh()
+        self.assertEqual(chat.worker_choices.text(), "Worker options · Fake provider")
+        self.assertFalse(chat.broadcast.isEnabled())
+        self.backend.state["providers"][1].pop("error")
+        self.backend.add_run(cid)
+        chat.show_activity.setChecked(True)
+        chat.refresh()
+        self.assertFalse(chat.worker_choices.isVisible())
+        self.assertTrue(chat.run_panel.worker_status.isVisible())
+        self.assertEqual(chat.run_panel.worker_status.text(), "Worker options · Fake provider, Peer provider")
+        self.backend.exhausted_worker_budgets.add(cid)
+        chat.refresh()
+        self.assertIn("budget reached", chat.run_panel.worker_status.text())
+        self.assertNotIn("Worker options", chat.run_panel.worker_status.text())
+        self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
+        self.assertFalse(self.backend.calls)
+
+    def test_usage_warning_opens_only_the_displayed_worker_without_changing_activity(self):
+        cid = self.backend.create(draft="Unsent")
+        lead = self.backend.add_run(cid, status="success")
+        first = self.backend.add_run(cid, parent=lead["id"], worker_number=1, status="success")
+        second = self.backend.add_run(cid, parent=lead["id"], worker_number=2, status="success")
+        self.backend.exhausted_worker_budgets.add(cid)
+        warning = WorkerBudget(blocked_reason="Worker 1 usage is unconfirmed.", unconfirmed_run=first["id"])
+        replacement = WorkerBudget(blocked_reason="Worker 2 usage is unconfirmed.", unconfirmed_run=second["id"])
+        with patch.object(self.backend, "delegation_budget", return_value=warning) as budget:
+            chat = self.show_view("chat", cid)
+            chat.show_activity.setChecked(True)
+            panel = chat.run_panel
+            panel.select_run(lead["id"])
+            button = panel.inspect_budget
+            self.assertTrue(button.isVisible())
+            self.assertEqual(button.accessibleDescription(), warning.blocked_reason)
+            button.pressed.emit()
+            budget.return_value = replacement
+            chat.refresh()
+            button.clicked.emit()
+            self.assertIsNone(chat._run_transcript)
+
+            budget.return_value = warning
+            button.click()
+            self.assertIsNone(chat._run_transcript)
+            button.click()
+            self.assertEqual(chat._run_transcript.run_id, first["id"])
+            self.assertEqual(panel.selected_run_id(), lead["id"])
+            self.assertEqual(chat.composer.toPlainText(), "Unsent")
+            budget.return_value = WorkerBudget()
+            chat.refresh()
+            self.assertTrue(button.isHidden())
 
     def test_delegate_uses_backend_options_and_explains_worker_budget(self):
         conversation_id = self.backend.create()
@@ -3673,10 +5779,12 @@ class AgentsSurfaceTests(unittest.TestCase):
 
         with patch.object(self.backend, "worker_options", return_value=[]):
             chat.refresh()
+            self.assertFalse(chat.worker_choices.isVisible())
             self.assertFalse(chat.run_panel.delegate_button.isEnabled())
 
         with patch.object(self.backend, "worker_options", return_value=["peer-two"]):
             chat.refresh()
+            self.assertEqual(chat.worker_choices.text(), "Worker options · Second peer")
             self.assertTrue(chat.run_panel.delegate_button.isEnabled())
             with patch.object(chat, "_pick_provider", return_value="") as pick:
                 chat._delegate()
@@ -3733,6 +5841,7 @@ class AgentsSurfaceTests(unittest.TestCase):
             read_only=False,
             workspace="/workspaces/sample",
             thread="private-thread",
+            history=SimpleNamespace(latest_run=""),
         )
 
         def preview_saved_model(cid):
@@ -3742,7 +5851,7 @@ class AgentsSurfaceTests(unittest.TestCase):
         with (
             patch.object(self.backend, "preview_summary", create=True, side_effect=preview_saved_model) as preview,
             patch.object(self.backend, "summarize", create=True) as dispatch,
-            patch("ui_main.confirm_summary", side_effect=lambda parent, description, review: review) as confirm,
+            patch("ui_main.confirm_summary", side_effect=lambda parent, description, review, **actions: review) as confirm,
         ):
             chat.summarize.trigger()
         preview.assert_called_once_with(conversation_id)
@@ -3771,6 +5880,193 @@ class AgentsSurfaceTests(unittest.TestCase):
             self.backend.append(worker, "assistant", "Worker report")
             self.backend.db.execute("UPDATE runs SET status='success'")
         return self.show_view("chat", conversation_id), parent
+
+    def test_summary_lead_history_rechecks_each_page_and_keeps_worker_exclusions(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        review = self.backend.preview_summary(cid)
+        self.assertEqual(review.history.latest_run, parent)
+        with self.backend.db:
+            self.backend.add_run(cid, "fake", "Other access mode", source="review", read_only=True)
+            self.backend.db.execute("UPDATE runs SET status='success'")
+        self.assertEqual(review, self.backend.preview_summary(cid))
+
+        with patch("ui_main.confirm_summary", return_value=None) as confirm:
+            chat._summarize()
+        dialog = SummaryDialog(*confirm.call_args.args, **confirm.call_args.kwargs)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.share_text.click()
+        prompt = dialog.prompt.toPlainText()
+        with patch("ui_main.EarlierMessages") as viewer:
+            dialog.view_lead.click()
+        self.assertIn("Last local writable turn", viewer.call_args.kwargs["run_title"])
+        load = viewer.call_args.args[1]
+        self.assertEqual([message["text"] for message in load(cid)], ["Lead prompt"])
+        self.assertFalse(dialog.share_text.isChecked())
+        self.assertEqual(dialog.prompt.toPlainText(), prompt)
+        with self.backend.db:
+            self.backend.add_run(cid, "fake", "New attempt", source="compact")
+        with patch.object(self.backend, "messages") as messages:
+            with self.assertRaisesRegex(ValueError, "lead history changed"):
+                load(cid, before=50)
+            messages.assert_not_called()
+
+    def test_worker_usage_groups_reported_amounts_without_filling_missing_values(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            self.backend.db.execute(
+                "UPDATE runs SET run_tokens=12345, cost_usd_micros=0 WHERE parent=?", (parent,),
+            )
+            self.backend.db.execute(
+                "UPDATE runs SET run_tokens=999999, cost_usd_micros=777777 WHERE id=?", (parent,),
+            )
+            failed = self.backend.add_run(
+                cid, "fake", "Private task", parent=parent, source="worker",
+                requested_model="private-worker-model", requested_reasoning="high",
+            )
+            other = self.backend.add_run(cid, "codex", "Other task", parent=parent, source="worker")
+            self.backend.db.execute(
+                "UPDATE runs SET status='failure', cost_usd_micros=1234567 WHERE id=?", (failed,),
+            )
+            self.backend.db.execute("UPDATE runs SET status='success', run_tokens=0 WHERE id=?", (other,))
+
+        review = self.backend.preview_summary(cid)
+        dialog = SummaryDialog(chat, "Review", review)
+        self.addCleanup(dialog.close)
+        dialog.selector.setCurrentIndex(1)
+        self.assertIn("$1.234567 USD", dialog.details.text())
+        dialog.share_text.click()
+        before = dialog.prompt.toPlainText()
+        dialog.tabs.setCurrentWidget(dialog.usage)
+        self.assertTrue(dialog.usage.isReadOnly())
+        text = dialog.usage.toPlainText()
+        self.assertIn("All providers · 3 workers\n12,345 tokens (2 of 3) · $1.234567 USD (2 of 3)", text)
+        self.assertIn(
+            "Worker 2 · Failed · — tokens · $1.234567 USD\n"
+            "    Requested model · private-worker-model · Requested reasoning · high",
+            text,
+        )
+        self.assertNotIn("private-worker-model", before)
+        self.assertIn("fake · 2 workers", text)
+        self.assertIn("12,345 tokens (1 of 2)", text)
+        self.assertIn("$1.234567 USD (2 of 2)", text)
+        self.assertIn("Worker 1 · Completed · 12,345 tokens · $0.000000 USD", text)
+        self.assertIn("Worker 2 · Failed · — tokens · $1.234567 USD", text)
+        self.assertIn("codex · 1 worker", text)
+        self.assertIn("0 tokens (1 of 1)", text)
+        self.assertIn("— USD (0 of 1)", text)
+        for excluded in ("999,999", "0.777777", "Private task", "Other task"):
+            self.assertNotIn(excluded, text)
+        self.assertEqual(dialog.selector.currentIndex(), 1)
+        self.assertFalse(dialog.share_text.isChecked())
+        self.assertEqual(dialog.prompt.toPlainText(), before)
+        for excluded in ("12345", "1.234567", "1234567", "cost_usd_micros", "run_tokens"):
+            self.assertNotIn(excluded, before)
+
+        local = SummaryDialog(chat, "Local", self.backend.local_worker_reports(cid), local_only=True)
+        self.addCleanup(local.close)
+        self.assertEqual(local.usage.toPlainText(), text)
+        self.assertFalse(hasattr(local, "send"))
+
+    def test_worker_report_counts_only_recorded_steering_and_keeps_it_local(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        notice = "Steering requested. Delivery unconfirmed."
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Review", parent=parent, source="worker")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+            self.backend.append(worker, "assistant", notice)
+            self.backend.append(worker, "tool", notice)
+            self.backend.append(worker, "system", notice + " extra")
+        before = self.backend.preview_summary(cid)
+        self.assertEqual(before.evidence[1].steering_requests, 0)
+        with self.backend.db:
+            self.backend.append(worker, "user", "Private revised instructions")
+            self.backend.append(worker, "system", notice)
+            self.backend.append(worker, "system", "Steering could not be queued.")
+            for count in (2, 2, 4):
+                self.backend.append(worker, "system", notice + f" Attached images ({count}) are not saved in local history.")
+        review = self.backend.preview_summary(cid)
+        self.assertEqual(before.prompt, review.prompt)
+        self.assertEqual(review.evidence, self.backend.local_worker_reports(cid).evidence)
+        dialog = SummaryDialog(chat, "Review", review)
+        self.addCleanup(dialog.close)
+        dialog.selector.setCurrentIndex(1)
+        self.assertIn("Steering requests: 4. Delivery unconfirmed.", dialog.details.text())
+        self.assertIn("Images not saved: 8.", dialog.details.text())
+        self.assertNotIn("Private revised instructions", dialog.details.text())
+        dialog.selector.setCurrentIndex(0)
+        self.assertNotIn("Steering requests", dialog.details.text())
+
+    def test_summary_denial_is_local_to_the_failed_codex_worker_and_exact_notice(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        notice = "Agents automatically declined a command because it could not offer a one-time review."
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Review", parent=parent, source="worker")
+            self.backend.db.execute("UPDATE runs SET status='failure' WHERE id=?", (worker,))
+
+        for role, message in (
+            ("assistant", notice),
+            ("tool", notice),
+            ("system", notice + " private details"),
+        ):
+            with self.subTest(role=role), self.backend.db:
+                self.backend.append(worker, role, message)
+                self.assertFalse(self.backend.local_worker_reports(cid).evidence[1].denial_notice)
+
+        with self.backend.db:
+            self.backend.append(worker, "system", notice + " Codex continuation could not be saved.")
+        review = self.backend.preview_summary(cid)
+        dialog = SummaryDialog(chat, "Review", review)
+        self.addCleanup(dialog.close)
+        dialog.selector.setCurrentIndex(1)
+        self.assertIn("automatically declined a command", dialog.details.text())
+        self.assertNotIn("private details", dialog.details.text())
+        self.assertNotIn("One-time review was unavailable", review.prompt)
+        dialog.selector.setCurrentIndex(0)
+        self.assertNotIn("automatically declined", dialog.details.text())
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET status='unknown' WHERE id=?", (worker,))
+        self.assertFalse(self.backend.local_worker_reports(cid).evidence[1].denial_notice)
+
+    def test_claude_permission_denial_requires_an_exact_terminal_record(self):
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        denial = "Claude CLI denied permission; approve in the provider terminal and retry"
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "claude", "Review", parent=parent, source="worker")
+            self.backend.db.execute("UPDATE runs SET status='failure' WHERE id=?", (worker,))
+
+        for role, message in (
+            ("assistant", denial),
+            ("tool", denial),
+            ("system", denial + " extra text"),
+            ("system", "Claude CLI failed; check provider authentication and permissions"),
+            ("system", "The requested approval was declined."),
+        ):
+            with self.subTest(role=role, message=message), self.backend.db:
+                self.backend.append(worker, role, message)
+                self.assertFalse(self.backend.local_worker_reports(cid).evidence[1].denial_notice)
+
+        with self.backend.db:
+            self.backend.append(worker, "system", denial)
+        evidence = self.backend.local_worker_reports(cid).evidence[1]
+        self.assertIn("Claude CLI denied permission", evidence.denial_notice)
+        self.assertFalse(evidence.file_warning)
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET status='unknown' WHERE id=?", (worker,))
+        self.assertFalse(self.backend.local_worker_reports(cid).evidence[1].denial_notice)
 
     def test_summary_settings_follow_the_selected_worker_and_stay_local(self):
         from ui_summary import SummaryDialog
@@ -3816,7 +6112,7 @@ class AgentsSurfaceTests(unittest.TestCase):
             self.backend.append(parent, "tool", "Write · Completed")
         review = self.backend.preview_summary(cid)
         self.assertEqual(review.evidence[1].edit_events, (
-            "Requested 3", "Completed 1", "Failed 1", "Untracked 1", "Result without status 1",
+            ("Requested", 3), ("Completed", 1), ("Failed", 1), ("Untracked", 1), ("Result without status", 1),
         ))
         dialog = SummaryDialog(chat, "Review", review)
         self.addCleanup(dialog.close)
@@ -3873,6 +6169,656 @@ class AgentsSurfaceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed"):
             self.backend.summarize(cid, review)
 
+    def test_reported_files_open_the_exact_section_without_changing_sharing(self):
+        from ui_activity_preview import ActivityPreviewDialog
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        path = "local\u200b.txt"
+        section = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+private\n"
+        body = section.replace("private", "first") + section
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Inspect", parent=parent, source="worker")
+            self.backend.append(worker, "tool", "Diff update\n" + body)
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        dialog = SummaryDialog(chat, "Review", self.backend.preview_summary(cid))
+        self.addCleanup(dialog.close)
+        dialog.selector.setCurrentIndex(1)
+        dialog.share_text.click()
+        dialog.selector.setCurrentIndex(0)
+        dialog.tabs.setCurrentWidget(dialog.files)
+        dialog.show()
+        self.app.processEvents()
+        reviewed = dialog.review
+        self.assertEqual(reviewed.status_only, frozenset({2}))
+        self.assertNotIn("private", reviewed.prompt)
+        self.assertNotIn(path, reviewed.prompt)
+        lines = dialog.files.toPlainText().splitlines()
+        label = r"Edit · local\u200B.txt"
+        self.assertEqual(lines.count(label), 2)
+        captured = []
+
+        def inspect(viewer):
+            captured.append((
+                viewer.selector.currentText(), viewer.files.currentIndex(),
+                viewer.diff.textCursor().selectedText().replace("\u2029", "\n"),
+                viewer.edit_file, viewer.add_quote, viewer.comparison.isVisible(),
+            ))
+            viewer.close()
+
+        with patch.object(ActivityPreviewDialog, "exec", inspect):
+            cursor = dialog.files.textCursor()
+            cursor.setPosition(dialog.files.document().findBlockByNumber(lines.index(label) + 1).position())
+            dialog.files.setTextCursor(cursor)
+            QTest.keyClick(dialog.files, Qt.Key.Key_Return)
+            heading = dialog.files.document().find("Worker 2 · codex")
+            self.assertFalse(heading.isNull())
+            dialog.files.setTextCursor(heading)
+            QTest.mouseDClick(
+                dialog.files.viewport(), Qt.MouseButton.LeftButton,
+                pos=dialog.files.cursorRect(heading).center(),
+            )
+            self.assertFalse(dialog._open_file_line(0))
+        title = "Worker 2 · codex · Completed · Unverified diff"
+        self.assertEqual(captured, [
+            (title, 2, section.rstrip(), None, None, False),
+            (title, 0, "", None, None, False),
+        ])
+        self.assertEqual(dialog.selector.currentIndex(), 0)
+        self.assertIs(dialog.tabs.currentWidget(), dialog.files)
+        self.assertIs(dialog.review, reviewed)
+        self.assertEqual(dialog.prompt.toPlainText(), reviewed.prompt)
+
+    def test_summary_previews_only_the_selected_local_patch_and_rechecks_same_path(self):
+        from ui_activity_preview import ActivityPreviewDialog
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        body = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+local-only\n"
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Inspect", parent=parent, source="worker")
+            self.backend.append(worker, "tool", "Diff update\n" + body.replace("local-only", "previous"))
+            self.backend.append(worker, "tool", "Diff update\n" + body)
+            self.backend.db.execute("UPDATE runs SET status='failure' WHERE id=?", (worker,))
+        dialog = SummaryDialog(chat, "Review", self.backend.preview_summary(cid))
+        self.addCleanup(dialog.close)
+        self.assertTrue(dialog.view_patch.isHidden())
+        dialog.selector.setCurrentIndex(1)
+        self.assertFalse(dialog.view_patch.isHidden())
+        dialog.share_text.click()
+        reviewed = dialog.review
+        self.assertIn(2, reviewed.status_only)
+        self.assertNotIn("local-only", reviewed.prompt)
+        captured = []
+
+        def inspect_patch():
+            viewer = QApplication.activeModalWidget()
+            if isinstance(viewer, ActivityPreviewDialog):
+                captured.append((
+                    viewer.selector.currentText(), viewer.diff.toPlainText(),
+                    viewer.edit_file, viewer.add_quote, viewer.diff.isReadOnly(),
+                ))
+            if viewer:
+                viewer.close()
+
+        QTimer.singleShot(0, inspect_patch)
+        dialog.view_patch.click()
+        self.assertEqual(captured, [("Worker 2 · codex · Failed · Unverified diff", body, None, None, True)])
+        self.assertIs(dialog.review, reviewed)
+        dialog.selector.setCurrentIndex(0)
+        self.assertTrue(dialog.view_patch.isHidden())
+        with self.backend.db:
+            self.backend.append(worker, "tool", "Diff update\n" + body.replace("local-only", "different"))
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.summarize(cid, reviewed)
+
+    def test_reported_file_review_binds_worker_and_section_without_changing_sharing(self):
+        from ui_activity_preview import ActivityPreviewDialog
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        section = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n"
+        with self.backend.db:
+            for read_only in (True, False, False):
+                worker = self.backend.add_run(cid, "codex", "Inspect", parent=parent, source="worker", read_only=read_only)
+                self.backend.append(worker, "tool", "Diff update\n" + section + section.replace("+new", "+second"))
+                self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        chat.refresh()
+        review = self.backend.preview_summary(cid)
+        dialog = SummaryDialog(chat, "Review", review, workspace_review=chat._worker_patch_action(review))
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.share_text.click()
+        before = dialog.review
+        self.assertEqual(before.status_only, {1})
+        dialog.tabs.setCurrentWidget(dialog.files)
+        self.assertFalse(dialog.review_file.isEnabled())
+        rows = [i for i, line in enumerate(dialog.files.toPlainText().splitlines()) if line == "Edit · a"]
+        self.assertEqual(len(rows), 6)
+
+        def select(row):
+            cursor = dialog.files.textCursor()
+            cursor.setPosition(dialog.files.document().findBlockByNumber(row).position())
+            dialog.files.setTextCursor(cursor)
+
+        select(rows[0])
+        self.assertFalse(dialog.review_file.isEnabled())
+        select(rows[2])
+        self.assertTrue(dialog.review_file.isEnabled())
+        cursor = dialog.files.textCursor()
+        cursor.setPosition(dialog.files.document().findBlockByNumber(rows[3]).position(), cursor.MoveMode.KeepAnchor)
+        dialog.files.setTextCursor(cursor)
+        self.assertFalse(dialog.review_file.isEnabled())
+        select(rows[2])
+        self.assertIn("Worker 3", dialog.review_file.text())
+        captured = []
+
+        def inspect(viewer):
+            captured.append((
+                viewer.previews[0].writable_run, viewer.files.currentIndex(),
+                viewer.diff.textCursor().selectedText().split("\u2029")[-1],
+            ))
+            viewer.close()
+
+        with patch.object(ActivityPreviewDialog, "exec", inspect), patch.object(self.backend, "review_diff") as prepare:
+            QTest.keyPress(dialog.review_file, Qt.Key.Key_Space)
+            select(rows[-1])
+            self.assertIn("Worker 4", dialog.review_file.text())
+            QTest.keyRelease(dialog.review_file, Qt.Key.Key_Space)
+            self.assertEqual(captured, [])
+            dialog.review_file.click()
+            self.assertEqual(captured, [(worker, 2, "+second")])
+            self.assertEqual(dialog.selector.currentIndex(), 0)
+            self.assertEqual(dialog.review, before)
+            with self.backend.db:
+                self.backend.append(worker, "tool", "Diff update\n" + section + section.replace("+new", "+second"))
+            dialog.review_file.click()
+            self.assertEqual(len(captured), 1)
+            self.assertFalse(dialog.send.isEnabled())
+            prepare.assert_not_called()
+
+    def test_report_workspace_review_binds_worker_and_expires_identical_replacements(self):
+        from PySide6.QtWidgets import QDialog
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        body = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n"
+        with self.backend.db:
+            for status, read_only in (("failure", False), ("success", True), ("success", False), ("success", False)):
+                worker = self.backend.add_run(cid, "codex", "Inspect", parent=parent, source="worker", read_only=read_only)
+                self.backend.append(worker, "tool", "Diff update\n" + body)
+                self.backend.db.execute("UPDATE runs SET status=? WHERE id=?", (status, worker))
+        chat.refresh()
+        review = self.backend.preview_summary(cid)
+        action = chat._worker_patch_action(review)
+        dialog = SummaryDialog(chat, "Review", review, workspace_review=action)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        for index in (0, 1, 2):
+            dialog.selector.setCurrentIndex(index)
+            self.assertTrue(dialog.review_workspace.isHidden())
+        dialog.selector.setCurrentIndex(3)
+        self.assertTrue(dialog.review_workspace.isVisible())
+        with patch("ui_main.ActivityPreviewDialog") as viewer, patch.object(self.backend, "review_diff") as prepare:
+            QTest.keyPress(dialog.review_workspace, Qt.Key.Key_Space)
+            dialog.selector.setCurrentIndex(4)
+            QTest.keyRelease(dialog.review_workspace, Qt.Key.Key_Space)
+            viewer.assert_not_called()
+            self.assertTrue(dialog.isVisible())
+            dialog.share_text.click()
+            self.assertEqual(dialog.review.status_only, {5})
+            dialog.review_workspace.click()
+            self.assertTrue(dialog.isVisible())
+            self.assertTrue(dialog.send.isEnabled())
+            self.assertEqual(dialog.review.status_only, {5})
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+            viewer.assert_called_once()
+            preview, = viewer.call_args.args[0]
+            self.assertEqual(preview.writable_run, worker)
+            self.assertIn("Worker 5", preview.title)
+            self.assertEqual(preview.body, body)
+            self.assertIsNone(viewer.call_args.kwargs["add_quote"])
+            with self.backend.db:
+                self.backend.append(worker, "tool", "Diff update\n" + body)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                viewer.call_args.kwargs["edit_file"](preview, 1, False, None)
+            prepare.assert_not_called()
+            dialog.review_workspace.click()
+            viewer.assert_called_once()
+            self.assertFalse(dialog.send.isEnabled())
+            self.assertIn("changed", dialog.notice.text())
+            dialog.share_text.click()
+            self.assertFalse(dialog.send.isEnabled())
+            self.assertIsNone(dialog.review)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.backend.summarize(cid, review)
+
+    def test_workspace_return_preserves_exclusions_but_requires_fresh_prompt_after_write(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Private objective", parent=parent, source="worker")
+            self.backend.append(worker, "assistant", "Private response")
+            self.backend.append(worker, "tool", "File change · Declined")
+            self.backend.append(worker, "tool", "Diff update\n+example")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        review = self.backend.preview_summary(cid)
+
+        def change_workspace(index, file_number, *, on_review_failure):
+            self.assertEqual(index, 1)
+            self.assertIsNone(file_number)
+            with self.backend.db:
+                self.backend.set_preference("writer_generation", "new-generation")
+            return self.backend.preview_summary(cid)
+
+        dialog = SummaryDialog(chat, "Review", review, workspace_review=change_workspace)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.share_text.click()
+        dialog.selector.setCurrentIndex(1)
+        dialog.fields.setCurrentIndex(2)
+        before = dialog.review
+        self.assertEqual(before.status_only, {1})
+        self.assertEqual(before.omitted_answers, {2})
+        dialog.share_warning.click()
+        self.assertEqual(dialog.review.shared_file_warnings, {2})
+        dialog.review_workspace.click()
+        self.assertTrue(dialog.isVisible())
+        self.assertFalse(dialog.send.isEnabled())
+        self.assertTrue(dialog.recheck_prompt.isVisible())
+        self.assertIn("Workspace activity changed", dialog.notice.text())
+        QTest.qWait(20)
+        for control in (dialog.prompt, dialog.notice, dialog.recheck_prompt, dialog.send):
+            self.assertTrue(dialog.rect().contains(control.mapTo(dialog, control.rect().topLeft())))
+            self.assertTrue(dialog.rect().contains(control.mapTo(dialog, control.rect().bottomRight())))
+        self.assertFalse(dialog.share_warning.isChecked())
+        self.assertFalse(dialog.review.shared_file_warnings)
+        self.assertEqual(dialog.prompt.toPlainText(), before.prompt)
+        self.assertNotIn("Private response", dialog.prompt.toPlainText())
+        self.assertNotIn("Worker report", dialog.prompt.toPlainText())
+        self.assertIn("Private objective", dialog.prompt.toPlainText())
+        with self.assertRaisesRegex(ValueError, "Workspace activity changed"):
+            self.backend._validate_summary(cid, before)
+        dialog.recheck_prompt.click()
+        self.assertTrue(dialog.send.isEnabled())
+        self.backend._validate_summary(cid, dialog.review)
+        dialog.selector.setCurrentIndex(0)
+        self.assertFalse(dialog.share_text.isChecked())
+        dialog.share_text.click()
+        self.assertFalse(dialog.recheck_prompt.isChecked())
+        self.assertFalse(dialog.send.isEnabled())
+
+    def test_worker_patch_attempt_requires_recheck_on_reopen_and_stays_local(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Edit", parent=parent, source="worker")
+            self.backend.append(worker, "tool", "Diff update\n+example")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        initial = self.backend.preview_summary(cid)
+        with self.backend.db:
+            self.backend._reserve_writer(worker, file_token="reviewed-save")
+        with self.backend.db:
+            self.backend._release_writer("reviewed-save")
+        reopened = self.backend.preview_summary(cid)
+        self.assertEqual(reopened.prompt, initial.prompt)
+        dialog = SummaryDialog(chat, "Review", reopened)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.assertIn("reports from Worker 2.", dialog.notice.text())
+        self.assertNotIn("Apply or Revert was attempted", dialog.details.text())
+        dialog.selector.setCurrentIndex(1)
+        self.assertIn("Apply or Revert was attempted", dialog.details.text())
+        self.assertFalse(dialog.send.isEnabled())
+        self.assertTrue(dialog.recheck_prompt.isVisible())
+        self.assertTrue(dialog.share_warning.isVisible())
+        self.assertFalse(dialog.share_warning.isChecked())
+        dialog.recheck_prompt.click()
+        dialog.share_warning.click()
+        self.assertFalse(dialog.send.isEnabled())
+        self.assertIn("Worker 2 file warning: reported file state may be outdated", dialog.review.prompt)
+        self.assertNotIn("Apply or Revert", dialog.review.prompt)
+        dialog.recheck_prompt.click()
+        self.assertTrue(dialog.send.isEnabled())
+        dialog.share_text.click()
+        self.assertFalse(dialog.send.isEnabled())
+        self.assertFalse(dialog.share_warning.isChecked())
+        self.assertNotIn("Worker 2 file warning", dialog.review.prompt)
+
+    def test_retry_rechecks_only_changed_fields_that_are_still_shared(self):
+        from ui_summary import SummaryDialog
+
+        chat, _ = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        original = self.backend.preview_summary(cid)
+        prior_prompt = original.prompt.replace("Worker task", "Earlier task")
+        with self.backend.db:
+            attempt = self.backend.add_run(cid, "fake", prior_prompt, source="summary")
+            self.backend.db.execute("UPDATE runs SET status='failure' WHERE id=?", (attempt,))
+
+        retry = self.backend.preview_summary(cid)
+        self.assertEqual(retry.changed_shared_fields, ["Worker 1 objective"])
+        dialog = SummaryDialog(chat, "Review", retry)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.assertIn("previous attempt for Worker 1 objective", dialog.notice.text())
+        self.assertNotIn("Earlier task", dialog.review.prompt)
+        self.assertFalse(dialog.send.isEnabled())
+        dialog.recheck_prompt.click()
+        self.assertTrue(dialog.send.isEnabled())
+
+        dialog.fields.setCurrentIndex(1)
+        self.assertNotIn("Worker task", dialog.review.prompt)
+        self.assertNotIn("previous attempt", dialog.notice.text())
+        self.assertTrue(dialog.recheck_prompt.isHidden())
+        self.assertTrue(dialog.send.isEnabled())
+        dialog.fields.setCurrentIndex(0)
+        self.assertTrue(dialog.recheck_prompt.isVisible())
+        self.assertFalse(dialog.recheck_prompt.isChecked())
+        self.assertFalse(dialog.send.isEnabled())
+        self.assertFalse(self.backend.turns)
+
+    def test_held_recheck_cannot_confirm_a_changed_worker_prompt(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Private objective", parent=parent, source="worker")
+            self.backend.append(worker, "assistant", "Private response")
+            self.backend.append(worker, "tool", "File change · Declined")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+            self.backend._reserve_writer(worker, file_token="reviewed-save")
+        with self.backend.db:
+            self.backend._release_writer("reviewed-save")
+
+        dialog = SummaryDialog(chat, "Review", self.backend.preview_summary(cid))
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.selector.setCurrentIndex(1)
+        self.assertTrue(dialog.recheck_prompt.isVisible())
+        dialog.fields.setCurrentIndex(2)
+        self.assertNotIn("Private response", dialog.review.prompt)
+        for change in ("response", "warning", "report"):
+            with self.subTest(change=change):
+                previous = dialog.review.prompt
+                QTest.keyPress(dialog.recheck_prompt, Qt.Key.Key_Space)
+                self.assertTrue(dialog.recheck_prompt.isDown())
+                if change == "response":
+                    dialog.fields.setCurrentIndex(0)
+                elif change == "warning":
+                    dialog.share_warning.click()
+                else:
+                    dialog.share_text.click()
+                self.assertNotEqual(previous, dialog.review.prompt)
+                QTest.keyRelease(dialog.recheck_prompt, Qt.Key.Key_Space)
+                self.assertFalse(dialog.recheck_prompt.isChecked())
+                self.assertFalse(dialog.send.isEnabled())
+        dialog.selector.setCurrentIndex(0)
+        dialog.share_text.click()
+        self.assertIsNone(dialog.review)
+        self.assertFalse(dialog.recheck_prompt.isEnabled())
+        dialog.share_text.click()
+        self.assertTrue(dialog.recheck_prompt.isEnabled())
+        self.assertFalse(dialog.send.isEnabled())
+        QTest.keyClick(dialog.recheck_prompt, Qt.Key.Key_Space)
+        self.assertTrue(dialog.send.isEnabled())
+
+    def test_patch_review_cannot_accept_a_new_save_attempt_from_a_sibling(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            for objective in ("Review this patch", "Sibling patch"):
+                worker = self.backend.add_run(cid, "codex", objective, parent=parent, source="worker")
+                self.backend.append(worker, "tool", "Diff update\n+same text")
+                self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        initial = self.backend.preview_summary(cid)
+
+        def save_sibling(index, file_number, *, on_review_failure):
+            self.assertEqual(index, 1)
+            with self.backend.db:
+                self.backend._reserve_writer(initial.workers[2], file_token="sibling-save")
+                self.backend._release_writer("sibling-save")
+            return self.backend.preview_summary(cid)
+
+        dialog = SummaryDialog(chat, "Review", initial, workspace_review=save_sibling)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.selector.setCurrentIndex(1)
+        dialog.review_workspace.click()
+        self.assertIsNone(dialog.review)
+        self.assertFalse(dialog.send.isEnabled())
+        self.assertIn("Reopen the reports", dialog.notice.text())
+
+    def test_synthesis_distinguishes_failed_file_review_from_another_workers_change(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            for change in ("first", "second", "third"):
+                worker = self.backend.add_run(cid, "codex", "Edit", parent=parent, source="worker")
+                self.backend.append(worker, "tool", "Diff update\n+" + change)
+                self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+
+        def review_patch(index, file_number, *, on_review_failure):
+            if index == 1:
+                on_review_failure()
+            elif index == 2:
+                with self.backend.db:
+                    self.backend.set_preference("writer_generation", "next")
+            return self.backend.preview_summary(cid)
+
+        review = self.backend.preview_summary(cid)
+        dialog = SummaryDialog(chat, "Review", review, workspace_review=review_patch)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        for index in (1, 2, 3):
+            dialog.tabs.setCurrentIndex(0)
+            dialog.selector.setCurrentIndex(index)
+            dialog.review_workspace.click()
+            self.assertFalse(dialog.send.isEnabled())
+            self.assertEqual(dialog.prompt.toPlainText(), review.prompt)
+        notices = dialog.notice.text().splitlines()
+        failed, = [line for line in notices if line.startswith("File review failed")]
+        changed, = [line for line in notices if line.startswith("Workspace activity changed")]
+        self.assertIn("File review failed for Worker 2.", failed)
+        self.assertIn("reports from Worker 3.", changed)
+        self.assertNotIn("Worker 4", failed)
+        self.assertNotIn("Worker 4", changed)
+        disclosure, = [line for line in notices if "objectives without response text" in line]
+        self.assertIn("Worker 4 (codex)", disclosure)
+        dialog.recheck_prompt.click()
+        self.assertTrue(dialog.send.isEnabled())
+
+    def test_held_patch_action_cannot_follow_a_different_worker(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            for change in ("first", "second"):
+                worker = self.backend.add_run(cid, "codex", "Edit", parent=parent, source="worker")
+                self.backend.append(worker, "tool", "Diff update\n+" + change)
+                self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+
+        dialog = SummaryDialog(chat, "Review", self.backend.preview_summary(cid))
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.selector.setCurrentIndex(1)
+        dialog.share_text.click()
+        original = dialog.review
+        with patch("ui_summary.ActivityPreviewDialog") as viewer:
+            QTest.keyPress(dialog.view_patch, Qt.Key.Key_Space)
+            self.assertTrue(dialog.view_patch.isDown())
+            dialog.selector.setCurrentIndex(2)
+            QTest.keyRelease(dialog.view_patch, Qt.Key.Key_Space)
+            dialog.view_patch.pressed.emit()
+            dialog.selector.setCurrentIndex(1)
+            dialog.selector.setCurrentIndex(2)
+            dialog.view_patch.clicked.emit()
+            viewer.assert_not_called()
+            QTest.keyClick(dialog.view_patch, Qt.Key.Key_Space)
+            viewer.assert_called_once()
+            preview, = viewer.call_args.args[0]
+            self.assertEqual(preview.body, "+second")
+            self.assertIn("Worker 3", preview.title)
+        self.assertIs(dialog.review, original)
+        self.assertEqual(original.status_only, {2})
+
+    def test_summary_distinguishes_an_unavailable_diff_from_no_update_without_sharing_it(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Edit", parent=parent, source="worker")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        before = self.backend.preview_summary(cid)
+        with self.backend.db:
+            self.backend.append(worker, "tool", "Diff update\n")
+        after = self.backend.preview_summary(cid)
+        self.assertEqual(before.prompt, after.prompt)
+        self.assertNotEqual(before.evidence, after.evidence)
+        local = SummaryDialog(chat, "Local reports", after, local_only=True)
+        self.addCleanup(local.close)
+        self.assertIn("No patch preview for Worker 2 (codex)", local.overview.text())
+        local.selector.setCurrentIndex(1)
+        self.assertTrue(local.share_warning.isHidden())
+        dialog = SummaryDialog(chat, "Review", after)
+        self.addCleanup(dialog.close)
+        self.assertNotIn("No preview", dialog.details.text())
+        self.assertIn("No patch preview for Worker 2 (codex)", dialog.overview.text())
+        self.assertNotIn("Worker 1", dialog.overview.text())
+        dialog.selector.setCurrentIndex(1)
+        self.assertTrue(dialog.view_patch.isHidden())
+        self.assertIn("No preview", dialog.details.text())
+        self.assertIn("Check the workspace", dialog.files.toPlainText())
+        dialog.share_warning.click()
+        self.assertIn("Worker 2 file warning: latest patch preview unavailable", dialog.review.prompt)
+        dialog.share_text.click()
+        self.assertFalse(dialog.share_warning.isChecked())
+        self.assertNotIn("file warning:", dialog.review.prompt)
+        self.assertIn("No patch preview for Worker 2", dialog.overview.text())
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.summarize(cid, before)
+
+    def test_summary_limits_local_patch_bytes_and_rechecks_oversized_changes(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        body = "🌱" * 2048
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Inspect", parent=parent, source="worker")
+            self.backend.append(worker, "tool", "Diff update\n" + body)
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        exact = self.backend.preview_summary(cid).evidence[1]
+        self.assertEqual(exact.diff_body, body)
+        self.assertFalse(exact.missing_patch_preview)
+        self.assertFalse(exact.file_warning)
+        with self.backend.db:
+            self.backend.append(worker, "tool", "Diff update\n" + body + "x")
+        review = self.backend.preview_summary(cid)
+        self.assertFalse(review.evidence[1].diff_body)
+        dialog = SummaryDialog(chat, "Review", review)
+        self.addCleanup(dialog.close)
+        dialog.selector.setCurrentIndex(1)
+        self.assertTrue(dialog.view_patch.isHidden())
+        self.assertIn("run transcript", dialog.details.text())
+        self.assertIn("No patch preview for Worker 2", dialog.overview.text())
+        dialog.share_warning.click()
+        self.assertIn("Worker 2 file warning: latest patch preview unavailable", dialog.review.prompt)
+        self.assertNotIn("🌱", dialog.review.prompt)
+        with self.backend.db:
+            self.backend.append(worker, "tool", "Diff update\n" + body + "y")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.summarize(cid, dialog.review)
+
+    def test_summary_identifies_only_shared_excerpts_independently_of_report_text(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            first = self.backend.preview_summary(cid).workers[0]
+            self.backend.append(first, "assistant", "\n[truncated]\nLiteral marker")
+            second = self.backend.add_run(cid, "fake", "🧪" * 1600, parent=parent, source="worker")
+            self.backend.append(second, "assistant", "A" * 6000 + "Final result")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (second,))
+        dialog = SummaryDialog(chat, "Review", self.backend.preview_summary(cid))
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.assertNotIn("shortened", dialog.details.text())
+        self.assertNotIn("All objectives and responses", dialog.notice.text())
+        self.assertIn("Worker 2 objective, Worker 2 response", dialog.notice.text())
+        self.assertIn("Worker 2 objective, Worker 2 response", dialog.review.prompt)
+        dialog.selector.setCurrentIndex(1)
+        self.assertIn("Objective shortened", dialog.details.text())
+        self.assertIn("Response shortened", dialog.details.text())
+        dialog.fields.setCurrentText("Response only")
+        self.assertEqual(dialog.review.shared_excerpts, ["Worker 2 response"])
+        self.assertNotIn("Worker 2 objective", dialog.review.prompt)
+        self.assertNotIn("Worker 2 objective", dialog.notice.text())
+        dialog.fields.setCurrentText("Objective only")
+        self.assertEqual(dialog.review.shared_excerpts, ["Worker 2 objective"])
+        self.assertNotIn("Worker 2 response", dialog.review.prompt)
+        self.assertNotIn("Final result", dialog.review.prompt)
+        dialog.share_text.click()
+        self.assertNotIn("beginning and end", dialog.notice.text())
+        self.assertNotIn("beginning and end", dialog.review.prompt)
+        self.assertIn("Literal marker", dialog.review.prompt)
+        self.assertEqual(dialog.prompt.toPlainText(), dialog.review.prompt)
+
+    def test_summary_field_selection_follows_each_worker_and_survives_status_toggle(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            second = self.backend.add_run(cid, "fake", "Review notes", parent=parent, source="worker")
+            self.backend.append(second, "assistant", "Sensitive response")
+            self.backend.db.execute("UPDATE runs SET status='failure' WHERE id=?", (second,))
+        dialog = SummaryDialog(chat, "Review", self.backend.preview_summary(cid))
+        self.addCleanup(dialog.close)
+        dialog.show()
+        QTest.keyClick(dialog.fields, Qt.Key.Key_Down)
+        self.assertEqual(dialog.fields.currentText(), "Response only")
+        dialog.selector.setCurrentIndex(1)
+        self.assertEqual(dialog.fields.currentIndex(), 0)
+        dialog.fields.setCurrentText("Objective only")
+        self.assertNotIn("Sensitive response", dialog.review.prompt)
+        self.assertIn("Review notes", dialog.review.prompt)
+        self.assertNotIn("unverified responses", dialog.notice.text())
+        self.assertIn("Responses withheld for workers 2", dialog.notice.text())
+        dialog.share_text.click()
+        self.assertFalse(dialog.fields.isEnabled())
+        self.assertNotIn("Review notes", dialog.review.prompt)
+        self.assertEqual(dialog.review.status_only, {2})
+        self.assertFalse(dialog.review.omitted_answers)
+        dialog.share_text.click()
+        self.assertEqual(dialog.review.omitted_answers, {2})
+        dialog.selector.setCurrentIndex(0)
+        self.assertEqual(dialog.fields.currentText(), "Response only")
+        self.assertEqual(dialog.review.omitted_objectives, {1})
+        self.assertNotIn("Worker task", dialog.review.prompt)
+        self.assertIn("Worker report", dialog.review.prompt)
+        self.assertNotIn("Sensitive response", dialog.review.prompt)
+        with self.backend.db:
+            self.backend.append(second, "assistant", "More private text")
+        with self.assertRaisesRegex(ValueError, "worker batch"):
+            self.backend.summarize(cid, dialog.review)
+
     def test_summary_can_keep_one_response_local_and_send_the_reviewed_subset(self):
         from ui_summary import SummaryDialog
 
@@ -3891,7 +6837,17 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(dialog.answer.toPlainText(), "private response")
         self.assertEqual(dialog.review.status_only, frozenset({2}))
         dialog.selector.setCurrentIndex(0)
+        self.assertIn("Worker 1", dialog.share_text.text())
         self.assertTrue(dialog.share_text.isChecked())
+        QTest.keyPress(dialog.share_text, Qt.Key.Key_Space)
+        self.assertTrue(dialog.share_text.isDown())
+        dialog.selector.setCurrentIndex(1)
+        QTest.keyRelease(dialog.share_text, Qt.Key.Key_Space)
+        self.assertIn("Worker 2", dialog.share_text.text())
+        self.assertFalse(dialog.share_text.isChecked())
+        self.assertNotIn("private", dialog.prompt.toPlainText())
+        self.assertEqual(dialog.review.status_only, frozenset({2}))
+        dialog.selector.setCurrentIndex(0)
         dialog.share_text.click()
         self.assertFalse(dialog.send.isEnabled())
         self.assertIsNone(dialog.review)
@@ -3913,6 +6869,230 @@ class AgentsSurfaceTests(unittest.TestCase):
             send.assert_called_once()
             self.assertEqual(send.call_args.args, (cid, prompt))
 
+    def test_codex_edit_outcomes_bind_review_without_counting_other_tools_or_patch_revisions(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Edit notes", parent=parent, source="worker")
+            for label in (
+                "File change · Requested", "File change · Patch updated", "File change · Completed",
+                "File change · Failed private.txt", "Write · Failed", "Command execution · Declined",
+            ):
+                self.backend.append(worker, "tool", label)
+            self.backend.append(worker, "system", "File change · Failed")
+            self.backend.append(parent, "tool", "File change · Failed")
+            self.backend.append(worker, "assistant", "The notes are ready.")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        original = self.backend.preview_summary(cid)
+        self.assertEqual(original.evidence[1].edit_events, (("Requested", 1), ("Completed", 1)))
+        with self.backend.db:
+            self.backend.append(worker, "tool", "File change · Requested")
+            self.backend.append(worker, "tool", "File change · Failed")
+        review = self.backend.preview_summary(cid)
+        self.assertEqual(review.prompt, original.prompt)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.summarize(cid, original)
+        dialog = SummaryDialog(chat, "Review", review)
+        self.addCleanup(dialog.close)
+        self.assertIn("Worker 2 (codex)", dialog.notice.text())
+        dialog.selector.setCurrentIndex(1)
+        self.assertIn("Codex file changes · Requested 2 · Completed 1 · Failed 1", dialog.details.text())
+        self.assertNotIn("Claude", dialog.details.text())
+        self.assertIn("file tool failed", dialog.response_label.text())
+        dialog.share_text.click()
+        self.assertNotIn("unverified", dialog.notice.text())
+        self.assertNotIn("The notes are ready.", dialog.prompt.toPlainText())
+
+    def test_summary_warns_about_missing_file_outcomes_without_changing_shared_text(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Update notes", parent=parent, source="worker")
+            self.backend.append(worker, "assistant", "Saved.")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        original = self.backend.preview_summary(cid)
+        with self.backend.db:
+            self.backend.append(worker, "tool", "File change · Requested")
+            self.backend.append(worker, "tool", "File change · Patch updated")
+        review = self.backend.preview_summary(cid)
+        self.assertEqual(review.prompt, original.prompt)
+        dialog = SummaryDialog(chat, "Review", review)
+        self.addCleanup(dialog.close)
+        self.assertIn("Unconfirmed file changes from Worker 2 (codex)", dialog.notice.text())
+        self.assertNotIn("Worker 1", dialog.notice.text())
+        dialog.selector.setCurrentIndex(1)
+        self.assertIn("unconfirmed", dialog.response_label.text())
+        self.assertEqual(dialog.answer.accessibleName(), dialog.response_label.text())
+        dialog.share_text.click()
+        self.assertNotIn("Saved.", dialog.prompt.toPlainText())
+        self.assertIn("Unconfirmed file changes", dialog.notice.text())
+        with self.backend.db:
+            self.backend.append(worker, "tool", "File change · Completed")
+        refreshed = self.backend.preview_summary(cid)
+        self.assertFalse(refreshed.evidence[1].has_unconfirmed_edit)
+        self.assertEqual(refreshed.prompt, original.prompt)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.summarize(cid, review)
+
+    def test_summary_flags_untracked_and_statusless_claude_writes(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            for label in ("Edit", "Write · Result received"):
+                worker = self.backend.add_run(cid, "claude", "Update notes", parent=parent, source="worker")
+                self.backend.db.execute("UPDATE runs SET status='failure' WHERE id=?", (worker,))
+                self.backend.append(worker, "tool", label)
+        review = self.backend.preview_summary(cid)
+        dialog = SummaryDialog(chat, "Review", review)
+        self.addCleanup(dialog.close)
+        self.assertIn("Unconfirmed file changes from Worker 2 (claude), Worker 3 (claude)", dialog.notice.text())
+        for index in (1, 2):
+            dialog.selector.setCurrentIndex(index)
+            self.assertIn("Check the workspace", dialog.details.text())
+            self.assertEqual(dialog.answer.toPlainText(), "")
+        self.assertNotIn("Unconfirmed file changes", review.prompt)
+
+    def test_sharing_file_warnings_requires_a_current_included_report(self):
+        from dataclasses import replace
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "codex", "Edit notes", parent=parent, source="worker")
+            self.backend.append(worker, "tool", "File change · Requested")
+            self.backend.append(worker, "tool", "File change · Declined")
+            self.backend.append(worker, "tool", "File change · Requested")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        review = self.backend.preview_summary(cid)
+        local = SummaryDialog(chat, "Local", self.backend.local_worker_reports(cid), local_only=True)
+        self.addCleanup(local.close)
+        local.selector.setCurrentIndex(1)
+        self.assertTrue(local.share_warning.isHidden())
+        dialog = SummaryDialog(chat, "Review", review)
+        self.addCleanup(dialog.close)
+        self.assertTrue(dialog.share_warning.isHidden())
+        dialog.selector.setCurrentIndex(1)
+        self.assertFalse(dialog.share_warning.isHidden())
+        self.assertFalse(dialog.share_warning.isChecked())
+        dialog.share_warning.click()
+        included = dialog.review
+        self.assertIn("Worker 2 file warning: file change declined, file operation outcome unconfirmed", included.prompt)
+        self.assertEqual(dialog.prompt.toPlainText(), included.prompt)
+        dialog.selector.setCurrentIndex(0)
+        self.assertFalse(dialog.share_warning.isChecked())
+        self.assertEqual(dialog.review, included)
+        dialog.selector.setCurrentIndex(1)
+        self.assertTrue(dialog.share_warning.isChecked())
+        dialog.share_text.click()
+        self.assertFalse(dialog.share_warning.isEnabled())
+        self.assertFalse(dialog.share_warning.isChecked())
+        self.assertNotIn("file warning:", dialog.review.prompt)
+        with self.assertRaisesRegex(ValueError, "warnings changed"):
+            replace(dialog.review, shared_file_warnings=frozenset({2}))
+        dialog.share_text.click()
+        self.assertEqual(dialog.review.prompt, review.prompt)
+        with self.backend.db:
+            self.backend.append(worker, "tool", "File change · Completed")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.summarize(cid, included)
+
+    def test_completed_worker_with_failed_file_tool_keeps_warning_local(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            worker = self.backend.add_run(cid, "claude", "Write notes", parent=parent, source="worker")
+            self.backend.append(worker, "assistant", "I saved the file.")
+            self.backend.append(worker, "tool", "Edit · Completed")
+            self.backend.append(worker, "tool", "Read · Failed")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        original = self.backend.preview_summary(cid)
+        self.assertFalse(original.evidence[1].has_failed_edit)
+        with self.backend.db:
+            self.backend.append(worker, "tool", "Write · Failed")
+            self.backend.append(worker, "tool", "Edit · Completed")
+        review = self.backend.preview_summary(cid)
+        self.assertEqual(original.prompt, review.prompt)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.summarize(cid, original)
+
+        dialog = SummaryDialog(chat, "Review", review)
+        self.addCleanup(dialog.close)
+        self.assertIn("Workers completed: 2 of 2", dialog.overview.text())
+        self.assertIn("Worker 2 (claude)", dialog.notice.text())
+        self.assertNotIn("Worker 1", dialog.notice.text())
+        dialog.selector.setCurrentIndex(1)
+        self.assertIn("file tool failed", dialog.response_label.text())
+        self.assertEqual(dialog.answer.accessibleName(), dialog.response_label.text())
+        self.assertIn("I saved the file.", dialog.prompt.toPlainText())
+        dialog.share_text.click()
+        self.assertNotIn("Worker 2 (claude)", dialog.notice.text())
+        self.assertNotIn("I saved the file.", dialog.prompt.toPlainText())
+        self.assertIn("file tool failed", dialog.response_label.text())
+        dialog.share_text.click()
+        dialog.selector.setCurrentIndex(0)
+        self.assertIn("Worker 2 (claude)", dialog.notice.text())
+        self.assertEqual(dialog.response_label.text(), "Response")
+
+    def test_compact_worker_review_keeps_warnings_and_confirmation_reachable(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            for provider, status in (("codex", "failure"), ("claude", "cancelled")):
+                worker = self.backend.add_run(cid, provider, "Edit notes", parent=parent, source="worker")
+                self.backend.append(worker, "assistant", "I saved the changes.")
+                self.backend.db.execute("UPDATE runs SET status=? WHERE id=?", (status, worker))
+
+        review = self.backend.preview_summary(cid)
+        description = "Review before sending to the lead with workspace write access.\nWorkspace: /" + "long-folder" * 12
+        dialog = SummaryDialog(chat, description, review)
+        self.addCleanup(dialog.close)
+        dialog.resize(420, 400)
+        dialog.show()
+        QTest.qWait(20)
+        self.assertEqual((dialog.width(), dialog.height()), (420, 400))
+        self.assertEqual(dialog.scope.toPlainText(), description)
+        self.assertEqual(dialog.scope.horizontalScrollBar().maximum(), 0)
+        self.assertEqual(dialog.scope.verticalScrollBar().maximum(), 0)
+        self.assertEqual(dialog.scroll.horizontalScrollBar().maximum(), 0)
+        scroll = dialog.scroll.verticalScrollBar()
+        self.assertGreater(scroll.maximum(), 0)
+        self.assertEqual(scroll.value(), 0)
+        self.assertIn("Worker 2 (codex)", dialog.notice.text())
+        self.assertIn("Worker 3 (claude)", dialog.notice.text())
+        dialog.selector.setCurrentIndex(1)
+        dialog.share_text.click()
+        dialog.tabs.setCurrentWidget(dialog.prompt)
+        QTest.qWait(20)
+        self.assertIn("Status only for workers 2", dialog.notice.text())
+        self.assertIn("Worker 3 (claude)", dialog.notice.text())
+        self.assertEqual(dialog.prompt.toPlainText(), dialog.review.prompt)
+        self.assertGreaterEqual(dialog.notice.height(), dialog.notice.heightForWidth(dialog.notice.width()))
+        self.assertGreaterEqual(dialog.prompt.height(), dialog.prompt.minimumHeight())
+        dialog.tabs.setCurrentIndex(0)
+        QTest.qWait(20)
+        self.assertGreater(scroll.maximum(), 0)
+        dialog.tabs.setCurrentWidget(dialog.prompt)
+        QTest.qWait(20)
+        scroll.setValue(scroll.maximum())
+        self.app.processEvents()
+        for control in (dialog.notice, dialog.send):
+            self.assertTrue(dialog.rect().contains(control.mapTo(dialog, control.rect().topLeft())))
+            self.assertTrue(dialog.rect().contains(control.mapTo(dialog, control.rect().bottomRight())))
+        QTest.keyClick(dialog.send, Qt.Key.Key_Escape)
+        self.assertFalse(dialog.isVisible())
+        self.assertEqual(self.backend.preview_summary(cid), review)
+
     def test_summary_flags_unverified_claims_without_changing_the_worker_response(self):
         from ui_summary import SummaryDialog
 
@@ -3927,6 +7107,9 @@ class AgentsSurfaceTests(unittest.TestCase):
 
         dialog = SummaryDialog(chat, "Review", self.backend.preview_summary(cid))
         self.addCleanup(dialog.close)
+        self.assertIn("Worker 2 (claude)", dialog.notice.text())
+        self.assertIn("unverified", dialog.notice.text())
+        self.assertNotIn(claim, dialog.notice.text())
         dialog.selector.setCurrentIndex(1)
         self.assertIn("Failed · Verify claims", dialog.response_label.text())
         self.assertEqual(dialog.answer.accessibleName(), dialog.response_label.text())
@@ -3937,10 +7120,30 @@ class AgentsSurfaceTests(unittest.TestCase):
 
         dialog.share_text.click()
         self.assertNotIn(claim, dialog.review.prompt)
+        self.assertNotIn("unverified", dialog.notice.text())
         self.assertIn("Verify claims", dialog.response_label.text())
+        dialog.share_text.click()
         dialog.selector.setCurrentIndex(0)
+        self.assertIn("Worker 2 (claude)", dialog.notice.text())
         self.assertEqual(dialog.response_label.text(), "Response")
         self.assertNotIn("Verify claims", dialog.answer.accessibleName())
+
+    def test_only_literal_truncation_marker_can_be_shared_as_a_response(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            for answer in (" " * 6000 + "private middle" + " " * 6000, "[truncated]"):
+                worker = self.backend.add_run(cid, "fake", "Review", parent=parent, source="worker")
+                self.backend.append(worker, "assistant", answer)
+                self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        dialog = SummaryDialog(chat, "Review", self.backend.preview_summary(cid))
+        self.addCleanup(dialog.close)
+        dialog.selector.setCurrentIndex(1)
+        self.assertTrue(dialog.fields.isHidden())
+        dialog.selector.setCurrentIndex(2)
+        self.assertFalse(dialog.fields.isHidden())
 
     def test_summary_review_matches_exact_prompt_and_keeps_empty_failures_distinct(self):
         from ui_summary import SummaryDialog
@@ -3950,7 +7153,8 @@ class AgentsSurfaceTests(unittest.TestCase):
         with self.backend.db:
             second = self.backend.add_run(cid, "fake", "<i>other</i>", parent=parent, source="worker")
             self.backend.db.execute("UPDATE runs SET status='failure' WHERE id=?", (second,))
-            retry = self.backend.add_run(cid, "fake", "earlier request", source="summary")
+            previous = self.backend.preview_summary(cid)
+            retry = self.backend.add_run(cid, "fake", previous.prompt, source="summary")
             self.backend.db.execute("UPDATE runs SET status='cancelled' WHERE id=?", (retry,))
         review = self.backend.preview_summary(cid)
         dialog = SummaryDialog(chat, "Both reports", review)
@@ -3958,6 +7162,10 @@ class AgentsSurfaceTests(unittest.TestCase):
         dialog.show()
         self.assertIn("Workers completed: 1 of 2", dialog.overview.text())
         self.assertIn("Previous cancelled summary attempts", dialog.overview.text())
+        disclosure = "objectives without response text from Worker 2 (fake)"
+        self.assertIn(disclosure, dialog.notice.text())
+        self.assertNotIn("All objectives and responses", dialog.notice.text())
+        self.assertNotIn("<i>other</i>", dialog.notice.text())
         self.assertEqual(dialog.selector.count(), 2)
         self.assertEqual(dialog.selector.currentText(), "Worker 1 · fake · Completed")
         self.assertEqual(dialog.objective.toPlainText(), "Worker task")
@@ -3967,6 +7175,12 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(dialog.objective.toPlainText(), "<i>other</i>")
         self.assertEqual(dialog.answer.toPlainText(), "")
         self.assertIn("No response", dialog.answer.placeholderText())
+        self.assertIn("No worker text", dialog.answer.accessibleName())
+        dialog.share_text.click()
+        self.assertNotIn(disclosure, dialog.notice.text())
+        self.assertNotIn("<i>other</i>", dialog.review.prompt)
+        dialog.share_text.click()
+        self.assertIn(disclosure, dialog.notice.text())
         dialog.tabs.setCurrentWidget(dialog.prompt)
         self.assertEqual(dialog.prompt.toPlainText(), review.prompt)
         for editor in (dialog.prompt, dialog.objective, dialog.answer):
@@ -3974,6 +7188,101 @@ class AgentsSurfaceTests(unittest.TestCase):
         QTest.keyClick(dialog, Qt.Key.Key_Return)
         self.assertFalse(dialog.isVisible())
         self.assertEqual(dialog.result(), 0)
+
+    def test_chat_reviews_only_the_pending_proposal_without_changing_activity(self):
+        from PySide6.QtCore import QUrl
+
+        cid = self.backend.create(draft="Keep this")
+        lead = self.backend.add_run(
+            cid, status="approval", approval_id="same", approval_kind="delegation",
+        )
+        self.backend.history[cid] = [
+            dict(
+                role="assistant", run=lead["id"], provider="fake", worker_proposal=True,
+                text='{"delegate":"fake","objective":"Edit","access":"workspace_write"}',
+            ),
+        ]
+        chat = self.show_view("chat", cid)
+        transcript = chat.transcript
+
+        def review_link():
+            return transcript.document().find("Review worker…").charFormat().anchorHref()
+
+        link = review_link()
+        self.assertTrue(link)
+        sibling = self.backend.add_run(cid, status="approval", approval_id="same")
+        chat.refresh()
+        panel = chat.run_panel
+        self.assertEqual(panel.selected_run_id(), sibling["id"])
+        with patch.object(panel, "_review") as review:
+            transcript.anchorClicked.emit(QUrl(link))
+            review.assert_called_once_with(lead)
+            self.assertEqual(panel.selected_run_id(), sibling["id"])
+            review.reset_mock()
+            lead["status_revision"] += 1
+            chat.refresh()
+            transcript.anchorClicked.emit(QUrl(link))
+            review.assert_not_called()
+            self.assertTrue(review_link())
+            lead["approval_kind"] = "command"
+            chat.refresh()
+            self.assertFalse(review_link())
+            self.assertIn("View original proposal", transcript.toPlainText())
+        self.assertFalse(self.backend.calls)
+
+    def test_chat_formats_only_confirmed_worker_proposals(self):
+        from PySide6.QtCore import QUrl
+        from ui_transcript import Transcript
+
+        opened = []
+        chat = Transcript(open_run=opened.append)
+        self.addCleanup(chat.close)
+        raw = 'Checking the sample.\n{"delegate":"other","objective":"Count the steps."}'
+        message = dict(role="assistant", run="lead", provider="demo", text=raw)
+        providers = {"other": {"name": "Other"}}
+        chat.update_messages("chat", [message], providers, set())
+        self.assertIn(raw, chat.toPlainText())
+        message["worker_proposal"] = True
+        chat.update_messages("chat", [message], providers, set())
+        self.assertIn("Checking the sample.", chat.toPlainText())
+        self.assertIn("Proposed worker · Other · Read-only", chat.toPlainText())
+        self.assertIn("Count the steps.", chat.toPlainText())
+        self.assertNotIn('"delegate"', chat.toPlainText())
+        link = chat.document().find("View original proposal").charFormat().anchorHref()
+        self.assertTrue(link)
+        chat.anchorClicked.emit(QUrl(link))
+        self.assertEqual(opened, ["lead"])
+
+        chat.set_searching(True)
+        self.assertIn(raw, chat.toPlainText())
+        chat.set_searching(False)
+        self.assertNotIn('"delegate"', chat.toPlainText())
+        chat.anchorClicked.emit(QUrl(link))
+        self.assertEqual(opened, ["lead"])
+
+        message["text"] = '{"delegate":"other","objective":"Edit","access":"workspace_write"}'
+        chat.update_messages("chat", [message], providers, set())
+        self.assertIn("Proposed worker · Other · Workspace write", chat.toPlainText())
+        original = Transcript()
+        self.addCleanup(original.close)
+        original.update_messages("chat", [message], providers, set())
+        self.assertIn(message["text"], original.toPlainText())
+
+        message["text"] = r'{"delegate":"other","objective":"a\u00a0b\\c\u200b"}'
+        chat.update_messages("chat", [message], providers, set())
+        self.assertIn(r"a\u00A0b\\c\u200B", chat.toPlainText())
+        self.assertIn("Literal backslashes are doubled", chat.toPlainText())
+        chat.set_searching(True)
+        self.assertIn(message["text"], chat.toPlainText())
+        chat.set_searching(False)
+
+        repeated = r'{"delegate":"other","objective":"A","object\u0069ve":"B"}'
+        for partial in (
+            dict(message, has_earlier=True), dict(message, text='{"delegate":'), dict(message, text=repeated),
+        ):
+            chat.update_messages("chat", [partial], providers, set())
+            self.assertIn(partial["text"], chat.toPlainText())
+            self.assertNotIn("View original proposal", chat.toPlainText())
 
     def test_synthesis_request_opens_only_its_run_without_repeating_the_prompt_in_chat(self):
         cid = self.backend.create(draft="Keep my draft")
@@ -4052,15 +7361,223 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertTrue(chat.run_panel.select_run(run["id"]))
         self.assertIn("Worker synthesis", chat.run_panel.runs.currentItem().text(0))
 
+    def test_report_transcript_rechecks_worker_and_chat_before_loading(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            sibling = self.backend.add_run(cid, "fake", "Sibling", parent=parent, source="worker")
+            self.backend.append(sibling, "assistant", "Other answer")
+            self.backend.db.execute("UPDATE runs SET status='success'")
+        review = self.backend.preview_summary(cid)
+        action = chat._worker_transcript_action(review)
+        reports = SummaryDialog(chat, "Review", review, transcript_review=action)
+        self.addCleanup(reports.close)
+        with patch("ui_main.EarlierMessages") as viewer:
+            reports.view_transcript.pressed.emit()
+            reports.selector.setCurrentIndex(1)
+            reports.selector.setCurrentIndex(0)
+            reports.view_transcript.clicked.emit()
+            viewer.assert_not_called()
+            reports.view_transcript.click()
+            loader = viewer.call_args.args[1]
+        with patch.object(self.backend, "messages") as messages:
+            with patch.object(self.backend, "selected_run", return_value=self.backend.selected_run(cid, sibling)):
+                with self.assertRaisesRegex(ValueError, "worker changed"):
+                    loader(cid)
+            with patch.object(chat, "conversation_id", "different"):
+                with self.assertRaisesRegex(ValueError, "chat changed"):
+                    loader(cid, before=100)
+            messages.assert_not_called()
+
+    def test_report_transcript_pages_only_selected_worker_and_preserves_sharing(self):
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            second = self.backend.add_run(cid, "fake", "Another task", parent=parent, source="worker")
+            self.backend.append(second, "user", "Private steering instruction")
+            for _ in range(4000):
+                self.backend.append(second, "tool", "Progress")
+            self.backend.append(second, "user", "Another task")
+            self.backend.append(second, "assistant", "Second answer")
+            self.backend.db.execute("UPDATE runs SET status='success'")
+        chat.refresh()
+        observed = {}
+
+        def page():
+            viewer = self.app.activeModalWidget()
+            try:
+                observed["latest"] = viewer.page.toPlainText()
+                observed["read_only"] = viewer.page.isReadOnly()
+                for _ in range(10):
+                    if not viewer.older.isEnabled():
+                        break
+                    viewer.older.click()
+                observed["earliest"] = viewer.page.toPlainText()
+                observed["newer"] = viewer.newer.isEnabled()
+            finally:
+                viewer.reject()
+
+        def inspect():
+            reports = self.app.activeModalWidget()
+            try:
+                reports.selector.setCurrentIndex(1)
+                reports.share_text.click()
+                observed["before"] = reports.review.prompt
+                QTimer.singleShot(0, page)
+                QTest.keyClick(reports.view_transcript, Qt.Key.Key_Space)
+                observed["after"] = reports.review.prompt
+                observed["worker"] = reports.selector.currentIndex()
+                observed["shared"] = reports.share_text.isChecked()
+            finally:
+                reports.reject()
+
+        QTimer.singleShot(0, inspect)
+        with patch.object(self.backend, "summarize") as dispatch:
+            chat.summarize.trigger()
+        dispatch.assert_not_called()
+        self.assertIn("Second answer", observed["latest"])
+        self.assertIn("Worker 2 steering request", observed["latest"])
+        self.assertNotIn("Worker 2 objective", observed["latest"])
+        self.assertIn("Worker 2 objective", observed["earliest"])
+        self.assertIn("Worker 2 steering request", observed["earliest"])
+        self.assertIn("Private steering instruction", observed["earliest"])
+        self.assertNotIn("Worker report", observed["earliest"])
+        self.assertTrue(observed["read_only"])
+        self.assertTrue(observed["newer"])
+        self.assertEqual(observed["worker"], 1)
+        self.assertFalse(observed["shared"])
+        self.assertEqual(observed["before"], observed["after"])
+        self.assertNotIn("Second answer", observed["after"])
+        self.assertNotIn("Private steering instruction", observed["after"])
+
+    def test_worker_transcript_opens_its_original_reports_after_another_lead_turn(self):
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            second = self.backend.add_run(cid, "fake", "Second objective", parent=parent, source="worker")
+            self.backend.append(second, "assistant", "Second answer")
+            later = self.backend.add_run(cid, "fake", "New lead turn")
+            self.backend.add_run(cid, "fake", "Other objective", parent=later, source="worker")
+            self.backend.db.execute("UPDATE runs SET status='success'")
+        self.backend.edit(cid, archived=True)
+        chat.refresh()
+        self.assertTrue(chat.inspect_reports.isVisible())
+        self.assertFalse(chat.summarize.isVisible())
+        self.assertIn("archived", chat.inspect_reports.toolTip())
+        self.assertEqual(self.backend.local_worker_reports(cid).parent, later)
+        chat._open_run_transcript(second)
+        viewer = chat._run_transcript
+        self.assertTrue(viewer.worker_reports.isVisible())
+        observed = {}
+
+        def read_worker():
+            transcript = self.app.activeModalWidget()
+            try:
+                observed["archived"] = transcript.page.toPlainText()
+            finally:
+                transcript.reject()
+
+        def inspect():
+            dialog = self.app.activeModalWidget()
+            try:
+                observed["count"] = dialog.selector.count()
+                observed["selected"] = dialog.selector.currentIndex()
+                observed["objective"] = dialog.objective.toPlainText()
+                observed["answer"] = dialog.answer.toPlainText()
+                QTimer.singleShot(0, read_worker)
+                dialog.view_transcript.click()
+                dialog.selector.setCurrentIndex(0)
+                observed["first"] = dialog.answer.toPlainText()
+            finally:
+                dialog.reject()
+
+        QTimer.singleShot(0, inspect)
+        viewer.worker_reports.setFocus()
+        QTest.keyClick(viewer.worker_reports, Qt.Key.Key_Space)
+        archived = observed.pop("archived")
+        self.assertIn("Second answer", archived)
+        self.assertNotIn("Other objective", archived)
+        self.assertEqual(observed, {
+            "count": 2, "selected": 1, "objective": "Second objective",
+            "answer": "Second answer", "first": "Worker report",
+        })
+        self.assertTrue(self.backend.conversation(cid)["archived"])
+        self.assertFalse(self.backend.can_summarize(cid))
+        chat._open_run_transcript(later)
+        self.assertTrue(chat._run_transcript.worker_reports.isHidden())
+        with patch.object(chat, "_show_local_reports") as show:
+            chat._inspect_run_reports(viewer)
+            show.assert_not_called()
+
+    def test_read_only_worker_reports_stay_local_when_lead_is_unavailable(self):
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET read_only=1 WHERE id=?", (parent,))
+        with patch.dict(self.backend.providers, clear=True):
+            chat.refresh()
+            self.assertTrue(chat.inspect_reports.isVisible())
+            self.assertIn("unavailable", chat.inspect_reports.toolTip())
+            self.assertFalse(chat.summarize.isVisible())
+            batch = self.backend.local_worker_reports(cid)
+            self.assertTrue(batch.read_only)
+            self.assertEqual(batch.reports[0].answer, "Worker report")
+            self.assertFalse(hasattr(batch, "prompt"))
+            self.assertFalse(hasattr(batch, "write_session"))
+        chat.refresh()
+        self.assertTrue(chat.summarize.isEnabled())
+        with self.assertRaisesRegex(ValueError, "Review the worker reports"):
+            self.backend.summarize(cid, batch)
+
+    def test_local_worker_reports_cannot_turn_into_a_send_when_writes_resume(self):
+        chat, _ = self._chat_with_worker_reports()
+        chat.composer.setPlainText("Unsent draft")
+        writer = SimpleNamespace(request={"read_only": False}, terminal_conversation=None)
+        observed = {}
+
+        def inspect():
+            dialog = self.app.activeModalWidget()
+            try:
+                observed["answer"] = dialog.answer.toPlainText()
+                self.backend.turns.pop("other-writer")
+                chat.refresh()
+                observed["buttons"] = [
+                    button.text() for button in dialog.findChildren(QPushButton) if button.isVisible()
+                ]
+                observed["tabs"] = [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())]
+            finally:
+                dialog.accept()
+
+        with (
+            patch.dict(self.backend.turns, {"other-writer": writer}),
+            patch.object(self.backend, "summarize") as send,
+        ):
+            chat.refresh()
+            self.assertTrue(chat.inspect_reports.isVisible())
+            QTimer.singleShot(0, inspect)
+            chat.inspect_reports.trigger()
+            self.assertEqual(observed["answer"], "Worker report")
+            self.assertEqual(observed["buttons"], ["View worker transcript…", "Close"])
+            self.assertEqual(observed["tabs"], ["Worker reports"])
+            self.assertFalse(chat.inspect_reports.isVisible())
+            self.assertTrue(chat.summarize.isEnabled())
+            self.assertEqual(chat.composer.toPlainText(), "Unsent draft")
+            chat._inspect_reports()
+            self.assertIn("availability changed", chat.flash.text())
+            send.assert_not_called()
+
     def test_summary_action_explains_active_and_unresolved_workspace_writers(self):
         chat, parent = self._chat_with_worker_reports()
         self.assertTrue(chat.summarize.isEnabled())
-        writer = SimpleNamespace(request={"read_only": False})
+        writer = SimpleNamespace(request={"read_only": False}, terminal_conversation=None)
         with patch.dict(self.backend.turns, {"other-writer": writer}):
             chat.refresh()
             self.assertFalse(chat.summarize.isEnabled())
-            self.assertIn("workspace writes blocked", chat.summarize.text())
-            self.assertIn("Another conversation", chat.summarize.toolTip())
+            self.assertFalse(chat.summarize.isVisible())
+            self.assertTrue(chat.inspect_reports.isVisible())
+            self.assertIn("Another conversation", chat.inspect_reports.toolTip())
 
         with self.backend.db:
             self.backend.set_preference("workspace_writer", "unresolved-writer")
@@ -4070,14 +7587,16 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("Verify the previous writer", chat.flash.text())
         chat.refresh()
         self.assertFalse(chat.summarize.isEnabled())
-        self.assertIn("Workspace settings", chat.summarize.toolTip())
+        self.assertIn("Workspace settings", chat.inspect_reports.toolTip())
 
         with self.backend.db:
             self.backend.db.execute("UPDATE runs SET read_only=1 WHERE id=?", (parent,))
         chat.refresh()
         self.assertTrue(chat.summarize.isEnabled())
+        self.assertTrue(chat.summarize.isVisible())
+        self.assertFalse(chat.inspect_reports.isVisible())
         with (
-            patch("ui_main.confirm_summary", side_effect=lambda parent, description, review: review) as confirm,
+            patch("ui_main.confirm_summary", side_effect=lambda parent, description, review, **actions: review) as confirm,
             patch.object(self.backend, "send") as send,
         ):
             chat.summarize.trigger()
@@ -4088,16 +7607,16 @@ class AgentsSurfaceTests(unittest.TestCase):
     def test_summary_dispatch_rejects_a_saved_model_change_during_review(self):
         chat, _ = self._chat_with_worker_reports()
 
-        def change_model(parent, description, review):
+        def change_model(parent, description, review, *, workspace_review, transcript_review, lead_review):
             self.backend.edit(chat.conversation_id, models={"fake": "different-model"})
             return review
 
         with (
             patch("ui_main.confirm_summary", side_effect=change_model),
-            patch.object(self.backend, "send") as send,
+            patch.object(self.backend, "_request") as prepare,
         ):
             chat.summarize.trigger()
-        send.assert_not_called()
+        prepare.assert_not_called()
         self.assertIn("lead settings", chat.flash.text())
         self.assertEqual(len(self.backend.snapshot()["runs"]), 2)
 
@@ -4105,7 +7624,7 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat, parent = self._chat_with_worker_reports()
         conversation_id = chat.conversation_id
 
-        def reserve_while_reviewing(parent, description, review):
+        def reserve_while_reviewing(parent, description, review, *, workspace_review, transcript_review, lead_review):
             with self.backend.db:
                 self.backend.set_preference("workspace_writer", "new-writer")
             return review
@@ -4124,10 +7643,54 @@ class AgentsSurfaceTests(unittest.TestCase):
         preview = self.backend.preview_summary(conversation_id)
         with self.backend.db:
             self.backend.db.execute("UPDATE runs SET read_only=1 WHERE id=?", (parent,))
-        with patch.object(self.backend, "send") as send:
+        with patch.object(self.backend, "_request") as prepare:
             with self.assertRaisesRegex(ValueError, "access mode changed"):
                 self.backend.summarize(conversation_id, preview)
-        send.assert_not_called()
+        prepare.assert_not_called()
+
+    def test_missing_comparison_peer_keeps_setup_and_lead_send_available(self):
+        cid = self.backend.create(draft="For the lead")
+        self.backend.edit(cid, both=True)
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        peer = self.backend.state["providers"][1]
+        peer["error"] = "Missing tools"
+        chat = self.show_view("chat", cid)
+        self.assertTrue(chat.setup_button.isVisible())
+        self.assertIn("Send still goes only to Fake provider", chat.setup.text())
+        self.assertFalse(chat.broadcast.isEnabled())
+        self.assertTrue(chat.send.isEnabled())
+        self.assertEqual(chat.lead.currentData(), "fake")
+        peer.pop("error")
+        chat.refresh()
+        self.assertFalse(chat.setup_button.isVisible())
+        self.assertNotIn("second provider", chat.setup.text())
+        self.assertTrue(chat.broadcast.isEnabled())
+        self.assertEqual(chat.composer.toPlainText(), "For the lead")
+        self.assertFalse(self.backend.calls)
+
+    def test_comparison_setup_identifies_missing_read_only_support_without_switching_lead(self):
+        cid = self.backend.create(draft="Keep local")
+        self.backend.edit(cid, both=True)
+        lead, peer = self.backend.state["providers"]
+        chat = self.show_view("chat", cid)
+        for unsupported in (lead, peer):
+            with self.subTest(provider=unsupported["id"]):
+                unsupported["capabilities"] = ["cancel"]
+                chat.refresh()
+                reason = f"Send to both needs read-only support from {unsupported['id']}."
+                self.assertIn(reason, chat.setup.text())
+                self.assertEqual(chat.broadcast.toolTip(), reason)
+                self.assertTrue(chat.setup_button.isVisible())
+                self.assertFalse(chat.broadcast.isEnabled())
+                self.assertTrue(chat.send.isEnabled())
+                self.assertEqual(chat.lead.currentData(), "fake")
+                unsupported["capabilities"].append("read_only")
+                chat.refresh()
+                self.assertTrue(chat.broadcast.isEnabled())
+                self.assertFalse(chat.setup_button.isVisible())
+                self.assertNotIn(reason, chat.setup.text())
+        self.assertEqual(chat.composer.toPlainText(), "Keep local")
+        self.assertFalse(self.backend.calls)
 
     def test_provider_removal_keeps_lead_and_draft(self):
         conversation_id = self.backend.create()
@@ -4136,11 +7699,80 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.backend.state["providers"] = self.backend.state["providers"][1:]
         chat.refresh()
         self.assertIn("saved lead is unavailable", chat.setup.text())
+        self.assertTrue(chat.setup_button.isVisible())
         self.assertEqual(chat.lead.currentData(), "fake")
         self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
         self.assertFalse(chat.send.isEnabled())
         self.assertEqual(self.backend.calls, [])
 
+
+    def test_comparison_history_rechecks_each_page_and_never_substitutes_a_worker_or_writer(self):
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            turn = self.backend.add_run(cid, "fake", "Compare", read_only=True)
+            self.backend.append(turn, "assistant", "Only this result")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (turn,))
+        history = self.backend.review_history(cid, "fake")
+        with patch("ui_main.EarlierMessages") as viewer:
+            chat._comparison_history(self.backend, "Lead", history, chat)
+            load = viewer.call_args.args[1]
+        self.assertEqual(load(cid)[-1]["text"], "Only this result")
+        with patch.object(self.backend, "messages") as messages:
+            for override in ({"parent": parent}, {"read_only": False}, {"provider": "peer"}):
+                changed = dict(self.backend.selected_run(cid, turn), **override)
+                with patch.object(self.backend, "selected_run", return_value=changed):
+                    with self.assertRaisesRegex(ValueError, "read-only turn changed"):
+                        load(cid, before=50)
+            with self.backend.db:
+                self.backend.add_run(cid, "fake", "Newer attempt", read_only=True)
+            with self.assertRaisesRegex(ValueError, "comparison changed"):
+                load(cid, before=50)
+            messages.assert_not_called()
+
+    def test_long_comparison_routes_wrap_without_pushing_confirmation_offscreen(self):
+        from PySide6.QtWidgets import QDialogButtonBox, QTextEdit
+
+        cid = self.backend.create(draft="Compare notes")
+        self.backend.edit(cid, both=True)
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        self.backend.state["workspace"] = "/" + "/".join(["x" * 240] * 5)
+        self.backend.read_thread = "a" * 128
+        self.backend.peer_thread = "b" * 128
+        chat = self.show_view("chat", cid)
+        observed = {}
+
+        def inspect():
+            dialog = QApplication.activeModalWidget()
+            try:
+                details = dialog.findChild(QTextEdit)
+                if details is None:
+                    return
+                observed["scope"] = details.toPlainText()
+                observed["read_only"] = details.isReadOnly()
+                observed["width"] = dialog.width()
+                observed["horizontal"] = details.horizontalScrollBar().maximum()
+                observed["vertical"] = details.verticalScrollBar().maximum()
+                observed["draft"] = dialog.findChild(QPlainTextEdit).toPlainText()
+                buttons = dialog.findChild(QDialogButtonBox)
+                observed["visible"] = dialog.rect().contains(buttons.geometry())
+                observed["cancel"] = buttons.button(QDialogButtonBox.StandardButton.Cancel).isDefault()
+            finally:
+                dialog.reject()
+
+        QTimer.singleShot(0, inspect)
+        chat.broadcast.click()
+        self.assertIn(self.backend.state["workspace"], observed["scope"])
+        self.assertIn(self.backend.read_thread, observed["scope"])
+        self.assertIn(self.backend.peer_thread, observed["scope"])
+        self.assertTrue(observed["read_only"])
+        self.assertLessEqual(observed["width"], 560)
+        self.assertEqual(observed["horizontal"], 0)
+        self.assertGreater(observed["vertical"], 0)
+        self.assertTrue(observed["visible"])
+        self.assertTrue(observed["cancel"])
+        self.assertEqual(observed["draft"], "Compare notes")
+        self.assertFalse(self.backend.calls)
 
     def test_comparison_reviews_both_threads_and_invalidates_changed_output_choice(self):
         cid = self.backend.create(draft="Compare notes")
@@ -4160,6 +7792,7 @@ class AgentsSurfaceTests(unittest.TestCase):
         description = confirm.call_args.args[2]
         self.assertIn("first-thread", description)
         self.assertIn("second-thread", description)
+        self.assertIn("Workspace · /workspaces/sample", description)
         self.assertIn("Lead · fake", description)
         self.assertIn("Peer · peer", description)
         self.assertIn("Collect for this send", description)
@@ -4167,6 +7800,37 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(confirm.call_args.args[3], "Compare notes")
         self.assertFalse(self.backend.calls)
         self.assertEqual(chat.composer.draft_text(), "Compare notes")
+
+    def test_full_comparison_offers_excerpt_review_and_rechecks_selection(self):
+        cid = self.backend.create(draft="Private notes\nPublic question")
+        self.backend.edit(cid, both=True)
+        self.backend.state["providers"][0]["capabilities"].append("read_only")
+        chat = self.show_view("chat", cid)
+        chat.composer.setTextCursor(chat.composer.document().find("Public question"))
+
+        def change_selection(*args, **kwargs):
+            chat.composer.selectAll()
+            return None
+
+        with patch("ui_main.confirm_text", side_effect=change_selection) as review:
+            chat._broadcast()
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(review.call_args.kwargs.get("edit_label"), "Review selection only…")
+        self.assertIn("outside your selection", review.call_args.args[2])
+        self.assertEqual(review.call_args.args[3], "Private notes\nPublic question")
+        self.assertEqual(review.call_args.args[4], "Send full draft to both")
+        self.assertFalse(self.backend.calls)
+        self.assertIn("changed", chat.flash.text())
+
+        with patch("ui_main.confirm_text", return_value=False) as review:
+            chat._broadcast()
+        self.assertFalse(review.call_args.kwargs.get("edit_label"))
+        self.assertFalse(self.backend.calls)
+
+        chat.composer.setTextCursor(chat.composer.document().find("Public question"))
+        with patch("ui_main.confirm_text", return_value=True):
+            chat._broadcast()
+        self.assertEqual(self.backend.calls, [(cid, "Private notes\nPublic question", "", True)])
 
     def test_broadcast_uses_reviewed_prompt_and_aborts_if_it_changes(self):
         conversation_id = self.backend.create()

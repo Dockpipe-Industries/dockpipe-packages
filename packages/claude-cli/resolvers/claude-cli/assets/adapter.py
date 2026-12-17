@@ -16,6 +16,9 @@ import threading
 import time
 
 MAX_LINE_BYTES = 1024 * 1024
+# One Unicode character needs at most six bytes after JSON escaping with
+# ensure_ascii=False. Leave space for the event envelope in a 256 KiB line.
+DELTA_CHARACTERS = 40 * 1024
 REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MAX_STREAM_BYTES = 8 * 1024 * 1024
 MAX_STREAM_FRAMES = 50000
@@ -29,6 +32,7 @@ CLEAN_EOF = object()
 READER_FAILURE = object()
 STREAM_LIMIT = object()
 FRAME_LIMIT = object()
+CLI_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
 
 
 class AdapterError(Exception):
@@ -73,7 +77,7 @@ class StartRequest:
             option = value.get(field)
             if option is not None and (
                 not isinstance(option, str)
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}", option)
+                or not CLI_IDENTIFIER.fullmatch(option)
             ):
                 raise AdapterError(f"Invalid {field}")
         if "reasoning" in value and value["reasoning"] not in REASONING_EFFORTS:
@@ -203,7 +207,10 @@ def installed_cli():
         if not resolved.is_file() or not os.access(resolved, os.X_OK):
             continue
         return str(resolved)
-    raise AdapterError("Claude CLI executable missing; install Claude Code separately")
+    raise AdapterError(
+        "Claude CLI executable missing. The adapter did not send the prompt. "
+        "Check the Claude Code installation and CLAUDE_CLI_BIN."
+    )
 
 
 def agents_owns_process_group():
@@ -401,6 +408,29 @@ def close_owned_stream(worker, stream):
         stream.close()
 
 
+SIGN_IN_UNVERIFIED = (
+    "Could not verify Claude sign-in. The adapter did not send the prompt. "
+    "Check claude auth status in a terminal."
+)
+
+
+def launch_cli(arguments, *, stdin, shared_group):
+    """Report launch failures before any prompt writer exists."""
+    try:
+        return subprocess.Popen(
+            arguments,
+            stdin=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=os.name == "posix" and not shared_group,
+        )
+    except OSError:
+        raise AdapterError(
+            "Could not start Claude CLI. The adapter did not send the prompt. "
+            "Check that Claude Code can run in a terminal."
+        ) from None
+
+
 def probe(executable: list[str], arguments: list[str], cancelled):
     """Run a bounded metadata probe without exposing its output or credentials."""
     if cancelled.is_set():
@@ -413,13 +443,7 @@ def probe(executable: list[str], arguments: list[str], cancelled):
 
     shared_group = agents_owns_process_group()
     launched_at = time.monotonic()
-    process = subprocess.Popen(
-        [*executable, *arguments],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        start_new_session=os.name == "posix" and not shared_group,
-    )
+    process = launch_cli([*executable, *arguments], stdin=subprocess.DEVNULL, shared_group=shared_group)
     try:
         process.launched_at = launched_at
         process.shared_group = shared_group
@@ -441,7 +465,9 @@ def probe(executable: list[str], arguments: list[str], cancelled):
             raise AdapterError("Claude CLI dependency response exceeded the size limit")
         decoded = data.decode("utf-8", errors="strict")
         if wait_for_exit(process, cancelled, deadline):
-            raise AdapterError("Claude CLI dependency or authentication check failed")
+            if arguments == ["auth", "status"]:
+                raise AdapterError(SIGN_IN_UNVERIFIED)
+            raise AdapterError("Claude CLI dependency check failed")
         return decoded
     except (queue.Empty, subprocess.TimeoutExpired):
         raise AdapterError("Claude CLI dependency check timed out") from None
@@ -465,8 +491,14 @@ def supports_effort(help_text, effort):
 def validate_cli(executable: list[str], cancelled, read_only, reasoning=None):
     """Require a v2 CLI with structured streaming, resume, and provider-owned sign-in."""
     version = probe(executable, ["--version"], cancelled)
-    if not re.match(r"2\.\d+\.\d+", version.strip()):
-        raise AdapterError("Unsupported Claude CLI version; requires 2.x with streaming and auth status")
+    # Check the entire version reply before allowing a prompt or resume.
+    identifier = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+    release = rf"2\.[0-9]+\.[0-9]+(?:-{identifier})?(?:\+{identifier})?"
+    if not re.fullmatch(rf"{release}(?:[ \t]+\(Claude Code\))?", version.strip()):
+        raise AdapterError(
+            "Unsupported Claude CLI version. The adapter did not send the prompt. "
+            "Use Claude Code 2.x with streaming and auth status support."
+        )
     help_text = probe(executable, ["--help"], cancelled)
     required_flags = (
         "--print", "--output-format", "--include-partial-messages", "--verbose",
@@ -474,15 +506,24 @@ def validate_cli(executable: list[str], cancelled, read_only, reasoning=None):
     )
     if read_only:
         required_flags += ("--strict-mcp-config", "--safe-mode")
-    if not re.search(r"(?<!\S)--disallowedTools(?=\s|,|$)", help_text):
+    options = set(re.findall(r"(?<!\S)--[a-zA-Z][a-zA-Z0-9-]*(?=\s|,|$)", help_text))
+    if "--disallowedTools" not in options:
         raise AdapterError("Claude CLI cannot disable native delegation tools")
-    if any(flag not in help_text for flag in required_flags):
+    if any(flag not in options for flag in required_flags):
         raise AdapterError("Claude CLI lacks required structured streaming capabilities")
     if reasoning and not supports_effort(help_text, reasoning):
         raise AdapterError("Claude CLI does not advertise this effort. Choose Provider default or a supported level.")
-    auth = json.loads(probe(executable, ["auth", "status"], cancelled))
-    if not isinstance(auth, dict) or auth.get("loggedIn") is not True:
-        raise AdapterError("Claude CLI is signed out; use claude auth login in a terminal")
+    try:
+        auth = json.loads(probe(executable, ["auth", "status"], cancelled))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise AdapterError(SIGN_IN_UNVERIFIED) from error
+    if not isinstance(auth, dict) or not isinstance(auth.get("loggedIn"), bool):
+        raise AdapterError(SIGN_IN_UNVERIFIED)
+    if not auth["loggedIn"]:
+        raise AdapterError(
+            "Claude CLI is signed out. The adapter did not send the prompt. "
+            "Use claude auth login in a terminal."
+        )
 
 
 def parse_stream_decimal(literal):
@@ -526,6 +567,13 @@ class ClaudeEvents:
         self.result = None
         self.provider_error = ""
         self.tool_calls: dict[tuple[str | None, str], str | None] = {}
+
+    def emit_text(self, text):
+        if not isinstance(text, str) or not text:
+            return
+        for start in range(0, len(text), DELTA_CHARACTERS):
+            self.emit("delta", text=text[start:start + DELTA_CHARACTERS])
+        self.saw_delta = True
 
     @staticmethod
     def tool_key(record, call_id):
@@ -573,51 +621,68 @@ class ClaudeEvents:
     def accept(self, record):
         if not isinstance(record, dict) or not isinstance(record.get("type"), str):
             raise AdapterError("Malformed Claude CLI event")
-        thread = record.get("session_id")
-        if isinstance(thread, str) and thread:
+        event_type = record["type"]
+        if self.result is not None:
+            if event_type == "result":
+                raise AdapterError("Duplicate Claude CLI terminal result")
+            if event_type in ("assistant", "user", "stream_event"):
+                raise AdapterError("Claude CLI returned conversation events after its terminal result")
+        if "session_id" in record:
+            thread = record["session_id"]
+            if not isinstance(thread, str) or not CLI_IDENTIFIER.fullmatch(thread):
+                raise AdapterError("Malformed Claude CLI session ID")
             if self.expected_thread and self.expected_thread != thread:
                 raise AdapterError("Claude returned a different session")
             if not self.reported_thread:
+                if self.result is not None:
+                    raise AdapterError("Claude CLI identified the session only after its terminal result")
                 self.expected_thread = thread
                 self.reported_thread = True
                 self.emit("thread", thread=thread)
-        event_type = record["type"]
         # Claude Code can put the HTTP response body in an assistant error.
         # Keep reading for usage and shutdown evidence without displaying it.
         if event_type == "assistant" and record.get("error") is not None:
             if record["error"] == "authentication_failed":
-                self.provider_error = "Claude sign-in failed. Check claude auth status in a terminal."
+                self.provider_error = (
+                    "Claude sign-in failed during the turn. The CLI may have received the prompt. "
+                    "Check claude auth status in a terminal and review what ran before sending again."
+                )
             elif not self.provider_error:
                 self.provider_error = "Claude reported a provider error. Check the CLI before retrying."
         if self.provider_error and event_type != "result":
             return
+        # A nested tool can report text between a top-level delta and its
+        # complete message. Only the top-level reply owns the delta flag.
+        top_level = record.get("parent_tool_use_id") is None
         if event_type == "stream_event":
             event = record.get("event", {})
             if not isinstance(event, dict):
                 raise AdapterError("Malformed Claude CLI stream event")
             delta = event.get("delta", {})
             if event.get("type") == "content_block_delta" and isinstance(delta, dict):
-                if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
-                    self.emit("delta", text=delta["text"])
-                    self.saw_delta = True
+                if top_level and delta.get("type") == "text_delta":
+                    self.emit_text(delta.get("text"))
         elif event_type == "assistant":
             message = record.get("message", {})
             if not isinstance(message, dict) or not isinstance(message.get("content", []), list):
                 raise AdapterError("Malformed Claude CLI assistant message")
+            streamed = self.saw_delta
             for block in message.get("content", []):
                 if not isinstance(block, dict):
                     raise AdapterError("Malformed Claude CLI content block")
-                if block.get("type") == "text" and not self.saw_delta:
-                    if isinstance(block.get("text"), str):
-                        self.emit("delta", text=block["text"])
+                if top_level and block.get("type") == "text" and not streamed:
+                    self.emit_text(block.get("text"))
                 elif block.get("type") == "tool_use":
                     self.tool_request(record, block)
-            self.saw_delta = False
+            if top_level:
+                self.saw_delta = False
         elif event_type == "user":
             self.tool_results(record)
         elif event_type == "result":
-            if self.result is not None:
-                raise AdapterError("Duplicate Claude CLI terminal result")
+            if "is_error" in record and type(record["is_error"]) is not bool:
+                raise AdapterError("Malformed Claude CLI result error flag")
+            if "permission_denials" in record and not isinstance(record["permission_denials"], list):
+                raise AdapterError("Malformed Claude CLI permission denials")
             self.result = record
             usage = record.get("usage", {})
             if not isinstance(usage, dict):
@@ -853,13 +918,7 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
     monitor = None
     shared_group = agents_owns_process_group()
     launched_at = time.monotonic()
-    process = subprocess.Popen(
-        arguments,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        start_new_session=os.name == "posix" and not shared_group,
-    )
+    process = launch_cli(arguments, stdin=subprocess.PIPE, shared_group=shared_group)
     try:
         process.launched_at = launched_at
         process.shared_group = shared_group

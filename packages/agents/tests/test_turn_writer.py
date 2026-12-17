@@ -20,6 +20,26 @@ from turn import Turn
 
 
 class TurnWriterTests(unittest.TestCase):
+    def test_receipts_require_one_matching_writer_claim(self):
+        provider = Provider("fixture", "Fixture", (), Path(__file__).resolve())
+        for operation in ("answer", "decision"):
+            with self.subTest(operation=operation):
+                events = []
+                turn = Turn(Path.cwd(), provider, {"op": "start"}, events.append)
+                receipt = {"type": operation + "_received", "id": "pending"}
+                line = (json.dumps(receipt) + "\n").encode()
+                turn.lines.put(line)
+                with self.assertRaisesRegex(ValueError, "Unexpected control receipt"):
+                    turn._read()
+                self.assertFalse(events)
+
+                self.assertTrue(turn._claim_write({"op": operation, "id": "pending"}))
+                turn.lines.put(line)
+                turn.lines.put(line)
+                with self.assertRaisesRegex(ValueError, "Unexpected control receipt"):
+                    turn._read()
+                self.assertEqual(events, [receipt])
+
     def test_completion_wakes_idle_writer_and_closes_stdin(self):
         with TemporaryDirectory() as directory:
             workspace = Path(directory)

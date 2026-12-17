@@ -8,12 +8,19 @@ launcher builds the standard-library-only bridge in the user's cache and runs it
 in the requested workspace. The launcher resolves executable links before
 use. Supported Codex targets are the direct executable and the npm package's
 `@openai/codex/bin/codex.js` entry point. Keep both tools and the build cache
-outside the workspace.
+outside the workspace. The build uses the installed Go toolchain, ignores
+workspace modules and disables module downloads, including direct lookups
+for private modules. The bridge requires no external Go dependencies.
 
 The adapter starts one direct Codex App Server stdio session for a turn. It
 streams text, validated tool activity, bounded plan and diff previews, token
 usage, and exact one-time approval requests. Agents can steer an active turn or cancel it. Closing input requests
 cancellation. A cancellation is confirmed by the matching terminal event.
+Each turn diff replaces the previous preview. For an empty diff, a body
+over 8 KiB or text rejected by the preview filter, the adapter sends only
+the `Diff update` heading and its newline. This retires any earlier patch
+without forwarding the rejected text.
+
 After a committed start, Stop allows up to three seconds for the exact native
 turn ID and setup to finish within the host's five-second shutdown window.
 An interrupt can follow a written steer before its reply arrives. All Stop
@@ -27,6 +34,11 @@ in a visible final `@path` paragraph. The resolver checks the workspace
 path using file metadata and sends one `text_elements` span in UTF-8 byte
 offsets. It leaves the prompt intact, does not read the file or expand a
 path, and grants no additional access. Ordinary prompts stay plain text.
+
+The optional `file_references` capability permits a list of two to four
+distinct paths instead of `file_reference`. The prompt ends with a blank
+line and one @path per line in list order. Each marker gets its own UTF-8
+span. If any path is unavailable, the resolver refuses the whole turn.
 
 An Agents start request can name a model advertised by Codex, or use the
 provider's advertised default. A request can select any reasoning effort
@@ -124,6 +136,15 @@ The empty object signals stale catalog data. The client shows one
 refresh reminder per process on an accepted turn. Inspection clients
 opt out. The notice does not trigger a lookup or run a skill.
 
+Stable chat sessions with `ToolProgress` accept
+`remoteControl/status/changed`. The bridge validates the notification
+and keeps only a fixed status label. Inspection sessions opt out.
+Before a turn is accepted, newer states replace earlier ones. Initial
+disabled status and consecutive duplicates stay silent. After eight
+displayed transitions per process, a further change produces one
+suppression notice. These labels grant no access, initiate no connections
+and carry no thread, execution location or completion evidence.
+
 With `ToolProgress`, the bridge displays the unstable 0.144.1
 `item/autoApprovalReview/started` and `item/autoApprovalReview/completed`
 notifications for the active thread and turn. It numbers reviews by first
@@ -141,6 +162,12 @@ when ordinary warnings have no target. A `windows/worldWritableWarning`
 belongs to the process and can arrive at startup. The bridge preserves
 only the warning category and emits each label at most once per process.
 It omits messages and sample paths and makes no approval decisions.
+Stable chat with `ToolProgress` accepts `windowsSandbox/setupCompleted`
+as a passive report. It keeps only the latest startup outcome until the
+first accepted turn and emits each outcome at most once per process.
+Mode and error text stay private. The bridge never starts setup or
+infers readiness from a completion report.
+
 An `error` needs the active thread and turn. Only fixed categories and
 a positive provider retry indication appear in chat. Repeated identical
 labels in a turn are suppressed. All events still count against the
@@ -177,11 +204,18 @@ to usage, confirms turn completion or enables the native goals feature.
 The Agents launcher disables `multi_agent` and `multi_agent_v2` for both
 read-only and writable sessions, including resumed threads. Delegate through
 Agents so each worker has a separate access decision and usage record.
+If Codex nevertheless reports native subagent activity for the active
+thread and turn, the bridge disconnects with an unknown outcome. Check
+the original thread and workspace before retrying. The diagnostic omits
+child thread IDs, prompts and reports. No worker is imported or resumed.
 
 Interactive turns use Codex's workspace-write sandbox with network disabled,
 user-reviewed approvals, and the workspace as the writable root. The approval
 control shows the exact command and working directory or the complete bounded
-patch. The bridge sends the validated request reason as `approval_kind`
+patch. A file approval refers to the latest complete changes on its
+matching file item. If the request also supplies a nonempty patch, the
+bridge declines it because it cannot verify which version would run.
+The bridge sends the validated request reason as `approval_kind`
 and sets `denial_ends_turn` to true. Declining ends this supervised turn and
 can prevent saving a continuation. When Codex also offers to save a matching rule, the bridge discards
 that alternative and can return only a one-time decision. Missing scope and permission-profile
@@ -296,9 +330,16 @@ Agents limits the complete JSONL start request to 1 MiB for either form.
 Direct adapter clients have the same 1 MiB limit for `images` and the
 existing 2 MiB frame limit for `image`.
 
+A provider-reported `declined` completion for a command or file change
+appears as **Declined** in tool progress. The turn can continue and its
+final status is reported separately. An explicit denial of an Agents
+approval marked `denial_ends_turn` still ends the supervised turn.
+
 Set `terminal_output` to true on start to receive `terminal` events with
 bounded plain text. The bridge emits command output deltas or, if no output
-streamed, the completed command's aggregate. It includes lifecycle labels and
+streamed, the completed command's aggregate. CRLF counts as one line break
+even across output deltas. Standalone carriage returns start new lines so
+progress updates remain readable. The preview includes lifecycle labels and
 the exit code when available. The preview stops at 64 KiB per turn plus a
 truncation marker. These events may contain private data. They bypass the
 supervisor audit and recovery stores. No command input is accepted through
@@ -317,12 +358,66 @@ A writable turn can also emit a non-secret `question` with an opaque `id`,
 either a listed `choice` ID or, when the list is empty, nonblank `text` up to
 4096 UTF-8 bytes. The `answer_received` event acknowledges dispatch.
 
+For native user-input choices, a label that would lose whitespace or
+nonprinting characters appears with a **Quoted** prefix. The quoted value
+uses Go string escapes and displays each ordinary space as `\u0020`. A
+literal label beginning with the reserved prefix is quoted too. The
+opaque option ID still selects the exact original text. Choices differing
+only in spacing can appear together when their displayed labels differ.
+Exact duplicate answers remain invalid. A quoted label
+that exceeds 128 bytes or collides ignoring case cannot be offered.
+
 A writable turn can use the same single-choice exchange for
 `mcpServer/elicitation/request`. The active MCP tool, server, thread and
-turn must match. Only a form with exactly one required string enum and
-no extra constraints or non-null metadata is supported. The message must
+turn must match. The form must contain one to eight required or optional fields using
+single or multiple selections from string enums, Booleans or bounded integers without extra constraints or
+non-null metadata. The optional top-level `$schema` in `requestedSchema`
+can be null or one of these exact identifiers.
+
+- `https://json-schema.org/draft/2020-12/schema`
+- `https://json-schema.org/draft/2019-09/schema`
+- `http://json-schema.org/draft-07/schema#`
+
+The resolver compares these strings locally and never retrieves a schema.
+The same field and answer limits apply to all three. Unknown declarations,
+references and other extra keywords remain unsupported.
+
+For multiple fields the host presents every complete
+combination as one JSON object. The entire form must fit in 14 combinations
+and each option label must fit in 128 UTF-8 bytes. An oversized form is
+rejected before review. Each optional field adds an omission choice, which
+leaves its key out of the answer. Required fields appear in request order,
+followed by optional fields sorted by name. An absent, null or empty
+`required` list makes every field optional. Only an explicit selection of
+**Accept with no fields** sends an empty object with action `accept`.
+Field defaults appear as unselected suggestions. Each must match an offered
+value of the same JSON type. Array defaults must follow declaration order.
+Integer defaults use the same exact decimal rules as the bounds. Null,
+duplicate and out-of-range defaults are rejected. Suggestions count toward
+the question length and never populate omitted fields.
+String choices support either `enum` or `oneOf` entries containing exactly
+a string `const` and a printable, normalized `title` of up to 128 UTF-8 bytes.
+For an `enum`, a legacy `enumNames` list must supply one title per value
+in the same order. Agents displays optional field titles and descriptions
+separately from choice labels. Each must meet the same printable, normalized
+128-byte limit. The prompt lists server titles by field and value. The complete question
+including this mapping must fit in 512 UTF-8 bytes. Only the selected
+constant goes into the answer for that field. Titles are untrusted display text.
+For an array, use `items` with `type: string` and `enum`, or `items` with
+titled `anyOf` entries. Agents offers subsets of up to 14 distinct declared
+values, ordered by selection size and then by server order. The inclusive
+`minItems` and `maxItems` bounds default to zero and the number of choices.
+An empty array sends the key with `[]`. Omitting the key is a separate
+choice for optional fields. The same whole-form limit applies.
+Boolean choices send JSON `false` or `true` with action `accept`. An enum
+choice named `false` remains a string. For `integer`, both inclusive bounds
+are required. They must be written as decimal integers or decimals with
+only zeros after the point, between −9007199254740991 and 9007199254740991.
+The review includes every integer in ascending order. Answers use JSON
+integers. Unbounded ranges, exponents and general `number` fields are unsupported.
+The message must
 be printable, normalized and at most 200 UTF-8 bytes. Server, tool, field
-and up to 14 distinct values use 1–64 ASCII letters, digits, underscores,
+and up to 14 distinct string values use 1–64 ASCII letters, digits, underscores,
 dots or hyphens without a leading dot or hyphen. The host displays the
 server and tool before the untrusted message. The first two options
 decline or cancel without content. Other options identify the exact value
@@ -354,9 +449,16 @@ The adapter respects the
 native configuration. In Codex CLI 0.144.1, `codex features list` reports
 `default_mode_request_user_input` under development and off by default.
 
-Plan previews use a `Plan update v1` heading and one line per step. An optional
+Structured plan previews use a `Plan update v1` heading and one line per step. An optional
 `Explanation` line separates the steps from the remaining literal text. Older
-unversioned updates are displayed literally. The model catalog advertises
+unversioned updates are displayed literally. With stable wire and tool
+progress enabled, a completed plan item uses the same literal preview.
+The supervisor checks delta correlation. The first nonempty experimental
+fragment per plan emits a single `Drafting plan` tool event. Fragment text
+is discarded. A failed plan emits `Plan failed`. Only the completed text
+appears in the preview. The preview including its heading must fit
+within 8 KiB. Empty, oversized or invalid text produces an unavailable notice.
+Failed items produce no preview. The model catalog advertises
 `high` as the adapter's default effort through `agents-provider.json`.
 
 ## Native thread forks
@@ -481,6 +583,7 @@ untouched.
 | `model_provider_capabilities` | Provider-wide support for image generation, namespaced tools and web search |
 | `account` | Current sign-in status and a recognized ChatGPT plan |
 | `usage` | Remaining percentages, reported UTC reset times and recognized limit reasons for default and additional metered quotas, using an existing ChatGPT sign-in |
+| `workspace_messages` | Active headlines and announcements for the signed-in ChatGPT workspace |
 | `account_tokens` | Account token totals, streaks, longest turn and daily counts from an existing ChatGPT sign-in |
 | `skills` | Skill names and enabled state for the current workspace |
 | `skill_choices` | Up to 64 enabled, unambiguous choices for a single prompt |
@@ -547,6 +650,13 @@ check must all agree. An uncertain result needs a new inspection before
 any further change. The native API cannot atomically compare and write
 or exclude activity in another app. These operations do not activate
 a goal or resume its conversation.
+
+An explicit `workspace_messages` inspection checks `account/read` without
+requesting a refresh, then calls `account/workspaceMessages/read` without
+parameters for an existing ChatGPT sign-in. This can contact the account
+service. The bridge accepts up to 64 messages and 4096 UTF-8 bytes per
+labeled message. It omits archived messages, account details and native
+IDs. A disabled feature and an empty snapshot have distinct descriptions.
 
 An explicit `account_tokens` request checks sign-in with `account/read` and
 then calls `account/usage/read` without parameters. This can contact the
@@ -620,7 +730,9 @@ candidates in the exact workspace with the corresponding archive flag and no
 native title filter. Every eligible candidate then passes the same scoped
 metadata and history reads as `thread_messages`. Each matching thread yields
 one option containing its native ID, title, UTC update time, and an excerpt
-from its newest matching user or assistant message. Reasoning, commands, and attachment paths
+from its newest matching user or assistant message. The excerpt starts
+with the matching message count and the speaker of that newest match.
+Repeated occurrences in one message count once. Reasoning, commands, and attachment paths
 are excluded. Each page searches only its returned candidates. A failure reading
 any candidate stops that page.
 The native continuation cursor remains available even when a page has no matches.
@@ -640,13 +752,16 @@ ambiguous entries. If Codex reports a skill discovery error, resolve it
 before choosing a skill. An unparsed file may shadow the selected name.
 The picker omits skill paths and bodies.
 
-Supply exactly one such ID as `skill_id` on an ordinary text `start`. Images,
+Supply one ID as `skill_id` on an ordinary text `start`. With
+`multi_skill_input`, send two to four distinct IDs in `skill_ids` instead.
+The adapter resolves the whole selection from one refreshed list and
+rejects the turn if any entry is unavailable or ambiguous. Images,
 review targets and terminal capture cannot accompany this selection. Before
 claiming the prompt, the adapter checks the current workspace, name, native
 path, scope, description and optional plugin identity against a fresh catalog. A stale selection fails
 without binding a new conversation or consuming a saved continuation.
-A successful lookup sends the original text and a native `skill` item in one
-`turn/start`. Codex resolves the actual instructions. The ID does not pin the
+A successful lookup sends the original text followed by one native `skill`
+item per selection in the reviewed order in one `turn/start`. Codex resolves the actual instructions. The ID does not pin the
 file contents, so select only skills whose current instructions you trust.
 
 The optional `skill_settings` capability exposes profile-wide skill
@@ -700,7 +815,7 @@ metadata only. Results remain transient in the inspection client.
 Use the pinned Dockpipe CLI and an explicit Go toolchain to run the package hook.
 
 ```sh
-GO_BIN=/absolute/path/to/go \
+DOCKPIPE_BIN="$DOCKPIPE_BIN" GO_BIN=/absolute/path/to/go \
   "$DOCKPIPE_BIN" package test --workdir "$PWD" --only codex-app-server
 ```
 
@@ -708,6 +823,35 @@ The tests exercise the native protocol and exact correlation, including an
 offline subprocess fixture for streaming, steering, approval, cancellation,
 read-only rejection, verified-idle continuation, and metadata projection. Live Codex, native sandbox
 execution, and platform-specific installation require separate qualification.
+
+The package hook also compiles this resolver into an isolated store. A Python
+consumer discovers the installed adapter and speaks JSONL directly, without
+Agents or DorkPipe. It builds a deterministic App Server fixture from the
+installed Go tests. It checks steering, usage, rejected configuration changes,
+exact thread resume, and an unknown outcome after a disconnect. Separate cases
+decline a revised patch and interrupt a turn after a simulated approval.
+The revised-patch fixture uses a numeric server request ID of zero and a
+timestamp, matching the request shape in the [upstream CAS-13 record](https://github.com/Dockpipe-Industries/dorkpipe/blob/19053d471c105c09bcd140dafecea65eaae8d8b5/docs/agents/tasks/codex-app-server-adapter/backlog-cas01-13.md).
+The supervisor tests check the explicit zero in both replies and reject
+reuse of a denied decision. The installed consumer verifies that the
+receipt matches its review, no file appears and a follow-up without a
+saved continuation starts neither a replacement thread nor a resumed turn.
+This exercises the resolver’s terminal denial policy with an offline peer.
+The consumer rediscovers the resolver before each turn. It checks that local
+uninstall prevents dispatch, that recompiling the same source restores an
+identical archive, and that the original thread resumes with its saved settings.
+The tests compare the private state files before and after removal and
+reinstallation. They require no Codex installation or credentials.
+An independent consumer also attempts to resume with a different thread,
+workspace or access mode, while another consumer is streaming, and after
+an acknowledged turn disconnects. Fixture markers check that these attempts
+neither start a replacement thread nor deliver a follow-up. A failed resume
+or a native thread that is still busy leaves the original continuation
+available for a later verified idle resume.
+The hook also inspects the installed module for external requirements,
+replacement modules and toolchain directives. It checks the Go dependency
+graph for Linux and Windows on amd64 and macOS on amd64 and arm64.
+These checks do not run the bridge on the target operating systems.
 
 ## Source provenance
 

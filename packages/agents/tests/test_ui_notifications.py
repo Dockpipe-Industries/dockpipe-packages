@@ -45,6 +45,39 @@ class NotificationTests(unittest.TestCase):
         request = call("Dockpipe Agents", "Open Agents to review a pending request.")
         self.assertEqual(self.tray.showMessage.call_args_list, [request, request])
 
+    def test_reused_request_id_alerts_once_per_worker_revision(self):
+        worker = self.backend.add_run(
+            self.chat_id, parent=self.run["id"], status="question",
+            question_id="reused", question_text="Private question",
+        )
+        self.chat.notify_action.trigger()
+        self.chat.refresh()
+        self.tray.showMessage.assert_not_called()
+
+        # The worker resumed and asked another question between refreshes.
+        worker.update(status_revision=2, question_text="Replacement question")
+        self.chat.refresh()
+        self.chat.refresh()
+        self.tray.showMessage.assert_called_once_with(
+            "Dockpipe Agents", "Open Agents to review a pending request."
+        )
+
+        self.run.update(status_revision=2)
+        self.chat.refresh()
+        self.chat.refresh()
+        self.assertEqual(self.tray.showMessage.call_count, 2)
+
+    def test_incomplete_question_waits_for_an_actionable_request(self):
+        self.chat.notify_action.trigger()
+        self.run.update(status="question", question_id="")
+        self.chat.refresh()
+        self.tray.showMessage.assert_not_called()
+        self.run.update(question_id="available")
+        self.chat.refresh()
+        self.tray.showMessage.assert_called_once_with(
+            "Dockpipe Agents", "Open Agents to review a pending request."
+        )
+
     def test_short_runs_between_refreshes_coalesce_and_skip_pre_enable_activity(self):
         from backend import Backend
 

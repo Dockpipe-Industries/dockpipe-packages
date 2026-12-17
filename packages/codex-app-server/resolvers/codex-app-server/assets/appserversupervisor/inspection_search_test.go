@@ -42,7 +42,7 @@ func TestInspectionLatestMatchUsesOnlyValidatedMessageText(t *testing.T) {
 		{"type":"reasoning","text":"needle three"}
 	]}]`)
 	excerpt, err := latestInspectionMatch(raw, "NEEDLE")
-	if err != nil || excerpt != "NEEDLE two" {
+	if err != nil || excerpt != "2 messages · User · NEEDLE two" {
 		t.Fatalf("unexpected latest match: %q, %v", excerpt, err)
 	}
 	for _, invalid := range []json.RawMessage{
@@ -56,6 +56,21 @@ func TestInspectionLatestMatchUsesOnlyValidatedMessageText(t *testing.T) {
 	}
 	if excerpt, err := latestInspectionMatch(json.RawMessage(`[]`), "NEEDLE"); err != nil || excerpt != "" {
 		t.Fatalf("empty history should have no match: %q, %v", excerpt, err)
+	}
+}
+
+func TestInspectionMatchCountsMessagesAndKeepsTheWholeQueryVisible(t *testing.T) {
+	query := strings.Repeat("k", 256)
+	match := strings.Repeat("K", 256)
+	text := strings.Repeat("🌱", 80) + match + " " + match
+	raw := json.RawMessage(fmt.Sprintf(`[{"items":[{"type":"agentMessage","text":%q}]}]`, text))
+	excerpt, err := latestInspectionMatch(raw, inspectionSimpleFold(query))
+	if err != nil || !strings.HasPrefix(excerpt, "1 message · Assistant · ") {
+		t.Fatalf("unexpected speaker or message count: %q, %v", excerpt, err)
+	}
+	visible := []rune(excerpt)
+	if !strings.Contains(string(visible[:min(len(visible), 360)]), match) {
+		t.Fatal("the speaker label displaced the search text from the visible excerpt")
 	}
 }
 

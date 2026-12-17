@@ -4,7 +4,8 @@ from collections import deque
 
 from PySide6.QtWidgets import QStyle, QSystemTrayIcon
 
-from ui_common import LIVE_STATUSES, REQUEST_STATUSES
+from ui_common import LIVE_STATUSES
+from ui_request import PendingRequest
 
 
 class ChatNotifications:
@@ -65,8 +66,9 @@ class ChatNotifications:
                 live.add(identity)
             elif identity in self.live:
                 finished = True
-            if status in REQUEST_STATUSES:
-                pending.add((identity, status, run.get(status + "_id")))
+            request = PendingRequest.from_run(run["conversation"], run)
+            if request is not None:
+                pending.add(request)
 
         new_request = bool(pending - self.pending)
         self.live = live

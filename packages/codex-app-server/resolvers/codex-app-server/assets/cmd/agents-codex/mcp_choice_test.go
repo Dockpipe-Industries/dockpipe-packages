@@ -15,24 +15,64 @@ func sendFakeMCPChoice(encoder *json.Encoder, threadID, turnID string, id uint64
 	if prompt == "MCP other turn" {
 		turnID = "other-turn"
 	}
+	field := "format"
+	message := "Pick a format."
+	property := map[string]any{"type": "string", "enum": []string{"plain", "cancel"}}
+	if strings.HasPrefix(prompt, "MCP boolean ") {
+		field = "compact"
+		message = "Use compact output?"
+		property = map[string]any{"type": "boolean"}
+	} else if prompt == "MCP string false" {
+		property = map[string]any{"type": "string", "enum": []string{"false", "true"}}
+	}
+	required := []string{field}
+	properties := map[string]any{field: property}
+	if strings.HasPrefix(prompt, "MCP list ") {
+		required = []string{}
+		properties[field] = map[string]any{
+			"type":    "array",
+			"default": []string{"plain"},
+			"items": map[string]any{
+				"type": "string",
+				"enum": []string{"plain", "cancel"},
+			},
+		}
+	}
+	if strings.HasPrefix(prompt, "MCP pair ") {
+		required = append(required, "compact")
+		properties["compact"] = map[string]any{"type": "boolean"}
+	}
+	schema := map[string]any{"type": "object", "required": required, "properties": properties}
+	if prompt == "MCP unknown dialect" {
+		schema["$schema"] = "https://example.invalid/schema"
+	} else if strings.HasPrefix(prompt, "MCP pair ") {
+		schema["$schema"] = "https://json-schema.org/draft/2020-12/schema"
+	}
 	params := map[string]any{
 		"threadId": threadID, "turnId": turnID, "serverName": server,
-		"mode": "form", "message": "Pick a format.",
-		"requestedSchema": map[string]any{
-			"type": "object", "required": []string{"format"},
-			"properties": map[string]any{
-				"format": map[string]any{"type": "string", "enum": []string{"plain", "cancel"}},
-			},
-		},
+		"mode": "form", "message": message, "requestedSchema": schema,
 	}
 	return encoder.Encode(fakeEnvelope{ID: &id, Method: "mcpServer/elicitation/request", Params: params})
 }
 
 func verifyFakeMCPChoice(prompt string, id uint64, raw json.RawMessage) error {
 	expected := map[string]string{
-		"MCP decline": `{"action":"decline"}`,
-		"MCP cancel":  `{"action":"cancel"}`,
-		"MCP accept":  `{"action":"accept","content":{"format":"cancel"}}`,
+		"MCP list accept":     `{"action":"accept","content":{"format":["plain","cancel"]}}`,
+		"MCP list empty":      `{"action":"accept","content":{"format":[]}}`,
+		"MCP list omit":       `{"action":"accept","content":{}}`,
+		"MCP list decline":    `{"action":"decline"}`,
+		"MCP list cancel":     `{"action":"cancel"}`,
+		"MCP pair accept":     `{"action":"accept","content":{"compact":false,"format":"cancel"}}`,
+		"MCP pair decline":    `{"action":"decline"}`,
+		"MCP pair cancel":     `{"action":"cancel"}`,
+		"MCP decline":         `{"action":"decline"}`,
+		"MCP cancel":          `{"action":"cancel"}`,
+		"MCP accept":          `{"action":"accept","content":{"format":"cancel"}}`,
+		"MCP boolean true":    `{"action":"accept","content":{"compact":true}}`,
+		"MCP boolean false":   `{"action":"accept","content":{"compact":false}}`,
+		"MCP boolean decline": `{"action":"decline"}`,
+		"MCP boolean cancel":  `{"action":"cancel"}`,
+		"MCP string false":    `{"action":"accept","content":{"format":"false"}}`,
 	}
 	if id != 83 || expected[prompt] == "" || string(raw) != expected[prompt] {
 		return errors.New("unexpected MCP response")
@@ -73,6 +113,116 @@ func TestMCPChoiceBindsExplicitAnswerToServerAndTool(t *testing.T) {
 	}
 }
 
+func TestMCPListAnswersPreserveOmissionAndEmptySelection(t *testing.T) {
+	for prompt, label := range map[string]string{
+		"MCP list accept":  `Send: {"format":["plain","cancel"]}`,
+		"MCP list empty":   `Send: {"format":[]}`,
+		"MCP list omit":    "Accept with no fields: {}",
+		"MCP list decline": "Decline request",
+		"MCP list cancel":  "Cancel request",
+	} {
+		t.Run(prompt, func(t *testing.T) {
+			_, state := fakeEnvironment(t)
+			start := inputMessage{Version: 1, Operation: "start", Prompt: prompt, StateDir: state}
+			messages := scriptedTurnWithControls(t, start, func(message outputMessage) ([]inputMessage, bool) {
+				if message.Type != "question" {
+					return nil, false
+				}
+				if message.Options == nil || len(*message.Options) != 7 || !strings.Contains(message.Text, "format (optional)") ||
+					!strings.Contains(message.Text, `Server defaults (not selected): {"format":["plain"]}`) {
+					t.Fatalf("unexpected list question %+v", message)
+				}
+				for _, option := range *message.Options {
+					if option.Label == label {
+						answer := inputMessage{Operation: "answer", ID: message.ID, Choice: &option.ID}
+						stale := answer
+						stale.ID = "expired"
+						return []inputMessage{stale, answer, answer}, false
+					}
+				}
+				t.Fatalf("missing reviewed choice %q", label)
+				return nil, false
+			})
+			checkEvents(t, messages, "success", "thread", "tool", "question", "answer_received", "tool", "done")
+		})
+	}
+}
+
+func TestMCPCombinedChoiceRequiresOneCompleteReviewedAnswer(t *testing.T) {
+	for prompt, choice := range map[string]int{"MCP pair accept": 4, "MCP pair decline": 0, "MCP pair cancel": 1} {
+		t.Run(prompt, func(t *testing.T) {
+			_, state := fakeEnvironment(t)
+			start := inputMessage{Version: 1, Operation: "start", Prompt: prompt, StateDir: state}
+			messages := scriptedTurnWithControls(t, start, func(message outputMessage) ([]inputMessage, bool) {
+				if message.Type != "question" {
+					return nil, false
+				}
+				if !strings.Contains(message.Text, "MCP server local-tools · Tool format · Fields format, compact.") ||
+					message.Options == nil || len(*message.Options) != 6 {
+					t.Fatalf("unexpected combined question %+v", message)
+				}
+				labels := []string{
+					"Decline request", "Cancel request",
+					`Send: {"compact":false,"format":"plain"}`,
+					`Send: {"compact":true,"format":"plain"}`,
+					`Send: {"compact":false,"format":"cancel"}`,
+					`Send: {"compact":true,"format":"cancel"}`,
+				}
+				for index, option := range *message.Options {
+					if option.Label != labels[index] {
+						t.Fatalf("unexpected label %q", option.Label)
+					}
+				}
+				selected := (*message.Options)[choice].ID
+				answer := inputMessage{Operation: "answer", ID: message.ID, Choice: &selected}
+				stale := answer
+				stale.ID = "expired"
+				return []inputMessage{stale, answer, answer}, false
+			})
+			checkEvents(t, messages, "success", "thread", "tool", "question", "answer_received", "tool", "done")
+		})
+	}
+}
+
+func TestMCPBooleanAnswersPreserveTypeAndAction(t *testing.T) {
+	for _, test := range []struct {
+		prompt string
+		label  string
+	}{
+		{"MCP boolean false", "Send boolean: false"},
+		{"MCP boolean true", "Send boolean: true"},
+		{"MCP boolean decline", "Decline request"},
+		{"MCP boolean cancel", "Cancel request"},
+		{"MCP string false", "Send value: false"},
+	} {
+		t.Run(test.prompt, func(t *testing.T) {
+			_, state := fakeEnvironment(t)
+			start := inputMessage{Version: 1, Operation: "start", Prompt: test.prompt, StateDir: state}
+			messages := scriptedTurnWithControls(t, start, func(message outputMessage) ([]inputMessage, bool) {
+				if message.Type != "question" {
+					return nil, false
+				}
+				if message.Options == nil || len(*message.Options) != 4 {
+					t.Fatal("expected four explicit options")
+				}
+				if strings.HasPrefix(test.prompt, "MCP boolean ") &&
+					!strings.Contains(message.Text, "MCP server local-tools · Tool format · Field compact.") {
+					t.Fatal("missing boolean request origin")
+				}
+				for _, option := range *message.Options {
+					if option.Label == test.label {
+						answer := inputMessage{Operation: "answer", ID: message.ID, Choice: &option.ID}
+						return []inputMessage{answer, answer}, false
+					}
+				}
+				t.Fatalf("missing choice %q", test.label)
+				return nil, false
+			})
+			checkEvents(t, messages, "success", "thread", "tool", "question", "answer_received", "tool", "done")
+		})
+	}
+}
+
 func TestStopWithdrawsMCPQuestionAndRequiresInterruptedTerminal(t *testing.T) {
 	for _, test := range []struct {
 		prompt string
@@ -106,7 +256,7 @@ func TestStopWithdrawsMCPQuestionAndRequiresInterruptedTerminal(t *testing.T) {
 }
 
 func TestMCPChoiceRequiresMatchingToolAndTurn(t *testing.T) {
-	for _, prompt := range []string{"MCP other server", "MCP other turn", "MCP no tool"} {
+	for _, prompt := range []string{"MCP other server", "MCP other turn", "MCP no tool", "MCP unknown dialect"} {
 		t.Run(prompt, func(t *testing.T) {
 			_, state := fakeEnvironment(t)
 			start := inputMessage{Version: 1, Operation: "start", Prompt: prompt, StateDir: state}

@@ -11,7 +11,10 @@ import (
 const fixtureFilePath = "docs/résumé notes.md"
 const fixtureFilePrompt = "Review café\n\n@" + fixtureFilePath
 
-func verifyFileSpan(raw json.RawMessage) error {
+const fixtureSecondFile = "docs/図.md"
+const fixtureFilesPrompt = fixtureFilePrompt + "\n@" + fixtureSecondFile
+
+func verifyFileSpan(raw json.RawMessage, prompt string) error {
 	var params struct {
 		Input []struct {
 			Type     string
@@ -29,13 +32,20 @@ func verifyFileSpan(raw json.RawMessage) error {
 		return errors.New("expected one text input")
 	}
 	item := params.Input[0]
-	if item.Type != "text" || item.Text != fixtureFilePrompt || len(item.Elements) != 1 {
-		return errors.New("expected unchanged text with one file span")
+	paths := []string{fixtureFilePath}
+	if prompt == fixtureFilesPrompt {
+		paths = append(paths, fixtureSecondFile)
 	}
-	element := item.Elements[0]
-	if element.Range.Start != len("Review café\n\n") || element.Range.End != len(fixtureFilePrompt) ||
-		element.Placeholder != "@"+fixtureFilePath {
-		return errors.New("file span is not the reviewed UTF-8 suffix")
+	if item.Type != "text" || item.Text != prompt || len(item.Elements) != len(paths) {
+		return errors.New("expected unchanged text with one span per file")
+	}
+	offset := len("Review café\n\n")
+	for i, element := range item.Elements {
+		marker := "@" + paths[i]
+		if element.Range.Start != offset || element.Range.End != offset+len(marker) || element.Placeholder != marker {
+			return errors.New("file span is not the reviewed UTF-8 suffix")
+		}
+		offset += len(marker) + 1
 	}
 	return nil
 }
@@ -69,6 +79,48 @@ func TestFileReferencePreservesTextAndRechecksWorkspace(t *testing.T) {
 	}
 }
 
+func TestFileReferencesRequireEveryReviewedFile(t *testing.T) {
+	workspace, state := fakeEnvironment(t)
+	start := map[string]any{
+		"v": 1, "op": "start", "state_dir": state, "prompt": fixtureFilesPrompt,
+		"file_references": []string{fixtureFilePath, fixtureSecondFile},
+	}
+	send := func() []outputMessage {
+		return scriptedTurnWithInput(t, func(writer io.Writer) error {
+			return json.NewEncoder(writer).Encode(start)
+		}, func(outputMessage) ([]inputMessage, bool) { return nil, false })
+	}
+	writeWorkspaceFileFixture(t, workspace, fixtureFilePath)
+	missing := send()
+	if len(missing) != 1 || missing[0].Status != "failure" || missing[0].Thread != "" {
+		t.Fatalf("missing second file should stop dispatch: %+v", missing)
+	}
+	writeWorkspaceFileFixture(t, workspace, fixtureSecondFile)
+	messages := send()
+	if len(messages) < 3 || messages[len(messages)-1].Status != "success" {
+		t.Fatalf("multiple reference turn failed: %+v", messages)
+	}
+}
+
+func TestFileReferencesRejectAmbiguousLists(t *testing.T) {
+	for _, frame := range []string{
+		`{"v":1,"op":"start","prompt":"Read\n\n@a","file_references":["a"]}`,
+		`{"v":1,"op":"start","prompt":"Read\n\n@a\n@a","file_references":["a","a"]}`,
+		`{"v":1,"op":"start","prompt":"Read\n\n@a\n@b","file_references":["b","a"]}`,
+		`{"v":1,"op":"start","prompt":"Read\n\n@a\n@b","file_references":["a","b"],"file_reference":"b"}`,
+		`{"v":1,"op":"start","prompt":"Read\n\n@a\n@b","file_references":["a","b"],"skill_ids":null}`,
+		`{"v":1,"op":"start","prompt":"Read\n\n@a\n@b\n@c\n@d\n@e","file_references":["a","b","c","d","e"]}`,
+	} {
+		request, err := decodeMessage([]byte(frame))
+		if err != nil {
+			continue
+		}
+		if _, err := request.selectedFiles([]byte(frame)); err == nil || !request.invalidControlPayload() {
+			t.Fatalf("accepted ambiguous references %s", frame)
+		}
+	}
+}
+
 func TestFileReferenceRejectsAmbiguousFields(t *testing.T) {
 	start := `{"v":1,"op":"start","prompt":"Read\n\n@notes.md","file_reference":`
 	for _, suffix := range []string{
@@ -80,7 +132,7 @@ func TestFileReferenceRejectsAmbiguousFields(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		if _, err := request.selectedFile(frame); err == nil || !request.invalidControlPayload() {
+		if _, err := request.selectedFiles(frame); err == nil || !request.invalidControlPayload() {
 			t.Fatalf("accepted ambiguous reference %s", frame)
 		}
 	}

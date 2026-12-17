@@ -51,10 +51,17 @@ if prompt == "mismatch":
     thread = "someone-else"
 
 emit("thread", thread=thread)
+if prompt == "comparison failure" and root.name == "provider-second":
+    emit("done", status="failure", text="Fixture unavailable after dispatch")
+    sys.exit()
+
 if prompt == "change worker thread":
     emit("thread", thread="changed-worker-thread")
-if prompt == "conflicting worker receipt":
+if prompt in ("conflicting worker receipt", "conflicting lead receipt"):
     emit("done", status="success", thread="changed-worker-thread")
+    sys.exit()
+if prompt == "matching receipt":
+    emit("done", status="success", thread=thread)
     sys.exit()
 if prompt in ("done then delayed eof", "done then delayed exit", "done with quick cleanup"):
     emit("done", status="success")
@@ -140,13 +147,17 @@ elif prompt == "expire write request":
     else:
         emit("done", status="failure")
     sys.exit()
-elif prompt == "approve":
-    emit("approval", id="a", text="Read selected file?")
+elif prompt in ("approve", "review fixture edit"):
+    writing = prompt == "review fixture edit"
+    emit("approval", id="a", text="Edit fixture file?" if writing else "Read selected file?")
     decision = json.loads(sys.stdin.readline())
     if decision != {"op": "decision", "id": "a", "allow": True}:
         emit("done", status="failure")
         sys.exit()
     emit("decision_received", id="a")
+    if writing and not request["read_only"]:
+        Path("worker-note.txt").write_text("Reviewed edit", encoding="utf-8")
+        emit("delta", text="Saved the reviewed edit")
 elif prompt == "blank delegation":
     emit("delta", text=json.dumps({"delegate": "second", "objective": "   "}))
 elif prompt == "edit fixture" and not request["read_only"]:

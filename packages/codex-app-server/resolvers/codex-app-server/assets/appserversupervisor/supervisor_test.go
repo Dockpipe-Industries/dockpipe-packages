@@ -116,7 +116,11 @@ func startInitialized(t *testing.T, s *Supervisor, child *fakeChild, result stri
 	if err := json.Unmarshal(scanner.Bytes(), &request); err != nil || request.ID == 0 || request.Method != "initialize" {
 		t.Fatalf("initialize request = %s, err=%v", scanner.Text(), err)
 	}
-	expected := []string{remoteControlStatusNotification, threadStartedNotification}
+	var expected []string
+	if !s.initialization.StableWire || !s.initialization.ToolProgress || s.initialization.inspectionOnly {
+		expected = append(expected, remoteControlStatusNotification)
+	}
+	expected = append(expected, threadStartedNotification)
 	if !s.initialization.Review && !s.initialization.ManualCompaction {
 		expected = append(expected, turnStartedNotification)
 	}

@@ -3,6 +3,7 @@ package appserversupervisor
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -36,18 +37,28 @@ func (s *Supervisor) searchInspectedThreads(ctx context.Context,
 }
 
 func latestInspectionMatch(turns json.RawMessage, foldedSearch string) (string, error) {
-	var latest string
-	var matchStart, matchEnd int
+	var latest inspectionMessage
+	var count, matchStart, matchEnd int
 	err := visitInspectionThreadMessages(turns, func(message inspectionMessage) {
 		start, end, matched := findInspectionMatch(message.text, foldedSearch)
 		if matched {
-			latest, matchStart, matchEnd = message.text, start, end
+			count++
+			latest, matchStart, matchEnd = message, start, end
 		}
 	})
-	if err != nil || latest == "" {
+	if err != nil || count == 0 {
 		return "", err
 	}
-	return inspectionMatchExcerpt(latest, matchStart, matchEnd), nil
+	speaker := "Assistant"
+	if latest.role == "user" {
+		speaker = "User"
+	}
+	label := "1 message"
+	if count > 1 {
+		label = strconv.Itoa(count) + " messages"
+	}
+	excerpt := inspectionMatchExcerpt(latest.text, matchStart, matchEnd)
+	return label + " · " + speaker + " · " + excerpt, nil
 }
 
 func inspectionMatchExcerpt(text string, start, end int) string {

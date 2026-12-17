@@ -5,17 +5,40 @@ from threading import Event
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
+    QBoxLayout,
+    QComboBox,
     QDialog,
     QHBoxLayout,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
+    QWidget,
 )
 
-from history import validate_search_query
-from ui_common import BACKEND_ERRORS, plain_label
+from history import UNSENT_SOURCES, validate_search_query
+from ui_common import BACKEND_ERRORS, plain_label, worker_labels_by_run
+
+
+def _message_origin(hit, worker_labels):
+    """Identify the recorded run even if its resolver is no longer installed."""
+    parts = [hit.provider or "Agents"]
+    if hit.worker_number is not None:
+        parts.append(worker_labels[hit.run])
+    if hit.source in ("summary", "unsent_summary") and hit.role == "assistant":
+        parts.append("Synthesis")
+    else:
+        roles = {"user": "Prompt", "assistant": "Reply", "tool": "Tool", "system": "Status"}
+        parts.append(roles.get(hit.role, "Message"))
+    if hit.read_only:
+        parts.append("Read-only")
+    if hit.role == "user" and hit.source in UNSENT_SOURCES:
+        parts.append("Not sent")
+    if hit.role == "tool":
+        parts.append(f"#{hit.sequence}")
+    return " · ".join(parts)
 
 
 class WorkspaceSearch(QDialog):
@@ -42,22 +65,41 @@ class WorkspaceSearch(QDialog):
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agents-history")
 
         layout = QVBoxLayout(self)
-        layout.addWidget(plain_label(description, "muted"))
+        hint = plain_label(description, "muted")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
 
-        search_controls = QHBoxLayout()
+        self.search_controls = self._control_bar(layout)
         self.query = QLineEdit()
         self.query.setAccessibleName(query_label)
         self.query.setPlaceholderText("Text to find")
         self.query.setClearButtonEnabled(True)
         self.query.textChanged.connect(self._clear_results)
         self.query.returnPressed.connect(self._start_search)
-        search_controls.addWidget(self.query, 1)
+        self.search_controls.addWidget(self.query)
+        filters = QHBoxLayout()
+        self.kind = QComboBox()
+        self.kind.setAccessibleName("Filter saved messages by type")
+        self.kind.addItem("All messages", None)
+        self.kind.addItem("Prompts", "user")
+        self.kind.addItem("Unsent prompts", "unsent")
+        self.kind.addItem("Replies", "assistant")
+        self.kind.addItem("Worker replies", "worker")
+        self.kind.addItem("Writable worker replies", "writer")
+        self.kind.addItem("Synthesis", "summary")
+        self.kind.addItem("Tool activity", "tool")
+        self.kind.addItem("Plan updates", "plan")
+        self.kind.addItem("Diff updates", "diff")
+        self.kind.addItem("Worker diffs", "worker_diff")
+        self.kind.addItem("Status", "system")
+        self.kind.currentIndexChanged.connect(self._clear_results)
+        filters.addWidget(self.kind)
         self.search_button = QPushButton("Search")
         self.search_button.setAutoDefault(False)
         self.search_button.setEnabled(False)
         self.search_button.clicked.connect(self._start_search)
-        search_controls.addWidget(self.search_button)
-        layout.addLayout(search_controls)
+        filters.addWidget(self.search_button)
+        self.search_controls.addLayout(filters)
 
         self.status = plain_label("", "muted")
         self.status.setWordWrap(True)
@@ -68,29 +110,31 @@ class WorkspaceSearch(QDialog):
         self.results.setWordWrap(True)
         self.results.setTextElideMode(Qt.TextElideMode.ElideNone)
         self.results.currentRowChanged.connect(self._selection_changed)
-        self.results.itemActivated.connect(self._activate)
+        self.results.itemActivated.connect(self._activate_item)
         layout.addWidget(self.results, 1)
 
-        controls = QHBoxLayout()
+        self.controls = self._control_bar(layout)
+        pages = QHBoxLayout()
         self.newer = QPushButton("Newer")
         self.older = QPushButton("Older")
         for button in (self.newer, self.older):
             button.setAutoDefault(False)
             button.setEnabled(False)
-            controls.addWidget(button)
+            pages.addWidget(button)
         self.newer.clicked.connect(self._newer_page)
         self.older.clicked.connect(self._older_page)
-        controls.addStretch()
+        self.controls.addLayout(pages)
+        actions = QHBoxLayout()
         self.open_button = QPushButton("Open match")
         self.open_button.setAutoDefault(False)
         self.open_button.setEnabled(False)
         self.open_button.clicked.connect(self._activate)
-        controls.addWidget(self.open_button)
+        actions.addWidget(self.open_button)
         close = QPushButton("Close")
         close.setAutoDefault(False)
         close.clicked.connect(self.reject)
-        controls.addWidget(close)
-        layout.addLayout(controls)
+        actions.addWidget(close)
+        self.controls.addLayout(actions)
 
         self._timer = QTimer(self)
         self._timer.setInterval(45)
@@ -98,12 +142,31 @@ class WorkspaceSearch(QDialog):
         self.finished.connect(self._finish)
         self.query.setFocus()
 
+    @staticmethod
+    def _control_bar(layout):
+        bar = QWidget()
+        bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        controls = QBoxLayout(QBoxLayout.Direction.LeftToRight, bar)
+        controls.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(bar)
+        return controls
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        stacked = self.width() < 500
+        direction = QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight
+        self.search_controls.setDirection(direction)
+        self.search_controls.setStretch(0, 0 if stacked else 1)
+        self.controls.setDirection(direction)
+
     def _clear_results(self):
         self._stop_search()
         self._pages = [None]
         self._reset_page()
 
     def _reset_page(self):
+        self.open_button.setDown(False)
+        self.open_button.setEnabled(False)
         self.older.setEnabled(False)
         self.newer.setEnabled(False)
         self._hits = ()
@@ -147,6 +210,8 @@ class WorkspaceSearch(QDialog):
         self.search_button.setEnabled(False)
         self._cancelled = Event()
         options = {}
+        if self.kind.currentData() is not None:
+            options["kind"] = self.kind.currentData()
         if self._conversation is not None:
             options["conversation"] = self._conversation
         if self._pages[-1] is not None:
@@ -170,11 +235,16 @@ class WorkspaceSearch(QDialog):
             return
 
         self._hits = result.hits
+        worker_labels = worker_labels_by_run(
+            (hit.conversation, f"Worker {hit.worker_number}", hit.run)
+            for hit in self._hits if hit.worker_number is not None
+        )
         for hit in self._hits:
             title = hit.title or "Untitled chat"
             if hit.archived:
                 title += " · Archived"
-            self.results.addItem(QListWidgetItem(f"{title}\n{hit.excerpt}"))
+            origin = _message_origin(hit, worker_labels)
+            self.results.addItem(QListWidgetItem(f"{title}\n{origin}\n{hit.excerpt}"))
         if self._hits:
             self.results.setCurrentRow(0)
             count = len(self._hits)
@@ -189,7 +259,13 @@ class WorkspaceSearch(QDialog):
         self.status.setText(status)
 
     def _selection_changed(self, row):
+        # A held Open match must not follow the selection to another worker.
+        self.open_button.setDown(False)
         self.open_button.setEnabled(0 <= row < len(self._hits))
+
+    def _activate_item(self, item):
+        if item is self.results.currentItem():
+            self._activate()
 
     def _activate(self):
         row = self.results.currentRow()

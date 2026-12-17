@@ -77,6 +77,60 @@ class UsageHistoryTests(unittest.TestCase):
         self.addCleanup(lambda: self.backend.close())
         self.cid = self.backend.create()
 
+    def test_chat_usage_reads_only_committed_counters_during_an_event(self):
+        with self.backend.db:
+            run = self.backend.add_run(self.cid, "first", "Private prompt")
+        self.backend._event(run, usage_event(input=1, output=1, run_tokens=3))
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET run_tokens=9 WHERE id=?", (run,))
+            self.assertEqual(self.backend.chat_usage(self.cid)["first"].tokens, 3)
+        self.assertEqual(self.backend.chat_usage(self.cid)["first"].tokens, 9)
+
+    def test_chat_usage_reports_contention_without_changing_writer_timeout(self):
+        writer = sqlite3.connect(self.state / "history.sqlite3")
+        self.addCleanup(writer.close)
+        self.backend.db.execute("PRAGMA busy_timeout=100")
+        writer.execute("BEGIN EXCLUSIVE")
+        try:
+            with self.assertRaisesRegex(ValueError, "History is busy"):
+                self.backend.chat_usage(self.cid)
+        finally:
+            writer.rollback()
+        self.assertEqual(self.backend.db.execute("PRAGMA busy_timeout").fetchone()[0], 100)
+        self.assertEqual(self.backend.chat_usage(self.cid), {})
+
+    def test_chat_usage_includes_older_workers_and_keeps_reporting_counts_separate(self):
+        other = self.backend.create()
+        with self.backend.db:
+            parent = self.backend.add_run(self.cid, "first", "Private prompt")
+            worker = self.backend.add_run(self.cid, "second", "Private objective", parent, source="worker")
+            summary = self.backend.add_run(self.cid, "first", "Private summary", source="summary")
+            self.backend.add_run(self.cid, "second", "Never sent", source="unsent_prompt")
+            self.backend.add_run(other, "second", "Other conversation")
+            for _ in range(101):
+                self.backend.add_run(self.cid, "first", "Older call")
+            self.backend.db.execute("UPDATE runs SET status='success'")
+            self.backend.db.execute("UPDATE runs SET status='failure' WHERE id=?", (worker,))
+            self.backend.db.execute("UPDATE runs SET run_tokens=? WHERE id=?", (2**63 - 1, parent))
+            self.backend.db.execute("UPDATE runs SET input=50, output=12, cost_usd_micros=0 WHERE id=?", (worker,))
+            self.backend.db.execute("UPDATE runs SET run_tokens=2, cost_usd_micros=320 WHERE id=?", (summary,))
+
+        self.backend.edit(self.cid, archived=True)
+        self.backend.close()
+        self.backend = Backend(self.workspace, self.state, {})
+        totals = self.backend.chat_usage(self.cid)
+        self.assertEqual(set(totals), {"first", "second"})
+        first = totals["first"]
+        self.assertEqual((first.runs, first.workers), (103, 0))
+        self.assertEqual((first.tokens, first.token_reports), (2**63 + 1, 2))
+        self.assertEqual((first.cost_micros, first.cost_reports), (320, 1))
+        second = totals["second"]
+        self.assertEqual((second.runs, second.workers), (1, 1))
+        self.assertEqual(second.token_reports, 0)
+        self.assertEqual((second.cost_micros, second.cost_reports), (0, 1))
+        self.assertNotIn("Private", repr(totals))
+        self.assertEqual(self.backend.chat_usage(self.backend.create()), {})
+
     def test_all_providers_replace_counters_and_clear_omitted_subsets(self):
         for provider in self.providers:
             with self.subTest(provider=provider), self.backend.lock, self.backend.db:
@@ -210,6 +264,24 @@ class UsagePresentationTests(unittest.TestCase):
                 self.assertEqual(item.text(3), label)
                 self.assertIn("No cost" if micros is None else "Provider estimate", item.toolTip(3))
 
+    def test_run_panel_refreshes_the_selected_total_without_replacing_the_row(self):
+        panel = RunPanel()
+        self.addCleanup(panel.close)
+        run = {"id": "run", "provider": "first", "status": "running", "input": 0, "output": 0}
+        panel.update_runs({"id": "chat"}, [run], {}, False, [], False)
+        self.assertTrue(panel.select_run("run"))
+        item = panel.runs.currentItem()
+        for total, expected in ((0, "0"), (1234, "1,234"), (None, "—")):
+            run["run_tokens"] = total
+            panel.update_runs({"id": "chat"}, [run], {}, False, [], False)
+            self.assertIs(panel.runs.currentItem(), item)
+            self.assertEqual(item.text(2), "0 in · 0 out")
+            self.assertIn("Run total · " + expected, panel.token_details.text())
+            self.assertEqual(panel.token_details.accessibleDescription(), panel.token_details.text())
+            self.assertEqual(item.toolTip(2).count("Run total"), 1)
+            self.assertIn("Run total · " + expected, item.toolTip(2))
+        self.assertNotIn("1,234", panel.token_details.text())
+
     def test_run_panel_keeps_rows_compact_and_clears_missing_details(self):
         panel = RunPanel()
         self.addCleanup(panel.close)
@@ -232,5 +304,10 @@ class UsagePresentationTests(unittest.TestCase):
         run.pop("cached_input")
         run.pop("reasoning_output")
         panel.update_runs({"id": "chat"}, [run], {}, False, [], False)
+        self.assertIn("Run total · —", panel.token_details.text())
+        run.pop("input")
+        run.pop("output")
+        panel.update_runs({"id": "chat"}, [run], {}, False, [], False)
         self.assertEqual(panel.token_details.text(), "")
+        self.assertEqual(panel.token_details.accessibleDescription(), "")
         self.assertTrue(panel.token_details.isHidden())

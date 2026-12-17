@@ -1,5 +1,6 @@
 """Validate provider file names and read only explicitly requested workspace text."""
 
+import codecs
 from contextlib import contextmanager
 from dataclasses import dataclass
 import os
@@ -10,6 +11,7 @@ import unicodedata
 
 
 MAX_FILE_BYTES = 32 * 1024
+MAX_LINE_SCAN = 1 << 20
 MAX_RESULTS = 64
 DIRECTIONAL_MARKS = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
@@ -106,6 +108,10 @@ class WorkspacePage:
     index: int
     count: int
     version: tuple
+    line_number: int | None = None
+    line_offset: int = 0
+    match: str = ""
+    match_byte: int = -1
 
 
 def _version(descriptor):
@@ -123,7 +129,63 @@ def _page_boundary(data, offset):
     raise ValueError("Choose a UTF-8 text file.")
 
 
-def read_workspace_page(workspace, relative_path, index=0, version=None):
+def prepared_page_offsets(data):
+    """Use the workspace reader's UTF-8 and CRLF boundaries for prepared text."""
+    offsets = [0]
+    for offset in range(MAX_FILE_BYTES, len(data), MAX_FILE_BYTES):
+        offsets.append(_page_boundary(data, offset))
+    offsets.append(len(data))
+    return offsets
+
+
+def _line_start(stream, size, line):
+    """Git counts LF boundaries. A trailing LF does not create another line."""
+    if type(line) is not int or line < 1:
+        raise ValueError("Enter a positive line number.")
+    remaining = line - 1
+    position = 0
+    while remaining and position < min(size, MAX_LINE_SCAN):
+        block = stream.read(min(MAX_FILE_BYTES, size - position))
+        if not block:
+            raise ValueError("The workspace file changed. Choose View current file to restart.")
+        count = block.count(b"\n")
+        if count >= remaining:
+            lines = block.split(b"\n", remaining)
+            position += len(block) - len(lines[-1])
+            remaining = 0
+            break
+        remaining -= count
+        position += len(block)
+    if position >= size:
+        raise ValueError("That line does not exist in this file.")
+    if remaining:
+        raise ValueError("Line search is limited to the first 1 MiB. Enter a page number instead.")
+    return position
+
+
+def _find_literal(descriptor, size, query, after):
+    """Search the bounded UTF-8 prefix, wrapping once after the last match."""
+    if not isinstance(query, str) or not 1 <= len(query) <= 128 or any(c in query for c in "\r\n\0"):
+        raise ValueError("Enter 1 to 128 characters on one line after /.")
+    if type(after) is not int or not -1 <= after < MAX_LINE_SCAN:
+        raise ValueError("Invalid previous match.")
+    length = min(size, MAX_LINE_SCAN)
+    with os.fdopen(descriptor, "rb", closefd=False) as stream:
+        data = stream.read(length)
+    if len(data) != length:
+        raise ValueError("The workspace file changed. Choose View current file to restart.")
+    if b"\0" in data:
+        raise ValueError("Choose a UTF-8 text file.")
+    # A larger file can have a partial character at the scan limit.
+    codecs.getincrementaldecoder("utf-8")().decode(data, final=length == size)
+    needle = query.encode("utf-8")
+    offset = data.find(needle, after + 1)
+    if offset < 0 and after >= 0:
+        offset = data.find(needle)
+    return offset, data.count(b"\n", 0, offset) + 1
+
+
+def read_workspace_page(workspace, relative_path, index=0, version=None, *, line=None, find=None, after=-1):
     """Read one local comparison page without increasing the attachment limit."""
     parts = relative_parts(relative_path)
     open_selected = _open_windows if os.name == "nt" else _open_posix
@@ -134,12 +196,41 @@ def read_workspace_page(workspace, relative_path, index=0, version=None):
             if version is not None and current != version:
                 raise ValueError(changed)
             size = current[2]
+            if find is not None:
+                if version is None or index is not None or line is not None:
+                    raise ValueError("Search an open workspace snapshot.")
+                offset, line = _find_literal(descriptor, size, find, after)
+                if _version(descriptor) != current:
+                    raise ValueError(changed)
+                if offset < 0:
+                    return None
+                # A character split by a page boundary belongs to the next page.
+                index = (offset + len(find[0].encode("utf-8")) - 1) // MAX_FILE_BYTES
+            elif line is not None:
+                if version is None or index is not None:
+                    raise ValueError("Choose a line in an open workspace snapshot.")
+                with os.fdopen(descriptor, "rb", buffering=0, closefd=False) as stream:
+                    offset = _line_start(stream, size, line)
+                    # A split first character (or CRLF on an empty line)
+                    # moves the line start into the following page.
+                    index = offset // MAX_FILE_BYTES
+                    boundary = (index + 1) * MAX_FILE_BYTES
+                    if boundary < size and boundary - offset <= 3:
+                        stream.seek(offset)
+                        prefix = stream.read(boundary - offset + 1)
+                        if len(prefix) != boundary - offset + 1:
+                            raise ValueError(changed)
+                        if _page_boundary(prefix, boundary - offset) == 0:
+                            index += 1
             count = max(1, (size + MAX_FILE_BYTES - 1) // MAX_FILE_BYTES)
             if type(index) is not int or not 0 <= index < count:
                 raise ValueError("Invalid workspace file page.")
 
             start = index * MAX_FILE_BYTES
             end = min(size, start + MAX_FILE_BYTES)
+            if find is not None:
+                # Include the whole match even when it spans two pages.
+                end = max(end, offset + len(find.encode("utf-8")))
             # Three preceding bytes cover the longest UTF-8 prefix. One
             # following byte distinguishes a split character from an exact cut.
             origin = max(0, start - 3)
@@ -155,7 +246,13 @@ def read_workspace_page(workspace, relative_path, index=0, version=None):
         page = data[left:right]
         if b"\0" in page:
             raise ValueError("Choose a UTF-8 text file.")
-        return WorkspacePage(page.decode("utf-8"), index, count, current)
+        text = page.decode("utf-8")
+        if line is None:
+            return WorkspacePage(text, index, count, current)
+        prefix = page[:offset - origin - left].decode("utf-8")
+        if find is not None:
+            return WorkspacePage(text, index, count, current, line, len(prefix), find, offset)
+        return WorkspacePage(text, index, count, current, line, len(prefix))
     except UnicodeDecodeError:
         raise ValueError("Choose a UTF-8 text file.") from None
     except FileNotFoundError:

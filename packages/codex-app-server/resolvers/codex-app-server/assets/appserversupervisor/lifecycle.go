@@ -134,6 +134,8 @@ type lifecycleState struct {
 	itemStreamed           bool
 	commandProcess         string
 	commandWaiting         bool
+	commandEndedWithCR     bool
+	commandReported        bool
 	active                 bool
 	steerable              bool
 	threadNotified         bool
@@ -678,13 +680,13 @@ func (s *Supervisor) waitForIdlePublicationLocked(ctx context.Context) bool {
 }
 
 type turnStartInput struct {
-	fileReference string
-	items         []any
-	hasImage      bool
-	review        *ReviewTarget
-	compact       bool
-	detached      bool
-	skillID       string
+	fileReferences []string
+	items          []any
+	hasImage       bool
+	review         *ReviewTarget
+	compact        bool
+	detached       bool
+	skillIDs       []string
 }
 
 // startTurn shares the ordered transport, claim, and correlation boundaries
@@ -707,8 +709,8 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
 	policy = resolved.policy
-	if input.fileReference != "" {
-		regular, err := workspaceRegularFile(ctx, policy.Workspace, input.fileReference)
+	for _, path := range input.fileReferences {
+		regular, err := workspaceRegularFile(ctx, policy.Workspace, path)
 		if ctx.Err() != nil {
 			return LifecycleReference{}, ctx.Err()
 		}
@@ -742,13 +744,15 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		s.mu.Unlock()
 		return LifecycleReference{}, ErrImageModelUnsupported
 	}
-	if input.skillID != "" {
+	if len(input.skillIDs) > 0 {
 		s.mu.Unlock()
-		skill, err := s.selectCurrentSkill(ctx, client, policy.Workspace, input.skillID)
+		skills, err := s.selectCurrentSkills(ctx, client, policy.Workspace, input.skillIDs)
 		if err != nil {
 			return LifecycleReference{}, err
 		}
-		input.items = append(input.items, skill)
+		for _, skill := range skills {
+			input.items = append(input.items, skill)
+		}
 		s.mu.Lock()
 		if !s.waitForIdlePublicationLocked(ctx) || !s.ownsLifecycleClientLocked(client) {
 			s.mu.Unlock()

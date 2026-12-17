@@ -278,6 +278,9 @@ func (s *Supervisor) recover(ctx context.Context, request providersession.Recove
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
 	}
 	effective, err := s.selectRecoveryPolicy(ctx, policy)
+	if errors.Is(err, ErrReadOnlyVersion) {
+		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, errors.Join(ErrRecoveryRejected, ErrReadOnlyVersion)
+	}
 	if err != nil {
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
 	}
