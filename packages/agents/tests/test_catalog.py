@@ -276,6 +276,16 @@ class ProviderDescriptorTests(unittest.TestCase):
             return str(locations[name])
         return invoke
 
+    def test_installed_route_rejects_adapter_replaced_in_place(self):
+        assets = self.provider_assets()
+        with patch.object(providers.shutil, "which", return_value="/installed/claude"):
+            provider = providers.load_provider(assets, "claude-cli")
+            with patch.object(providers, "dockpipe", return_value=str(assets)):
+                self.assertTrue(provider.installation_current())
+                adapter = assets / "adapter.py"
+                adapter.write_bytes(adapter.read_bytes().replace(b"Offline", b"Changed"))
+                self.assertFalse(provider.installation_current())
+
     def test_installed_route_rejects_replacement_and_changed_descriptor(self):
         assets = self.provider_assets()
         replacement = self.provider_assets(directory="replacement")
