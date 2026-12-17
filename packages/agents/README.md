@@ -440,7 +440,9 @@ has a separate message from an unavailable preview.
 For providers with goal editing enabled, use **View goal** from the
 unarchived title list. Choose **Create goal** or **Edit** to save a paused
 objective and optionally set or remove a token budget. Existing goals also
-offer **Pause**, **Complete** and **Clear**. Review the thread and current
+offer **Pause** and **Complete**. Agents cannot safely clear a goal because
+the provider can delete a replacement goal on the same thread.
+Review the thread and current
 goal before confirming. Close other clients first. The provider rechecks
 the snapshot before writing but cannot prevent concurrent updates.
 These changes never activate a goal or send a prompt. If confirmation
@@ -2351,7 +2353,7 @@ options when the thread has no goal.
 The optional `goal_changes` capability requires `thread_goal`, `threads`
 and `thread_messages`. A confirmed `goal_change` supplies the selected
 `thread`, exact preview in `expected` (empty for creation), `confirm_goal: true`
-and an `action` of `pause`, `complete`, `clear` or `save_paused`. Only
+and an `action` of `pause`, `complete` or `save_paused`. Only
 `save_paused` supplies an `objective` (up to 3,072 UTF-8 bytes). Omit
 `budget_action` to preserve the budget, use `remove` for an existing goal
 or `set` with an integer `token_budget` between 1 and 9007199254740991.

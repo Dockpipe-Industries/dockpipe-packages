@@ -49,7 +49,10 @@ CONVERSATION_EDITS = {
 }
 
 
-UNSENT_SOURCES = {"prompt": "unsent_prompt", "summary": "unsent_summary", "worker": "unsent_worker"}
+UNSENT_SOURCES = {
+    "prompt": "unsent_prompt", "summary": "unsent_summary",
+    "worker": "unsent_worker", "compact": "unsent_compact",
+}
 MAX_WORKERS = 4
 INSPECTION_CLOSE_SECONDS = 7
 CHAT_CLOSE_SECONDS = 7
@@ -1547,6 +1550,8 @@ class Backend(History):
     ):
         if confirm_goal is not True or not isinstance(thread, str) or not THREAD_ID.fullmatch(thread):
             raise ValueError("Confirm the goal change for the selected thread.")
+        if action == "clear":
+            raise ValueError("The provider cannot safely clear only the reviewed goal.")
         validate_text(expected, 4096)
         request = {
             "v": 1, "op": "goal_change", "thread": thread, "expected": expected,
@@ -1571,10 +1576,10 @@ class Backend(History):
             elif budget_action != "":
                 raise ValueError("Select a valid budget change.")
         elif (
-            action not in ("pause", "complete", "clear") or not expected.strip()
+            action not in ("pause", "complete") or not expected.strip()
             or objective is not None or budget_action != "" or token_budget is not None
         ):
-            raise ValueError("Review an existing goal before changing its status or clearing it.")
+            raise ValueError("Review an existing goal before changing its status.")
         return self._provider_change(provider_id, request, reviewed_provider)
 
     def _provider_change(self, provider_id, request, reviewed_provider=None):
@@ -2785,6 +2790,7 @@ class Backend(History):
             latest = self.db.execute("""
                 SELECT id,status,read_only,source FROM runs
                 WHERE conversation=? AND provider=? AND parent=''
+                AND NOT (source='unsent_compact' AND status IN ('failure','cancelled'))
                 ORDER BY rowid DESC LIMIT 1
             """, (conversation_id, provider.id)).fetchone()
             sources = {"prompt", "summary", "fork", "compact"}
@@ -3046,7 +3052,7 @@ class Backend(History):
         row = self.db.execute("""
             SELECT * FROM runs WHERE conversation=? AND provider=? AND parent=''
             AND (? IS NULL OR rowid < ?)
-            AND source NOT IN ('unsent_prompt', 'unsent_summary', 'review', 'compact') AND detached_review=0
+            AND source NOT IN ('unsent_prompt', 'unsent_summary', 'review', 'compact', 'unsent_compact') AND detached_review=0
             AND NOT (
                 source='summary' AND status IN ('failure','cancelled')
                 AND NOT EXISTS (
@@ -3067,19 +3073,26 @@ class Backend(History):
 
     def worker_options(self, cid):
         with self.lock:
-            chat = self.conversation(cid)
-            if chat["archived"] or not self.owner or self.storage_failure:
-                return []
-            try:
-                targets = self._targets(chat)
-            except ValueError:
-                return []
-            settings = {field: json.loads(chat[field]) for field in ("models", "reasoning")}
-            return [
-                provider.id for provider in targets
-                if "read_only" in provider.capabilities
-                and not unsupported_saved_settings(settings, provider.id, provider.capabilities, provider.reasoning_efforts)
-            ]
+            return self._worker_options(self.conversation(cid))
+
+    def _worker_options(self, chat, *, reviewed=None):
+        if chat["archived"] or not self.owner or self.storage_failure:
+            return []
+        try:
+            targets = self._targets(chat)
+        except ValueError:
+            return []
+        settings = {field: json.loads(chat[field]) for field in ("models", "reasoning")}
+        if reviewed is not None:
+            settings["models"][reviewed["provider"]] = reviewed["model"]
+            settings["reasoning"][reviewed["provider"]] = reviewed["reasoning"]
+        return [
+            provider.id for provider in targets
+            if "read_only" in provider.capabilities
+            and not unsupported_saved_settings(
+                settings, provider.id, provider.capabilities, provider.reasoning_efforts,
+            )
+        ]
 
     def worker_token_threshold(self):
         with self.lock:
@@ -3257,7 +3270,7 @@ class Backend(History):
                 raise ValueError("Worker settings changed. Review the task again.")
             parent = route["parent"]
             worker = route["_worker"]
-            if worker.id not in self.worker_options(cid):
+            if worker.id not in self._worker_options(chat, reviewed=route):
                 raise ValueError("Enable this provider before delegating.")
             # Check under the same write transaction as child creation. A
             # second review can be opened after the first task has started.

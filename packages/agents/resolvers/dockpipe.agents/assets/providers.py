@@ -1,6 +1,7 @@
 """Discover provider packages through the same catalog as the host."""
 
 from dataclasses import dataclass, field, replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -52,8 +53,9 @@ class Provider:
     read_only_tools: str = ""
     resolver_name: str = ""
     reasoning_efforts: tuple[str, ...] = ()
+    adapter_digest: bytes = b""
     # Catalog metadata is for setup. Launch checks the resolved asset path
-    # and descriptor, which also work with catalogs that omit the version.
+    # and adapter digest, which also work with catalogs that omit the version.
     resolver_version: str = field(default="", compare=False)
 
     def installation_current(self):
@@ -172,12 +174,18 @@ def load_provider(assets, resolver_name=""):
             missing.append(tool)
     error = "Missing tools: " + ", ".join(missing) if missing else ""
     missing_recovery = [tool for tool in missing if tool in recovery_tools]
+    digest = hashlib.sha256()
+    with adapter.open("rb") as stream:
+        while chunk := stream.read(65536):
+            digest.update(chunk)
+
     return Provider(
         identifier, name, tuple(document["capabilities"]), adapter, error,
         inspection=tuple(sections), default_effort=default_effort, read_only_tools=read_only_tools,
         reasoning_efforts=tuple(efforts),
         recovery_error="Missing tools: " + ", ".join(missing_recovery) if missing_recovery else "",
         resolver_name=resolver_name,
+        adapter_digest=digest.digest(),
     )
 
 

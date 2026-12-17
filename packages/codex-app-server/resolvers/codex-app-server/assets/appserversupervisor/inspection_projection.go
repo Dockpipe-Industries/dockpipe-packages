@@ -19,6 +19,7 @@ func projectInspectionModels(raw json.RawMessage) ([]InspectionOption, error) {
 		len(response.Data) > maxInspectionRows || catalogHasNextPage(response.NextCursor) {
 		return nil, errInspectionResponse
 	}
+	defaultModel, _ := advertisedModelMetadata(raw)
 	options := make([]InspectionOption, 0, len(response.Data))
 	seen := make(map[string]bool, len(response.Data))
 	for _, item := range response.Data {
@@ -29,6 +30,7 @@ func projectInspectionModels(raw json.RawMessage) ([]InspectionOption, error) {
 			return nil, errInspectionResponse
 		}
 		seen[model.ID] = true
+		model.IsDefault = model.ID == defaultModel
 		option := InspectionOption{ID: model.ID, Text: inspectionModelDetails(model)}
 		efforts := make(map[string]bool, len(model.SupportedReasoningEfforts))
 		for _, item := range model.SupportedReasoningEfforts {

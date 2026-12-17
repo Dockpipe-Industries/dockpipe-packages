@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from test_ui_surfaces import QApplication, FakeBackend, create_window
 
-from backend import Backend, CompactionTarget, NativeForkTarget
+from backend import Backend, CompactionTarget, NativeForkTarget, WorkerStartError
 from providers import Provider
 
 ADAPTER = """
@@ -108,6 +108,21 @@ class CompactionTests(unittest.TestCase):
             self.backend.compact(target, confirm_provider=True)
         self.assertEqual(len(self.requests()), 1)
 
+    def test_worker_start_failure_preserves_compact_and_fork_routes(self):
+        self.backend.providers["codex"] = replace(
+            self.provider, capabilities=(*self.provider.capabilities, "thread_fork"),
+        )
+        target = self.prepare()
+        fork = self.backend.native_fork_target(self.cid)
+        self.assertIsNotNone(fork)
+        with patch("threading.Thread.start", side_effect=RuntimeError("no thread available")):
+            with self.assertRaises(WorkerStartError):
+                self.backend.compact(target, confirm_provider=True)
+        self.assertEqual(self.backend.compaction_target(self.cid), target)
+        self.assertEqual(self.backend.native_fork_target(self.cid), fork)
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "Unsent draft")
+        self.assertEqual(len(self.requests()), 1)
+
     def test_only_stop_is_available_during_compaction(self):
         target = self.prepare()
         self.mode.write_text("cancel", encoding="utf-8")
@@ -123,6 +138,7 @@ class CompactionTests(unittest.TestCase):
             self.backend.steer(run["id"], "Change the scope")
         self.backend.cancel(run["id"])
         self.wait_for("cancelled")
+        self.assertIsNone(self.backend.compaction_target(self.cid))
         self.assertEqual(self.backend.conversation(self.cid)["draft"], "Unsent draft")
 
     def test_mismatched_receipt_prevents_success(self):

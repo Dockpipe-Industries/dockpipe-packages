@@ -51,7 +51,10 @@ func TestGoalChangeRequiresReviewedFrame(t *testing.T) {
 
 func TestGoalChangeSeparatesStatusFromBudget(t *testing.T) {
 	const prefix = `{"v":1,"op":"goal_change","thread":"selected","expected":"reviewed","confirm_goal":true,`
-	for _, action := range []string{"clear", "pause", "complete"} {
+	if _, _, err := decodeInitialFrame([]byte(prefix + `"action":"clear"}`)); err == nil {
+		t.Fatal("accepted unconditional goal deletion")
+	}
+	for _, action := range []string{"pause", "complete"} {
 		line := prefix + `"action":"` + action + `"`
 		request, _, err := decodeInitialFrame([]byte(line + "}"))
 		if err != nil || request.goalChange == nil || request.goalChange.Action != action {

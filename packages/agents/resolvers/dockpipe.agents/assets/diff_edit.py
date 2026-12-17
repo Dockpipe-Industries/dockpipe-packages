@@ -556,6 +556,9 @@ def _single_hunk(section, content, source, number, reverse):
         start, before, _, after, display = change
         position = start + offset
         if index == number:
+            expected = after if reverse else before
+            if offset and _matches_block(source, start, expected) and _matches_block(source, position, expected):
+                raise ValueError("The hunk matches both positions. Review the complete file.")
             selected = position, before, position, after, display
         elif index < number and len(before) != len(after):
             # An earlier edit may already be applied. Only shift the target

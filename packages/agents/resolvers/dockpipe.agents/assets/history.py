@@ -47,7 +47,7 @@ SEARCH_KINDS = (
     "plan", "diff", "worker_diff",
 )
 PLAN_HEADING = "Plan update v1"
-UNSENT_SOURCES = ("unsent_prompt", "unsent_summary", "unsent_worker")
+UNSENT_SOURCES = ("unsent_prompt", "unsent_summary", "unsent_worker", "unsent_compact")
 
 # Share the exact predicate with the partial index so older patches remain
 # reachable without scanning every later tool event during a UI refresh.
@@ -895,6 +895,38 @@ class History:
         def cancelled_or_expired():
             return (cancelled is not None and cancelled.is_set()) or time.monotonic() >= deadline
 
+        boundary_rows = 0
+        boundary_size = 0
+
+        def reply_boundary(search, cid, run):
+            # Only a contiguous reply crossing this cursor can repeat a hit.
+            # Bound its lookahead separately from the older page.
+            nonlocal boundary_rows, boundary_size
+            newer = search.execute("""
+                SELECT role, run, text FROM messages INDEXED BY transcript_page
+                WHERE transcript=? AND sequence>=? ORDER BY sequence
+            """, (cid, before))
+            prefix = ""
+            tail = ""
+            overlap = len(query) - 1
+            for part in newer:
+                if part["role"] != "assistant" or part["run"] != run:
+                    break
+                text = part["text"]
+                boundary_rows += 1
+                boundary_size += len(text)
+                if boundary_rows > SEARCH_ROWS or boundary_size > SEARCH_CHARACTERS or cancelled_or_expired():
+                    return None
+                candidate = tail + text
+                if pattern.search(candidate[::-1]):
+                    return run, (), True
+                if overlap:
+                    prefix += text[:overlap - len(prefix)]
+                    tail = candidate[-overlap:]
+            # A match ending in the prefix belongs to the newer page.
+            parts = ((before, prefix, len(prefix)),) if prefix else ()
+            return run, parts, False
+
         uri = self._history_path.resolve().as_uri() + "?mode=ro"
         try:
             with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as search:
@@ -904,24 +936,23 @@ class History:
                     sequence, run, role, text, conversation, title, archived,
                     r.provider, r.source, r.read_only, {WORKER_NUMBER}
                 """
-                if conversation is None:
-                    rows = search.execute(f"""
-                        SELECT {columns}
-                        FROM messages
-                        JOIN runs AS r ON r.id=messages.run
-                        JOIN conversations ON conversations.id=r.conversation
-                        ORDER BY sequence DESC LIMIT ?
-                    """, (SEARCH_ROWS + 1,))
-                else:
-                    # Apply the budget to this transcript, even if other chats are busy.
-                    rows = search.execute(f"""
-                        SELECT {columns}
-                        FROM messages INDEXED BY transcript_page
-                        CROSS JOIN runs AS r ON r.id=messages.run
-                        CROSS JOIN conversations ON conversations.id=r.conversation
-                        WHERE transcript=? AND r.conversation=messages.transcript
-                        ORDER BY sequence DESC LIMIT ?
-                    """, (conversation, SEARCH_ROWS + 1))
+                # Seek below the cursor before applying the page's scan budget.
+                conditions = []
+                parameters = []
+                if conversation is not None:
+                    conditions.append("transcript=? AND r.conversation=messages.transcript")
+                    parameters.append(conversation)
+                if before is not None:
+                    conditions.append("sequence < ?")
+                    parameters.append(before)
+                where = " WHERE " + " AND ".join(conditions) if conditions else ""
+                rows = search.execute(f"""
+                    SELECT {columns}
+                    FROM messages
+                    CROSS JOIN runs AS r ON r.id=messages.run
+                    CROSS JOIN conversations ON conversations.id=r.conversation
+                """ + where + " ORDER BY sequence DESC LIMIT ?", (*parameters, SEARCH_ROWS + 1))
+                seen_chats = set()
                 for index, row in enumerate(rows):
                     if has_older:
                         # Older rows can only displace a hit by completing
@@ -939,6 +970,14 @@ class History:
                         break
 
                     cid = row["conversation"]
+                    if before is not None and cid not in seen_chats:
+                        seen_chats.add(cid)
+                        if row["role"] == "assistant":
+                            boundary = reply_boundary(search, cid, row["run"])
+                            if boundary is None:
+                                scan_limited = True
+                                break
+                            continuations[cid] = boundary
                     if pending_chats is not None:
                         if cid not in pending_chats:
                             continue

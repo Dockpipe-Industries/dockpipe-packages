@@ -41,3 +41,16 @@ func TestModelProviderCapabilitiesRequireUnambiguousFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestInspectionLabelsOnlyTheDispatchDefault(t *testing.T) {
+	options, err := projectInspectionModels(json.RawMessage(`{"data":[
+		{"id":"zeta","isDefault":true},
+		{"id":"alpha","isDefault":true}
+	]}`))
+	if err != nil || len(options) != 2 {
+		t.Fatalf("project models: %v, %v", options, err)
+	}
+	if options[0].Text != "zeta\nInputs · Unknown" || options[1].Text != "alpha · Provider default\nInputs · Unknown" {
+		t.Fatalf("unexpected model labels: %v", options)
+	}
+}

@@ -622,9 +622,11 @@ during this inspection.
 The separate Go supervisor API `ApplyThreadGoalChange` uses the same goals
 feature setting on Codex 0.144.1. A change requires the exact goal preview
 or an empty expectation for creation. It checks the inactive workspace
-thread and compares the current preview before writing. Save a paused
-objective (up to 3,072 UTF-8 bytes), pause or complete an existing goal,
-or explicitly clear it. An omitted budget keeps the previous value.
+thread and compares the current preview before writing. You can save a paused
+objective (up to 3,072 UTF-8 bytes), pause a goal or mark it complete.
+Clearing is disabled because the provider accepts only a thread ID and
+cannot condition deletion on the goal that was reviewed.
+An omitted budget keeps the previous value.
 Removal sends null. A new budget must be positive.
 
 After explicit confirmation, the JSONL bridge accepts one dedicated
@@ -638,8 +640,8 @@ creates a paused goal on a verified thread that had no goal at inspection.
 For existing goals, use the exact `thread_goal` option text as `expected`.
 Only `save_paused` takes an objective and optional budget controls. Omit
 both budget fields to retain the current limit. For removal, send
-`budget_action` as `remove` without `token_budget`. For `pause`, `complete`
-or `clear`, omit the objective and both budget fields. An accepted change
+`budget_action` as `remove` without `token_budget`. For `pause` or `complete`,
+omit the objective and both budget fields. An accepted change
 returns a single successful `done` with the matching `thread` and the
 action in `id`. The receipt excludes the objective.
 

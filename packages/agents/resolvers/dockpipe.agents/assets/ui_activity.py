@@ -429,9 +429,14 @@ class DashboardWidget(AgentsSurface):
             item = self.activity.topLevelItem(index)
             details = self._usage_details.get(item.data(0, ITEM_DATA), "")
             for target in columns:
-                if item.data(target, Qt.ItemDataRole.AccessibleDescriptionRole) != details:
-                    item.setData(target, Qt.ItemDataRole.AccessibleDescriptionRole, details)
-                    item.setToolTip(target, details or item.text(target))
+                description = details
+                if target == 0:
+                    description = item.text(0)
+                    if details:
+                        description += "\n" + details
+                if item.data(target, Qt.ItemDataRole.AccessibleDescriptionRole) != description:
+                    item.setData(target, Qt.ItemDataRole.AccessibleDescriptionRole, description)
+                    item.setToolTip(target, description)
 
     @staticmethod
     def _delivery_status(run):

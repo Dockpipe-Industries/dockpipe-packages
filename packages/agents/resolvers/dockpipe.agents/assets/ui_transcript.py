@@ -525,7 +525,7 @@ class Transcript(QTextBrowser):
         provider_id = message.get("provider")
         name = provider_name(providers, provider_id)
         is_worker = self._is_worker(message)
-        if message.get("source") == "compact" and role == "user":
+        if message.get("source") in ("compact", "unsent_compact") and role == "user":
             return f"Context action · {name}"
         if message.get("source") == "review" and role in ("user", "assistant"):
             sender = "You" if role == "user" else name

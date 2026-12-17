@@ -1331,24 +1331,17 @@
       "review_workflow": "desktop:threads",
       "schema_file": "ClientRequest.json",
       "operation": "thread/goal/clear",
-      "status": "implemented",
-      "ui": "Chat options > Provider catalog > Provider threads > View goal > Clear",
+      "status": "missing",
+      "ui": "No Clear action in the provider goal view",
       "test": "packages/agents/tests/test_ui_provider_threads.py and packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/goal_change_test.go",
       "anchors": [
         {
-          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_provider_threads.py",
-          "literal": "Clear goal"
-        },
-        {
-          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/goal_change.go",
-          "literal": "\"thread/goal/clear\""
-        },
-        {
-          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
-          "literal": "\"goal_changes\""
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/backend.py",
+          "literal": "cannot safely clear only the reviewed goal"
         }
       ],
-      "limitation": "Unarchived workspace threads only. No activation or atomic protection against concurrent clients. Signed-in desktop evidence pending."
+      "follow_up": "https://github.com/Dockpipe-Industries/dockpipe-packages/issues/46",
+      "limitation": "Disabled until the provider can atomically reject deletion of a goal that changed after review."
     },
     {
       "id": "ClientRequest:thread/goal/get",

@@ -2375,6 +2375,23 @@ class ActivityPreviewTests(unittest.TestCase):
                     preview._edit(reverse)
                     self.assertEqual(calls[-1], (1, reverse, 2))
                 preview.hide()
+    def test_move_hunk_is_quote_only(self):
+        from test_diff_edit import MOVE_EDIT
+
+        messages = [{
+            "role": "tool", "provider": "codex", "text": "Diff update\n" + MOVE_EDIT,
+            "read_only": False, "run": "fixture", "diff_status": "success",
+        }]
+        dialog = ActivityPreviewDialog(activity_previews(messages, {}), None, edit_file=self.fail)
+        self.addCleanup(dialog.close)
+        dialog.passages.setCurrentIndex(1)
+        dialog.passages.activated.emit(1)
+        self.assertTrue(dialog.quote_button.isEnabled())
+        self.assertTrue(dialog.apply_file.isHidden())
+        self.assertTrue(dialog.revert_file.isHidden())
+        dialog.files.setCurrentIndex(1)
+        dialog.files.activated.emit(1)
+        self.assertFalse(dialog.apply_file.isHidden())
 
     def test_hunk_edit_tracks_file_and_resets_on_manual_selection(self):
         body = (
@@ -2585,6 +2602,14 @@ class ActivityPreviewTests(unittest.TestCase):
             return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}"
 
         self.assertEqual(comparison_path(section("src/🌱 notes")), "src/🌱 notes")
+        # Git terminates unquoted file names containing spaces with one tab.
+        spaced = (
+            "diff --git a/src/my file.py b/src/my file.py\n"
+            "--- a/src/my file.py\t\n+++ b/src/my file.py\t\n"
+            "@@ -1 +1 @@\n-old\n+new\n"
+        )
+        self.assertEqual(comparison_path(spaced), "src/my file.py")
+        self.assertIsNone(comparison_path(spaced.replace("\t\n", "\t\t\n")))
         self.assertEqual(comparison_path(section("added").replace("--- a/added", "--- /dev/null")), "added")
         for path in ("../secret", "/absolute", "dir\\name", "a//b", "a\u202eb", "a\tb", "C:/file"):
             with self.subTest(path=path):

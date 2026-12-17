@@ -178,6 +178,8 @@ class RunPanel(QWidget):
             kind = labels.get(run["id"], "Turn")
             if run.get("detached_review"):
                 kind = "Detached review"
+            elif run.get("source") == "unsent_compact":
+                kind = "Unsent context compaction"
             elif run.get("source") == "compact":
                 kind = "Context compaction"
             elif run.get("source") == "review":

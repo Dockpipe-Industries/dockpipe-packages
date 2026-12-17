@@ -1022,11 +1022,11 @@ func (s *Supervisor) handleServerRequestResolved(params eventParams) DisconnectR
 		s.mu.Unlock()
 		return DisconnectEventOrdering
 	}
-	// Codex can retire a withdrawn question on either side of the
-	// interrupted terminal. This never confirms an answer or interruption.
+	// A normal completion or failure can win the race with Stop. Only
+	// the exact withdrawn ID survives until the next turn starts.
 	stopping := s.lifecycle.active && s.lifecycle.cancellation != nil
-	cancelled := !s.lifecycle.active && s.state == providersession.StateCancelled
-	if withdrawn := s.lifecycle.withdrawnQuestionID; withdrawn != nil && (stopping || cancelled) && s.lifecycle.pending == nil {
+	finished := !s.lifecycle.active && s.lifecycle.lastFinishedTurn != ""
+	if withdrawn := s.lifecycle.withdrawnQuestionID; withdrawn != nil && (stopping || finished) && s.lifecycle.pending == nil {
 		if *withdrawn != providerID {
 			s.mu.Unlock()
 			return DisconnectCorrelationMismatch
