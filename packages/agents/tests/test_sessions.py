@@ -16,7 +16,7 @@ from unittest.mock import patch
 ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
 sys.path.insert(0, str(ASSETS))
 
-from backend import Backend, PartialStartError, PendingReceipt, validate_model
+from backend import Backend, LocalThreadLink, PartialStartError, PendingReceipt, WorkerSettings, validate_model
 from providers import Provider, load_provider
 from turn import Turn, decode
 from windows import register, snapshot
@@ -102,12 +102,64 @@ class ConversationTests(unittest.TestCase):
                 "INSERT INTO threads (conversation, provider, read_only, thread) VALUES (?, ?, ?, ?)",
                 [(self.cid, "first", 1, "same-id"), (other, "second", 0, "same-id")],
             )
-        self.assertEqual(self.backend.local_thread_link("first", "same-id"), (self.cid, True))
-        self.assertEqual(self.backend.local_thread_link("second", "same-id"), (other, False))
+        self.assertEqual(self.backend.local_thread_link("first", "same-id"), LocalThreadLink(self.cid, True))
+        self.assertEqual(self.backend.local_thread_link("second", "same-id"), LocalThreadLink(other, False))
         self.assertIsNone(self.backend.local_thread_link("first", "other-id"))
         with self.assertRaises(ValueError):
             self.backend.local_thread_link("first", "bad id")
         self.assertFalse(self.backend.snapshot()["runs"])
+
+    def test_worker_cannot_claim_lead_or_sibling_thread(self):
+        self.backend.send(self.cid, "mismatch", read_only=True)
+        self.wait("success")
+        self.backend.delegate(self.cid, "first", "mismatch")
+        self.wait("unknown")
+        self.assertEqual(self.backend.review_history(self.cid, "first").thread, "someone-else")
+        self.backend.edit(self.cid, both=True)
+        self.backend.delegate(self.cid, "second", "mismatch")
+        self.wait("success", 2)
+        self.backend.delegate(self.cid, "second", "mismatch")
+        self.wait("unknown", 2)
+        self.assertFalse(self.backend.review_history(self.cid, "second").thread)
+
+    def test_conflicting_worker_thread_events_and_receipts_are_unknown(self):
+        self.backend.send(self.cid, "lead", read_only=True)
+        self.wait("success")
+        for count, prompt in enumerate(("change worker thread", "conflicting worker receipt"), 1):
+            self.backend.delegate(self.cid, "first", prompt)
+            self.wait("unknown", count)
+        self.assertIsNone(self.backend.local_thread_link("first", "changed-worker-thread"))
+        self.assertEqual(self.backend.run(self.backend.preview_summary(self.cid).parent)["status"], "success")
+
+    def test_worker_thread_link_is_local_and_never_becomes_a_continuation(self):
+        self.backend.send(self.cid, "lead", read_only=True)
+        self.wait("success")
+        self.backend.delegate(self.cid, "first", "mismatch")
+        self.wait("success", 2)
+        review = self.backend.preview_summary(self.cid)
+        worker, = review.workers
+        self.assertNotIn("someone-else", review.prompt)
+        self.backend.close()
+        self.backend.wait_closed()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        link = self.backend.local_thread_link("first", "someone-else")
+        self.assertIsNotNone(link)
+        self.assertEqual(link.conversation, self.cid)
+        self.assertTrue(link.read_only)
+        self.assertEqual(link.worker_run, worker)
+        self.assertIsNone(self.backend.local_thread_link("second", "someone-else"))
+        self.backend.send(self.cid, "resume", read_only=True)
+        self.wait("success", 3)
+        resumed, = [request for request in self.requests("first") if request["prompt"] == "resume"]
+        self.assertEqual(resumed["thread"], review.thread)
+        other = self.backend.create()
+        self.backend.send(other, "mismatch", read_only=True)
+        self.wait("unknown")
+        self.assertFalse(self.backend.review_history(other, "first").thread)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "Worker threads"), self.backend.db:
+            self.backend.db.execute("INSERT INTO threads VALUES (?, 'first', 1, 'someone-else')", (other,))
+        self.backend.delete(self.cid)
+        self.assertIsNone(self.backend.local_thread_link("first", "someone-else"))
 
     def test_correlated_thread_survives_cancellation(self):
         self.backend.send(self.cid, "thread after cancel")
@@ -214,6 +266,9 @@ class ConversationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             submit(review)
         self.backend.edit(self.cid, lead="first")
+        with self.assertRaises(ValueError):
+            submit(review)
+        review = self.backend.broadcast_target(self.cid, capture=False)
         with patch.dict(self.providers, second=replace(self.providers["second"], read_only_tools="disabled")):
             with self.assertRaises(ValueError):
                 submit(review)
@@ -263,6 +318,52 @@ class ConversationTests(unittest.TestCase):
         ))
         self.assertNotEqual(threads[0], threads[1])
         self.assertEqual(first["continue"]["thread"], threads[0])
+
+    def test_summary_status_only_excludes_text_but_still_binds_the_worker_batch(self):
+        with self.backend.db:
+            parent = self.backend.add_run(self.cid, "first", "lead")
+            first = self.backend.add_run(self.cid, "first", "public", parent=parent, source="worker")
+            second = self.backend.add_run(self.cid, "first", "private task", parent=parent, source="worker")
+            self.backend.append(first, "assistant", "visible report")
+            self.backend.append(second, "assistant", "private answer")
+            self.backend.db.execute("UPDATE runs SET status='success'")
+
+        original = self.backend.preview_summary(self.cid)
+        for invalid in ({2}, frozenset({True}), frozenset({3}), frozenset({1, 2})):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                replace(original, status_only=invalid)
+
+        review = replace(original, status_only=frozenset({2}))
+        records = json.loads(review.prompt.splitlines()[-1])
+        self.assertEqual(records[0]["answer"], "visible report")
+        self.assertEqual(records[1], {"worker": 2, "provider": "first", "status": "success", "status_only": True})
+        self.assertNotIn("private", review.prompt)
+        with self.backend.db:
+            self.backend.append(second, "assistant", "later")
+        with patch.object(self.backend, "send") as send:
+            with self.assertRaisesRegex(ValueError, "worker batch"):
+                self.backend.summarize(self.cid, review)
+            send.assert_not_called()
+
+    def test_restored_chat_requires_new_summary_review_but_draft_edits_do_not(self):
+        self.backend.send(self.cid, "lead", read_only=True)
+        self.wait("success")
+        self.backend.delegate(self.cid, "first", "inspect")
+        self.wait("success", 2)
+        original = self.backend.preview_summary(self.cid)
+        self.backend.edit(self.cid, draft="Keep this", title="Notes", both=False)
+        self.backend.edit(self.backend.create(), both=True)
+        self.assertEqual(original, self.backend.preview_summary(self.cid))
+
+        self.backend.edit(self.cid, archived=True)
+        self.backend.edit(self.cid, archived=False)
+        fresh = self.backend.preview_summary(self.cid)
+        self.assertEqual(original.prompt, fresh.prompt)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.summarize(self.cid, original)
+        self.backend.summarize(self.cid, fresh)
+        self.wait("success", 3)
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "Keep this")
 
     def test_summary_review_binds_lead_settings_thread_and_identical_worker_batches(self):
         def add_batch():
@@ -423,7 +524,7 @@ class ConversationTests(unittest.TestCase):
         self.wait("success")
         self.backend.delegate(self.cid, "second", "one")
         self.wait("success", 2)
-        route = self.backend.worker_route(self.cid, "first")
+        route = self.backend.worker_route(self.cid, "first", read_objective="two")
         self.assertEqual(route["reported_tokens"], 52)
         self.assertEqual(route["token_threshold"], 104)
         self.backend.delegate(self.cid, "first", "two", reviewed_route=route)
@@ -690,6 +791,195 @@ class ConversationTests(unittest.TestCase):
         self.assertFalse(previous[0].get("has_earlier"))
         self.assertEqual(previous[1]["text"] + page[0]["text"], "start" + "x" * 4000)
 
+    @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "WNOWAIT"), "Verified writer shutdown required")
+    def test_worker_deadline_expires_pending_decision_and_releases_confirmed_writer(self):
+        self.backend.send(self.cid, "lead")
+        lead, = self.wait("success")
+        objective = "expire write request"
+        route = self.backend.worker_route(self.cid, "first", write_objective=objective)
+        with patch("turn.MAX_SECONDS", 1):
+            self.backend.delegate(self.cid, "first", objective, reviewed_route=route)
+            worker, = self.wait("approval")
+            self.assertEqual(worker["parent"], lead["id"])
+            self.assertEqual(self.backend.preference("workspace_writer"), worker["id"])
+            cancelled, = self.wait("cancelled")
+        self.assertEqual(cancelled["id"], worker["id"])
+        self.assertFalse(cancelled["approval_id"])
+        self.assertFalse(self.backend.preference("workspace_writer"))
+        self.assertEqual(self.backend.run(lead["id"])["status"], "success")
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.backend.decide(worker["id"], worker["approval_id"], False)
+        with self.assertRaisesRegex(ValueError, "settings changed"):
+            self.backend.delegate(self.cid, "first", objective, reviewed_route=route)
+
+    def test_revoked_worker_reviews_stay_expired_after_reenable_and_restart(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "lead")
+        self.wait("success")
+        self.release_fixture_writer()
+        read = self.backend.worker_route(self.cid, "second", read_objective="inspect")
+        write = self.backend.worker_route(self.cid, "second", write_objective="edit fixture")
+        self.backend.edit(self.cid, both=False)
+        self.backend.edit(self.cid, both=True)
+        self.backend.close()
+        self.backend.wait_closed()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        for route, objective in ((read, "inspect"), (write, "edit fixture")):
+            with self.subTest(objective=objective), self.assertRaisesRegex(ValueError, "changed"):
+                self.backend.delegate(self.cid, "second", objective, reviewed_route=route)
+        self.assertFalse(self.requests("second"))
+        self.assertFalse((self.workspace / "worker-note.txt").exists())
+        self.assertEqual(len(self.backend.snapshot()["runs"]), 1)
+        fresh = self.backend.worker_route(self.cid, "second", read_objective="inspect")
+        self.backend.delegate(self.cid, "second", "inspect", reviewed_route=fresh)
+        self.wait("success", 2)
+
+    def test_revoked_broadcast_review_stays_expired_after_reenable(self):
+        self.backend.edit(self.cid, both=True, draft="Compare")
+        review = self.backend.broadcast_target(self.cid, capture=False)
+        self.backend.edit(self.cid, both=False)
+        self.backend.edit(self.cid, both=True)
+        with self.assertRaises(ValueError):
+            self.backend.send(self.cid, "Compare", broadcast=True, expected_broadcast=review)
+        self.assertFalse(self.backend.snapshot()["runs"])
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "Compare")
+
+    def test_reviewed_worker_override_can_replace_an_unavailable_effort(self):
+        provider = self.providers["first"]
+        self.providers["first"] = replace(
+            provider, capabilities=provider.capabilities + ("reasoning",), reasoning_efforts=("low", "high"),
+        )
+        self.backend.edit(self.cid, reasoning={"first": "high"})
+        self.backend.send(self.cid, "lead", read_only=True)
+        self.wait("success")
+        self.providers["first"] = replace(self.providers["first"], reasoning_efforts=("low",))
+        self.assertNotIn("first", self.backend.worker_options(self.cid))
+        with self.assertRaises(ValueError):
+            self.backend.delegate(self.cid, "first", "inherit")
+
+        route = self.backend.worker_route(
+            self.cid, "first", read_objective="inspect", settings=WorkerSettings("", "low"),
+        )
+        self.backend.delegate(self.cid, "first", "inspect", reviewed_route=route)
+        self.wait("success", 2)
+        self.assertEqual(self.requests("first")[-1]["reasoning"], "low")
+        self.assertNotIn("first", self.backend.worker_options(self.cid))
+
+    def test_worker_model_and_effort_are_scoped_to_one_fresh_thread(self):
+        provider = self.providers["first"]
+        self.providers["first"] = replace(
+            provider, capabilities=provider.capabilities + ("reasoning",), reasoning_efforts=("low", "high"),
+        )
+        self.backend.edit(self.cid, models={"first": "lead-model"}, reasoning={"first": "high"})
+        self.backend.send(self.cid, "lead", read_only=True)
+        self.wait("success")
+        override = WorkerSettings("worker-model", "low")
+        route = self.backend.worker_route(self.cid, "first", read_objective="inspect", settings=override)
+        self.assertEqual((route["model"], route["reasoning"]), ("worker-model", "low"))
+        with self.assertRaisesRegex(ValueError, "settings changed"):
+            self.backend.delegate(self.cid, "first", "inspect", reviewed_route=dict(route, model="changed"))
+        self.backend.delegate(self.cid, "first", "inspect", reviewed_route=route)
+        self.wait("success", 2)
+        defaults = self.backend.worker_route(self.cid, "first", read_objective="defaults", settings=WorkerSettings("", ""))
+        self.backend.delegate(self.cid, "first", "defaults", reviewed_route=defaults)
+        self.wait("success", 3)
+        self.backend.delegate(self.cid, "first", "inherit")
+        self.wait("success", 4)
+        self.backend.send(self.cid, "continue", read_only=True)
+        self.wait("success", 5)
+        requests = {request["prompt"]: request for request in self.requests("first")}
+        self.assertEqual(requests["inspect"]["model"], "worker-model")
+        self.assertEqual(requests["inspect"]["reasoning"], "low")
+        self.assertNotIn("thread", requests["inspect"])
+        self.assertNotIn("model", requests["defaults"])
+        self.assertNotIn("reasoning", requests["defaults"])
+        for prompt in ("lead", "inherit", "continue"):
+            self.assertEqual(requests[prompt]["model"], "lead-model")
+            self.assertEqual(requests[prompt]["reasoning"], "high")
+        self.assertIn("thread", requests["continue"])
+
+    def test_worker_request_settings_survive_restart_without_entering_the_lead_prompt(self):
+        provider = self.providers["first"]
+        self.providers["first"] = replace(provider, capabilities=provider.capabilities + ("reasoning",))
+        self.backend.send(self.cid, "lead", read_only=True)
+        self.wait("success")
+        override = WorkerSettings("local-worker-model", "high")
+        route = self.backend.worker_route(self.cid, "first", read_objective="inspect", settings=override)
+        self.backend.delegate(self.cid, "first", "inspect", reviewed_route=route)
+        self.wait("success", 2)
+        self.backend.delegate(self.cid, "first", "other")
+        self.wait("success", 3)
+        self.backend.edit(self.cid, models={"first": "next-model"}, reasoning={"first": "low"})
+        self.backend.close()
+        self.backend.wait_closed()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        review = self.backend.preview_summary(self.cid)
+        worker, other = review.evidence
+        self.assertEqual(worker.requested_model, "local-worker-model")
+        self.assertEqual(worker.requested_reasoning, "high")
+        self.assertEqual((other.requested_model, other.requested_reasoning), ("", ""))
+        self.assertNotIn("local-worker-model", review.prompt)
+        self.assertNotIn("requested_reasoning", review.prompt)
+        selected = self.backend.selected_run(self.cid, review.workers[0])
+        self.assertEqual(selected["requested_model"], "local-worker-model")
+        self.assertEqual(selected["requested_reasoning"], "high")
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET requested_model='changed' WHERE id=?", (review.workers[0],))
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.summarize(self.cid, review)
+        self.assertEqual(len(self.requests("first")), 3)
+
+    def test_worker_settings_respect_capabilities_and_distinct_prompt_limits(self):
+        self.backend.send(self.cid, "lead")
+        self.wait("success")
+        self.release_fixture_writer()
+        prompt = "é" * 4001
+        with self.assertRaisesRegex(ValueError, "8000"):
+            self.backend.worker_route(self.cid, "first", write_objective=prompt)
+        with self.assertRaisesRegex(ValueError, "reasoning"):
+            self.backend.worker_route(self.cid, "first", read_objective="inspect", settings=WorkerSettings("", "high"))
+        route = self.backend.worker_route(self.cid, "first", read_objective=prompt)
+        self.backend.delegate(self.cid, "first", prompt, reviewed_route=route)
+        self.wait("success", 2)
+        self.assertIn(prompt, [request["prompt"] for request in self.requests("first")])
+
+    def test_read_only_worker_review_cannot_be_replayed(self):
+        self.backend.send(self.cid, "lead", read_only=True)
+        self.wait("success")
+        preview = self.backend.worker_route(self.cid, "first")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.delegate(self.cid, "first", "inspect", reviewed_route=preview)
+        route = self.backend.worker_route(self.cid, "first", read_objective="inspect")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.delegate(self.cid, "first", "different context", reviewed_route=route)
+        self.backend.delegate(self.cid, "first", "inspect", reviewed_route=route)
+        self.wait("success", 2)
+        with self.assertRaisesRegex(ValueError, "review|changed"):
+            self.backend.delegate(self.cid, "first", "inspect", reviewed_route=dict(route))
+        self.assertEqual(len(self.backend.snapshot()["runs"]), 2)
+
+    def test_distinct_reviews_allow_parallel_tasks_but_cancellation_requires_fresh_review(self):
+        self.backend.send(self.cid, "lead", read_only=True)
+        self.wait("success")
+        first = self.backend.worker_route(self.cid, "first", read_objective="hold")
+        second = self.backend.worker_route(self.cid, "first", read_objective="report")
+        self.backend.delegate(self.cid, "first", "hold", reviewed_route=first)
+        worker, = self.wait("running")
+        self.backend.delegate(self.cid, "first", "report", reviewed_route=second)
+        self.wait("success", 2)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.delegate(self.cid, "first", "hold", reviewed_route=first)
+        self.backend.cancel(worker["id"])
+        self.wait("cancelled")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.delegate(self.cid, "first", "hold", reviewed_route=first)
+        retry = self.backend.worker_route(self.cid, "first", read_objective="hold")
+        self.backend.delegate(self.cid, "first", "hold", reviewed_route=retry)
+        replacement, = self.wait("running")
+        self.assertNotEqual(replacement["id"], worker["id"])
+        self.backend.cancel(replacement["id"])
+        self.wait("cancelled", 2)
+
     def test_writable_worker_binds_objective_and_expires_after_one_dispatch(self):
         self.backend.send(self.cid, "lead")
         lead, = self.wait("success")
@@ -760,6 +1050,8 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(route["model"], "reviewed-model")
         self.assertEqual(route["parent"], lead["id"])
         self.assertEqual(lead["approval_text"], "Inspect only this.")
+        self.assertNotIn("_attempts", route)
+        self.assertNotIn("_read_objective", route)
         self.assertNotIn(str(self.workspace), self.backend.run(lead["id"])["approval_text"])
         route["model"] = "mutated-snapshot"
         self.backend.decide(lead["id"], lead["approval_id"], True)
@@ -770,7 +1062,7 @@ class ConversationTests(unittest.TestCase):
         self.backend.edit(self.cid, both=True)
         self.backend.send(self.cid, "lead")
         self.wait("success")
-        route = self.backend.worker_route(self.cid, "second")
+        route = self.backend.worker_route(self.cid, "second", read_objective="reviewed objective")
         original = self.providers["second"]
         replacement = self.state / "other.py"
         replacement.write_bytes(original.adapter.read_bytes())
@@ -1136,6 +1428,32 @@ class ConversationTests(unittest.TestCase):
             with patch.object(turn, "control", side_effect=reject) as dispatch:
                 yield
                 dispatch.assert_called_once()
+
+    def test_stop_expires_controls_before_history_can_record_cancellation(self):
+        for kind in ("approval", "question"):
+            with self.subTest(kind=kind):
+                with self.backend.db:
+                    rid, turn = self.backend._schedule(
+                        self.cid, self.providers["first"], "fixture", {"read_only": False}
+                    )
+                self.backend.turns[rid] = turn
+                self.backend._record(rid, {"type": kind, "id": "request", "text": "Proceed?", "options": []})
+                turn.cancel()
+                self.assertEqual(self.backend.run(rid)["status"], kind)
+                displayed = self.backend.selected_run(self.cid, rid)
+                self.assertEqual(displayed["status"], "cancelling")
+                self.assertFalse(displayed.get("approval_id"))
+                self.assertFalse(displayed.get("question_id"))
+                before = self.backend.messages(self.cid)
+                with patch.object(turn, "control") as dispatch:
+                    with self.assertRaisesRegex(ValueError, "expired"):
+                        if kind == "approval":
+                            self.backend.decide(rid, "request", False)
+                        else:
+                            self.backend.answer(rid, "request", text="late answer")
+                    dispatch.assert_not_called()
+                self.assertEqual(self.backend.messages(self.cid), before)
+                self.backend._record(rid, {"type": "done", "status": "cancelled"})
 
     def test_rejected_interactive_controls_recover_only_the_outcome(self):
         self.backend.db.execute("PRAGMA busy_timeout=0")

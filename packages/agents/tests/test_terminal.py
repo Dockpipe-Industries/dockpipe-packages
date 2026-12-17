@@ -82,6 +82,83 @@ print(json.dumps({"type": "done", "status": "success"}))
             finally:
                 self.backend.turns.pop(rid)
 
+    def test_send_rejects_unseen_lead_changes_and_expires_output_capture(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ModuleNotFoundError:
+            self.skipTest("PySide6 unavailable")
+        from ui_main import create_window
+
+        adapter = self.workspace.parent / "provider.py"
+        self.providers["other"] = Provider("other", "Other", ("terminal_output", "read_only"), adapter)
+        self.backend.edit(self.cid, draft="For the displayed lead")
+        app = QApplication.instance() or QApplication([])
+        chat = create_window(self.backend, "chat", self.cid)
+        try:
+            chat.show()
+            app.processEvents()
+            with patch.object(self.backend, "_start") as start:
+                self.backend.edit(self.cid, lead="other")
+                self.assertEqual(chat.lead.currentData(), "fixture")
+                chat.send.click()
+                start.assert_not_called()
+                self.assertIn("changed", chat.flash.text())
+                self.assertEqual(chat.composer.toPlainText(), "For the displayed lead")
+
+                chat.refresh()
+                chat.capture_action.trigger()
+                self.assertTrue(chat.capture_output.isChecked())
+                self.backend.edit(self.cid, lead="fixture")
+                self.backend.edit(self.cid, lead="other")
+                chat.send.click()
+                start.assert_not_called()
+                chat.refresh()
+                self.assertFalse(chat.capture_output.isChecked())
+                self.assertFalse(chat.capture_action.isChecked())
+                self.assertEqual(chat.composer.toPlainText(), "For the displayed lead")
+                self.assertFalse(self.backend.snapshot()["runs"])
+        finally:
+            chat.close()
+            chat.deleteLater()
+            app.processEvents()
+
+    def test_comparison_cannot_outlive_access_revocation_in_the_dialog(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ModuleNotFoundError:
+            self.skipTest("PySide6 unavailable")
+        from ui_main import create_window
+
+        adapter = self.workspace.parent / "provider.py"
+        self.providers["other"] = Provider("other", "Other", ("read_only",), adapter)
+        self.backend.edit(self.cid, both=True, draft="Compare privately")
+        app = QApplication.instance() or QApplication([])
+        chat = create_window(self.backend, "chat", self.cid)
+
+        def change_access(*_):
+            self.backend.edit(self.cid, both=False)
+            self.backend.edit(self.cid, both=True)
+            return True
+
+        try:
+            chat.show()
+            app.processEvents()
+            with (
+                patch("ui_main.confirm_text", side_effect=change_access) as confirm,
+                patch.object(self.backend, "_start") as start,
+            ):
+                chat._broadcast()
+                confirm.assert_called_once()
+                start.assert_not_called()
+            self.assertIn("changed", chat.flash.text())
+            self.assertEqual(chat.composer.toPlainText(), "Compare privately")
+            self.assertEqual(self.backend.conversation(self.cid)["draft"], "Compare privately")
+            self.assertFalse(self.backend.snapshot()["runs"])
+        finally:
+            chat.close()
+            chat.deleteLater()
+            app.processEvents()
+
     def test_chat_requires_a_new_choice_for_each_send(self):
         try:
             from PySide6.QtWidgets import QApplication
@@ -94,16 +171,21 @@ print(json.dumps({"type": "done", "status": "success"}))
         try:
             chat.show()
             app.processEvents()
-            self.assertTrue(chat.capture_output.isVisible())
+            self.assertTrue(chat.capture_action.isVisible())
+            self.assertTrue(chat.capture_output.isHidden())
             self.assertFalse(chat.capture_output.isChecked())
             with patch.object(self.backend, "send") as send:
                 for capture in (False, True, False):
                     chat.composer.setPlainText("prompt")
                     if capture:
-                        chat.capture_output.click()
+                        chat.capture_action.trigger()
+                        self.assertTrue(chat.capture_output.isVisible())
+                        self.assertIn("may contain sensitive text", chat.capture_output.text())
                     chat.send.click()
                     self.assertEqual(send.call_args.kwargs.get("capture_output_from"), "fixture" if capture else None)
                     self.assertFalse(chat.capture_output.isChecked())
+                    self.assertFalse(chat.capture_action.isChecked())
+                    self.assertTrue(chat.capture_output.isHidden())
                 self.assertEqual(send.call_count, 3)
         finally:
             chat.close()

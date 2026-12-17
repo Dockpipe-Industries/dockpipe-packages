@@ -1,5 +1,8 @@
 """Check the open chat notification lifecycle without a platform tray."""
 
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import call, patch
 
@@ -41,6 +44,71 @@ class NotificationTests(unittest.TestCase):
         self.chat.refresh()
         request = call("Dockpipe Agents", "Open Agents to review a pending request.")
         self.assertEqual(self.tray.showMessage.call_args_list, [request, request])
+
+    def test_short_runs_between_refreshes_coalesce_and_skip_pre_enable_activity(self):
+        from backend import Backend
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "project"
+            workspace.mkdir()
+            with closing(Backend(workspace, root / "state", {})) as backend:
+                cid = backend.create()
+                with closing(create_window(backend, "chat", cid)) as chat:
+                    chat.show()
+                    self.app.processEvents()
+                    self.tray.isVisible.side_effect = lambda: chat.notify_action.isChecked()
+                    with backend.db:
+                        earlier = backend.add_run(cid, "fake", "Earlier")
+                        backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (earlier,))
+                    chat.notify_action.trigger()
+                    chat.refresh()
+                    self.tray.showMessage.assert_not_called()
+
+                    with backend.db:
+                        for index in range(101):
+                            run = backend.add_run(cid, "fake", f"Private objective {index}")
+                            backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (run,))
+                    chat.refresh()
+                    chat.refresh()
+                    self.assertEqual(len(chat._snapshot["runs"]), 100)
+                    self.assertEqual(chat._snapshot["run_end_revision"], 102)
+                    self.tray.showMessage.assert_called_once_with(
+                        "Dockpipe Agents", "A run ended. Open Agents to check the result."
+                    )
+
+            with closing(Backend(workspace, root / "state", {})) as reopened:
+                self.assertEqual(reopened.snapshot()["run_end_revision"], 0)
+
+    def test_rolled_back_completion_and_nonterminal_transitions_do_not_count(self):
+        from backend import Backend
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "project"
+            workspace.mkdir()
+            with closing(Backend(workspace, root / "state", {})) as backend:
+                cid = backend.create()
+                with backend.db:
+                    run = backend.add_run(cid, "fake", "Private objective")
+                    backend.db.execute("UPDATE runs SET status='question' WHERE id=?", (run,))
+                    backend.db.execute("UPDATE runs SET status='cancelling' WHERE id=?", (run,))
+                backend.db.execute("UPDATE runs SET status='cancelled' WHERE id=?", (run,))
+                backend.db.rollback()
+                self.assertEqual(backend.snapshot()["run_end_revision"], 0)
+
+                with backend.db:
+                    backend.db.execute("UPDATE runs SET status='cancelled' WHERE id=?", (run,))
+                    backend.db.execute("UPDATE runs SET status='cancelled' WHERE id=?", (run,))
+                self.assertEqual(backend.snapshot()["run_end_revision"], 1)
+
+    def test_unavailable_baseline_leaves_notifications_disabled(self):
+        with patch.object(self.backend, "snapshot", side_effect=ValueError("History unavailable")):
+            with patch.object(self.chat, "_show_error") as error:
+                self.chat.notify_action.trigger()
+                error.assert_called_once_with("History unavailable")
+        self.assertFalse(self.chat.notify_action.isChecked())
+        self.tray_type.assert_not_called()
 
     def test_limit_alert_once_even_when_run_ends_in_same_refresh(self):
         self.chat.notify_action.trigger()

@@ -51,6 +51,11 @@ if prompt == "mismatch":
     thread = "someone-else"
 
 emit("thread", thread=thread)
+if prompt == "change worker thread":
+    emit("thread", thread="changed-worker-thread")
+if prompt == "conflicting worker receipt":
+    emit("done", status="success", thread="changed-worker-thread")
+    sys.exit()
 if prompt in ("done then delayed eof", "done then delayed exit", "done with quick cleanup"):
     emit("done", status="success")
     release = root / "release-done-cleanup"
@@ -127,6 +132,14 @@ elif prompt in ("ask", "select one"):
         emit("done", status="failure")
         sys.exit()
     emit("answer_received", id="q1")
+elif prompt == "expire write request":
+    emit("approval", id="pending", text="Edit the fixture file?")
+    command = json.loads(sys.stdin.readline())
+    if command == {"op": "cancel"}:
+        emit("done", status="cancelled")
+    else:
+        emit("done", status="failure")
+    sys.exit()
 elif prompt == "approve":
     emit("approval", id="a", text="Read selected file?")
     decision = json.loads(sys.stdin.readline())

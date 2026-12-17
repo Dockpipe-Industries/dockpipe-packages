@@ -37,6 +37,7 @@ class WorkspaceSearch(QDialog):
         self._open_hit = open_hit
         self._hits = ()
         self._pending = None
+        self._pages = [None]
         self._cancelled = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agents-history")
 
@@ -71,6 +72,14 @@ class WorkspaceSearch(QDialog):
         layout.addWidget(self.results, 1)
 
         controls = QHBoxLayout()
+        self.newer = QPushButton("Newer")
+        self.older = QPushButton("Older")
+        for button in (self.newer, self.older):
+            button.setAutoDefault(False)
+            button.setEnabled(False)
+            controls.addWidget(button)
+        self.newer.clicked.connect(self._newer_page)
+        self.older.clicked.connect(self._older_page)
         controls.addStretch()
         self.open_button = QPushButton("Open match")
         self.open_button.setAutoDefault(False)
@@ -91,6 +100,12 @@ class WorkspaceSearch(QDialog):
 
     def _clear_results(self):
         self._stop_search()
+        self._pages = [None]
+        self._reset_page()
+
+    def _reset_page(self):
+        self.older.setEnabled(False)
+        self.newer.setEnabled(False)
         self._hits = ()
         self.results.clear()
         self.status.clear()
@@ -106,7 +121,21 @@ class WorkspaceSearch(QDialog):
     def _start_search(self):
         if self._pending is not None:
             return
-        self._clear_results()
+        self._pages = [None]
+        self._load_page()
+
+    def _older_page(self):
+        if self._pending is None and self._hits and self.older.isEnabled():
+            self._pages.append(self._hits[-1].sequence)
+            self._load_page()
+
+    def _newer_page(self):
+        if self._pending is None and len(self._pages) > 1:
+            self._pages.pop()
+            self._load_page()
+
+    def _load_page(self):
+        self._reset_page()
         query = self.query.text()
         try:
             validate_search_query(query)
@@ -117,12 +146,12 @@ class WorkspaceSearch(QDialog):
         self.status.setText("Searching local messages…")
         self.search_button.setEnabled(False)
         self._cancelled = Event()
-        if self._conversation is None:
-            self._pending = self._executor.submit(self._search, query, self._cancelled)
-        else:
-            self._pending = self._executor.submit(
-                self._search, query, self._cancelled, conversation=self._conversation,
-            )
+        options = {}
+        if self._conversation is not None:
+            options["conversation"] = self._conversation
+        if self._pages[-1] is not None:
+            options["before"] = self._pages[-1]
+        self._pending = self._executor.submit(self._search, query, self._cancelled, **options)
         self._timer.start()
 
     def _collect_results(self):
@@ -132,6 +161,7 @@ class WorkspaceSearch(QDialog):
         self._pending = None
         self._timer.stop()
         self.search_button.setEnabled(True)
+        self.newer.setEnabled(len(self._pages) > 1)
 
         try:
             result = future.result()
@@ -151,8 +181,11 @@ class WorkspaceSearch(QDialog):
             status = "1 match" if count == 1 else f"{count} matches"
         else:
             status = "No matches found"
-        if result.limited:
-            status += " · Search reached its scan or result limit"
+        self.older.setEnabled(result.has_older)
+        if result.has_older or len(self._pages) > 1:
+            status = f"Page {len(self._pages)} · {status}"
+        if result.scan_limited:
+            status += " · Search reached its scan limit"
         self.status.setText(status)
 
     def _selection_changed(self, row):

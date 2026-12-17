@@ -575,7 +575,11 @@ credit balances, bucket IDs and provider labels. The default quota appears
 once. Additional quotas with displayable information are numbered in sorted
 key order within the snapshot. Neither the bucket map nor the combined
 display may exceed 64 entries. A conflicting default mirror or invalid
-window rejects the snapshot. Missing reset times stay blank.
+window rejects the snapshot. Missing window reset times stay blank.
+When supplied, an `individualLimit` must include both amount strings, a
+remaining percentage from 0 to 100 and a valid reset timestamp. Only the
+reported percentage and UTC reset appear in this row. A malformed
+individual limit rejects the snapshot. No amounts are sent to Agents.
 Only a reported limit reason produces a notice. A rounded percentage alone
 cannot establish why a request failed. MCP connection health, tool execution,
 reading resource contents, marketplace inventory and interactive sign-in are outside

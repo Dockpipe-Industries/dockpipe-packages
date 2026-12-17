@@ -158,6 +158,10 @@ def read_workspace_page(workspace, relative_path, index=0, version=None):
         return WorkspacePage(page.decode("utf-8"), index, count, current)
     except UnicodeDecodeError:
         raise ValueError("Choose a UTF-8 text file.") from None
+    except FileNotFoundError:
+        if version is not None:
+            raise ValueError(changed) from None
+        raise ValueError("The selected path was not found in the workspace.") from None
     except (OSError, RuntimeError):
         raise ValueError("Could not read this workspace file. Check the selection and try again.") from None
 

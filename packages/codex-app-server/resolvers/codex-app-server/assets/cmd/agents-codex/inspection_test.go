@@ -54,6 +54,7 @@ func TestInspectProjectsOnlyAllowedMetadata(t *testing.T) {
 			"Rate limit reached",
 			"Primary window (300 min) · 0% remaining · Reset 2030-01-01 00:00:00 UTC",
 			"Secondary window · 9% remaining",
+			"Individual spending limit · 37% remaining · Reset 2030-01-01 00:00:00 UTC",
 			"Additional quota 1 · Rate limit reached",
 			"Additional quota 1 · Primary window · 2% remaining",
 		}},
@@ -449,6 +450,10 @@ func fakeInspectionReply(request fakeRequest, mode, privateMarker string) (any, 
 			"rateLimitReachedType": "rate_limit_reached",
 			"primary":              map[string]int{"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1893456000},
 			"secondary":            map[string]int{"usedPercent": 91},
+			"individualLimit": map[string]any{
+				"limit": privateMarker, "used": privateMarker,
+				"remainingPercent": 37, "resetsAt": 1893456000,
+			},
 		}
 		return map[string]any{
 			"rateLimits": standard,

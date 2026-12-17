@@ -11,13 +11,14 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QHBoxLayout,
     QPlainTextEdit,
+    QSplitter,
     QStackedWidget,
     QTextBrowser,
     QVBoxLayout,
 )
 
-from diff_edit import selected_section
-from ui_common import plain_label, provider_name
+from diff_edit import quoted_git_paths, selected_section
+from ui_common import plain_label, provider_name, worker_label
 from ui_composer import normalize_editor_text
 from ui_diff_edit import DiffEditDialog
 from ui_diff_file import DiffFilePreview
@@ -62,6 +63,8 @@ def activity_previews(messages, providers):
         counts[kind] += 1
         provider = provider_name(providers, message["provider"])
         title = f"{heading} {counts[kind]} · {provider}"
+        if message.get("parent"):
+            title += f" · {worker_label(message)}"
         writable_run = ""
         if kind == "diff" and message.get("read_only", True) == 0:
             writable_run = message.get("run", "")
@@ -131,7 +134,8 @@ class ActivityPreviewDialog(QDialog):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle("Plan and diff previews")
-        self.resize(660, 480)
+        available = self.screen().availableGeometry()
+        self.resize(min(820, available.width() - 40), min(700, available.height() - 40))
         self.previews = previews
         self.add_quote = add_quote
         self.add_revision = add_revision
@@ -180,17 +184,22 @@ class ActivityPreviewDialog(QDialog):
         self.diff.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self.highlighter = DiffHighlighter(self.diff)
         self.views.addWidget(self.diff)
-        layout.addWidget(self.views, 1)
+        self.panes = QSplitter(Qt.Orientation.Vertical)
+        self.panes.setChildrenCollapsible(False)
+        self.panes.addWidget(self.views)
+        layout.addWidget(self.panes, 1)
 
         def check_current_file():
             check_file(self.previews[self.selector.currentIndex()])
 
         self.comparison = DiffFilePreview(read_file, check_current_file)
-        layout.addWidget(self.comparison)
+        self.panes.addWidget(self.comparison)
+        self.panes.setStretchFactor(0, 1)
         self.finished.connect(lambda _: self.comparison.reset())
         self.files.currentIndexChanged.connect(self._file_changed)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setAutoDefault(False)
         self.notice = plain_label("", "muted")
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
@@ -275,7 +284,17 @@ class ActivityPreviewDialog(QDialog):
         while block.isValid():
             line = block.text()
             if line.startswith("diff --git "):
-                git_sections.append((block.position(), line.removeprefix("diff --git ")))
+                try:
+                    quoted = quoted_git_paths(line)
+                except ValueError:
+                    quoted = None
+                name = line.removeprefix("diff --git ")
+                if quoted:
+                    source, destination = quoted
+                    name = source.path
+                    if source.path != destination.path:
+                        name += f" → {destination.path}"
+                git_sections.append((block.position(), name))
                 file_hunk = 0
             elif line.startswith("--- ") and block.next().text().startswith("+++ "):
                 destination = block.next().text()[4:].split("\t", 1)[0]
@@ -366,7 +385,7 @@ class ActivityPreviewDialog(QDialog):
         except ValueError as error:
             self.notice.setText(str(error))
             return
-        dialog = DiffEditDialog(self, reverse, prepare, save)
+        dialog = DiffEditDialog(self, reverse, prepare, save, origin=preview.title)
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 self.comparison.reset()

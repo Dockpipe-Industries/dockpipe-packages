@@ -44,7 +44,12 @@ class MessageSearchHit:
 @dataclass(frozen=True)
 class MessageSearchResult:
     hits: tuple[MessageSearchHit, ...]
-    limited: bool
+    scan_limited: bool
+    has_older: bool = False
+
+    @property
+    def limited(self):
+        return self.scan_limited or self.has_older
 
 
 def validate_search_query(query):
@@ -106,6 +111,20 @@ class History:
                 context_window INTEGER,
                 detached_review INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS worker_threads (
+                run TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
+                provider TEXT NOT NULL,
+                thread TEXT NOT NULL,
+                UNIQUE (provider, thread)
+            );
+            CREATE TRIGGER IF NOT EXISTS prevent_worker_continuation
+            BEFORE INSERT ON threads
+            WHEN EXISTS (
+                SELECT 1 FROM worker_threads WHERE provider=NEW.provider AND thread=NEW.thread
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'Worker threads cannot become lead continuations.');
+            END;
             CREATE TABLE IF NOT EXISTS pending_forks (
                 run TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
                 attempt TEXT NOT NULL UNIQUE,
@@ -130,7 +149,34 @@ class History:
         """)
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            chat_columns = {row["name"] for row in self.db.execute("PRAGMA table_info(conversations)")}
+            if "routing_revision" not in chat_columns:
+                self.db.execute("ALTER TABLE conversations ADD COLUMN routing_revision INTEGER NOT NULL DEFAULT 0")
+            # Restoring a provider or reopening a chat cannot restore a prior
+            # authorization. Track committed transitions, including older writers.
+            self.db.execute("""
+                CREATE TRIGGER IF NOT EXISTS advance_conversation_routing_revision
+                AFTER UPDATE OF lead, both, archived ON conversations
+                WHEN OLD.lead IS NOT NEW.lead OR OLD.both IS NOT NEW.both
+                    OR OLD.archived IS NOT NEW.archived
+                BEGIN
+                    UPDATE conversations SET routing_revision=OLD.routing_revision+1 WHERE id=NEW.id;
+                END
+            """)
+
             columns = {row["name"] for row in self.db.execute("PRAGMA table_info(runs)")}
+            if "status_revision" not in columns:
+                self.db.execute("ALTER TABLE runs ADD COLUMN status_revision INTEGER NOT NULL DEFAULT 0")
+            # A worker can return to the same status between widget polls.
+            # Track transitions even for older writers without saving question IDs.
+            self.db.execute("""
+                CREATE TRIGGER IF NOT EXISTS advance_run_status_revision
+                AFTER UPDATE OF status ON runs
+                WHEN OLD.status != NEW.status
+                BEGIN
+                    UPDATE runs SET status_revision=OLD.status_revision+1 WHERE id=NEW.id;
+                END
+            """)
             if "detached_review" not in columns:
                 # Keep source='fork' so older writers still enforce the receipt guard.
                 self.db.execute("ALTER TABLE runs ADD COLUMN detached_review INTEGER NOT NULL DEFAULT 0")
@@ -139,6 +185,11 @@ class History:
                 self.db.execute("UPDATE runs SET source='worker' WHERE parent!=''")
             if "read_only" not in columns:
                 self.db.execute("ALTER TABLE runs ADD COLUMN read_only INTEGER DEFAULT 1")
+            # NULL means an older scheduler did not record the choice. An empty
+            # string means that the request left it to the provider.
+            for field in ("requested_model", "requested_reasoning"):
+                if field not in columns:
+                    self.db.execute(f"ALTER TABLE runs ADD COLUMN {field} TEXT")
             for field in ("cached_input", "reasoning_output", "cost_usd_micros", "run_tokens", "context_window"):
                 if field not in columns:
                     # NULL preserves unknown usage in history created before
@@ -201,6 +252,20 @@ class History:
                     WHERE status IN ('running','approval','question','cancelling')
                 """)
 
+                # A short run may never appear live in a UI snapshot. Count committed
+                # endings on this owner connection without retaining IDs or prompts.
+                self.db.execute("CREATE TEMP TABLE run_endings (revision INTEGER NOT NULL)")
+                self.db.execute("INSERT INTO run_endings VALUES (0)")
+                self.db.execute("""
+                    CREATE TEMP TRIGGER count_run_endings
+                    AFTER UPDATE OF status ON main.runs
+                    WHEN OLD.status IN ('running','approval','question','cancelling')
+                     AND NEW.status NOT IN ('running','approval','question','cancelling')
+                    BEGIN
+                        UPDATE run_endings SET revision = revision + 1;
+                    END
+                """)
+
     def _index_transcripts(self):
         """Index immutable run membership, including messages from older writers."""
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(messages)")}
@@ -243,11 +308,26 @@ class History:
     def set_preference(self, key, value):
         self.db.execute("INSERT OR REPLACE INTO preferences VALUES (?,?)", (key, value))
 
-    def focus(self, cid, run_id=""):
+    def _matches_alert(self, cid, run_id, revision):
+        row = self.db.execute("""
+            SELECT 1 FROM runs r JOIN conversations c ON c.id=r.conversation
+            WHERE r.id=? AND r.conversation=? AND c.archived=0 AND r.status_revision=?
+              AND r.status IN ('approval','question','failure','unknown')
+        """, (run_id, cid, revision)).fetchone()
+        return row is not None
+
+    def focus(self, cid, run_id="", *, alert_revision=None):
         with self.lock, self.db:
-            self.conversation(cid)
-            if run_id and self.run(run_id)["conversation"] != cid:
-                raise ValueError("The task is no longer in this conversation.")
+            if alert_revision is not None:
+                self.db.execute("BEGIN IMMEDIATE")
+                if not self._matches_alert(cid, run_id, alert_revision):
+                    raise ValueError("This alert changed. Select a current row.")
+                self.set_preference("focus_alert", str(alert_revision))
+            else:
+                self.db.execute("DELETE FROM preferences WHERE key='focus_alert'")
+                self.conversation(cid)
+                if run_id and self.run(run_id)["conversation"] != cid:
+                    raise ValueError("The task is no longer in this conversation.")
             self.set_preference("focus", cid + ":" + run_id)
             self.set_preference("focus_id", uuid.uuid4().hex)
 
@@ -275,7 +355,13 @@ class History:
                     return ""
                 self.set_preference("focus", "")
                 self.db.execute("DELETE FROM preferences WHERE key='focus_id'")
-                return tuple(current[0].split(":", 1))
+                destination = tuple(current[0].split(":", 1))
+                revision = self.preference("focus_alert")
+                if revision:
+                    self.db.execute("DELETE FROM preferences WHERE key='focus_alert'")
+                    if len(destination) != 2 or not self._matches_alert(*destination, revision):
+                        return ""
+                return destination
         except sqlite3.OperationalError as error:
             message = str(error).lower()
             if not strict and ("locked" in message or "busy" in message):
@@ -301,12 +387,17 @@ class History:
             """, (cid,)).fetchone()
             return row[0] if row else ""
 
-    def add_run(self, cid, provider, prompt, parent="", source="prompt", read_only=False):
+    def add_run(
+        self, cid, provider, prompt, parent="", source="prompt", read_only=False, *,
+        requested_model=None, requested_reasoning=None,
+    ):
         rid = uuid.uuid4().hex
         self.db.execute("""
-            INSERT INTO runs (id,conversation,provider,status,parent,objective,source,read_only)
-            VALUES (?,?,?,'running',?,?,?,?)
-        """, (rid, cid, provider, parent, prompt, source, read_only))
+            INSERT INTO runs (
+                id, conversation, provider, status, parent, objective, source, read_only,
+                requested_model, requested_reasoning
+            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)
+        """, (rid, cid, provider, parent, prompt, source, read_only, requested_model, requested_reasoning))
         self.db.execute("UPDATE conversations SET updated=? WHERE id=?", (time.time(), cid))
         self.append(rid, "user", prompt)
         return rid
@@ -340,7 +431,7 @@ class History:
             (rid, role, text, rid),
         )
 
-    def search_messages(self, query, cancelled=None, *, conversation=None):
+    def search_messages(self, query, cancelled=None, *, conversation=None, before=None):
         """Find literal text in local messages, newest first, using a bounded read-only connection.
 
         The optional event lets a caller abandon the query. Results cover archived and
@@ -352,43 +443,83 @@ class History:
         pattern = re.compile(re.escape(query[::-1]), re.IGNORECASE)
         deadline = time.monotonic() + SEARCH_SECONDS
         hits = []
-        limited = False
+        has_older = False
+        scan_limited = False
         scanned = 0
         continuations = {}
 
         def cancelled_or_expired():
             return (cancelled is not None and cancelled.is_set()) or time.monotonic() >= deadline
 
+        boundary_rows = 0
+        boundary_size = 0
+
+        def reply_boundary(search, cid, run):
+            # Only a contiguous reply crossing this cursor can repeat a hit.
+            # Bound its lookahead separately from the older page.
+            nonlocal boundary_rows, boundary_size
+            newer = search.execute("""
+                SELECT role, run, text FROM messages INDEXED BY transcript_page
+                WHERE transcript=? AND sequence>=? ORDER BY sequence
+            """, (cid, before))
+            prefix = ""
+            tail = ""
+            overlap = len(query) - 1
+            for part in newer:
+                if part["role"] != "assistant" or part["run"] != run:
+                    break
+                text = part["text"]
+                boundary_rows += 1
+                boundary_size += len(text)
+                if boundary_rows > SEARCH_ROWS or boundary_size > SEARCH_CHARACTERS or cancelled_or_expired():
+                    return None
+                candidate = tail + text
+                if pattern.search(candidate[::-1]):
+                    return run, (), True
+                if overlap:
+                    prefix += text[:overlap - len(prefix)]
+                    tail = candidate[-overlap:]
+            # A match ending in the prefix belongs to the newer page.
+            parts = ((before, prefix, len(prefix)),) if prefix else ()
+            return run, parts, False
+
         uri = self._history_path.resolve().as_uri() + "?mode=ro"
         try:
             with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as search:
                 search.set_progress_handler(cancelled_or_expired, 1000)
                 search.row_factory = sqlite3.Row
-                if conversation is None:
-                    rows = search.execute("""
-                        SELECT sequence, run, role, text, conversation, title, archived
-                        FROM messages
-                        JOIN runs ON runs.id=messages.run
-                        JOIN conversations ON conversations.id=runs.conversation
-                        ORDER BY sequence DESC LIMIT ?
-                    """, (SEARCH_ROWS + 1,))
-                else:
-                    # Apply the budget to this transcript, even if other chats are busy.
-                    rows = search.execute("""
-                        SELECT sequence, run, role, text, conversation, title, archived
-                        FROM messages INDEXED BY transcript_page
-                        CROSS JOIN runs ON runs.id=messages.run
-                        CROSS JOIN conversations ON conversations.id=runs.conversation
-                        WHERE transcript=? AND runs.conversation=messages.transcript
-                        ORDER BY sequence DESC LIMIT ?
-                    """, (conversation, SEARCH_ROWS + 1))
+                # Seek below the cursor before applying the page's scan budget.
+                conditions = []
+                parameters = []
+                if conversation is not None:
+                    conditions.append("transcript=? AND runs.conversation=messages.transcript")
+                    parameters.append(conversation)
+                if before is not None:
+                    conditions.append("sequence < ?")
+                    parameters.append(before)
+                where = " WHERE " + " AND ".join(conditions) if conditions else ""
+                rows = search.execute("""
+                    SELECT sequence, run, role, text, conversation, title, archived
+                    FROM messages
+                    CROSS JOIN runs ON runs.id=messages.run
+                    CROSS JOIN conversations ON conversations.id=runs.conversation
+                """ + where + " ORDER BY sequence DESC LIMIT ?", (*parameters, SEARCH_ROWS + 1))
+                seen_chats = set()
                 for index, row in enumerate(rows):
                     scanned += len(row["text"])
                     if index == SEARCH_ROWS or scanned > SEARCH_CHARACTERS or cancelled_or_expired():
-                        limited = True
+                        scan_limited = True
                         break
 
                     cid = row["conversation"]
+                    if before is not None and cid not in seen_chats:
+                        seen_chats.add(cid)
+                        if row["role"] == "assistant":
+                            boundary = reply_boundary(search, cid, row["run"])
+                            if boundary is None:
+                                scan_limited = True
+                                break
+                            continuations[cid] = boundary
                     if row["role"] == "assistant":
                         previous_run, prefix, found = continuations.get(cid, ("", (), False))
                         if previous_run != row["run"]:
@@ -409,6 +540,10 @@ class History:
                         end = match_end
                         for sequence, part, full_length in ((row["sequence"], fragment, len(fragment)), *prefix):
                             if end <= len(part):
+                                # Filter after joining fragments so a reply already
+                                # returned on a newer page cannot match again.
+                                if before is not None and sequence >= before:
+                                    break
                                 hit = MessageSearchHit(
                                     cid, row["title"], bool(row["archived"]), row["run"],
                                     sequence, full_length - end, candidate[match_start:match_end],
@@ -417,7 +552,7 @@ class History:
                                 heappush(hits, (sequence, hit))
                                 if len(hits) > SEARCH_LIMIT:
                                     heappop(hits)
-                                    limited = True
+                                    has_older = True
                                 break
                             end -= len(part)
 
@@ -435,9 +570,9 @@ class History:
         except sqlite3.OperationalError:
             if not cancelled_or_expired():
                 raise
-            limited = True
+            scan_limited = True
         newest_first = tuple(hit for _, hit in sorted(hits, reverse=True))
-        return MessageSearchResult(newest_first, limited)
+        return MessageSearchResult(newest_first, scan_limited=scan_limited, has_older=has_older)
 
     def messages(self, cid, before=None, *, run_id=None):
         """Return one bounded chronological page, with a cursor for older text."""
@@ -525,7 +660,8 @@ class History:
         # All live tasks are visible. Only eligible terminal alerts share
         # the dashboard limit, independently of the chat activity history.
         runs = self.db.execute(f"""
-            SELECT r.id, r.conversation, r.provider, r.parent, r.status, r.input, r.output, r.run_tokens, {WORKER_NUMBER}
+            SELECT r.id, r.conversation, r.provider, r.parent, r.status, r.status_revision,
+                   r.input, r.output, r.run_tokens, {WORKER_NUMBER}
             FROM runs AS r
             JOIN conversations AS c ON c.id=r.conversation
             WHERE c.archived=0 AND (

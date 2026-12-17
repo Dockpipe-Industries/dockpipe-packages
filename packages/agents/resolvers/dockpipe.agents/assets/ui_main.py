@@ -5,7 +5,7 @@ from functools import partial
 from pathlib import Path
 from sys import platform
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from backend import DETACHED_REVIEW_CAPABILITIES, ImageSendTarget, PartialStartError, SkillReview, unsupported_saved_settings
+from backend import DETACHED_REVIEW_CAPABILITIES, ImageSendTarget, PartialStartError, SkillReview, WorkerSettings, unsupported_saved_settings
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
 from ui_summary import confirm_summary
 from ui_activity_preview import ActivityPreviewDialog, activity_previews
@@ -45,7 +45,7 @@ from ui_common import (
     request_host_focus,
     worker_scope,
 )
-from ui_composer import Composer, _text_dialog, begin_file_read, confirm_text, editor_text, normalize_editor_text
+from ui_composer import Composer, begin_file_read, confirm_text, normalize_editor_text, worker_objective
 from ui_file_search import WorkspaceFileSearchDialog
 from ui_find import TranscriptSearch
 from ui_image import confirm_image, confirm_images, load_clipboard_image, load_image, load_images
@@ -112,18 +112,25 @@ class ConversationWindow(AgentsSurface):
         self.resize(1000, 690)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 12)
-        root.setSpacing(10)
-        root.addLayout(self._header())
+        root.setContentsMargins(0, 0, 0, 0)
+        self.setProperty("chat", True)
+        self._create_workspace_controls()
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
+        # Let the host cross the sidebar breakpoint in one resize.
+        splitter.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        splitter.setMinimumWidth(300)
         self._wide_sidebar_visible = None
         self.sidebar = ThreadSidebar()
         self.sidebar.create.connect(self._create_thread)
         self.sidebar.opened.connect(self._open_thread)
+        self.splitter = splitter
         splitter.addWidget(self.sidebar)
-        splitter.addWidget(self._chat_panel())
+        self.chat_panel = self._chat_panel()
+        splitter.addWidget(self.chat_panel)
+        self.show_threads.toggled.connect(self._sync_history)
+        self.show_activity.clicked.connect(self._return_to_chat)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([225, 750])
@@ -146,7 +153,7 @@ class ConversationWindow(AgentsSurface):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._fit_composer(event.size().width())
+        self._size_chat_inputs()
         if self.run_panel.isVisible() and (
             event.size().height() < event.oldSize().height() or event.size().width() < event.oldSize().width()
         ):
@@ -160,6 +167,62 @@ class ConversationWindow(AgentsSurface):
         elif self._wide_sidebar_visible is not None:
             self.show_threads.setChecked(self._wide_sidebar_visible)
             self._wide_sidebar_visible = None
+        self._sync_history()
+
+    def _sync_history(self):
+        # Use the same search and list in place of the transcript when a
+        # second column would squeeze the message controls out of view.
+        compact = self.width() < 600
+        visible = self.show_threads.isChecked()
+        beside = self.splitter.indexOf(self.sidebar) >= 0
+        focus = QApplication.focusWidget()
+        restore = visible and focus is not None and self.sidebar.isAncestorOf(focus)
+        if compact and beside:
+            self._split_sizes = self.splitter.sizes()
+            self.chat_panel.layout().insertWidget(1, self.sidebar, 1)
+        elif not compact and not beside:
+            self.splitter.insertWidget(0, self.sidebar)
+            self.splitter.setStretchFactor(0, 0)
+            self.splitter.setStretchFactor(1, 1)
+            self.splitter.setSizes(self._split_sizes)
+
+        self.sidebar.setVisible(visible)
+        self.chat_scroll.setVisible(not (compact and visible))
+        self.latest_button.setText("↓" if compact else "↓ Latest")
+        self._sync_latest_button()
+        self.composer_actions.setVisible(not (compact and visible) or not self.stop.isHidden())
+        if restore:
+            focus.setFocus()
+
+    def _sync_latest_button(self):
+        scroll = self.transcript.verticalScrollBar()
+        paused = scroll.value() < scroll.maximum() and not self.transcript.following_replies()
+        self.latest_button.setVisible(not self.chat_scroll.isHidden() and paused)
+
+    def _return_to_chat(self):
+        if self.width() < 600:
+            self.show_threads.setChecked(False)
+
+    def eventFilter(self, watched, event):
+        if watched is self.title:
+            if event.type() == QEvent.Type.Resize:
+                self._fit_title()
+        elif watched is self.composer_actions:
+            if event.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest):
+                self._fit_composer(watched.width())
+        elif self.composer.isReadOnly() and self.composer.isEnabled() and not self.conversation_id:
+            clicked = event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton
+            typing = event.type() == QEvent.Type.KeyPress and (
+                bool(event.text() and event.text().isprintable()) or event.matches(QKeySequence.StandardKey.Paste)
+            )
+            if clicked or typing or event.type() == QEvent.Type.InputMethod:
+                self._create_thread()
+                return not self.conversation_id
+        return super().eventFilter(watched, event)
+
+    def _fit_title(self):
+        title = self.title.toolTip()
+        self.title.setText(self.title.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, self.title.width()))
 
     def _fit_composer(self, width):
         # Keep the model field usable when the host divider leaves only a
@@ -171,26 +234,28 @@ class ConversationWindow(AgentsSurface):
             self.routing.setDirection(direction)
             self.lead.setMaximumWidth(stacked_width if narrow else 225)
 
-        separator = "\n" if width < 560 else " "
-        label = f"Collect the lead’s command output for this send{separator}(may contain sensitive text)"
+        buttons = (self.context, self.stop, self.broadcast, self.send_read_only, self.send)
+        needed = sum(button.sizeHint().width() + 6 for button in buttons if not button.isHidden())
+        inline = width >= 460 + needed
+        horizontal = QBoxLayout.Direction.LeftToRight
+        vertical = QBoxLayout.Direction.TopToBottom
+        self.message_controls.setDirection(horizontal if inline else vertical)
+        self.message_controls.setStretch(0, 1 if inline else 0)
+        self.send_controls.setDirection(vertical if width < needed + 20 else horizontal)
+        separator = "\n" if width < 510 else " "
+        label = f"Capture command output once{separator}(may contain sensitive text)"
         if self.capture_output.text() != label:
             self.capture_output.setText(label)
 
-    def _header(self):
-        layout = QHBoxLayout()
-        layout.addWidget(plain_label("Agents", "surfaceTitle"))
-        self.workspace = plain_label("", "muted")
-        self.workspace.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        layout.addWidget(self.workspace, 1)
-
+    def _create_workspace_controls(self):
         self.show_threads = QPushButton("Chats")
+        self.show_threads.setAccessibleName("Toggle chat history")
         self.show_threads.setCheckable(True)
         self.show_threads.setChecked(True)
-        self.show_threads.toggled.connect(lambda visible: self.sidebar.setVisible(visible))
-        layout.addWidget(self.show_threads)
-
-        self.workspace_options = QPushButton("Workspace settings")
+        self.workspace_options = QPushButton("Settings")
+        self.workspace_options.setAccessibleName("Workspace settings")
         settings = QMenu(self.workspace_options)
+        self.workspace = settings.addSection("Workspace settings")
         self.notifications = ChatNotifications(self)
         self.notify_action = settings.addAction("Desktop notifications while chat is open")
         self.notify_action.setCheckable(True)
@@ -206,32 +271,45 @@ class ConversationWindow(AgentsSurface):
         )
         settings.addAction("Review archived chat cleanup…", self._review_retention)
         self.workspace_options.setMenu(settings)
-        layout.addWidget(self.workspace_options)
-        return layout
 
     def _toggle_notifications(self, enabled):
         if not enabled:
             self.notifications.disable()
-        elif not self.notifications.enable(self._snapshot.get("runs", [])):
+            return
+        try:
+            baseline = self.backend.snapshot()
+        except BACKEND_ERRORS as error:
+            self.notify_action.setChecked(False)
+            self._show_error(str(error))
+            return
+        if not self.notifications.enable(baseline):
             self.notify_action.setChecked(False)
             self._show_error("Desktop notifications require a system tray with message support.")
 
     def _chat_panel(self):
         widget = QWidget()
         panel_layout = QVBoxLayout(widget)
-        panel_layout.setContentsMargins(5, 0, 0, 0)
-        panel_layout.setSpacing(8)
+        panel_layout.setContentsMargins(10, 6, 12, 10)
+        panel_layout.setSpacing(4)
 
         toolbar = QHBoxLayout()
+        toolbar.addWidget(self.show_threads)
         self.title = plain_label("", "threadTitle")
+        self.title.installEventFilter(self)
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         toolbar.addWidget(self.title, 1)
 
+        self.latest_button = QPushButton("↓ Latest")
+        self.latest_button.setObjectName("chatControl")
+        self.latest_button.hide()
+        toolbar.addWidget(self.latest_button)
         self.show_activity = QPushButton("Activity")
         self.show_activity.setCheckable(True)
         toolbar.addWidget(self.show_activity)
 
-        self.thread_options = QPushButton("Chat options")
+        self.thread_options = QPushButton("•••")
+        self.thread_options.setAccessibleName("Chat options")
+        self.thread_options.setToolTip("Chat options")
         menu = QMenu(self.thread_options)
         menu.setToolTipsVisible(True)
         self.find_transcript = menu.addAction("Find in transcript", self._focus_transcript_search)
@@ -275,6 +353,9 @@ class ConversationWindow(AgentsSurface):
         self.summarize = menu.addAction("Summarize worker results…", self._summarize)
         self.thread_options.setMenu(menu)
         toolbar.addWidget(self.thread_options)
+        toolbar.addWidget(self.workspace_options)
+        for button in (self.show_threads, self.show_activity, self.thread_options, self.workspace_options):
+            button.setObjectName("chatControl")
         panel_layout.addLayout(toolbar)
 
         # The host can shrink an embedded chat below the content minimum.
@@ -287,6 +368,8 @@ class ConversationWindow(AgentsSurface):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
         self.chat_scroll.setWidget(body)
+        body.setAutoFillBackground(False)
+        self.chat_scroll.viewport().setAutoFillBackground(False)
         panel_layout.addWidget(self.chat_scroll, 1)
 
         setup_row = QHBoxLayout()
@@ -306,12 +389,20 @@ class ConversationWindow(AgentsSurface):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
-        self.transcript = Transcript()
+        self.transcript = Transcript(open_run=self._open_run_transcript)
+        self.transcript.setObjectName("chatHistory")
         self.transcript.set_history_loader(self.backend.messages)
         self.transcript.setMinimumHeight(90)
         self.transcript.selectionChanged.connect(self._refresh_fork_action)
         self.transcript_search = TranscriptSearch(self.transcript)
         self.jump_latest.triggered.connect(self.transcript_search.jump_to_latest)
+        self.latest_button.setAccessibleName(self.jump_latest.text())
+        self.latest_button.setToolTip(f"{self.jump_latest.text()} ({self.jump_latest.shortcut().toString()})")
+        self.latest_button.clicked.connect(self.jump_latest.trigger)
+        scroll = self.transcript.verticalScrollBar()
+        self.transcript.selectionChanged.connect(self._sync_latest_button)
+        scroll.valueChanged.connect(self._sync_latest_button)
+        scroll.rangeChanged.connect(self._sync_latest_button)
         self.transcript_search.all_pages.clicked.connect(self._open_chat_search)
         layout.addWidget(self.transcript_search)
         layout.addWidget(self.transcript.earlier_button)
@@ -334,6 +425,20 @@ class ConversationWindow(AgentsSurface):
         self.show_activity.toggled.connect(self._size_activity_controls)
         layout.addWidget(self.run_panel)
 
+        self.composer_actions = QWidget()
+        self.composer_actions.setObjectName("messageBox")
+        self.composer_actions.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.composer_actions.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        message_layout = QVBoxLayout(self.composer_actions)
+        message_layout.setContentsMargins(10, 5, 10, 8)
+        message_layout.setSpacing(4)
+        self.composer = Composer()
+        self.composer.setObjectName("draft")
+        self.composer.installEventFilter(self)
+        self.composer.viewport().installEventFilter(self)
+        self.composer.textChanged.connect(self._draft_changed)
+        message_layout.addWidget(self.composer)
+
         self.routing = QHBoxLayout()
         self.lead = QComboBox()
         self.lead.setAccessibleName("Conversation lead")
@@ -352,27 +457,35 @@ class ConversationWindow(AgentsSurface):
         self.model.editingFinished.connect(self._save_model)
         models.addWidget(self.model, 1)
 
-        self.browse_models = QPushButton("Browse models…")
+        self.browse_models = QPushButton("Models…")
+        self.browse_models.setAccessibleName("Browse models")
         self.browse_models.clicked.connect(lambda: self._open_catalog("models"))
         models.addWidget(self.browse_models)
         self.routing.addLayout(models)
-        layout.addLayout(self.routing)
-
-        self.composer = Composer()
-        self.composer.textChanged.connect(self._draft_changed)
-        layout.addWidget(self.composer)
+        self.message_controls = QHBoxLayout()
+        self.route_controls = QWidget()
+        self.routing.setContentsMargins(0, 0, 0, 0)
+        self.route_controls.setLayout(self.routing)
+        self.message_controls.addWidget(self.route_controls)
 
         self.capture_output = QCheckBox()
-        self._fit_composer(self.width())
+        self.capture_output.hide()
         self.capture_output.setToolTip("Preview in Chat options → Command output. Kept in memory until cleared or evicted.")
         self._capture_target = None
-        layout.addWidget(self.capture_output)
+        message_layout.addWidget(self.capture_output)
 
-        self.composer_actions = QWidget()
-        composer_toolbar = QHBoxLayout(self.composer_actions)
-        composer_toolbar.setContentsMargins(0, 0, 0, 0)
-        self.context = QPushButton("Context")
+        message_layout.addLayout(self.message_controls)
+        self.send_controls = QHBoxLayout()
+        self.message_controls.addLayout(self.send_controls)
+        self.context = QPushButton("+")
+        self.context.setAccessibleName("Context")
+        self.context.setToolTip("Add context or capture command output")
         context_menu = QMenu(self.context)
+        self.capture_action = context_menu.addAction("Capture lead command output once (may contain sensitive text)")
+        self.capture_action.setCheckable(True)
+        self.capture_action.toggled.connect(self.capture_output.setChecked)
+        self.capture_output.toggled.connect(self.capture_action.setChecked)
+        self.capture_output.toggled.connect(self.capture_output.setVisible)
         context_menu.addAction("Add text…", self.composer.add_context)
         context_menu.addAction("Attach text file…", self.composer.attach_file)
         self.find_workspace_file = context_menu.addAction("Find workspace file…", self._open_file_search)
@@ -384,26 +497,33 @@ class ConversationWindow(AgentsSurface):
         self.clipboard_image = context_menu.addAction("Review clipboard image…", self._review_clipboard_image)
         self.send_skill = context_menu.addAction("Send with skill…", self._open_skill_picker)
         self.context.setMenu(context_menu)
-        composer_toolbar.addWidget(self.context)
-        composer_toolbar.addStretch(1)
+        context_actions = QHBoxLayout()
+        context_actions.addWidget(self.context)
+        context_actions.addStretch(1)
+        self.send_controls.addLayout(context_actions)
 
         self.stop = QPushButton("Stop all")
         self.stop.clicked.connect(self._stop_all)
-        composer_toolbar.addWidget(self.stop)
+        context_actions.addWidget(self.stop)
 
         self.broadcast = QPushButton("Send to both…")
         self.broadcast.clicked.connect(self._broadcast)
-        composer_toolbar.addWidget(self.broadcast)
+        context_actions.addWidget(self.broadcast)
+
+        lead_actions = QHBoxLayout()
+        self.send_controls.addLayout(lead_actions)
 
         self.send_read_only = QPushButton("Send read-only…")
         self.send_read_only.clicked.connect(self._send_read_only)
-        composer_toolbar.addWidget(self.send_read_only)
+        lead_actions.addWidget(self.send_read_only)
 
         self.send = QPushButton("Send")
         self.send.setObjectName("primary")
         self.send.setToolTip("Send to the lead agent (Ctrl+Enter)")
         self.send.clicked.connect(self._send)
-        composer_toolbar.addWidget(self.send)
+        lead_actions.addWidget(self.send)
+        self.composer_actions.installEventFilter(self)
+        self._fit_composer(self.width())
         panel_layout.addWidget(self.composer_actions)
         return widget
 
@@ -412,7 +532,7 @@ class ConversationWindow(AgentsSurface):
         layout = QVBoxLayout(panel)
         layout.setSpacing(12)
         layout.addStretch()
-        self.welcome_title = plain_label("", "threadTitle")
+        self.welcome_title = plain_label("", "chatGreeting")
         self.welcome_hint = plain_label("", "muted")
         for label in (self.welcome_title, self.welcome_hint):
             label.setWordWrap(True)
@@ -421,6 +541,8 @@ class ConversationWindow(AgentsSurface):
 
         self.new_chat = QPushButton("New chat")
         self.new_chat.setObjectName("primary")
+        self.show_threads.toggled.connect(self.new_chat.setHidden)
+        self.new_chat.setHidden(self.show_threads.isChecked())
         shortcut = QKeySequence(QKeySequence.StandardKey.New)
         self.new_chat.setToolTip(shortcut.toString(QKeySequence.SequenceFormat.NativeText))
         self.new_chat.clicked.connect(self._create_thread)
@@ -439,17 +561,23 @@ class ConversationWindow(AgentsSurface):
     def _refresh_welcome(self, conversation):
         self.welcome.setVisible(not conversation)
         self.conversation_body.setVisible(bool(conversation))
-        self.composer_actions.setVisible(bool(conversation))
+        if self.composer.isReadOnly() == bool(conversation):
+            self.composer.setReadOnly(not conversation)
+        self.lead.setVisible(bool(conversation))
+        self.context.setVisible(bool(conversation))
+        self.send.setVisible(bool(conversation))
         self.show_activity.setVisible(bool(conversation))
         self.thread_options.setVisible(bool(conversation))
-        self.title.setVisible(bool(conversation))
+        title = conversation.get("title") or "New conversation"
+        self.title.setToolTip(title if conversation else "")
+        self._fit_title()
         if conversation:
             return
 
         ready = self._ready_providers()
         self.browse_archived.setVisible(any(item.get("archived") for item in self._conversations.values()))
         if ready:
-            self.welcome_title.setText("Start a conversation")
+            self.welcome_title.setText("What are we working on?")
             names = [item.get("name") or item["id"] for item in ready]
             if len(names) == 1:
                 self.welcome_hint.setText(f"Chat with {names[0]} in this workspace.")
@@ -461,9 +589,16 @@ class ConversationWindow(AgentsSurface):
             self.welcome_title.setText("Start a draft")
             self.welcome_hint.setText("You can write a draft here and connect a provider before sending.")
 
+    def _size_chat_inputs(self):
+        compact = self.show_activity.isChecked() or self.height() < 440 or self.width() < 510
+        self.transcript.setMinimumHeight(64 if compact else 90)
+        self.transcript.greeting.setVisible(
+            not compact and bool(self.conversation_id) and not self._messages
+        )
+        self.composer.set_compact(compact)
+
     def _size_activity_controls(self, expanded):
-        self.transcript.setMinimumHeight(64 if expanded else 90)
-        self.composer.setMinimumHeight(44 if expanded else 72)
+        self._size_chat_inputs()
         if expanded:
             self._request_scroll.start(0)
 
@@ -575,7 +710,7 @@ class ConversationWindow(AgentsSurface):
             self._show_error(str(error))
             return False
 
-        self.notifications.observe(self._snapshot.get("runs", []))
+        self.notifications.observe(self._snapshot)
         self._conversations = {item["id"]: item for item in self._snapshot.get("conversations", [])}
         self._providers = {item["id"]: item for item in self._snapshot.get("providers", [])}
         selected = False
@@ -595,18 +730,17 @@ class ConversationWindow(AgentsSurface):
         if recovery_ready:
             self._finish_fork_recovery()
         self._render_chat(run_to_focus)
+        if not self.conversation_id:
+            self.composer.setEnabled(True)
         return selected_chat is None or selected
 
     def _render_chat(self, run_to_focus=""):
         workspace = self._snapshot.get("workspace", "")
-        self.workspace.setText(Path(workspace).name or workspace)
-        self.workspace.setToolTip(workspace)
+        self.workspace.setText("Workspace settings · " + (Path(workspace).name or workspace))
+        self.workspace_options.setToolTip(f"Workspace settings\n{workspace}")
 
         conversation = self._conversation()
         provider = self._providers.get(conversation.get("lead"), {})
-        title = conversation.get("title") or "New conversation"
-        self.title.setText(title)
-        self.title.setToolTip(title)
         self.sidebar.set_threads(self._conversations.values(), self._providers, self.conversation_id)
         self._refresh_setup(conversation, provider)
         self._refresh_welcome(conversation)
@@ -665,9 +799,11 @@ class ConversationWindow(AgentsSurface):
             self._linked_run = run_to_focus
             self._pending_focus = None
         if new_request or linked_run:
+            self._return_to_chat()
             self.show_activity.setChecked(True)
             self._request_scroll.start(0)
         self._refresh_actions(conversation, summary)
+        self._size_chat_inputs()
         self.view_run.setEnabled(bool(self._runs))
         self._refresh_run_transcript()
 
@@ -1099,10 +1235,12 @@ class ConversationWindow(AgentsSurface):
                     return "The active thread browser changed. Reopen provider threads."
                 if local_link(lead, thread) != expected:
                     return "The local chat link changed. Search again."
-                if not self._open_thread(expected[0]):
+                if not self._open_thread(expected.conversation):
                     return "Could not switch chats. Check your current draft and settings."
                 if self._catalog is dialog:
                     self._close_catalog()
+                if expected.worker_run:
+                    self._open_run_transcript(expected.worker_run)
                 return ""
 
             goal_target = None
@@ -1255,6 +1393,8 @@ class ConversationWindow(AgentsSurface):
         if not conversation:
             self.show_activity.setChecked(False)
         self.stop.setVisible(any(self._can_cancel(run) for run in self._runs))
+        if self.width() < 600 and self.show_threads.isChecked():
+            self.composer_actions.setVisible(not self.stop.isHidden())
         self.thread_options.setEnabled(bool(conversation))
         self.find_transcript.setEnabled(bool(conversation))
         self.find_chat.setEnabled(bool(conversation))
@@ -1311,19 +1451,23 @@ class ConversationWindow(AgentsSurface):
         )
         capture_target = None
         if editable and not provider.get("error") and "terminal_output" in provider.get("capabilities", ()):
-            capture_target = (self.conversation_id, conversation["lead"])
+            capture_target = (self.conversation_id, conversation["lead"], conversation.get("routing_revision", 0))
         if capture_target != self._capture_target:
             self.capture_output.setChecked(False)
             self._capture_target = capture_target
-        self.capture_output.setVisible(capture_target is not None and not live)
-        self.composer.setEnabled(editable)
+        self.capture_action.setVisible(capture_target is not None and not live)
+        self.capture_output.setVisible(self.capture_action.isVisible() and self.capture_output.isChecked())
+        if conversation:
+            self.composer.setEnabled(editable)
         self.context.setEnabled(editable)
         file_target = self._workspace_file_target()
         self.find_workspace_file.setVisible(file_target is not None)
         self.find_workspace_file.setEnabled(file_target is not None)
         if self._file_search_target is not None and self._file_search_target != file_target:
             self._close_file_search()
-        self.broadcast.setVisible(editable and bool(conversation.get("both")))
+        # During a turn, reserve space for approval and question controls.
+        self.route_controls.setVisible(bool(conversation) and not live)
+        self.broadcast.setVisible(editable and not live and bool(conversation.get("both")))
         self._update_send()
 
     def _conversation(self):
@@ -1400,11 +1544,12 @@ class ConversationWindow(AgentsSurface):
                 raise ValueError("A newer plan arrived. Reopen the preview to revise it.")
             self.composer.append_context(f"Proposed revision to {preview.title}", proposal + "\n\n")
 
-        file_target = self._workspace_file_target()
+        # Codex workers can supply diffs even when another provider leads.
+        file_target = self._workspace_file_target(provider_id="codex")
 
         def check_file(preview):
             check_target(preview)
-            if file_target != self._workspace_file_target():
+            if file_target != self._workspace_file_target(provider_id="codex"):
                 raise ValueError("The workspace file provider changed. Reopen the preview.")
 
         def read_file(path, index, version):
@@ -1429,7 +1574,7 @@ class ConversationWindow(AgentsSurface):
             self,
             add_quote=add_quote if target else None,
             add_revision=add_revision if target else None,
-            read_file=read_file if target and file_target and file_target[1] == "codex" else None,
+            read_file=read_file if target and file_target else None,
             check_file=check_file,
             edit_file=edit_file if target else None,
         )
@@ -1553,6 +1698,7 @@ class ConversationWindow(AgentsSurface):
 
     def _focus_transcript_search(self):
         if self.conversation_id:
+            self._return_to_chat()
             self.transcript_search.open_search()
 
     def _refresh_fork_action(self):
@@ -1798,6 +1944,7 @@ class ConversationWindow(AgentsSurface):
 
     def _leave_search(self):
         self.sidebar.search.clear()
+        self._return_to_chat()
         self.composer.setFocus()
 
     def _open_chat_search(self):
@@ -1826,16 +1973,16 @@ class ConversationWindow(AgentsSurface):
         finally:
             dialog.deleteLater()
 
-    def _workspace_file_target(self):
+    def _workspace_file_target(self, *, provider_id=None):
         conversation = self._conversation()
-        lead = conversation.get("lead")
-        provider = self._providers.get(lead, {})
-        if (
-            conversation and not conversation.get("archived") and not provider.get("error")
-            and "workspace_files" in provider.get("capabilities", ())
-        ):
-            return conversation["id"], lead
-        return None
+        if not conversation or conversation.get("archived"):
+            return None
+        if provider_id is None:
+            provider_id = conversation.get("lead")
+        provider = self._providers.get(provider_id, {})
+        if provider.get("error") or "workspace_files" not in provider.get("capabilities", ()):
+            return None
+        return conversation["id"], provider_id
 
     def _open_file_search(self):
         target = self._workspace_file_target()
@@ -2034,7 +2181,7 @@ class ConversationWindow(AgentsSurface):
         self.read_only_action.setVisible(supports_read_only)
         self.read_only_action.setEnabled(ready and supports_read_only)
         read_only_available = supports_read_only and (writes_paused or read_only_fork)
-        self.send_read_only.setVisible(read_only_available)
+        self.send_read_only.setVisible(read_only_available and not live)
         self.send_read_only.setEnabled(ready and read_only_available)
         capabilities = lead.get("capabilities", ())
         supports_image = "image" in capabilities
@@ -2058,7 +2205,7 @@ class ConversationWindow(AgentsSurface):
         self.broadcast.setToolTip(issues or help_text)
 
     def _outbound(self):
-        model = self.model.text().strip() if self.model.isVisible() else ""
+        model = "" if self.model.isHidden() else self.model.text().strip()
         prompt = self.composer.draft_text()
         return self.conversation_id, self._conversation().get("lead"), prompt, model
 
@@ -2066,6 +2213,8 @@ class ConversationWindow(AgentsSurface):
         if not self.send.isEnabled():
             return
         outbound = self._outbound()
+        # Bind the displayed recipient before a fork confirmation can refresh the view.
+        lead_route = (outbound[1], self._conversation().get("routing_revision", 0))
         if self._is_read_only_fork(self._conversation()):
             description = (
                 "Regular Send uses a separate provider history with workspace write access. "
@@ -2081,7 +2230,7 @@ class ConversationWindow(AgentsSurface):
             ):
                 self._show_error("The draft or provider selection changed. Review the message again.")
                 return
-        self._submit(outbound, False)
+        self._submit(outbound, False, expected_lead_route=lead_route)
 
     @staticmethod
     def _is_read_only_fork(conversation):
@@ -2443,7 +2592,7 @@ class ConversationWindow(AgentsSurface):
 
     def _submit(
         self, outbound, broadcast, read_only=False, *, image=None, images=None,
-        expected_image_route=None, expected_read_only=None, expected_broadcast=None,
+        expected_image_route=None, expected_read_only=None, expected_broadcast=None, expected_lead_route=None,
     ):
         conversation_id, lead, prompt, model = outbound
         if not self._check_new_turn_allowed() or not self._save_model():
@@ -2451,12 +2600,15 @@ class ConversationWindow(AgentsSurface):
 
         try:
             send_options = {}
+            if expected_lead_route is not None:
+                send_options["expected_lead_route"] = expected_lead_route
             if expected_broadcast is not None:
                 send_options["expected_broadcast"] = expected_broadcast
             if expected_read_only is not None:
                 send_options["expected_read_only"] = expected_read_only
             if self.capture_output.isChecked():
-                if self._capture_target != (conversation_id, lead):
+                revision = self._conversation().get("routing_revision", 0)
+                if self._capture_target != (conversation_id, lead, revision):
                     self.capture_output.setChecked(False)
                     raise ValueError("The lead changed. Review command output collection again.")
                 send_options["capture_output_from"] = lead
@@ -2816,6 +2968,7 @@ class ConversationWindow(AgentsSurface):
         if self._pending_focus is not None and self._pending_focus[0] == identity:
             self._pending_focus = None
         self._conversations.pop(identity, None)
+        self.composer.setEnabled(False)
         self.flash.hide()
         self._render_chat()
         self.refresh()
@@ -2950,7 +3103,7 @@ class ConversationWindow(AgentsSurface):
         if not provider:
             return
 
-        objective, writable = self._worker_objective()
+        objective, writable, settings = self._worker_objective(provider)
         if not objective:
             return
 
@@ -2964,9 +3117,10 @@ class ConversationWindow(AgentsSurface):
             self._show_error(issue)
             return
         try:
-            route = self.backend.worker_route(
-                conversation_id, provider, write_objective=objective if writable else None,
-            )
+            options = {"write_objective" if writable else "read_objective": objective}
+            if settings is not None:
+                options["settings"] = settings
+            route = self.backend.worker_route(conversation_id, provider, **options)
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
@@ -2992,20 +3146,14 @@ class ConversationWindow(AgentsSurface):
 
         self._perform(self.backend.delegate, conversation_id, provider, objective, reviewed_route=route)
 
-    def _worker_objective(self):
-        dialog, editor = _text_dialog(
-            self, "Worker objective", "Include only task instructions and context approved for this worker.",
-            "", "Review objective", read_only=False,
+    def _worker_objective(self, provider):
+        selection = self.transcript.textCursor().selection()
+        conversation = self._conversation()
+        saved = WorkerSettings(
+            conversation.get("models", {}).get(provider, ""),
+            conversation.get("reasoning", {}).get(provider, ""),
         )
-        write_access = QCheckBox("Request workspace write access for this worker")
-        write_access.setObjectName("workerWriteAccess")
-        dialog.layout().insertWidget(2, write_access)
-        try:
-            if dialog.exec() == QDialog.DialogCode.Accepted:
-                return editor_text(editor).strip(), write_access.isChecked()
-            return "", False
-        finally:
-            dialog.deleteLater()
+        return worker_objective(self, normalize_editor_text(selection.toRawText()), self._providers[provider], saved)
 
     def _summarize(self):
         if not self._check_new_turn_allowed() or not self._save_model() or self._model_dirty:
@@ -3029,12 +3177,13 @@ class ConversationWindow(AgentsSurface):
         mode = "in read-only mode" if review.read_only else "with workspace write access"
         context = "Resume the lead thread" if review.thread else "Start a new lead thread"
         description = (
-            f"{review.lead.name} ({review.lead.id}) will receive the worker reports below {mode}.\n"
+            f"{review.lead.name} ({review.lead.id}) will receive the message in Exact prompt {mode}.\n"
             f"Model: {review.model or 'Provider default'} · Reasoning: {review.reasoning or 'Provider default'}\n"
             f"Workspace: {review.workspace}\n"
             f"{context}. This starts another provider call and may be billed."
         )
-        if not confirm_summary(self, description, review):
+        review = confirm_summary(self, description, review)
+        if review is None:
             return
         if not self.refresh() or not self._check_new_turn_allowed():
             return

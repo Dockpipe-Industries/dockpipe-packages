@@ -1,6 +1,8 @@
 """Quote selected read-only Activity text into the draft without sending it."""
 
+from concurrent.futures import Future
 import unittest
+from unittest.mock import patch
 
 from test_ui_surfaces import FakeBackend
 from PySide6.QtCore import QTimer
@@ -9,6 +11,7 @@ from PySide6.QtWidgets import QApplication
 
 from ui_activity_preview import ActivityPreviewDialog
 from ui_main import create_window
+from workspace_files import WorkspacePage
 
 
 class UpdateFeedbackTests(unittest.TestCase):
@@ -72,7 +75,45 @@ class UpdateFeedbackTests(unittest.TestCase):
         cursor.select(QTextCursor.SelectionType.Document)
         editor.setTextCursor(cursor)
 
-    def test_diff_comparison_is_hidden_without_a_capable_codex_lead(self):
+    def test_worker_comparison_uses_codex_capability_without_changing_lead(self):
+        backend, conversation_id, chat, draft = self.create_chat()
+        codex = {"id": "codex", "name": "Codex", "capabilities": ["workspace_files"]}
+        backend.state["providers"].append(codex)
+        backend.history[conversation_id][-1].update(
+            parent="lead", worker_number=2, run="worker",
+            text="Diff update\ndiff --git a/name b/name\n--- a/name\n+++ b/name\n@@ -1 +1 @@\n-a\n+b",
+        )
+        backend.workspace_file_page = self.fail
+        chat.refresh()
+        self.assertIsNone(chat._workspace_file_target())
+
+        def inspect(dialog):
+            self.choose_preview(dialog, "diff")
+            dialog.files.setCurrentIndex(1)
+            view = dialog.comparison
+            self.assertFalse(view.isHidden())
+            for stale in (False, True):
+                read = Future()
+                with patch("ui_main.begin_file_read", return_value=read) as begin:
+                    view.open_button.click()
+                    begin.assert_called_once()
+                    self.assertEqual(begin.call_args.args[1], "name")
+                if stale:
+                    codex["capabilities"].clear()
+                read.set_result(WorkspacePage("local contents", 0, 1, (12,)))
+                view._finish()
+                if stale:
+                    self.assertEqual(view.text.toPlainText(), "")
+                    self.assertIn("provider changed", view.status.text())
+                else:
+                    self.assertEqual(view.text.toPlainText(), "local contents")
+
+        self.open_preview(chat, inspect)
+        self.assertEqual(chat._conversation()["lead"], "fake")
+        self.assertEqual(chat.composer.draft_text(), draft)
+        self.assertEqual(backend.inspections, [])
+
+    def test_diff_comparison_is_hidden_without_a_capable_codex_resolver(self):
         backend, conversation_id, chat, draft = self.create_chat()
         backend.history[conversation_id][-1]["text"] = (
             "Diff update\ndiff --git a/name b/name\n--- a/name\n+++ b/name\n@@ -1 +1 @@\n-a\n+b"

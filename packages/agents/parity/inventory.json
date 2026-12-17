@@ -502,7 +502,7 @@
       "schema_file": "ClientRequest.json",
       "operation": "fuzzyFileSearch",
       "status": "implemented",
-      "ui": "Composer > Ctrl+P or Context > Find workspace file",
+      "ui": "Composer > Ctrl+P or + > Find workspace file",
       "test": "tests/test_workspace_files.py and README.md native matrix: search",
       "anchors": [
         {
@@ -1050,7 +1050,7 @@
       "schema_file": "ClientRequest.json",
       "operation": "thread/start",
       "status": "implemented",
-      "ui": "Chats > New > Send",
+      "ui": "Chats > New chat > Send",
       "anchors": [
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/lifecycle.go",
@@ -1564,7 +1564,7 @@
       "schema_file": "ServerNotification.json",
       "operation": "item/commandExecution/outputDelta",
       "status": "implemented",
-      "ui": "Collect the lead’s command output for this send > Chat options > Command output",
+      "ui": "+ > Capture lead command output once > Send > Chat options > Command output",
       "anchors": [
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
@@ -1578,7 +1578,7 @@
       "schema_file": "ServerNotification.json",
       "operation": "item/commandExecution/terminalInteraction",
       "status": "implemented",
-      "ui": "Collect the lead’s command output for this send > Chat options > Command output",
+      "ui": "+ > Capture lead command output once > Send > Chat options > Command output",
       "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/terminal_test.go TestTerminalOutputIsOptInAndTransient",
       "anchors": [
         {
@@ -2256,7 +2256,7 @@
       "id": "desktop:chat",
       "operation": "thread/start + turn/start",
       "status": "implemented",
-      "ui": "Dockpipe main navigation > Agents > New > Composer > Send",
+      "ui": "Dockpipe main navigation > Agents > New chat > Composer > Send",
       "test": "README.md native matrix: chat",
       "anchors": [
         {
@@ -2325,7 +2325,7 @@
     {
       "id": "desktop:search",
       "operation": "thread/list + fuzzyFileSearch",
-      "ui": "Search chats, Find in transcript, Search this chat, Search workspace messages and Provider threads, Context > Find workspace file",
+      "ui": "Search chats, Find in transcript, Search this chat, Search workspace messages and Provider threads, + > Find workspace file",
       "test": "README.md native matrix: search",
       "anchors": [
         {
@@ -2365,7 +2365,7 @@
     {
       "id": "desktop:multimodal",
       "operation": "turn/start image input",
-      "ui": "Context > Send images (Send image for single-image providers) or Review clipboard image",
+      "ui": "+ > Send images (Send image for single-image providers) or Review clipboard image",
       "test": "README.md native matrix: multimodal",
       "anchors": [
         {
@@ -2383,7 +2383,7 @@
     {
       "id": "desktop:context",
       "operation": "turn/start text input",
-      "ui": "Context > Find workspace file > Review send with @path, Add text or Attach text file",
+      "ui": "+ > Find workspace file > Review send with @path, Add text or Attach text file",
       "text_elements": "One reviewed workspace-relative @path can carry a Codex UTF-8 display span. This annotates text only and is not a provider file object.",
       "test": "README.md native matrix: context",
       "anchors": [
@@ -2486,7 +2486,7 @@
     {
       "id": "desktop:skills",
       "operation": "skills/list + skills/config/write",
-      "ui": "Provider catalog > Skills and Context > Send with skill",
+      "ui": "Provider catalog > Skills and + > Send with skill",
       "test": "README.md native matrix: skills",
       "supported_route": "Filter skills/list, review profile changes in Skill settings and send an explicit skill on turn/start",
       "limitation": "One enabled skill per lead text turn. No installation, name-based changes or content pinning."
@@ -2563,8 +2563,8 @@
           "symbol": "DashboardWidget"
         }
       ],
-      "supported_route": "Opt-in system tray alerts for observed run endings, reported Codex limits and pending requests while chat is open",
-      "limitation": "Delivery depends on desktop support and permissions. Short runs between snapshots can be missed. Live delivery and cross-platform qualification remain open."
+      "supported_route": "Opt-in tray alerts for run endings including short local turns between refreshes, reported Codex limits and pending requests while chat is open",
+      "limitation": "Delivery depends on desktop support and permissions. Requests resolved between refreshes may not be observed. Live delivery and cross-platform qualification remain open."
     },
     {
       "id": "desktop:usage",
@@ -2577,7 +2577,7 @@
           "symbol": "RunPanel"
         }
       ],
-      "supported_route": "Reported token usage, last input share of the model context window, Claude USD estimates, Codex account token history and default and additional quota windows with UTC resets and recognized limit reasons",
+      "supported_route": "Reported token usage, last input share of the model context window, Claude USD estimates, Codex account token history and default and additional quota windows, individual spending limit percentages, UTC resets and recognized limit reasons",
       "limitation": "Additional quota numbers are snapshot-local. Provider labels, rolling updates, Codex cost and complete billing history remain unavailable."
     },
     {
@@ -2709,8 +2709,8 @@
     {
       "status": "implemented",
       "id": "desktop:transcript-search",
-      "operation": "Local current-transcript find",
-      "ui": "Chat options > Find in transcript",
+      "operation": "Local current-transcript find and paged saved message search",
+      "ui": "Chat options > Find in transcript > All pages > Older or Newer",
       "anchors": [
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
@@ -2718,7 +2718,7 @@
         }
       ],
       "test": "README.md native matrix: transcript-search",
-      "limitation": "Find searches the current local page. Provider threads has a separate paged workspace message search."
+      "limitation": "Find highlights the rendered page. All pages searches saved messages in bounded scans, 50 results at a time. Provider thread search is separate."
     },
     {
       "status": "implemented",

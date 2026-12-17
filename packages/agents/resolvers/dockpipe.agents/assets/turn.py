@@ -399,13 +399,16 @@ class Turn:
             if self.writer_shutdown.is_set() or self.completion_received:
                 return False
             operation = message.get("op")
-            if operation in ("start", "compact") and self.stopping:
+            if operation in ("start", "compact") and self._launch_stopped_locked():
                 self.cancelled_before_launch = True
                 return False
-            if operation in INSPECTIONS and self._inspection_stopped_locked():
+            if operation in INSPECTIONS and self._launch_stopped_locked():
                 return False
             if operation in ("start", "compact") or operation in INSPECTIONS:
                 self.dispatch_started = True
+            elif operation != "cancel" and self._launch_stopped_locked():
+                # Stop may win after dequeue but before this writer claims input.
+                return False
             return True
 
     def _write(self):
@@ -420,7 +423,12 @@ class Turn:
                         except queue.Empty:
                             break
                         payload = json.dumps(message, ensure_ascii=False).encode("utf-8") + b"\n"
-                        if not self._claim_write(message) or not self._write_frame(write_chunk, payload):
+                        if not self._claim_write(message):
+                            if message is self.request:
+                                return
+                            # Drop stale input and leave the writer available for Stop.
+                            continue
+                        if not self._write_frame(write_chunk, payload):
                             return
         except (OSError, ValueError):
             if not self.writer_shutdown.is_set() and not self._exited():
@@ -447,7 +455,7 @@ class Turn:
                 raise ValueError("Compaction accepts cancellation only.")
             if "review" in self.request and (not isinstance(message, dict) or message.get("op") != "cancel"):
                 raise ValueError("Native reviews accept cancellation only.")
-            if self.stopping or self.completion_received or not self.process or self._exited():
+            if self._launch_stopped_locked() or self.completion_received or not self.process or self._exited():
                 raise ValueError("The turn is no longer accepting input.")
             try:
                 self.commands.put_nowait(message)
@@ -478,6 +486,14 @@ class Turn:
                 target = self.kill
                 delay = 5
             if self.process and not self.completion_received and not self._exited():
+                # Producers share this lock. The writer can still own a single
+                # frame, but queued input must never delay or displace Stop.
+                if self.dispatch_started:
+                    while True:
+                        try:
+                            self.commands.get_nowait()
+                        except queue.Empty:
+                            break
                 try:
                     self.commands.put_nowait({"op": "cancel"})
                     self.writer_wakeup.set()
@@ -717,12 +733,13 @@ class Turn:
             start_new_session=os.name == "posix",
         )
 
-    def _inspection_stopped_locked(self):
-        return self.stopping or time.monotonic() >= self.deadline_at
+    def _launch_stopped_locked(self):
+        # A delayed timer callback must not admit an expired first frame.
+        return self.stopping or (self.deadline_at is not None and time.monotonic() >= self.deadline_at)
 
     def _launch_inspection(self):
         with self.lock:
-            if self._inspection_stopped_locked():
+            if self._launch_stopped_locked():
                 self.cancelled_before_launch = True
                 return False
         # Popen can block. Leave the state lock available for cancellation, and
@@ -730,11 +747,11 @@ class Turn:
         process = self._spawn()
         with self.lock:
             self.process = process
-            return not self._inspection_stopped_locked()
+            return not self._launch_stopped_locked()
 
     def _launch_chat(self):
         with self.lock:
-            if self.stopping:
+            if self._launch_stopped_locked():
                 self.cancelled_before_launch = True
                 return False
             self.launch_pending = True
@@ -750,12 +767,11 @@ class Turn:
         with self.lock:
             self.process = process
             self.launch_pending = False
-            if self.stopping:
+            if self._launch_stopped_locked():
                 # The initial writer has never run. Finalization owns the late
                 # process and must reap it before reporting the unsent prompt.
                 self.cancelled_before_launch = True
                 return False
-            self.deadline_at = time.monotonic() + MAX_SECONDS
             return True
 
     def _startup_session_drained(self, deadline):
@@ -810,12 +826,15 @@ class Turn:
                         terminal = {"type": "done", "status": "cancelled"}
                         return
                 else:
+                    # Include process creation in the turn budget. A stalled
+                    # launch retains its cleanup owner after cancellation.
+                    self.deadline_at = time.monotonic() + MAX_SECONDS
                     deadline = threading.Timer(MAX_SECONDS, self.cancel)
                     deadline.daemon = True
+                    deadline.start()
                     if not self._launch_chat():
                         terminal = {"type": "done", "status": "cancelled"}
                         return
-                    deadline.start()
                 self.reader.start()
                 self.writer.start()
             except RuntimeError as error:

@@ -141,6 +141,27 @@ class ChatSpawnTests(unittest.TestCase):
         self.assertEqual(self.writer_reservation(), "" if writer_stopped else rid)
         self.assertEqual(backend.snapshot()["uncertain_writer"], "" if writer_stopped else rid)
 
+    def test_turn_deadline_reports_stalled_spawn_and_retains_the_writer(self):
+        with patch("turn.MAX_SECONDS", 0.5), patch("turn.CANCEL_CONFIRM_SECONDS", 0.15):
+            with self.blocked_turn() as (rid, turn, pending):
+                self.assertTrue(turn.terminal_delivered.wait(timeout=3))
+                self.assertFalse(pending.allow_spawn_return.is_set())
+                self.assertEqual(self.backend.run(rid)["status"], "unknown")
+                self.assertEqual(self.backend.conversation(self.cid)["draft"], self.prompt)
+                self.assertEqual(self.writer_reservation(), rid)
+                self.assertIs(self.backend._reaping_turns[rid], turn)
+                self.assertFalse(turn.dispatch_started)
+        self.assert_undispatched_outcome(self.backend, rid, turn, writer_stopped=False)
+
+    def test_expired_spawn_never_sends_even_before_timer_callback(self):
+        with self.blocked_turn() as (rid, turn, pending):
+            with turn.lock:
+                turn.deadline_at = time.monotonic() - 1
+            pending.release()
+        self.assert_undispatched_outcome(
+            self.backend, rid, turn, writer_stopped=self.linux_session_observation,
+        )
+
     def test_stop_returns_during_spawn_and_keeps_writer_reserved_until_reap(self):
         with self.blocked_turn() as (rid, turn, pending):
             stopped = run_in_thread(lambda: self.backend.cancel(rid))

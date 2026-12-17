@@ -58,6 +58,18 @@ def worker_label(record):
     return f"Worker {number}" if number else "Worker"
 
 
+def requested_settings_label(model, reasoning):
+    if model is None and reasoning is None:
+        return "Model and reasoning not recorded"
+
+    def choice(value):
+        if value is None:
+            return "Not recorded"
+        return value or "Provider default"
+
+    return f"Requested model · {choice(model)}\nRequested reasoning · {choice(reasoning)}"
+
+
 def worker_scope(route):
     """Describe exactly what a fresh worker receives."""
     model = route["model"] or "Provider default"
@@ -182,7 +194,55 @@ class AgentsSurface(QWidget):
         on_active = palette.color(QPalette.ColorRole.HighlightedText).name()
         self.setStyleSheet(f"""
             QWidget#agentsSurface {{ background: palette(window); }}
-            QWidget#navigation {{ background: {panel}; border-radius: 9px; }}
+            QWidget#agentsSurface[chat="true"] {{ background: palette(base); }}
+            QWidget#navigation {{ background: {panel}; border-radius: 10px; }}
+            QWidget#navigation QListWidget {{
+                background: transparent;
+                border-color: transparent;
+            }}
+            QWidget#navigation QListWidget::item {{ padding: 9px; border-radius: 8px; }}
+            QWidget#navigation QListWidget::item:selected {{
+                background: {text_color(palette, text, background, 0.12)};
+                color: palette(window-text);
+            }}
+            QWidget#navigation QListWidget:focus {{ border-color: {active}; }}
+            QWidget#messageBox {{
+                background: palette(base);
+                border: 1px solid {border};
+                border-radius: 18px;
+            }}
+            QTextBrowser#chatHistory, QPlainTextEdit#draft {{
+                background: palette(base);
+                border: 1px solid transparent;
+                font-size: 15px;
+            }}
+            QTextBrowser#chatHistory:focus {{ border-color: {active}; }}
+            QLabel#chatGreeting {{ font-size: 23px; font-weight: 600; color: palette(text); }}
+            QPushButton#chatControl, QWidget#messageBox QPushButton,
+            QWidget#messageBox QComboBox, QWidget#messageBox QLineEdit {{
+                background: transparent;
+                color: palette(text);
+                border: 1px solid transparent;
+                border-radius: 9px;
+                padding: 2px 6px;
+            }}
+            QWidget#messageBox QPushButton#primary {{
+                background: {active};
+                color: {on_active};
+                padding: 3px 16px;
+                border-radius: 15px;
+            }}
+            QPushButton#chatControl:hover, QPushButton#chatControl:checked,
+            QWidget#messageBox QPushButton:hover, QWidget#messageBox QComboBox:hover {{
+                background: {panel};
+            }}
+            QWidget#messageBox QPushButton#primary:disabled,
+            QWidget#messageBox QPushButton:disabled, QWidget#messageBox QComboBox:disabled,
+            QWidget#messageBox QLineEdit:disabled {{ color: {muted}; background: {panel}; }}
+            QPushButton#chatControl:focus, QWidget#messageBox QPushButton:focus,
+            QWidget#messageBox QComboBox:focus, QWidget#messageBox QLineEdit:focus {{
+                border-color: {active};
+            }}
             QLabel#surfaceTitle {{ font-size: 20px; font-weight: 700; }}
             QLabel#threadTitle {{ font-size: 17px; font-weight: 650; }}
             QLabel#muted {{ color: {muted}; }}

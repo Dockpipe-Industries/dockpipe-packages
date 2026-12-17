@@ -8,6 +8,8 @@ from test_ui_surfaces import QApplication, FakeBackend, QTest, Qt, QTimer, creat
 
 from PySide6.QtWidgets import QCheckBox, QDialogButtonBox
 
+from backend import LocalThreadLink
+
 
 class ProviderThreadsTests(unittest.TestCase):
     @classmethod
@@ -50,7 +52,7 @@ class ProviderThreadsTests(unittest.TestCase):
     def test_open_linked_chat_preserves_both_drafts_and_cancels_preview(self):
         target = self.backend.create(draft="Existing draft")
         self.backend.local_thread_link = Mock(
-            side_effect=lambda provider, thread: (target, True) if thread == "t2" else None,
+            side_effect=lambda provider, thread: LocalThreadLink(target, True) if thread == "t2" else None,
         )
         self.chat.composer.setPlainText("Keep my first draft")
         browser = self.open_browser()
@@ -70,9 +72,30 @@ class ProviderThreadsTests(unittest.TestCase):
         self.assertEqual(self.backend.state["conversations"][0]["draft"], "Keep my first draft")
         self.assertFalse(self.backend.calls)
 
+    def test_open_worker_link_selects_the_exact_local_transcript(self):
+        target = self.backend.create(draft="Keep the lead draft")
+        lead = self.backend.add_run(target, status="success")
+        worker = self.backend.add_run(target, parent=lead["id"], worker_number=1, status="success")
+        self.backend.history[target] = [
+            dict(lead, role="user", run=lead["id"], text="Lead only"),
+            dict(worker, role="assistant", run=worker["id"], text="Worker answer"),
+        ]
+        self.backend.local_thread_link = Mock(return_value=LocalThreadLink(target, False, worker["id"]))
+        browser = self.open_browser()
+        self.load_titles(browser)
+        self.assertEqual(browser.local_button.text(), "Open worker transcript (writable)")
+        browser.local_button.click()
+        self.assertEqual(self.chat.conversation_id, target)
+        dialog = self.chat._run_transcript
+        self.assertEqual(dialog.run_id, worker["id"])
+        self.assertIn("Worker answer", dialog.transcript.toPlainText())
+        self.assertNotIn("Lead only", dialog.transcript.toPlainText())
+        self.assertEqual(self.chat.composer.toPlainText(), "Keep the lead draft")
+        self.assertFalse(self.backend.calls)
+
     def test_failed_draft_save_prevents_linked_chat_switch(self):
         target = self.backend.create()
-        self.backend.local_thread_link = Mock(return_value=(target, False))
+        self.backend.local_thread_link = Mock(return_value=LocalThreadLink(target, False))
         browser = self.open_browser()
         self.load_titles(browser)
         self.chat.composer.setPlainText("Unsaved draft")
@@ -85,7 +108,7 @@ class ProviderThreadsTests(unittest.TestCase):
         self.assertFalse(self.backend.calls)
 
     def test_current_chat_link_closes_browser_without_overwriting_draft(self):
-        self.backend.local_thread_link = Mock(return_value=(self.chat_id, False))
+        self.backend.local_thread_link = Mock(return_value=LocalThreadLink(self.chat_id, False))
         browser = self.open_browser()
         self.load_titles(browser)
         self.chat.composer.setPlainText("Current draft")
@@ -98,10 +121,10 @@ class ProviderThreadsTests(unittest.TestCase):
     def test_changed_link_cannot_redirect_to_another_local_chat(self):
         original = self.backend.create()
         replacement = self.backend.create()
-        self.backend.local_thread_link = Mock(return_value=(original, False))
+        self.backend.local_thread_link = Mock(return_value=LocalThreadLink(original, False))
         browser = self.open_browser()
         self.load_titles(browser)
-        self.backend.local_thread_link.return_value = (replacement, False)
+        self.backend.local_thread_link.return_value = LocalThreadLink(replacement, False)
         browser.local_button.click()
         self.assertEqual(self.chat.conversation_id, self.chat_id)
         self.assertIs(self.chat._catalog, browser)

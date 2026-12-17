@@ -14,6 +14,7 @@ class ChatNotifications:
         self.window = window
         self.tray = None
         self.live = set()
+        self.run_end_revision = None
         self.pending = set()
         self.limited = deque(maxlen=100)
 
@@ -21,7 +22,7 @@ class ChatNotifications:
     def available():
         return QSystemTrayIcon.isSystemTrayAvailable() and QSystemTrayIcon.supportsMessages()
 
-    def enable(self, runs):
+    def enable(self, snapshot):
         if not self.available():
             return False
         if self.tray is None:
@@ -29,25 +30,32 @@ class ChatNotifications:
             self.tray = QSystemTrayIcon(icon, self.window)
             self.tray.setToolTip("Dockpipe Agents")
         self.tray.show()
-        self.observe(runs, quiet=True)
+        self.observe(snapshot, quiet=True)
         return True
 
     def disable(self):
         if self.tray is not None:
             self.tray.hide()
         self.live.clear()
+        self.run_end_revision = None
         self.pending.clear()
         self.limited.clear()
 
-    def observe(self, runs, *, quiet=False):
+    def observe(self, snapshot, *, quiet=False):
         if self.tray is None or not self.tray.isVisible():
             return
 
         live = set()
         pending = set()
-        finished = False
+        revision = snapshot.get("run_end_revision")
+        finished = (
+            revision is not None
+            and self.run_end_revision is not None
+            and revision > self.run_end_revision
+        )
+        self.run_end_revision = revision
         new_limit = False
-        for run in runs:
+        for run in snapshot.get("runs", []):
             status = run["status"]
             identity = run["id"]
             if run.get("rate_limit_reached") and identity not in self.limited:

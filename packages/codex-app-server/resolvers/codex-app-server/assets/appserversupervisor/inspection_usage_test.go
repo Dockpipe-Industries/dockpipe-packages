@@ -33,6 +33,7 @@ func TestMeteredQuotaValidationIsAtomic(t *testing.T) {
 	for _, buckets := range []string{
 		`{"codex":{"primary":{"usedPercent":30}}}`,
 		`{"extra":{"limitId":"wrong"}}`,
+		`{"codex":{"primary":{"usedPercent":0},"individualLimit":{"limit":"x","used":"y","remainingPercent":25,"resetsAt":0}}}`,
 		`{"extra":{"LimitId":"extra"}}`,
 		`{"extra":{},"extra":{}}`,
 		`{"extra":{"secondary":{"usedPercent":101}}}`,
@@ -43,6 +44,45 @@ func TestMeteredQuotaValidationIsAtomic(t *testing.T) {
 		rows, err := projectInspectionUsage(json.RawMessage(raw))
 		if !errors.Is(err, errInspectionResponse) || rows != nil {
 			t.Errorf("accepted invalid quota map %s: %+v, %v", buckets, rows, err)
+		}
+	}
+}
+
+func TestIndividualQuotaProjection(t *testing.T) {
+	raw := json.RawMessage(`{
+		"rateLimits":{"individualLimit":null},
+		"rateLimitsByLimitId":{
+			"private":{"individualLimit":{"limit":"private","used":"private","remainingPercent":0,"resetsAt":0}},
+			"team":{"individualLimit":{"limit":"hidden","used":"hidden","remainingPercent":100,"resetsAt":253402300799}}
+		}
+	}`)
+	rows, err := projectInspectionUsage(raw)
+	want := []InspectionOption{
+		{ID: "quota-1-individual", Text: "Additional quota 1 · Individual spending limit · 0% remaining · Reset 1970-01-01 00:00:00 UTC"},
+		{ID: "quota-2-individual", Text: "Additional quota 2 · Individual spending limit · 100% remaining · Reset 9999-12-31 23:59:59 UTC"},
+	}
+	if err != nil || !reflect.DeepEqual(rows, want) {
+		t.Fatalf("unexpected individual quota rows: %+v, %v", rows, err)
+	}
+}
+
+func TestIndividualQuotaValidationIsAtomic(t *testing.T) {
+	for _, value := range []string{
+		`{}`, `[]`, `{"limit":"x","used":"y","remainingPercent":20}`,
+		`{"limit":"x","used":"y","resetsAt":0}`,
+		`{"limit":null,"used":"y","remainingPercent":20,"resetsAt":0}`,
+		`{"limit":"x","remainingPercent":20,"resetsAt":0}`,
+		`{"limit":"x","used":"y","remainingPercent":-1,"resetsAt":0}`,
+		`{"limit":"x","used":"y","remainingPercent":101,"resetsAt":0}`,
+		`{"limit":"x","used":"y","remainingPercent":1,"resetsAt":-1}`,
+		`{"limit":"x","used":"y","remainingPercent":1,"resetsAt":253402300800}`,
+		`{"limit":"x","used":"y","remainingPercent":1,"remainingPercent":2,"resetsAt":0}`,
+		`{"limit":"x","used":"y","RemainingPercent":1,"resetsAt":0}`,
+	} {
+		raw := fmt.Sprintf(`{"rateLimits":{"primary":{"usedPercent":5},"individualLimit":%s}}`, value)
+		rows, err := projectInspectionUsage(json.RawMessage(raw))
+		if !errors.Is(err, errInspectionResponse) || rows != nil {
+			t.Errorf("accepted invalid individual limit %s: %+v, %v", value, rows, err)
 		}
 	}
 }

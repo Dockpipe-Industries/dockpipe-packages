@@ -1,7 +1,7 @@
 """Searchable navigation for current and archived workspace conversations."""
 
 from PySide6.QtCore import QEvent, QSignalBlocker, Qt, Signal
-from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem
+from PySide6.QtWidgets import QCheckBox, QLineEdit, QListWidget, QListWidgetItem
 from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
 
 from ui_activity import ITEM_DATA
@@ -25,13 +25,11 @@ class ThreadSidebar(QWidget):
         self._search_target = None
 
         layout = QVBoxLayout(self)
-        header = QHBoxLayout()
-        header.addWidget(plain_label("Chats", "threadTitle"), 1)
-        new = QPushButton("New")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        new = QPushButton("+   New chat")
         new.setAccessibleName("New conversation")
         new.clicked.connect(self.create.emit)
-        header.addWidget(new)
-        layout.addLayout(header)
+        layout.addWidget(new)
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search chats")
@@ -45,13 +43,12 @@ class ThreadSidebar(QWidget):
 
         self.archived = QCheckBox("Show archived")
         self.archived.toggled.connect(self._refresh)
-        layout.addWidget(self.archived)
-
         self.list = QListWidget()
         self.list.setAccessibleName("Workspace conversations")
         self.list.itemActivated.connect(self._open)
         self.list.currentItemChanged.connect(self._open)
         layout.addWidget(self.list, 1)
+        layout.addWidget(self.archived)
 
         self.empty = plain_label("", "muted")
         self.empty.setWordWrap(True)

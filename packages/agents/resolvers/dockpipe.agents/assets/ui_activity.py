@@ -3,7 +3,7 @@
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
@@ -102,7 +102,8 @@ class ActivityList(QTreeWidget):
             return False
 
         current = self.currentItem()
-        selected = current.data(0, ITEM_DATA) if current and current.isSelected() else None
+        cursor = current.data(0, ITEM_DATA) if current else None
+        selected = current is not None and current.isSelected()
         offset = self.verticalScrollBar().value()
         with QSignalBlocker(self):
             self.clear()
@@ -111,8 +112,13 @@ class ActivityList(QTreeWidget):
                 item.setData(0, ITEM_DATA, identity)
                 self._format_row(item, values)
                 self.addTopLevelItem(item)
-                if identity == selected:
-                    self.setCurrentItem(item)
+                if identity == cursor:
+                    if selected:
+                        self.setCurrentItem(item)
+                    else:
+                        # Keep Space available after a label change without
+                        # restoring authorization to open a replaced alert.
+                        self.setCurrentItem(item, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
             if select_first and self.currentItem() is None and self.topLevelItemCount():
                 self.setCurrentItem(self.topLevelItem(0))
         self.verticalScrollBar().setValue(offset)
@@ -163,6 +169,7 @@ class DashboardWidget(AgentsSurface):
         footer.addWidget(self.open_button)
         root.addLayout(footer)
 
+        self._alert_revisions = {}
         self._usage_details = {}
         self._link_error = ""
         self._timer = QTimer(self)
@@ -208,7 +215,14 @@ class DashboardWidget(AgentsSurface):
             self._update_open_button()
             return
 
+        previous = self._alert_revisions
         rows = self._dashboard_rows(snapshot)
+        selected = self._selected_item()
+        if self.view == "attention" and selected is not None:
+            identity = selected.data(0, ITEM_DATA)
+            if previous.get(identity) != self._alert_revisions.get(identity):
+                self.activity.clearSelection()
+                self._link_error = ""
         # Once a destination disappears, require a new choice even after
         # an empty result or a temporary database error.
         changed = self.activity.replace_rows(rows, select_first=self._initial_selection)
@@ -262,6 +276,7 @@ class DashboardWidget(AgentsSurface):
         if self.view == "recent":
             return self._recent_rows(conversations, providers)
 
+        self._alert_revisions = {}
         self._usage_details.clear()
         statuses = LIVE_STATUSES if self.view == "active" else REQUEST_STATUSES | {"failure", "unknown"}
         rows = []
@@ -279,6 +294,8 @@ class DashboardWidget(AgentsSurface):
                 status_label(run.get("status")),
             )
             identity = (run["conversation"], run["id"])
+            if self.view == "attention":
+                self._alert_revisions[identity] = run["status_revision"]
             counters = usage_label(run)
             total = run.get("run_tokens")
             reported = f"{total:,}" if type(total) is int and total >= 0 else "—"
@@ -333,7 +350,11 @@ class DashboardWidget(AgentsSurface):
         if current is None or current.data(0, ITEM_DATA) != (conversation_id, run_id):
             return
         try:
-            self.backend.focus(conversation_id, run_id)
+            if self.view == "attention":
+                revision = self._alert_revisions[(conversation_id, run_id)]
+                self.backend.focus(conversation_id, run_id, alert_revision=revision)
+            else:
+                self.backend.focus(conversation_id, run_id)
         except BACKEND_ERRORS as error:
             self._link_error = str(error)
             self.refresh()

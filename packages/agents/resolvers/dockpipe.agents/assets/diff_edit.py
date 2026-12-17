@@ -16,8 +16,7 @@ SCHEMA = "dockpipe.files/v1"
 LIMIT = 1 << 20
 NO_NEWLINE = r"\ No newline at end of file"
 HEADER = re.compile(r"@@ -(\d{1,8})(?:,(\d{1,8}))? \+(\d{1,8})(?:,(\d{1,8}))? @@(?: .*)?", re.ASCII)
-INDEX = re.compile(r"index [0-9a-f]{4,64}\.\.[0-9a-f]{4,64}(?: 100(?:644|755))?")
-MOVE_INDEX = re.compile(r"index ([0-9a-f]{40})\.\.([0-9a-f]{40})")
+INDEX = re.compile(r"index ([0-9a-f]{4,64})\.\.([0-9a-f]{4,64})(?: (100644|100755))?")
 INVALID = "Select a complete text diff for one file. Mode changes are unsupported."
 EMPTY_BLOBS = (
     hashlib.sha1(b"blob 0\0", usedforsecurity=False).hexdigest(),
@@ -71,6 +70,78 @@ def _check_path(path):
         raise ValueError(INVALID)
 
 
+@dataclass(frozen=True)
+class GitPath:
+    header: str
+    rename: str
+    path: str
+
+
+def _git_path(name, prefix):
+    if name.startswith('"'):
+        match = re.fullmatch(r'"' + prefix + r'/((?:[^"\\]|\\[23][0-7]{2})+)"', name)
+        if not match:
+            raise ValueError(INVALID)
+        encoded = match.group(1).encode("utf-8")
+        decoded = re.sub(rb"\\([23][0-7]{2})", lambda part: bytes([int(part[1], 8)]), encoded)
+        path = decoded.decode("utf-8")
+        rename = f'"{match.group(1)}"'
+    else:
+        if not name.startswith(prefix + "/") or '"' in name:
+            raise ValueError(INVALID)
+        path = name[2:]
+        rename = path
+    _check_path(path)
+    return GitPath(name, rename, path)
+
+
+def quoted_git_paths(heading):
+    """Split only when a quoted side identifies the boundary unambiguously."""
+    names = heading.removeprefix("diff --git ")
+    if names.startswith('"'):
+        source, separator, destination = names.partition('" ')
+        if not separator:
+            raise ValueError(INVALID)
+        source += '"'
+    elif ' "b/' in names:
+        source, _, destination = names.partition(' "b/')
+        destination = '"b/' + destination
+    else:
+        return None
+    return _git_path(source, "a"), _git_path(destination, "b")
+
+
+def normalize_git_headers(lines):
+    """Check raw names before normalizing headers. Never unescape patch contents."""
+    quoted = quoted_git_paths(lines[0])
+    if quoted:
+        source, destination = quoted
+        lines[0] = f"diff --git a/{source.path} b/{destination.path}"
+        if len(lines) >= 4 and lines[1].startswith("similarity index "):
+            if lines[2:4] != [f"rename from {source.rename}", f"rename to {destination.rename}"]:
+                raise ValueError(INVALID)
+            lines[2:4] = [f"rename from {source.path}", f"rename to {destination.path}"]
+
+    for index, line in enumerate(lines[1:], 1):
+        if line.startswith(("@@", "diff ")):
+            break
+        if not line.startswith("--- "):
+            continue
+        if index + 1 >= len(lines) or not lines[index + 1].startswith("+++ "):
+            raise ValueError(INVALID)
+        for offset, prefix in enumerate(("a", "b")):
+            field = lines[index + offset]
+            name = field[4:]
+            if " " in name:
+                name = name.removesuffix("\t")
+            if quoted and name != "/dev/null":
+                if name != quoted[offset].header:
+                    raise ValueError(INVALID)
+                name = f"{prefix}/{quoted[offset].path}"
+            lines[index + offset] = field[:4] + name
+        break
+
+
 def _rename_section(lines):
     heading, _, old, new = lines
     if not old.startswith("rename from ") or not new.startswith("rename to "):
@@ -109,14 +180,21 @@ def _empty_section(lines):
     return FileSection(path, [], action)
 
 
-def _moved_edit(lines, match):
+def _complete_blobs(index):
+    old, new = index.group(1, 2)
+    if len(old) == len(new) and len(old) in (40, 64):
+        return old, new
+    return None
+
+
+def _moved_edit(lines, blobs):
     source = lines[2].removeprefix("--- a/")
     destination = lines[3].removeprefix("+++ b/")
     _check_path(source)
     _check_path(destination)
     if lines[0] != f"diff --git a/{source} b/{destination}":
         raise ValueError(INVALID)
-    return FileSection(source, lines[4:], "move_edit", destination, match.groups())
+    return FileSection(source, lines[4:], "move_edit", destination, blobs)
 
 
 def selected_section(body, number):
@@ -129,18 +207,33 @@ def selected_section(body, number):
     if not 1 <= number <= len(sections):
         raise ValueError(INVALID)
     lines = sections[number - 1].removesuffix("\n").split("\n")
+    normalize_git_headers(lines)
     if len(lines) == 4 and lines[1] == "similarity index 100%":
         return _rename_section(lines)
+    if len(lines) >= 8 and re.fullmatch(r"similarity index [0-9]{1,2}%", lines[1]):
+        rename = _rename_section(lines[:4])
+        if lines[5:7] != [f"--- a/{rename.path}", f"+++ b/{rename.destination}"]:
+            raise ValueError(INVALID)
+        index = INDEX.fullmatch(lines[4])
+        if not index or not index.group(3):
+            raise ValueError(INVALID)
+        blobs = _complete_blobs(index)
+        if not blobs:
+            raise ValueError(INVALID)
+        return FileSection(rename.path, lines[7:], "move_edit", rename.destination, blobs)
     if len(lines) == 3:
         return _empty_section(lines)
     if len(lines) < 5:
         raise ValueError(INVALID)
-    move_index = MOVE_INDEX.fullmatch(lines[1])
+    move_index = INDEX.fullmatch(lines[1])
     if (
         move_index and lines[2].startswith("--- a/") and lines[3].startswith("+++ b/")
         and lines[2][6:] != lines[3][6:]
     ):
-        return _moved_edit(lines, move_index)
+        blobs = _complete_blobs(move_index)
+        if not blobs or move_index.group(3):
+            raise ValueError(INVALID)
+        return _moved_edit(lines, blobs)
     heading = lines.pop(0)
     action = "write"
     if lines[0] == "new file mode 100644":
@@ -149,12 +242,16 @@ def selected_section(body, number):
     elif lines[0] == "deleted file mode 100644":
         action = "delete"
         lines.pop(0)
-    if INDEX.fullmatch(lines[0]):
-        index = lines.pop(0)
-        if action != "write":
-            old, new = index.split()[1].split("..")
+    blobs = None
+    index = INDEX.fullmatch(lines[0])
+    if index:
+        lines.pop(0)
+        if action == "write":
+            blobs = _complete_blobs(index)
+        else:
+            old, new = index.group(1, 2)
             absent, present = (old, new) if action == "create" else (new, old)
-            if len(index.split()) != 2 or absent.strip("0") or not present.strip("0"):
+            if index.group(3) or absent.strip("0") or not present.strip("0"):
                 raise ValueError(INVALID)
     path = lines[0][6:] if action == "delete" else lines[1][6:]
     _check_path(path)
@@ -169,10 +266,10 @@ def selected_section(body, number):
         empty_side = (1, 2) if action == "create" else (3, 4)
         if not header or header.group(*empty_side) != ("0", "0"):
             raise ValueError(INVALID)
-    return FileSection(path, lines[2:], action)
+    return FileSection(path, lines[2:], action, blobs=blobs)
 
 
-def _hunks(lines):
+def _hunks(lines, *, full_index=False):
     position = 0
     while position < len(lines):
         match = HEADER.fullmatch(lines[position])
@@ -180,12 +277,12 @@ def _hunks(lines):
             raise ValueError(INVALID)
         position += 1
         old_start, removed, new_start, added = map(int, match.groups("1"))
-        if not removed or not added:
+        if (removed and not old_start) or (added and not new_start):
+            raise ValueError(INVALID)
+        if not full_index and (not removed or not added):
             expected = (1, 0) if removed else (0, 1)
             if position != 1 or (old_start, new_start) != expected:
-                raise ValueError(INVALID)
-        elif not old_start or not new_start:
-            raise ValueError(INVALID)
+                raise ValueError("Select the whole file with complete Git blob IDs for a context-free change.")
 
         before = []
         after = []
@@ -211,9 +308,45 @@ def _hunks(lines):
                 side.append(value)
         if len(before) != removed or len(after) != added or before == after:
             raise ValueError(INVALID)
-        if position < len(lines) and (not before or not after or NO_NEWLINE in display):
+        if position < len(lines) and (NO_NEWLINE in display or (not full_index and (not before or not after))):
             raise ValueError(INVALID)
-        yield max(old_start - 1, 0), before, max(new_start - 1, 0), after, display
+        # A zero-length range names the gap after the numbered line.
+        start = old_start - 1 if removed else old_start
+        destination = new_start - 1 if added else new_start
+        yield start, before, destination, after, display
+
+
+def reported_files(body):
+    """Describe bounded, structured diff sections without reading the workspace."""
+    unavailable = "Could not identify all files. Check the worker's diff update."
+    if not body.startswith("diff --git ") or len(body.encode("utf-8")) > 8192:
+        return (unavailable,)
+    labels = {
+        "write": "Edit",
+        "create": "Create",
+        "delete": "Delete",
+        "rename": "Rename",
+        "move_edit": "Move and edit",
+    }
+    descriptions = []
+    sections = re.split(r"(?m)(?=^diff --git )", body, maxsplit=17)[1:]
+    for raw in sections[:16]:
+        try:
+            section = selected_section(raw, 1)
+            if section.lines:
+                # Exhaust the parser to catch a partial final hunk.
+                for _ in _hunks(section.lines, full_index=section.blobs is not None):
+                    pass
+        except ValueError:
+            descriptions.append(unavailable)
+            continue
+        line = f"{labels[section.action]} · {section.path}"
+        if section.destination:
+            line += f" → {section.destination}"
+        descriptions.append(line)
+    if len(sections) > 16:
+        descriptions.append("More than 16 file sections. Check the full diff update.")
+    return tuple(descriptions)
 
 
 def _matches_block(source, position, block):
@@ -253,8 +386,10 @@ def _single_hunk(lines, source, number, reverse):
     return selected
 
 
-def _blob_id(content):
+def _blob_id(content, *, sha256=False):
     header = f"blob {len(content)}\0".encode("ascii")
+    if sha256:
+        return hashlib.sha256(header + content).hexdigest()
     return hashlib.sha1(header + content, usedforsecurity=False).hexdigest()
 
 
@@ -288,7 +423,12 @@ def plan_edit(section, content, reverse, *, hunk=None):
         "+++ /dev/null" if action == "delete" else f"+++ b/{destination_path or path}",
     ]
     cursor = 0
-    changes = _hunks(lines) if hunk is None else [_single_hunk(lines, source, hunk, reverse)]
+    full_index = section.blobs is not None and hunk is None
+    check_blobs = action == "move_edit"
+    if hunk is None:
+        changes = _hunks(lines, full_index=full_index)
+    else:
+        changes = [_single_hunk(lines, source, hunk, reverse)]
     for start, before, destination, after, display in changes:
         if reverse:
             start, destination = destination, start
@@ -296,17 +436,23 @@ def plan_edit(section, content, reverse, *, hunk=None):
         end = start + len(before)
         if start < cursor or end > len(source) or destination != len(output) + start - cursor:
             raise ValueError("The selected change does not match the current file positions.")
-        if end != len(source) and (not before or not after or not after[-1].endswith("\n")):
+        if full_index and (not before or not after):
+            check_blobs = True
+            if not before and start and not source[start - 1].endswith("\n"):
+                raise ValueError("An insertion must start at a line boundary.")
+        if end != len(source) and not full_index and (not before or not after):
+            raise ValueError("The selected change requires the end of the file.")
+        if end != len(source) and after and not after[-1].endswith("\n"):
             raise ValueError("The selected change requires the end of the file.")
         if not _matches_block(source, start, before):
             raise ValueError("The current file does not match this change. Check the direction and review again.")
-        if len(after) > len(before) and _matches_block(source, start, after):
+        if before and len(after) > len(before) and _matches_block(source, start, after):
             raise ValueError("This change already appears in the file.")
         output.extend(source[cursor:start])
         output.extend(after)
         cursor = end
-        old_line = start + 1 if before else 0
-        new_line = destination + 1 if after else 0
+        old_line = start + 1 if before else start
+        new_line = destination + 1 if after else destination
         preview.append(f"@@ -{old_line},{len(before)} +{new_line},{len(after)} @@")
         for line in display:
             if reverse and line[0] in "+-":
@@ -318,10 +464,13 @@ def plan_edit(section, content, reverse, *, hunk=None):
         raise ValueError("No change or the result exceeds the 1 MiB editor limit.")
     if (action == "delete" and result) or (action == "create" and content):
         raise ValueError(INVALID)
-    if action == "move_edit":
+    if check_blobs:
         original, updated = (result, content) if reverse else (content, result)
-        if section.blobs != (_blob_id(original), _blob_id(updated)):
-            raise ValueError("The complete file or result differs from the recorded move. Check both paths.")
+        sha256 = section.blobs is not None and len(section.blobs[0]) == 64
+        if section.blobs != (_blob_id(original, sha256=sha256), _blob_id(updated, sha256=sha256)):
+            if action == "move_edit":
+                raise ValueError("The complete file or result differs from the recorded move. Check both paths.")
+            raise ValueError("The complete file or result differs from the recorded diff. Review the current file.")
     revision = hashlib.sha256(content).hexdigest()
     return DiffEdit(path, revision, result, "\n".join(preview), reverse, action, destination_path)
 

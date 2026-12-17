@@ -35,6 +35,28 @@ class ActivityPreviewTests(unittest.TestCase):
             [("diff", "+Supported"), ("plan", "Unstructured tool text")],
         )
 
+    def test_worker_origin_follows_the_update_and_its_write_scope(self):
+        worker = {
+            "role": "tool",
+            "provider": "codex",
+            "parent": "lead",
+            "worker_number": 2,
+            "run": "worker",
+            "read_only": False,
+        }
+        messages = [
+            {"role": "tool", "provider": "codex", "text": "Diff update\n+Lead"},
+            {**worker, "text": "Plan update\nCheck changes"},
+            {**worker, "text": "Diff update\n+Worker"},
+        ]
+        diff, plan, lead = activity_previews(messages, {"codex": {"name": "Codex"}})
+        self.assertEqual(diff.title, "Diff update 2 · Codex · Worker 2")
+        self.assertEqual(diff.writable_run, "worker")
+        self.assertEqual(plan.title, "Plan update 1 · Codex · Worker 2")
+        self.assertEqual(plan.writable_run, "")
+        self.assertEqual(lead.title, "Diff update 1 · Codex")
+        self.assertEqual(lead.writable_run, "")
+
     def test_versioned_plans_keep_explanation_separate_from_steps(self):
         explanation = "Earlier work:\n- [completed] Build\nExplanation\n- [inProgress] Another example"
         messages = [
@@ -184,7 +206,9 @@ class ActivityPreviewTests(unittest.TestCase):
             edit = plan_edit(selected_section(body, 1), content, reverse, hunk=1)
             review = DiffReview(edit, "", "chat", "run", 1, 1)
             written = []
-            dialog = DiffEditDialog(None, reverse, lambda _: review, lambda: written.append)
+            title = "Diff update 1 · Codex · Worker 2"
+            dialog = DiffEditDialog(None, reverse, lambda _: review, lambda: written.append, origin=title)
+            self.assertEqual(dialog.origin.text(), title)
             self.addCleanup(dialog.close)
             dialog.show()
             for _ in range(100):
@@ -203,7 +227,7 @@ class ActivityPreviewTests(unittest.TestCase):
         body = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y"
         review = DiffReview(plan_edit(selected_section(body, 1), b"x\n", False), "", "chat", "run", 1)
         written = []
-        dialog = DiffEditDialog(None, False, lambda _: review, lambda: written.append)
+        dialog = DiffEditDialog(None, False, lambda _: review, lambda: written.append, origin="Diff update 1 · Codex")
         self.addCleanup(dialog.close)
         dialog.show()
         for _ in range(100):
@@ -293,6 +317,123 @@ class ActivityPreviewTests(unittest.TestCase):
         dialog.apply_file.click()
         self.assertEqual(edits[-1], (1, False, None))
 
+    def test_quoted_rename_selector_shows_both_names_and_keeps_raw_diff(self):
+        from test_diff_edit import QUOTED_RENAME
+
+        messages = [{
+            "role": "tool", "provider": "codex", "text": "Diff update\n" + QUOTED_RENAME,
+            "read_only": False, "run": "fixture",
+        }]
+        dialog = ActivityPreviewDialog(activity_previews(messages, {}), None)
+        self.addCleanup(dialog.close)
+        self.assertIn("café notes.txt → après.txt", dialog.files.itemText(1))
+        self.assertIn(r'from "caf\303\251 notes.txt"', dialog.diff.toPlainText())
+
+    def test_deleted_and_empty_file_comparison_reads_only_on_request(self):
+        from test_diff_edit import DELETED_FILE, EMPTY
+
+        deleted_empty = EMPTY.replace("new file", "deleted file").replace("0000000..e69de29", "e69de29..0000000")
+        updates = "Diff update\n" + DELETED_FILE + EMPTY + deleted_empty
+        previews = activity_previews([{"role": "tool", "provider": "codex", "text": updates}], {})
+        reads = []
+
+        def read(path, index, version):
+            reads.append(path)
+            response = Future()
+            if len(reads) == 3:
+                response.set_exception(ValueError("The selected path was not found in the workspace."))
+            else:
+                text = "first\nsecond" if path == "new.txt" else ""
+                response.set_result(WorkspacePage(text, index, 1, (1,)))
+            return response
+
+        dialog = ActivityPreviewDialog(previews, None, read_file=read, check_file=lambda preview: None)
+        self.addCleanup(dialog.close)
+        view = dialog.comparison
+        for index, path in enumerate(("new.txt", "empty b/file", "empty b/file"), 1):
+            dialog.files.setCurrentIndex(index)
+            self.assertFalse(view.isHidden())
+            self.assertTrue(view.side.isHidden())
+            self.assertEqual(view.path.text(), path)
+            self.assertEqual(view.text.toPlainText(), "")
+            self.assertEqual(len(reads), index - 1)
+            view.open_button.click()
+            view._finish()
+            self.assertEqual(reads[-1], path)
+            if index == 1:
+                self.assertEqual(view.text.toPlainText(), "first\nsecond")
+            elif index == 2:
+                self.assertEqual(view.status.text(), "Current file is empty.")
+            else:
+                self.assertIn("not found", view.status.text())
+                self.assertTrue(view.text.isHidden())
+
+        view.select(EMPTY.replace("e69de29", "1234567"))
+        self.assertTrue(view.isHidden())
+        view.select(DELETED_FILE.replace("--- a/new.txt", "--- a/other.txt"))
+        self.assertTrue(view.isHidden())
+
+    def test_move_comparison_requires_explicit_read_for_each_path(self):
+        from test_diff_edit import MOVE_EDIT, QUOTED_MOVE, QUOTED_RENAME
+
+        reads = []
+
+        def read(path, index, version):
+            self.assertEqual((index, version), (0, None))
+            pending = Future()
+            reads.append((path, pending))
+            return pending
+
+        messages = [{"role": "tool", "provider": "codex", "text": "Diff update\n" + QUOTED_MOVE}]
+        dialog = ActivityPreviewDialog(
+            activity_previews(messages, {}), None, read_file=read, check_file=lambda preview: None,
+        )
+        self.addCleanup(dialog.close)
+        dialog.files.setCurrentIndex(1)
+        view = dialog.comparison
+        self.assertFalse(view.side.isHidden())
+        self.assertEqual(view.path.text(), "café notes.txt")
+        self.assertEqual(reads, [])
+        view.open_button.click()
+        view.side.setCurrentIndex(0)
+        self.assertEqual(view.path.text(), "before file.txt")
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(reads[0][0], "café notes.txt")
+        view.open_button.click()
+        self.assertEqual(reads[1][0], "before file.txt")
+        reads[0][1].set_result(WorkspacePage("late", 0, 1, (1,)))
+        view._finish()
+        self.assertEqual(view.text.toPlainText(), "")
+        reads[1][1].set_result(WorkspacePage("original", 0, 2, (2,)))
+        view._finish()
+        self.assertEqual(view.text.toPlainText(), "original")
+        view.side.setCurrentIndex(1)
+        self.assertEqual(view.text.toPlainText(), "")
+        self.assertTrue(view.next_page.isHidden())
+        view.open_button.click()
+        reads[2][1].set_exception(OSError())
+        view._finish()
+        self.assertIn("Could not read", view.status.text())
+        self.assertEqual(len(reads), 3)
+
+        view.side.setCurrentIndex(0)
+        view.select(QUOTED_RENAME)
+        self.assertEqual(view.path.text(), "après.txt")
+        view.select(MOVE_EDIT)
+        self.assertEqual(view.path.text(), "dst.txt")
+        view.select(MOVE_EDIT.replace("+++ b/dst.txt", "+++ b/unexpected"))
+        self.assertTrue(view.isHidden())
+        self.assertEqual(len(reads), 3)
+
+    def test_comparison_decodes_matching_git_headers_with_space_delimiters(self):
+        from test_diff_edit import QUOTED
+
+        self.assertEqual(comparison_path(QUOTED), "café notes.txt")
+        plain = QUOTED.replace('"', '').replace(r"caf\303\251", "plain")
+        self.assertEqual(comparison_path(plain), "plain notes.txt")
+        self.assertIsNone(comparison_path(QUOTED.replace('+++ "b/caf', '+++ "b/other')))
+        self.assertIsNone(comparison_path(QUOTED.replace(r"\303\251", r"\377")))
+
     def test_current_file_requires_matching_workspace_headers(self):
         def section(path):
             return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}"
@@ -319,6 +460,84 @@ class ActivityPreviewTests(unittest.TestCase):
         ):
             with self.subTest(patch=patch):
                 self.assertIsNone(comparison_path(patch))
+
+    def test_comparison_divider_keeps_both_panes_and_the_selected_file(self):
+        patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y"
+        previews = activity_previews([
+            {"role": "tool", "provider": "codex", "text": "Diff update\n" + patch},
+        ], {})
+        read = Future()
+        read.set_result(WorkspacePage("local text", 0, 1, (12,)))
+        dialog = ActivityPreviewDialog(
+            previews, None, read_file=lambda *args: read, check_file=lambda preview: None,
+        )
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.files.setCurrentIndex(1)
+        dialog.comparison.open_button.click()
+        dialog.comparison._finish()
+        self.app.processEvents()
+        dialog.panes.setSizes([1, 500])
+        compact, expanded = dialog.panes.sizes()
+        self.assertGreater(compact, 0)
+        dialog.panes.setSizes([500, 1])
+        diff_size, current_size = dialog.panes.sizes()
+        self.assertGreater(diff_size, compact)
+        self.assertGreater(current_size, 0)
+        self.assertLess(current_size, expanded)
+        self.assertEqual(dialog.files.currentIndex(), 1)
+        self.assertEqual(dialog.comparison.text.toPlainText(), "local text")
+        self.assertEqual(dialog.diff.toPlainText(), patch)
+
+    def test_page_jump_reads_only_the_requested_page_and_checks_the_snapshot(self):
+        patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y"
+        previews = activity_previews([
+            {"role": "tool", "provider": "codex", "text": "Diff update\n" + patch},
+        ], {})
+        requests = []
+
+        def read(path, index, version):
+            pending = Future()
+            requests.append((path, index, version, pending))
+            return pending
+
+        dialog = ActivityPreviewDialog(previews, None, read_file=read, check_file=lambda _: None)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.app.processEvents()
+        dialog.files.setCurrentIndex(1)
+        view = dialog.comparison
+        view.open_button.click()
+        requests[0][-1].set_result(WorkspacePage("first", 0, 90, (42,)))
+        view._finish()
+        self.assertFalse(view.jump.isHidden())
+        for invalid in ("", "0", "-1", "91", "1.5", "4x", "²"):
+            view.jump.setText(invalid)
+            QTest.keyClick(view.jump, Qt.Key.Key_Return)
+            self.assertIn("1 to 90", view.status.text())
+            self.assertEqual(view.text.toPlainText(), "first")
+            self.assertEqual(len(requests), 1)
+
+        view.jump.setText("90")
+        QTest.keyClick(view.jump, Qt.Key.Key_Return)
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[-1][:3], ("a", 89, (42,)))
+        self.assertTrue(view.jump.isHidden())
+        requests[-1][-1].set_result(WorkspacePage("last", 89, 90, (42,)))
+        view._finish()
+        self.assertEqual(view.text.toPlainText(), "last")
+        self.assertEqual(view.jump.text(), "")
+        self.assertFalse(view.next_page.isEnabled())
+
+        view.jump.setText("14")
+        QTest.keyClick(view.jump, Qt.Key.Key_Enter)
+        self.assertEqual(requests[-1][:3], ("a", 13, (42,)))
+        requests[-1][-1].set_exception(ValueError("File changed"))
+        view._finish()
+        self.assertEqual(view.status.text(), "File changed")
+        self.assertEqual(view.text.toPlainText(), "")
+        self.assertTrue(view.jump.isHidden())
 
     def test_file_read_is_explicit_and_late_or_stale_results_are_discarded(self):
         patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y"
