@@ -225,11 +225,7 @@ class ProviderThreadsDialog(QDialog):
             button.hide()
             button.clicked.connect(lambda checked=False, action=operation: self._review_goal(action))
             self.goal_buttons[operation] = button
-        for first, second in (("save_paused", "pause"), ("complete", "clear")):
-            pair = QHBoxLayout()
-            pair.addWidget(self.goal_buttons[first])
-            pair.addWidget(self.goal_buttons[second])
-            controls.addLayout(pair)
+            controls.addWidget(button)
         messages.addLayout(controls)
         self._action_rows = {
             left: (actions, (self.archive_button, self.rename_button)),
