@@ -962,8 +962,16 @@ class AgentsSurfaceTests(unittest.TestCase):
             action.trigger()
             self.assertIn("contact", confirm.call_args.kwargs["opt_in"])
         self.assertFalse(self.backend.inspections)
-        with patch("ui_main.confirm_text", side_effect=lambda *args, **kwargs: chat._open_thread(other)):
+
+        def switch_before_confirming(*args, **kwargs):
+            chat._open_thread(other)
+            return True
+
+        with patch("ui_main.confirm_text", side_effect=switch_before_confirming), patch.object(
+            chat, "_show_error",
+        ) as show_error:
             action.trigger()
+            show_error.assert_called_once_with("The selected workspace or provider changed.")
         self.assertFalse(self.backend.inspections)
         pending = Future()
         with patch("ui_main.confirm_text", return_value=True), patch.object(
