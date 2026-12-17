@@ -22,6 +22,48 @@ func TestTerminalOutputIsPlainBoundedText(t *testing.T) {
 	}
 }
 
+func TestTerminalInteractionRequiresMatchingCommand(t *testing.T) {
+	const raw = `{"threadId":"t1","turnId":"u1","itemId":"i1","processId":"456","stdin":"private-input"}`
+	var output strings.Builder
+	s := &Supervisor{
+		started: true, initialized: true,
+		initialization: InitializationConfig{StableWire: true},
+		lifecycle: lifecycleState{
+			threadID: "t1", turnID: "u1", active: true, itemID: "i1",
+			itemType: "commandExecution", commandProcess: "456",
+		},
+		terminalSink: func(text string) { output.WriteString(text) },
+	}
+	for _, field := range []string{"t1", "u1", "i1", "456"} {
+		wrong := strings.Replace(raw, field, "other", 1)
+		if reason := s.handleNotification(terminalInteraction, []byte(wrong)); reason != DisconnectCorrelationMismatch {
+			t.Fatalf("unmatched %s: %s", field, reason)
+		}
+	}
+	for _, invalid := range []string{
+		strings.Replace(raw, `"private-input"`, "null", 1),
+		strings.Replace(raw, `"private-input"`, `"","stdin":""`, 1),
+		strings.Replace(raw, `,"stdin":"private-input"`, "", 1),
+		strings.Replace(raw, `"456"`, "null", 1),
+	} {
+		if reason := s.handleNotification(terminalInteraction, []byte(invalid)); reason == "" {
+			t.Fatal("accepted ambiguous terminal interaction")
+		}
+	}
+	s.lifecycle.itemType = "fileChange"
+	if reason := s.handleNotification(terminalInteraction, []byte(raw)); reason != DisconnectUnsupportedEvent {
+		t.Fatalf("wrong tool: %s", reason)
+	}
+	s.lifecycle = lifecycleState{threadID: "t1", startPending: true}
+	if reason := s.handleNotification(terminalInteraction, []byte(raw)); reason != "" {
+		t.Fatalf("early input: %s", reason)
+	}
+	queued := s.lifecycle.earlyNotifications
+	if len(queued) != 1 || bytes.Contains(queued[0].raw, []byte("private-input")) || output.Len() != 0 {
+		t.Fatal("input was retained or displayed before confirmation")
+	}
+}
+
 func TestEarlyImageEchoKeepsCorrelationWithoutContent(t *testing.T) {
 	s := newTestSupervisor(t, fakeLauncher{}, testDeadlines())
 	s.initialization.StableWire = true

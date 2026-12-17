@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from backend import DETACHED_REVIEW_CAPABILITIES, PartialStartError, unsupported_saved_settings
+from backend import DETACHED_REVIEW_CAPABILITIES, ImageSendTarget, PartialStartError, SkillReview, unsupported_saved_settings
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
 from ui_summary import confirm_summary
 from ui_activity_preview import ActivityPreviewDialog, activity_previews
@@ -45,7 +45,7 @@ from ui_common import (
 from ui_composer import Composer, _text_dialog, begin_file_read, confirm_text, editor_text, normalize_editor_text
 from ui_file_search import WorkspaceFileSearchDialog
 from ui_find import TranscriptSearch
-from ui_image import ImageSendTarget, confirm_image, confirm_images, load_image, load_images
+from ui_image import confirm_image, confirm_images, load_clipboard_image, load_image, load_images
 from ui_native_fork import NativeForkDialog
 from ui_notifications import ChatNotifications
 from ui_review import CodeReviewDialog, review_scope_text
@@ -208,9 +208,12 @@ class ConversationWindow(AgentsSurface):
         self.fork = menu.addAction("Fork selected text into new draft…", self._fork_selection)
         self.fork_native_thread = menu.addAction("Fork provider thread…", self._fork_provider_thread)
         self.recover_native_fork = menu.addAction("Recover provider fork…", self._recover_provider_fork)
+        self.read_only_action = menu.addAction("Send read-only…", self._send_read_only)
         self.view_terminal = menu.addAction("Command output…", self._open_terminal)
         self.review_updates = menu.addAction("Review plans and diffs…", self._open_activity_previews)
         self.start_review = menu.addAction("Start code review…", self._start_code_review)
+        self.compact_context = menu.addAction("Compact context…", self._compact_context)
+        self.compact_context.setToolTip("Shorten the lead’s context in an idle single-provider chat.")
         menu.addSeparator()
         self.rename = menu.addAction("Rename…", self._rename_thread)
         self.archive = menu.addAction("Archive", self._toggle_archive)
@@ -322,6 +325,7 @@ class ConversationWindow(AgentsSurface):
         context_menu.addAction("Attach text file…", self.composer.attach_file)
         self.find_workspace_file = context_menu.addAction("Find workspace file…", self._open_file_search)
         self.send_image = context_menu.addAction("Send image…", self._send_image)
+        self.clipboard_image = context_menu.addAction("Review clipboard image…", self._review_clipboard_image)
         self.send_skill = context_menu.addAction("Send with skill…", self._open_skill_picker)
         self.context.setMenu(context_menu)
         composer_toolbar.addWidget(self.context)
@@ -356,11 +360,22 @@ class ConversationWindow(AgentsSurface):
             (QKeySequence.StandardKey.New, self._create_thread),
             (QKeySequence("Ctrl+Shift+F"), self._focus_search),
             (QKeySequence("Ctrl+Shift+H"), self._open_workspace_search),
-            (QKeySequence("Ctrl+Return"), self._send),
-            (QKeySequence("Ctrl+Enter"), self._send),
         )
         for sequence, handler in shortcuts:
             shortcut = QShortcut(sequence, self)
+            shortcut.activated.connect(handler)
+
+        # A draft must never be sent while navigating or editing another field.
+        for widget, sequence, handler in (
+            (self.composer, "Ctrl+Return", self._send),
+            (self.composer, "Ctrl+Enter", self._send),
+            (self.sidebar.search, "Return", self._open_search_match),
+            (self.sidebar.search, "Enter", self._open_search_match),
+            (self.sidebar.search, "Escape", self._leave_search),
+        ):
+            shortcut = QShortcut(QKeySequence(sequence), widget)
+            shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+            shortcut.setAutoRepeat(False)
             shortcut.activated.connect(handler)
 
     def showEvent(self, event):
@@ -772,6 +787,7 @@ class ConversationWindow(AgentsSurface):
                 or (section == "threads" and (
                     self._catalog.sections != frozenset(provider.get("inspect", ()))
                     or self._catalog.goal_preview != ProviderThreadsDialog.supports_goal_preview(provider)
+                    or self._catalog.goal_changes != ("goal_changes" in provider.get("capabilities", ()))
                     or self._catalog.paging != ("thread_pages" in provider.get("capabilities", ()))
                     or self._catalog.message_search != ProviderThreadsDialog.supports_message_search(provider)
                     or self._catalog.thread_actions != (
@@ -879,9 +895,24 @@ class ConversationWindow(AgentsSurface):
                     self._close_catalog()
                 return ""
 
+            goal_target = None
+            if "goal_changes" in provider.get("capabilities", ()):
+                try:
+                    goal_target = self.backend.goal_target(lead)
+                except BACKEND_ERRORS:
+                    goal_target = None
+
+            def change_goal(thread, expected, operation, **options):
+                if not self.refresh() or self._catalog is not dialog or self._provider_change_notice():
+                    raise ValueError("The active chat changed or a previous change needs verification.")
+                return self.backend.change_goal(
+                    lead, thread, expected, operation, reviewed_provider=goal_target, confirm_goal=True, **options,
+                )
+
             dialog = ProviderThreadsDialog(
                 provider, self.backend.inspect, self, thread_action=change_thread if callable(action) else None,
-                local_link=local_link, open_link=open_link,
+                local_link=local_link, open_link=open_link, goal_target=goal_target,
+                change_goal=change_goal, workspace=str(self.backend.workspace) if goal_target else "",
             )
             dialog.set_actions_blocked(self._provider_change_notice())
             self._show_catalog(dialog, conversation["id"], lead, section)
@@ -1061,6 +1092,8 @@ class ConversationWindow(AgentsSurface):
         supports_review = self._provider_supports_review(provider)
         self.start_review.setVisible(supports_review)
         self.start_review.setEnabled(self._code_review_context() is not None)
+        self.compact_context.setVisible(self._provider_supports_compaction(provider))
+        self.compact_context.setEnabled(self._compaction_target() is not None)
         self.summarize.setEnabled(
             editable and not live and summary is not None and not summary_blocked and not self._uncertain_action()
             and not conversation.get("native_fork_blocked")
@@ -1121,17 +1154,7 @@ class ConversationWindow(AgentsSurface):
         return selected
 
     def _create_thread(self):
-        if not self._save_draft() or not self._save_model():
-            return
-
-        try:
-            identity = self.backend.create()
-        except BACKEND_ERRORS as error:
-            self._show_error(str(error))
-            return
-
-        self._open_thread(identity)
-        self.composer.setFocus()
+        self._create_draft("")
 
     def _open_terminal(self):
         conversation = self._conversation()
@@ -1307,6 +1330,61 @@ class ConversationWindow(AgentsSurface):
 
     def _refresh_fork_action(self):
         self.fork.setEnabled(bool(self._messages and self.transcript.textCursor().hasSelection()))
+
+    def _provider_supports_compaction(self, provider):
+        return (
+            "compact" in provider.get("capabilities", ())
+            and callable(getattr(self.backend, "compaction_target", None))
+            and callable(getattr(self.backend, "compact", None))
+        )
+
+    def _compaction_target(self):
+        conversation = self._conversation()
+        lead = conversation.get("lead")
+        provider = self._providers.get(lead, {})
+        if (
+            not self._provider_supports_compaction(provider) or provider.get("error")
+            or conversation.get("archived") or conversation.get("both")
+            or self._conversation_has_live_runs(conversation) or self._uncertain_action()
+            or conversation.get("native_fork_blocked") or self._model_dirty
+            or self._pending_focus and self._pending_focus[0] != self.conversation_id
+        ):
+            return None
+        try:
+            target = self.backend.compaction_target(self.conversation_id)
+        except BACKEND_ERRORS as error:
+            self._show_lookup_error(str(error), source="compaction")
+            return None
+        self._clear_error("compaction")
+        if not target or target.route.conversation != self.conversation_id or target.route.provider != lead:
+            return None
+        if not target.route.read_only and (self._snapshot.get("active_writer") or self._snapshot.get("uncertain_writer")):
+            return None
+        return target
+
+    def _compact_context(self):
+        target = self._compaction_target()
+        if target is None or not self.refresh() or target != self._compaction_target():
+            return
+        route = target.route
+        access = "Read-only" if route.read_only else "Workspace write"
+        scope = (
+            f"Chat · {target.title}\nWorkspace · {route.workspace}\n"
+            f"Thread · {route.thread}\nAccess · {access}\n"
+            f"Model · {route.model or 'Provider default'}\n"
+            f"Reasoning · {route.reasoning or 'Provider default'}"
+        )
+        description = (
+            f"{target.provider.name} may make a billable request to shorten the context for future replies. "
+            "Details may be lost or earlier input retained. Your local transcript and draft stay in place. "
+            "A provider error may prevent this thread from resuming."
+        )
+        if not confirm_text(self, "Compact context?", description, scope, "Compact context"):
+            return
+        if not self.refresh() or target != self._compaction_target():
+            self._show_error("The chat or provider changed. Review compaction again.")
+            return
+        self._perform(self.backend.compact, target, confirm_provider=True)
 
     def _provider_supports_native_fork(self, provider):
         return (
@@ -1486,6 +1564,15 @@ class ConversationWindow(AgentsSurface):
         self.sidebar.search.setFocus()
         self.sidebar.search.selectAll()
 
+    def _open_search_match(self):
+        identity = self.sidebar.first_match()
+        if identity and self._open_thread(identity) and self.conversation_id == identity:
+            self.composer.setFocus()
+
+    def _leave_search(self):
+        self.sidebar.search.clear()
+        self.composer.setFocus()
+
     def _open_chat_search(self):
         conversation = self.conversation_id
         if not conversation:
@@ -1551,11 +1638,54 @@ class ConversationWindow(AgentsSurface):
                 raise ValueError("The draft changed while file search was open. Reopen file search to add context.")
             self.composer.append_context(path, text)
 
-        dialog = WorkspaceFileSearchDialog(self, lookup, read_text, add_context)
+        def review_reference(path):
+            check_target()
+            if self.composer.draft_text() != draft or not self._save_draft() or not self._save_model():
+                raise ValueError("Check the draft and settings, then reopen file search.")
+            if not self._check_new_turn_allowed() or self._model_dirty:
+                raise ValueError("Resolve the pending action or settings before sending.")
+            read_only = bool(
+                self._snapshot.get("active_writer") or self._snapshot.get("uncertain_writer")
+                or self._is_read_only_fork(self._conversation())
+            )
+            reviewed = self.backend.file_reference_target(target[0], path, read_only=read_only)
+            if reviewed.draft != draft or reviewed.provider.id != target[1]:
+                raise ValueError("The draft or lead changed. Reopen file search.")
+            if not self._confirm_file_reference(dialog, reviewed):
+                return False
+            check_target()
+            if (
+                self._model_dirty or self.composer.draft_text() != draft or not self._check_new_turn_allowed()
+                or not dialog.has_selected_path(path)
+            ):
+                raise ValueError("The message or selection changed. Review the file reference again.")
+            self.backend.send(target[0], reviewed.prompt, read_only=read_only, expected_file=reviewed)
+            self._clear_dispatched_draft()
+            self.flash.hide()
+            self.refresh()
+            return True
+
+        capabilities = self._providers[target[1]].get("capabilities", ())
+        offer_reference = draft.strip() and "file_reference" in capabilities
+        dialog = WorkspaceFileSearchDialog(
+            self, lookup, read_text, add_context, review_reference if offer_reference else None,
+        )
         self._file_search = dialog
         self._file_search_target = target
         dialog.finished.connect(lambda _: self._file_search_finished(dialog))
         dialog.show()
+
+    @staticmethod
+    def _confirm_file_reference(dialog, target):
+        mode = "read-only" if target.read_only else "workspace write"
+        history = f"Resume thread {target.history.thread}" if target.history.thread else "New thread"
+        description = (
+            f"{target.provider.name} · {mode} · {history}\n"
+            f"Model · {target.model or 'Provider default'} · Reasoning · {target.reasoning or 'Provider default'}\n"
+            "This billable send includes the visible path, without attaching file contents. "
+            "The provider may read the file using its tools. Command output collection stays off for this send."
+        )
+        return confirm_text(dialog, "Review file reference and message", description, target.prompt, "Send with @path")
 
     def _file_search_finished(self, dialog):
         if dialog is self._file_search:
@@ -1670,10 +1800,13 @@ class ConversationWindow(AgentsSurface):
             else "Send to the lead agent (Ctrl+Enter)"
         )
         self.send.setEnabled(ready and not writes_paused)
-        read_only_available = (
-            self.composer.isEnabled() and (writes_paused or read_only_fork) and not lead.get("error")
+        supports_read_only = (
+            self.composer.isEnabled() and not lead.get("error")
             and not conversation.get("native_fork_blocked") and "read_only" in lead.get("capabilities", ())
         )
+        self.read_only_action.setVisible(supports_read_only)
+        self.read_only_action.setEnabled(ready and supports_read_only)
+        read_only_available = supports_read_only and (writes_paused or read_only_fork)
         self.send_read_only.setVisible(read_only_available)
         self.send_read_only.setEnabled(ready and read_only_available)
         capabilities = lead.get("capabilities", ())
@@ -1683,6 +1816,8 @@ class ConversationWindow(AgentsSurface):
         self.send_image.setText("Send images…" if supports_images else "Send image…")
         self.send_image.setVisible(supports_image)
         self.send_image.setEnabled(lead_send_available and supports_image)
+        self.clipboard_image.setVisible(supports_image)
+        self.clipboard_image.setEnabled(lead_send_available and supports_image)
         supports_skill = "skill_input" in capabilities
         self.send_skill.setVisible(supports_skill)
         self.send_skill.setEnabled(lead_send_available and supports_skill)
@@ -1729,12 +1864,33 @@ class ConversationWindow(AgentsSurface):
         )
 
     def _send_read_only(self):
-        if not self.send_read_only.isEnabled():
+        if not self.read_only_action.isEnabled() or not self._save_draft() or not self._save_model():
             return
 
         outbound = self._outbound()
-        provider = provider_name(self._providers, outbound[1])
-        description = f"{provider} will receive the text below in read-only mode. This starts a provider call."
+        capture = self.capture_output.isChecked()
+        try:
+            target = self.backend.read_only_target(outbound[0])
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+        if target.provider.id != outbound[1]:
+            self._show_error("The lead changed. Review the message again.")
+            return
+        route = "New read-only thread"
+        if target.history.thread:
+            route = f"Resume read-only thread · {target.history.thread}"
+        tools = {
+            "workspace_read": "The provider can inspect workspace files.",
+            "disabled": "Provider tools are disabled.",
+        }.get(target.provider.read_only_tools, "Tool access depends on the provider.")
+        description = (
+            f"Send only to {target.provider.name} ({target.provider.id}). This starts a provider call.\n"
+            f"{route}\nModel · {target.model or 'Provider default'}\n"
+            f"Reasoning · {target.reasoning or 'Provider default'}\n"
+            f"Command output · {'Collect for this send' if capture else 'Off'}\n"
+            f"{tools} Regular Send uses a separate writable history."
+        )
         if not confirm_text(self, "Send to lead in read-only mode", description, outbound[2], "Send read-only"):
             return
         if not self.refresh() or not self._check_new_turn_allowed():
@@ -1743,7 +1899,8 @@ class ConversationWindow(AgentsSurface):
         lead = self._providers.get(outbound[1], {})
         if (
             outbound != self._outbound()
-            or not self.composer.isEnabled()
+            or capture != self.capture_output.isChecked()
+            or not self.read_only_action.isEnabled()
             or lead.get("error")
             or "read_only" not in lead.get("capabilities", ())
             or any(run["status"] in LIVE_STATUSES for run in self._runs)
@@ -1751,7 +1908,7 @@ class ConversationWindow(AgentsSurface):
             self._show_error("The draft or provider selection changed. Review the message again.")
             return
 
-        self._submit(outbound, False, read_only=True)
+        self._submit(outbound, False, read_only=True, expected_read_only=target)
 
     def _image_target(self, snapshot, read_only=None, *, require_multiple=False):
         conversation = next(
@@ -1770,6 +1927,7 @@ class ConversationWindow(AgentsSurface):
             or snapshot.get("uncertain_action")
             or conversation.get("archived")
             or conversation.get("native_fork_blocked")
+            or draft != conversation.get("draft", "")
             or not draft.strip()
             or not provider
             or provider.get("error")
@@ -1784,6 +1942,8 @@ class ConversationWindow(AgentsSurface):
         return ImageSendTarget(
             conversation["id"], lead_id, draft, conversation.get("models", {}).get(lead_id, ""),
             conversation.get("reasoning", {}).get(lead_id, ""), read_only,
+            self.backend.review_history(conversation["id"], lead_id, read_only=read_only),
+            self.capture_output.isChecked(),
         ), provider
 
     def _send_image(self):
@@ -1791,8 +1951,12 @@ class ConversationWindow(AgentsSurface):
             provider = self._providers.get(self._conversation().get("lead"), {})
             self._send_image_selection(multiple="images" in provider.get("capabilities", ()))
 
-    def _send_image_selection(self, *, multiple):
-        if not self._save_model() or self._model_dirty:
+    def _review_clipboard_image(self):
+        if self.clipboard_image.isEnabled():
+            self._send_image_selection(multiple=False, clipboard=True)
+
+    def _send_image_selection(self, *, multiple, clipboard=False):
+        if not self._save_model() or self._model_dirty or not self._save_draft():
             return
         try:
             target, provider = self._image_target(self.backend.snapshot(), require_multiple=multiple)
@@ -1800,7 +1964,9 @@ class ConversationWindow(AgentsSurface):
                 raise ValueError("The current lead cannot send the requested images in this chat.")
 
             file_filter = "PNG and JPEG images (*.png *.jpg *.jpeg)"
-            if multiple:
+            if clipboard:
+                attachments = (load_clipboard_image(),)
+            elif multiple:
                 paths, _ = QFileDialog.getOpenFileNames(self, "Choose one to four images", "", file_filter)
                 if not paths:
                     return
@@ -1823,7 +1989,7 @@ class ConversationWindow(AgentsSurface):
                 self.backend.snapshot(), read_only=target.read_only, require_multiple=multiple,
             )
             if current != target or self._model_dirty:
-                raise ValueError("The draft or provider settings changed. Review the image and message again.")
+                raise ValueError("The draft, thread or provider settings changed. Review the image and message again.")
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
@@ -1834,7 +2000,7 @@ class ConversationWindow(AgentsSurface):
         else:
             media = {"images": [attachment.data_url for attachment in attachments]}
         self._submit(
-            outbound, False, read_only=target.read_only, expected_image_route=target.expected_route, **media,
+            outbound, False, read_only=target.read_only, expected_image_route=target, **media,
         )
 
     def _skill_send_target(self, *, read_only=None):
@@ -1870,13 +2036,14 @@ class ConversationWindow(AgentsSurface):
         if not self.refresh() or identity != self.conversation_id:
             return
         target = self._skill_send_target()
-        if target is None or not self._save_model() or self._model_dirty:
+        if target is None or not self._save_model() or self._model_dirty or not self._save_draft():
             return
         target = self._skill_send_target(read_only=target.read_only)
         if target is None:
             return
 
         try:
+            history = self.backend.review_history(target.conversation, target.lead, read_only=target.read_only)
             future = self.backend.inspect(target.lead, "skill_choices")
         except BACKEND_ERRORS:
             self._show_error("Could not load enabled skills. Check the provider setup and try again.")
@@ -1884,14 +2051,14 @@ class ConversationWindow(AgentsSurface):
         dialog = SkillPicker(self, target.provider_name, future)
         self._skill_picker = dialog
         self._skill_target = target
-        dialog.finished.connect(lambda result: self._skill_picker_finished(dialog, result))
+        dialog.finished.connect(lambda result: self._skill_picker_finished(dialog, result, history))
         dialog.show()
 
     def _close_skill_picker(self):
         if self._skill_picker is not None:
             self._skill_picker.reject()
 
-    def _skill_picker_finished(self, dialog, result):
+    def _skill_picker_finished(self, dialog, result, history):
         target = None
         if dialog is self._skill_picker:
             target = self._skill_target
@@ -1901,20 +2068,32 @@ class ConversationWindow(AgentsSurface):
         dialog.selected = None
         dialog.deleteLater()
         if target is not None and selected is not None:
-            self._review_skill_send(target, selected)
+            self._review_skill_send(target, selected, history)
 
-    def _check_skill_target(self, target):
+    def _check_skill_target(self, target, history):
         if not self.refresh() or not self._check_new_turn_allowed():
             return False
         if self._model_dirty or self._skill_send_target(read_only=target.read_only) != target:
             self._show_error("The draft or provider settings changed. Choose the skill and review the message again.")
             return False
+        try:
+            current = self.backend.review_history(target.conversation, target.lead, read_only=target.read_only)
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return False
+        if current != history:
+            self._show_error("Chat history changed. Choose the skill and review the message again.")
+            return False
         return True
 
-    def _review_skill_send(self, target, selected):
-        if not self._check_skill_target(target):
+    def _review_skill_send(self, target, selected, history):
+        if not self._check_skill_target(target, history):
             return
         skill_id, skill_name = selected
+        review = SkillReview(
+            history, target.read_only, target.model, target.reasoning, target.draft, skill_id, skill_name,
+        )
+        thread = f"Resume thread {history.thread}" if history.thread else "New thread"
         mode = "in read-only mode" if target.read_only else "with workspace write access"
         description = (
             f"{target.provider_name} will receive this message with the selected skill {mode}. "
@@ -1924,18 +2103,19 @@ class ConversationWindow(AgentsSurface):
             description += " Your command-output selection stays ready for a later regular send."
         details = (
             f"Skill · {skill_name}\nWorkspace · {target.workspace}\n"
+            f"History · {thread}\n"
             f"Model · {target.model or 'Provider default'}\n"
             f"Reasoning · {target.reasoning or 'Provider default'}\n\n{target.draft}"
         )
         action = "Send read-only with skill" if target.read_only else "Send with skill"
         if not confirm_text(self, "Review skill and message", description, details, action):
             return
-        if not self._check_skill_target(target) or not self._save_draft():
+        if not self._check_skill_target(target, history):
             return
         try:
             self.backend.send(
                 target.conversation, target.draft, skill_id=skill_id, skill_name=skill_name,
-                expected_skill_route=target.expected_route, read_only=target.read_only,
+                expected_skill_route=review, read_only=target.read_only,
             )
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
@@ -1969,6 +2149,23 @@ class ConversationWindow(AgentsSurface):
         ]
         return "\n".join(issue for issue in issues if issue)
 
+    @staticmethod
+    def _comparison_scope(role, target, capture):
+        provider = target.provider
+        route = "New read-only thread"
+        if target.history.thread:
+            route = f"Resume read-only thread · {target.history.thread}"
+        tools = {
+            "workspace_read": "Workspace read access",
+            "disabled": "Tools disabled",
+        }.get(provider.read_only_tools, "Provider-defined read-only tools")
+        output = "Collect for this send" if capture else "Off"
+        return (
+            f"{role} · {provider.id} · {provider.name} · Model {target.model or 'provider default'}"
+            f" · Reasoning {target.reasoning or 'provider default'}\n"
+            f"{route}\n{tools} · Command output · {output}"
+        )
+
     def _broadcast(self):
         if not self.broadcast.isEnabled():
             return
@@ -1983,15 +2180,23 @@ class ConversationWindow(AgentsSurface):
         if not self._save_model() or self._model_dirty:
             return
 
+        if not self._save_draft():
+            return
         targets = self._broadcast_providers()
         outbound = self._outbound()
-        options = "\n".join(
-            f"{name} · Model {model or 'provider default'} · Reasoning {reasoning or 'provider default'}"
-            for _, name, model, reasoning in targets
-        )
+        try:
+            reviewed = self.backend.broadcast_target(identity, capture=self.capture_output.isChecked())
+        except BACKEND_ERRORS as error:
+            self._show_error(str(error))
+            return
+        if reviewed.lead.provider.id != outbound[1]:
+            self._show_error("The lead changed. Review both providers again.")
+            return
         description = (
-            "These providers will each receive the text in read-only mode. This starts two billable calls."
-            f"\n\n{options}"
+            "Both providers receive the text below and use their own read-only history. "
+            "This starts two billable calls.\n\n"
+            f"{self._comparison_scope('Lead', reviewed.lead, reviewed.capture)}\n\n"
+            f"{self._comparison_scope('Peer', reviewed.peer, False)}"
         )
         if not confirm_text(self, "Send to both providers", description, outbound[2], "Send to both"):
             return
@@ -1999,20 +2204,30 @@ class ConversationWindow(AgentsSurface):
         if not self.refresh():
             return
         current_targets = self._broadcast_providers()
-        if outbound != self._outbound() or targets != current_targets or not self.broadcast.isEnabled():
+        if (
+            outbound != self._outbound() or targets != current_targets or not self.broadcast.isEnabled()
+            or reviewed.capture != self.capture_output.isChecked()
+        ):
             issue = self._broadcast_issues(current_targets)
             self._show_error(issue or "The draft or provider selection changed. Review the message again.")
             return
 
-        self._submit(outbound, True)
+        self._submit(outbound, True, expected_broadcast=reviewed)
 
-    def _submit(self, outbound, broadcast, read_only=False, *, image=None, images=None, expected_image_route=None):
+    def _submit(
+        self, outbound, broadcast, read_only=False, *, image=None, images=None,
+        expected_image_route=None, expected_read_only=None, expected_broadcast=None,
+    ):
         conversation_id, lead, prompt, model = outbound
         if not self._check_new_turn_allowed() or not self._save_model():
             return
 
         try:
             send_options = {}
+            if expected_broadcast is not None:
+                send_options["expected_broadcast"] = expected_broadcast
+            if expected_read_only is not None:
+                send_options["expected_read_only"] = expected_read_only
             if self.capture_output.isChecked():
                 if self._capture_target != (conversation_id, lead):
                     self.capture_output.setChecked(False)
@@ -2124,7 +2339,9 @@ class ConversationWindow(AgentsSurface):
             return
 
         self.flash.hide()
-        self._open_thread(identity)
+        if not self._open_thread(identity) or self.conversation_id != identity:
+            self._show_error("The chat was created but could not be opened. Check Chats before creating another.")
+            return
         self.composer.setFocus()
 
     def _review_retention(self):

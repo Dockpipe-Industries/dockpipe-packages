@@ -3,7 +3,7 @@
 from collections import deque
 from concurrent.futures import Future
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import base64
 import binascii
@@ -24,7 +24,7 @@ from terminal_output import TerminalOutput
 from turn import EFFORTS, MAX_INSPECTION_SECONDS, PROVIDER_CHANGES, Turn, confirms_provider_change
 from unsent import UnsentJournal
 from worker_budget import MAX_CHILDREN, MAX_TOKEN_THRESHOLD, WorkerBudget
-from workspace_files import file_option, read_workspace_page, read_workspace_text
+from workspace_files import file_option, read_workspace_page, read_workspace_text, relative_parts
 
 
 CONVERSATION_EDITS = {
@@ -38,7 +38,7 @@ CONVERSATION_EDITS = {
 }
 
 
-UNSENT_SOURCES = {"prompt": "unsent_prompt", "summary": "unsent_summary"}
+UNSENT_SOURCES = {"prompt": "unsent_prompt", "summary": "unsent_summary", "compact": "unsent_compact"}
 MAX_WORKERS = 4
 INSPECTION_CLOSE_SECONDS = 7
 CHAT_CLOSE_SECONDS = 7
@@ -106,6 +106,64 @@ class ReviewHistory:
 
 
 @dataclass(frozen=True)
+class FileReferenceTarget:
+    provider: Provider
+    history: ReviewHistory
+    model: str
+    reasoning: str
+    read_only: bool
+    path: str
+    draft: str = field(repr=False)
+
+    @property
+    def prompt(self):
+        return f"{self.draft}\n\n@{self.path}"
+
+
+@dataclass(frozen=True)
+class SkillReview:
+    history: ReviewHistory
+    read_only: bool
+    model: str
+    reasoning: str
+    draft: str = field(repr=False)
+    skill_id: str = field(repr=False)
+    skill_name: str
+
+
+@dataclass(frozen=True)
+class ImageSendTarget:
+    conversation: str
+    lead: str
+    draft: str = field(repr=False)
+    model: str
+    reasoning: str
+    read_only: bool
+    history: ReviewHistory
+    capture: bool
+
+    @property
+    def expected_route(self):
+        return self.lead, self.model, self.reasoning
+
+
+@dataclass(frozen=True)
+class ReadOnlyTarget:
+    provider: Provider
+    history: ReviewHistory
+    model: str
+    reasoning: str
+
+
+@dataclass(frozen=True)
+class BroadcastTarget:
+    lead: ReadOnlyTarget
+    peer: ReadOnlyTarget
+    capture: bool
+    draft: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class NativeForkTarget:
     conversation: str
     provider: str
@@ -115,6 +173,13 @@ class NativeForkTarget:
     read_only: bool
     workspace: str
     source_run: str = ""
+
+
+@dataclass(frozen=True)
+class CompactionTarget:
+    route: NativeForkTarget
+    provider: Provider
+    title: str
 
 
 @dataclass(frozen=True)
@@ -677,7 +742,7 @@ class Backend(History):
 
         with self.lock:
             provider = self._provider(provider_id)
-            if reviewed_provider is not None and section not in ("mcp_status", "skill_settings"):
+            if reviewed_provider is not None and section not in ("mcp_status", "skill_settings", "thread_goal"):
                 raise ValueError("Unexpected MCP status confirmation.")
             base_section = THREAD_SEARCH_SECTIONS.get(section, section)
             if section == "workspace_files":
@@ -705,6 +770,8 @@ class Backend(History):
                 if section not in provider.capabilities:
                     raise ValueError("This provider does not support account token history.")
             elif section == "thread_goal":
+                if reviewed_provider is not None and reviewed_provider != provider:
+                    raise ValueError("Reopen provider threads to review this goal.")
                 if (
                     section not in provider.capabilities
                     or "thread_messages" not in provider.inspection
@@ -867,6 +934,54 @@ class Backend(History):
         }
         return self._provider_change(provider_id, request, reviewed_provider)
 
+    def goal_target(self, provider_id):
+        with self.lock:
+            provider = self._provider(provider_id)
+            if (
+                not {"goal_changes", "thread_goal"}.issubset(provider.capabilities)
+                or not {"threads", "thread_messages"}.issubset(provider.inspection)
+            ):
+                raise ValueError("This provider cannot change goals.")
+            return provider
+
+    def change_goal(
+        self, provider_id, thread, expected, action, *, reviewed_provider, confirm_goal,
+        objective=None, budget_action="", token_budget=None,
+    ):
+        if confirm_goal is not True or not isinstance(thread, str) or not THREAD_ID.fullmatch(thread):
+            raise ValueError("Confirm the goal change for the selected thread.")
+        if action == "clear":
+            raise ValueError("The provider cannot safely clear only the reviewed goal.")
+        validate_text(expected, 4096)
+        request = {
+            "v": 1, "op": "goal_change", "thread": thread, "expected": expected,
+            "action": action, "confirm_goal": True,
+        }
+        if action == "save_paused":
+            validate_text(objective, 3072)
+            if not objective or objective != objective.strip() or any(
+                char == "\ufffd" or (char not in "\t\n" and unicodedata.category(char) in ("Cc", "Cf"))
+                for char in objective
+            ):
+                raise ValueError("Use a nonempty objective without surrounding spaces or hidden controls.")
+            request["objective"] = objective
+            if budget_action == "set":
+                if type(token_budget) is not int or not 1 <= token_budget < 2 ** 53:
+                    raise ValueError("Enter a positive whole token budget up to 9007199254740991.")
+                request.update(budget_action="set", token_budget=token_budget)
+            elif token_budget is not None:
+                raise ValueError("Select Set to supply a token budget.")
+            elif budget_action == "remove" and expected:
+                request["budget_action"] = "remove"
+            elif budget_action != "":
+                raise ValueError("Select a valid budget change.")
+        elif (
+            action not in ("pause", "complete") or not expected.strip()
+            or objective is not None or budget_action != "" or token_budget is not None
+        ):
+            raise ValueError("Review an existing goal before changing its status.")
+        return self._provider_change(provider_id, request, reviewed_provider)
+
     def _provider_change(self, provider_id, request, reviewed_provider=None):
         skill_change = request["op"] == "skill_setting"
         action = request.get("action", "skill_setting")
@@ -931,7 +1046,10 @@ class Backend(History):
 
         with self.lock:
             provider = self._provider(provider_id)
-            if skill_change:
+            if request["op"] == "goal_change":
+                if self.goal_target(provider_id) != reviewed_provider:
+                    raise ValueError("Reopen provider threads to review this goal.")
+            elif skill_change:
                 if "skill_settings" not in provider.capabilities or provider != reviewed_provider:
                     raise ValueError("Reopen skill settings for this provider.")
             elif (
@@ -1437,6 +1555,28 @@ class Backend(History):
                 raise PartialStartError(f"Could not start {missing}. Check activity before sending again.")
             raise WorkerStartError("No tasks could start. Your draft was retained.")
 
+    def file_reference_target(self, cid, path, *, read_only):
+        """Bind a visible path suffix to the lead and saved draft without opening the file."""
+        relative_parts(path)
+        if path != path.strip() or type(read_only) is not bool:
+            raise ValueError("Choose a workspace path without leading or trailing whitespace.")
+        with self.lock:
+            chat = self.conversation(cid)
+            provider = self._provider(chat["lead"])
+            if not {"workspace_files", "file_reference"}.issubset(provider.capabilities):
+                raise ValueError("The lead does not support file references.")
+            if read_only and "read_only" not in provider.capabilities:
+                raise ValueError("The lead cannot use read-only mode.")
+            if chat["archived"] or not chat["draft"].strip() or self.live(cid):
+                raise ValueError("Enter a message in an idle, unarchived chat.")
+            history = self.review_history(cid, provider.id, read_only=read_only)
+            target = FileReferenceTarget(
+                provider, history, json.loads(chat["models"]).get(provider.id, ""),
+                json.loads(chat["reasoning"]).get(provider.id, ""), read_only, path, chat["draft"],
+            )
+            validate_text(target.prompt)
+            return target
+
     def send(self,
         cid,
         prompt,
@@ -1450,11 +1590,15 @@ class Backend(History):
         capture_output_from=None,
         skill_id=None,
         skill_name=None,
-        expected_skill_route=None):
+        expected_skill_route=None,
+        expected_read_only=None,
+        expected_broadcast=None,
+        expected_file=None):
         """Dispatch text with one image or a copied list of two to four images.
 
         Images are never written to history or restored with a prompt. An optional
-        reviewed (lead, model, reasoning) tuple must still match saved settings.
+        ImageSendTarget binds the saved draft, settings, history and capture
+        choice. Legacy (lead, model, reasoning) tuples check settings alone.
         Multiple images require both image capabilities and share a 512 KiB
         decoded budget; providers and the UI own decoded pixel limits.
         """
@@ -1464,6 +1608,29 @@ class Backend(History):
                 raise ValueError("Use either one image or the multiple-image field.")
             has_images = image is not None or images is not None
             has_skill = any(value is not None for value in (skill_id, skill_name, expected_skill_route))
+            if expected_file is not None:
+                if (
+                    not isinstance(expected_file, FileReferenceTarget) or broadcast or preserve_draft
+                    or has_images or has_skill or capture_output_from is not None or model
+                    or expected_read_only is not None or expected_broadcast is not None
+                    or prompt != expected_file.prompt
+                    or expected_file != self.file_reference_target(cid, expected_file.path, read_only=read_only)
+                ):
+                    raise ValueError("The file reference, draft or route changed. Review the message again.")
+            if expected_broadcast is not None:
+                if (
+                    broadcast is not True or preserve_draft or has_images or has_skill
+                    or prompt != chat["draft"] or (model and model != expected_broadcast.lead.model)
+                    or expected_broadcast != self.broadcast_target(cid, capture=capture_output_from is not None)
+                ):
+                    raise ValueError("The comparison draft, provider settings or threads changed. Review both again.")
+            if expected_read_only is not None:
+                if (
+                    read_only is not True or broadcast or preserve_draft or has_images or has_skill
+                    or prompt != chat["draft"] or expected_read_only != self.read_only_target(cid)
+                    or (model and model != expected_read_only.model)
+                ):
+                    raise ValueError("The read-only draft, settings or thread changed. Review the message again.")
             if has_skill:
                 if not isinstance(skill_id, str) or not SKILL_ID.fullmatch(skill_id) or not skill_name_valid(skill_name):
                     raise ValueError("Select one valid provider skill.")
@@ -1474,7 +1641,14 @@ class Backend(History):
                 saved_model = json.loads(chat["models"]).get(chat["lead"], "")
                 saved_reasoning = json.loads(chat["reasoning"]).get(chat["lead"], "")
                 route = (chat["lead"], saved_model, saved_reasoning)
-                if expected_skill_route != route or (model and model != saved_model) or prompt != chat["draft"]:
+                if isinstance(expected_skill_route, SkillReview):
+                    history = self.review_history(cid, chat["lead"], read_only=read_only)
+                    current = SkillReview(history, read_only, saved_model, saved_reasoning, prompt, skill_id, skill_name)
+                    if current != expected_skill_route:
+                        raise ValueError("The skill or chat history changed. Review the skill selection again.")
+                elif expected_skill_route != route:
+                    raise ValueError("The skill route or draft changed. Review the skill selection again.")
+                if (model and model != saved_model) or prompt != chat["draft"]:
                     raise ValueError("The skill route or draft changed. Review the skill selection again.")
                 selected_at, choices = self._skill_choices.get(chat["lead"], (0, {}))
                 if time.monotonic() - selected_at >= SKILL_CHOICE_SECONDS or choices.get(skill_id) != skill_name:
@@ -1495,7 +1669,17 @@ class Backend(History):
                     saved_model = json.loads(chat["models"]).get(chat["lead"], "")
                     saved_reasoning = json.loads(chat["reasoning"]).get(chat["lead"], "")
                     route = (chat["lead"], saved_model, saved_reasoning)
-                    if expected_image_route != route or (model and model != saved_model):
+                    reviewed = expected_image_route
+                    if isinstance(reviewed, ImageSendTarget):
+                        if (
+                            reviewed.conversation != cid or reviewed.draft != prompt or prompt != chat["draft"]
+                            or reviewed.read_only is not read_only
+                            or reviewed.capture != (capture_output_from is not None)
+                            or reviewed.history != self.review_history(cid, chat["lead"], read_only=read_only)
+                        ):
+                            raise ValueError("The image draft, access or history changed. Review the attachment again.")
+                        reviewed = reviewed.expected_route
+                    if reviewed != route or (model and model != saved_model):
                         raise ValueError("The image route changed. Review the attachment again.")
             elif expected_image_route is not None:
                 raise ValueError("The reviewed image is no longer attached.")
@@ -1534,11 +1718,21 @@ class Backend(History):
                 if provider.id == chat["lead"] and model:
                     chosen = model
                 request = self._request(chat, provider, prompt, chosen, read_only=broadcast or read_only)
+                if isinstance(expected_skill_route, SkillReview):
+                    if request.get("thread", "") != expected_skill_route.history.thread:
+                        raise ValueError("The skill thread changed. Review the skill selection again.")
+                if isinstance(expected_image_route, ImageSendTarget):
+                    if request.get("thread", "") != expected_image_route.history.thread:
+                        raise ValueError("The image thread changed. Review the attachment again.")
                 if not has_skill and "rate_limit_alert" in provider.capabilities:
                     request["rate_limit_alert"] = True
                 if provider.id == capture_output_from:
                     request["terminal_output"] = True
-                if not has_images and not has_skill and not request["read_only"] and not preserve_draft:
+                if expected_file is not None:
+                    if request.get("thread", "") != expected_file.history.thread:
+                        raise ValueError("The file reference thread changed. Review the message again.")
+                    request["file_reference"] = expected_file.path
+                elif not has_images and not has_skill and not request["read_only"] and not preserve_draft:
                     workers = self.worker_options(cid)
                     if workers:
                         request["prompt"] += (
@@ -1580,6 +1774,9 @@ class Backend(History):
             self._start(scheduled, clear_draft_for=clear_draft_for, model_update=model_update)
 
     def native_fork_target(self, conversation_id):
+        return self._native_thread_target(conversation_id, "thread_fork")
+
+    def _native_thread_target(self, conversation_id, capability):
         """Freeze the last successful lead route, including its access mode."""
         with self.lock:
             chat = self.conversation(conversation_id)
@@ -1589,14 +1786,18 @@ class Backend(History):
             ):
                 return None
             provider = self.providers.get(chat["lead"])
-            if not provider or provider.error or not {"resume", "thread_fork"}.issubset(provider.capabilities):
+            if not provider or provider.error or not {"resume", capability}.issubset(provider.capabilities):
                 return None
             latest = self.db.execute("""
                 SELECT id,status,read_only,source FROM runs
                 WHERE conversation=? AND provider=? AND parent=''
+                AND NOT (source='unsent_compact' AND status IN ('failure','cancelled'))
                 ORDER BY rowid DESC LIMIT 1
             """, (conversation_id, provider.id)).fetchone()
-            if not latest or latest["status"] != "success" or latest["source"] not in ("prompt", "summary", "fork"):
+            sources = {"prompt", "summary", "fork", "compact"}
+            if capability == "compact":
+                sources.add("review")
+            if not latest or latest["status"] != "success" or latest["source"] not in sources:
                 return None
             read_only = bool(latest["read_only"])
             if read_only and "read_only" not in provider.capabilities:
@@ -1619,6 +1820,33 @@ class Backend(History):
                 workspace=str(self.workspace),
                 source_run=latest["id"],
             )
+
+    def compaction_target(self, cid):
+        with self.lock:
+            route = self._native_thread_target(cid, "compact")
+            if route is None:
+                return None
+            return CompactionTarget(route, self._provider(route.provider), self.conversation(cid)["title"])
+
+    def compact(self, target, *, confirm_provider):
+        """Submit only the reviewed idle lead thread. Keep the draft and worker budget intact."""
+        if confirm_provider is not True or not isinstance(target, CompactionTarget):
+            raise ValueError("Confirm provider usage before compacting context.")
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            route = target.route
+            if target != self.compaction_target(route.conversation):
+                raise ValueError("The conversation or provider changed. Review compaction again.")
+            self._reserve(1)
+            chat = self.conversation(route.conversation)
+            description = "Compact conversation context"
+            request = self._request(chat, target.provider, description, route.model, read_only=route.read_only)
+            if request.get("thread") != route.thread:
+                raise ValueError("The selected thread is no longer available.")
+            fields = ("v", "thread", "read_only", "state_dir", "model", "reasoning")
+            frame = {key: request[key] for key in fields if key in request}
+            frame.update(op="compact", confirm_provider=True)
+            self._start([self._schedule(route.conversation, target.provider, description, frame, source="compact")])
 
     def fork_thread(self, target, prompt, *, point=None):
         """Start a new conversation using only the reviewed native parent."""
@@ -1682,19 +1910,51 @@ class Backend(History):
         with self.lock:
             return ForkRecovery(self, conversation_id).start()
 
-    def review_history(self, cid, provider):
-        """Identify the local read-only route without starting a provider."""
+    def read_only_target(self, cid):
+        """Bind a single text send to the lead's own read-only history."""
+        with self.lock:
+            chat = self.conversation(cid)
+            return self._read_only_route(chat, self._provider(chat["lead"]))
+
+    def broadcast_target(self, cid, *, capture):
+        """Resolve both histories in dispatch order under the same workspace lock."""
+        with self.lock:
+            chat = self.conversation(cid)
+            targets = self._targets(chat, require_both=True)
+            if len(targets) != 2:
+                raise ValueError("Enable both providers before comparing responses.")
+            lead, peer = targets
+            if capture and "terminal_output" not in lead.capabilities:
+                raise ValueError("The lead cannot collect command output.")
+            return BroadcastTarget(
+                self._read_only_route(chat, lead), self._read_only_route(chat, peer), capture, chat["draft"],
+            )
+
+    def _read_only_route(self, chat, provider):
+        if "read_only" not in provider.capabilities:
+            raise ValueError(f"{provider.name} cannot send in read-only mode.")
+        history = self.review_history(chat["id"], provider.id)
+        if history.thread and "resume" not in provider.capabilities:
+            raise ValueError(f"{provider.name} cannot resume the read-only thread. Start a new chat.")
+        return ReadOnlyTarget(
+            provider, history, json.loads(chat["models"]).get(provider.id, ""),
+            json.loads(chat["reasoning"]).get(provider.id, ""),
+        )
+
+    def review_history(self, cid, provider, *, read_only=True):
+        """Identify one access mode's local history without starting a provider."""
         with self.lock:
             binding = self.db.execute("""
-                SELECT thread FROM threads WHERE conversation=? AND provider=? AND read_only=1
-            """, (cid, provider)).fetchone()
+                SELECT thread FROM threads WHERE conversation=? AND provider=? AND read_only=?
+            """, (cid, provider, read_only)).fetchone()
             if binding and not THREAD_ID.fullmatch(binding["thread"]):
-                raise ValueError("Cannot verify the read-only thread. Start a new chat.")
+                mode = "read-only" if read_only else "writable"
+                raise ValueError(f"Cannot verify the {mode} thread. Start a new chat.")
             latest = self.db.execute("""
                 SELECT id FROM runs
-                WHERE conversation=? AND provider=? AND parent='' AND read_only=1
+                WHERE conversation=? AND provider=? AND parent='' AND read_only=?
                 ORDER BY rowid DESC LIMIT 1
-            """, (cid, provider)).fetchone()
+            """, (cid, provider, read_only)).fetchone()
             return ReviewHistory(
                 conversation=cid,
                 provider=provider,
@@ -1752,14 +2012,14 @@ class Backend(History):
 
     def _live_review(self, cid):
         return self.db.execute("""
-            SELECT 1 FROM runs WHERE conversation=? AND (source='review' OR detached_review=1)
+            SELECT 1 FROM runs WHERE conversation=? AND (source IN ('review','compact') OR detached_review=1)
             AND status IN ('running','approval','question','cancelling') LIMIT 1
         """, (cid,)).fetchone() is not None
 
     def _parent(self, chat):
         row = self.db.execute("""
             SELECT * FROM runs WHERE conversation=? AND provider=? AND parent=''
-            AND source NOT IN ('unsent_prompt', 'unsent_summary', 'review') AND detached_review=0
+            AND source NOT IN ('unsent_prompt', 'unsent_summary', 'review', 'compact', 'unsent_compact') AND detached_review=0
             AND NOT (source='summary' AND status IN ('failure','cancelled'))
             ORDER BY rowid DESC LIMIT 1
         """, (chat["id"], chat["lead"])).fetchone()
@@ -2210,7 +2470,7 @@ class Backend(History):
                 """, (status, source, rid))
                 if event.get("text"):
                     self.append(rid, "system", event["text"])
-                if status == "success" and run["status"] == "running" and source != "fork":
+                if status == "success" and run["status"] == "running" and source not in ("fork", "compact"):
                     self._propose(run)
                 settled_draft = self._recover_unsent_draft(run, source)
                 if settled_draft is not None:
@@ -2431,7 +2691,7 @@ class Backend(History):
         provider = self._provider(run["provider"])
         turn = self.turns.get(run["id"])
         if (
-            run["source"] == "review" or run["detached_review"] or run["status"] != "running"
+            run["source"] in ("review", "compact") or run["detached_review"] or run["status"] != "running"
             or "steer" not in provider.capabilities or not turn or self.storage_failure
         ):
             raise ValueError("Cannot steer this run.")

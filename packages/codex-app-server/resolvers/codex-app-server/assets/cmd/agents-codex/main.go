@@ -34,13 +34,15 @@ type setupResult struct {
 }
 
 type turnPrompt struct {
-	skillID string
-	review  *appserversupervisor.ReviewTarget
-	text    string
-	images  appserversupervisor.InlineImages
+	fileReference string
+	skillID       string
+	review        *appserversupervisor.ReviewTarget
+	text          string
+	images        appserversupervisor.InlineImages
 }
 
 type adapter struct {
+	compact         bool
 	review          bool
 	questionForms   bool
 	start           promptDispatch
@@ -97,12 +99,18 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		return terminal("failure", "Rate limit alerts require an ordinary prompt.")
 	}
 	var prompt turnPrompt
+	if request.FileReference != nil {
+		prompt.fileReference, err = request.selectedFile(line)
+		if err != nil {
+			return terminal("failure", "Invalid Codex file reference.")
+		}
+	}
 	var inspectionRequest appserversupervisor.InspectionRequest
 	var inspectionCursor string
 	switch request.Operation {
 	case "recover_fork":
 		// Closed local recovery frame was validated before any provider work.
-	case "thread_action", "skill_setting":
+	case "thread_action", "skill_setting", "compact", "goal_change":
 		// Validated separately above.
 	case "start":
 		if (request.ForkAttempt != nil || request.ForkPoint != nil) && request.ForkThread == nil {
@@ -127,7 +135,8 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		if err != nil {
 			return terminal("failure", "Codex requires valid inline PNG or JPEG images within the attachment limits.")
 		}
-		prompt = turnPrompt{text: request.Prompt, images: images}
+		prompt.text = request.Prompt
+		prompt.images = images
 		if request.SkillID != nil {
 			prompt.skillID, err = request.selectedSkill(line)
 			if err != nil {
@@ -174,6 +183,9 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	codex, err := codexExecutable()
 	if err != nil {
 		return terminal("failure", err.Error())
+	}
+	if request.Operation == "goal_change" {
+		return applyGoalChange(ctx, scanner, workspace, codex, *request.goalChange)
 	}
 	if request.Operation == "skill_setting" {
 		return applySkillSetting(ctx, scanner, workspace, codex, *request.skillSetting)
@@ -302,11 +314,12 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	}
 	deadlines := appserversupervisor.Deadlines{Startup: 15 * time.Second, Request: providerRequestDeadline, Liveness: 3 * time.Minute, Shutdown: 1500 * time.Millisecond, Kill: 2 * time.Second}
 	initialization := appserversupervisor.InitializationConfig{
-		Review:         request.Review != nil,
-		RateLimitAlert: request.RateLimitAlert,
-		ToolProgress:   true,
-		GoalProgress:   !claim.ReadOnly && request.Review == nil,
-		SchemaVersion:  "v2", RequiredCapabilities: []string{"stableV2"}, ClientName: "dockpipe-agents", ClientVersion: "0.1.0",
+		ManualCompaction: request.Operation == "compact",
+		Review:           request.Review != nil,
+		RateLimitAlert:   request.RateLimitAlert,
+		ToolProgress:     true,
+		GoalProgress:     !claim.ReadOnly && request.Review == nil && request.Operation != "compact",
+		SchemaVersion:    "v2", RequiredCapabilities: []string{"stableV2"}, ClientName: "dockpipe-agents", ClientVersion: "0.1.0",
 		Model: appserversupervisor.PinnedModel, ReasoningEffort: appserversupervisor.PinnedReasoningEffort, StableWire: true,
 	}
 	identity := appserversupervisor.DurableIdentity{RecoveryEvidence: claim.Evidence, ProcessIncarnationID: "process-" + process, ConnectionID: "connection-" + process}
@@ -339,6 +352,7 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 		}
 	}
 	bridge := &adapter{
+		compact:         initialization.ManualCompaction,
 		review:          request.Review != nil,
 		supervisor:      supervisor,
 		policy:          policy,
@@ -458,10 +472,14 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) (result setupRes
 		return a.start.commit()
 	}
 	var turn appserversupervisor.LifecycleReference
-	if reviewParent != nil {
+	if a.compact {
+		turn, err = a.supervisor.StartCompactionWithClaim(ctx, thread, a.policy, beforeWrite)
+	} else if reviewParent != nil {
 		turn, err = a.supervisor.StartDetachedReviewWithClaim(ctx, *reviewParent, a.policy, *prompt.review, beforeWrite)
 	} else if prompt.review != nil {
 		turn, err = a.supervisor.StartReviewWithClaim(ctx, thread, a.policy, *prompt.review, beforeWrite)
+	} else if prompt.fileReference != "" {
+		turn, err = a.supervisor.StartFileReferenceTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.fileReference, beforeWrite)
 	} else if prompt.skillID != "" {
 		turn, err = a.supervisor.StartSkillTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.skillID, beforeWrite)
 	} else {
@@ -588,7 +606,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			approval = event.Approval
 			approvalAnswered = false
 			details := a.supervisor.ApprovalPresentation(approval.Correlation)
-			if prompt.review != nil || cancelRequested || details == "" || !slices.Contains(approval.AllowedDecisions, providersession.DecisionApprove) {
+			if a.compact || prompt.review != nil || cancelRequested || details == "" || !slices.Contains(approval.AllowedDecisions, providersession.DecisionApprove) {
 				automaticDenial = approval
 				approval = nil
 			} else {
@@ -604,7 +622,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			if cancelRequested || completed.Type != "" {
 				return
 			}
-			if prompt.review != nil {
+			if a.compact || prompt.review != nil {
 				requestStop(false)
 				return
 			}
@@ -636,6 +654,10 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 		case event.Summary == "turn_completed" || event.Summary == "turn_failed" || event.Summary == "turn_interrupted" || event.State == providersession.StateCancelled:
 			switch event.Summary {
 			case "turn_completed":
+				if a.compact {
+					completed = terminal("success", "Context compacted.")
+					break
+				}
 				var text string
 				if prompt.review != nil {
 					var confirmed bool
@@ -650,7 +672,9 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				a.output.completeText(text)
 				completed = terminal("success", "")
 			case "turn_failed":
-				if prompt.review != nil {
+				if a.compact {
+					completed = terminal("failure", "Codex could not compact this conversation.")
+				} else if prompt.review != nil {
 					completed = terminal("failure", "Codex could not complete the review.")
 				} else {
 					completed = terminal("failure", "Codex reported a failed turn.")
@@ -728,6 +752,8 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 					completed = terminal("unknown", "The turn outcome could not be confirmed.")
 				case cancelRequested:
 					completed = terminal("cancelled", "")
+				case errors.Is(result.err, appserversupervisor.ErrFileReferenceUnavailable):
+					completed = terminal("failure", "The selected file reference could not be verified. Select the file again.")
 				case errors.Is(result.err, appserversupervisor.ErrSkillUnavailable):
 					completed = terminal("failure", "The selected Codex skill could not be verified. Refresh the skill list before sending.")
 				case errors.Is(result.err, appserversupervisor.ErrImageModelUnsupported):
@@ -744,7 +770,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				requestStop(waitingForAnswerHandoff)
 				continue
 			}
-			if prompt.review != nil {
+			if a.compact || prompt.review != nil {
 				// A reviewed scope cannot be changed mid-turn.
 				continue
 			}
@@ -915,9 +941,9 @@ func (a *adapter) finishBy(active setupResult, completed outputMessage, knownIdl
 	} else if reservationErr != nil {
 		return continuationLost(completed)
 	}
-	// The early thread event is provisional. Confirm the exact review or fork
+	// The early thread event is provisional. Confirm the exact compaction, review or fork
 	// binding only after the verified successor has been published.
-	if (a.review || a.forkParent != "") && active.attempted && completed.Status == "success" {
+	if (a.compact || a.review || a.forkParent != "") && active.attempted && completed.Status == "success" {
 		completed.Thread = active.turn.Session.SessionID
 	}
 	return completed

@@ -22,6 +22,12 @@ time spent waiting for setup. The last second is reserved for shutdown.
 If the turn ID or interruption cannot be confirmed, the outcome remains
 unknown.
 
+The optional `file_reference` start field identifies the exact relative path
+in a visible final `@path` paragraph. The resolver checks the workspace
+path using file metadata and sends one `text_elements` span in UTF-8 byte
+offsets. It leaves the prompt intact, does not read the file or expand a
+path, and grants no additional access. Ordinary prompts stay plain text.
+
 An Agents start request can name a model advertised by Codex, or use the
 provider's advertised default. A request can select any reasoning effort
 advertised for the model, including `none` and `minimal` where available. With no
@@ -105,6 +111,10 @@ a positive provider retry indication appear in chat. Repeated identical
 labels in a turn are suppressed. All events still count against the
 existing error limit and pass through the audit path. The supervisor
 does not start another request or infer the outcome from a notice.
+The transient sign-in reminder accepts an explicit `unauthorized` category
+or a numeric HTTP 401 in a recognized connection, stream or attempt error.
+It does not inspect diagnostic prose, change audit classification, perform
+authentication or relax the idle continuation check.
 
 On the stable wire, `configWarning` and `deprecationNotice` are passive
 process notices. With `ToolProgress`, the first notice of each kind shows
@@ -156,6 +166,25 @@ and reviews, the bridge announces the native thread after writing the
 complete start frame and before publishing turn output. A rejected write
 does not establish a thread binding. A write alone does not prove that
 the turn completed or the thread is safe to resume.
+
+For manual context compaction, use a dedicated request on an existing
+verified idle thread. Ask the user before sending. This action can contact
+the provider, incur usage and retain earlier input. It does not delete chat
+history or guarantee token savings.
+
+```json
+{"v":1,"op":"compact","thread":"<native id>","state_dir":"<absolute state directory>","read_only":false,"confirm_provider":true}
+```
+
+Use the original policy. Optional `model` and `reasoning` must match the
+saved claim. Only cancellation is available during this operation. The
+adapter submits `thread/compact/start` without a prompt and waits for a
+matching compaction item and completed turn. The final success frame
+confirms the thread ID only after saving verified idle state. Check for
+a missing thread ID or a continuation warning before resuming. A failure
+can leave the native thread in a system error state, preventing reuse.
+The CLI can replay a context estimate after compaction. The adapter
+excludes these estimates from model usage receipts.
 
 For a native review, send `read_only: true` and exactly one `review` object
 on the start line. The required `prompt` describes the request in local
@@ -425,6 +454,38 @@ and after `thread/goal/get`. A null goal produces no options. A complete
 preview must fit in one 4,096-byte option. The bridge rejects ambiguous
 or oversized replies and never loads turns, resumes work or alters goals
 during this inspection.
+
+The separate Go supervisor API `ApplyThreadGoalChange` uses the same goals
+feature setting on Codex 0.144.1. A change requires the exact goal preview
+or an empty expectation for creation. It checks the inactive workspace
+thread and compares the current preview before writing. You can save a paused
+objective (up to 3,072 UTF-8 bytes), pause a goal or mark it complete.
+Clearing is disabled because the provider accepts only a thread ID and
+cannot condition deletion on the goal that was reviewed.
+An omitted budget keeps the previous value.
+Removal sends null. A new budget must be positive.
+
+After explicit confirmation, the JSONL bridge accepts one dedicated
+`goal_change` frame with a maximum encoded size of 48 KiB. This example
+creates a paused goal on a verified thread that had no goal at inspection.
+
+```json
+{"v":1,"op":"goal_change","thread":"<thread ID>","action":"save_paused","expected":"","objective":"Review fruit notes","budget_action":"set","token_budget":800,"confirm_goal":true}
+```
+
+For existing goals, use the exact `thread_goal` option text as `expected`.
+Only `save_paused` takes an objective and optional budget controls. Omit
+both budget fields to retain the current limit. For removal, send
+`budget_action` as `remove` without `token_budget`. For `pause` or `complete`,
+omit the objective and both budget fields. An accepted change
+returns a single successful `done` with the matching `thread` and the
+action in `id`. The receipt excludes the objective.
+
+The reply, matching notification, fresh goal read and final workspace
+check must all agree. An uncertain result needs a new inspection before
+any further change. The native API cannot atomically compare and write
+or exclude activity in another app. These operations do not activate
+a goal or resume its conversation.
 
 An explicit `account_tokens` request checks sign-in with `account/read` and
 then calls `account/usage/read` without parameters. This can contact the

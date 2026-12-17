@@ -51,6 +51,85 @@ class ParityTests(unittest.TestCase):
             if row["status"] == "implemented":
                 self.assertTrue(row["anchors"], row["id"])
 
+    def test_experimental_notifications_cannot_be_claimed_as_stable(self):
+        inventory = parity.load_inventory()
+        notification = next(
+            row for row in inventory["protocol"]
+            if row["id"] == "ServerNotification:thread/settings/updated"
+        )
+        notification["status"] = "implemented"
+        self.assertIn(
+            "ServerNotification:thread/settings/updated: experimental notification requires version-gated status",
+            parity.check_notification_gates(inventory),
+        )
+
+    def test_codex_upgrade_requires_notification_gate_review(self):
+        inventory = parity.load_inventory()
+        inventory["reference"]["codex_version"] = "future"
+        self.assertIn(
+            "Review experimental notification gates for this Codex version",
+            parity.check_notification_gates(inventory),
+        )
+
+    def test_method_and_parameter_warnings_require_gates_even_after_digest_update(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            self.make_schema(directory)
+            filename = "ClientRequest.json"
+            path = directory / filename
+            document = json.loads(path.read_text(encoding="utf-8"))
+            branch = document["oneOf"][0]
+            branch["properties"]["params"] = {"$ref": "#/definitions/Example"}
+            for location, label in (
+                (branch, "Deprecated: use another method"),
+                (document["definitions"]["Example"], "EXPERIMENTAL - limited support"),
+                (branch["properties"]["params"], "Experimental. Preview"),
+            ):
+                with self.subTest(label=label):
+                    location["description"] = label
+                    path.write_text(json.dumps(document), encoding="utf-8")
+                    snapshot = parity.SchemaSnapshot.read(directory)
+                    baseline = self.baseline(snapshot)
+                    row = {"schema_file": filename, "operation": "initialize", "status": "missing"}
+                    baseline["protocol"] = [row]
+                    for status in ("missing", "implemented"):
+                        row["status"] = status
+                        changes = parity.compare_schema(snapshot, baseline, "fixture-1")
+                        self.assertEqual(changes, ["ClientRequest.json: initialize requires version-gated status"])
+                    row["status"] = "version-gated"
+                    self.assertEqual(parity.compare_schema(snapshot, baseline, "fixture-1"), [])
+                    del location["description"]
+
+    def test_malformed_parameter_schema_cannot_hide_a_warning(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            self.make_schema(directory)
+            path = directory / "ClientRequest.json"
+            document = json.loads(path.read_text(encoding="utf-8"))
+            for params in (None, {"$ref": 7}, {"description": []}):
+                with self.subTest(params=params):
+                    document["oneOf"][0]["properties"]["params"] = params
+                    path.write_text(json.dumps(document), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "Invalid method"):
+                        parity.SchemaSnapshot.read(directory)
+
+    def test_nested_field_warning_does_not_gate_stable_method(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            self.make_schema(directory)
+            path = directory / "ClientRequest.json"
+            document = json.loads(path.read_text(encoding="utf-8"))
+            branch = document["oneOf"][0]
+            branch["description"] = "List experimental features."
+            branch["properties"]["params"] = {"$ref": "#/definitions/Example"}
+            document["definitions"]["Example"] = {
+                "type": "object",
+                "properties": {"option": {"description": "DEPRECATED: optional field"}},
+            }
+            path.write_text(json.dumps(document), encoding="utf-8")
+            snapshot = parity.SchemaSnapshot.read(directory)
+            self.assertEqual(parity.compare_schema(snapshot, self.baseline(snapshot), "fixture-1"), [])
+
     def test_identical_schema_and_version_pass(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)

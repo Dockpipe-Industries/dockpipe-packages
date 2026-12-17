@@ -143,7 +143,33 @@ class FakeBackend:
         conversation = next(item for item in self.state["conversations"] if item["id"] == conversation_id)
         conversation.update(kwargs)
 
-    def send(self, conversation_id, prompt, model="", broadcast=False, read_only=False):
+    def read_only_target(self, cid):
+        chat = next(item for item in self.state["conversations"] if item["id"] == cid)
+        lead = chat["lead"]
+        provider = next(item for item in self.state["providers"] if item["id"] == lead)
+        return SimpleNamespace(
+            provider=SimpleNamespace(id=lead, name=provider["name"], read_only_tools=""),
+            history=SimpleNamespace(thread=getattr(self, "read_thread", "")),
+            model=chat["models"].get(lead, ""), reasoning=chat["reasoning"].get(lead, ""),
+        )
+
+    def broadcast_target(self, cid, *, capture):
+        lead = self.read_only_target(cid)
+        peer = next(item for item in self.state["providers"] if item["id"] != lead.provider.id)
+        other = SimpleNamespace(
+            provider=SimpleNamespace(id=peer["id"], name=peer["name"], read_only_tools=""),
+            history=SimpleNamespace(thread=getattr(self, "peer_thread", "")), model="", reasoning="",
+        )
+        return SimpleNamespace(lead=lead, peer=other, capture=capture)
+
+    def send(
+        self, conversation_id, prompt, model="", broadcast=False, read_only=False,
+        expected_read_only=None, expected_broadcast=None,
+    ):
+        if expected_broadcast is not None and expected_broadcast != self.broadcast_target(conversation_id, capture=False):
+            raise ValueError("Comparison changed.")
+        if expected_read_only is not None and expected_read_only != self.read_only_target(conversation_id):
+            raise ValueError("Read-only target changed.")
         self.calls.append((conversation_id, prompt, model, broadcast))
         if read_only:
             self.read_only_calls.append(conversation_id)
@@ -263,6 +289,98 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(chat.composer.toPlainText(), "Unsent work")
         self.assertEqual(self.backend.last_prompt(cid), "Already sent")
         self.assertTrue(chat.send.isEnabled())
+
+    def test_keyboard_search_cannot_send_the_current_draft(self):
+        origin = self.backend.create(draft="Private draft")
+        chat = self.show_view("chat", origin)
+        modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+        QTest.keyClick(chat, Qt.Key.Key_F, modifiers)
+        search = chat.sidebar.search
+        self.assertTrue(search.hasFocus())
+        search.setText("No such chat")
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            QTest.keyClick(search, key, Qt.KeyboardModifier.ControlModifier)
+        QTest.keyClick(search, Qt.Key.Key_Return)
+        self.assertEqual(self.backend.calls, [])
+        self.assertEqual(chat.composer.toPlainText(), "Private draft")
+        self.assertTrue(search.hasFocus())
+        QTest.keyClick(search, Qt.Key.Key_Escape)
+        self.assertFalse(search.text())
+        self.assertTrue(chat.composer.hasFocus())
+
+    def test_keyboard_search_opens_first_match_and_preserves_unsaved_input(self):
+        origin = self.backend.create()
+        destination = self.backend.create(draft="Destination draft")
+        self.backend.edit(destination, title="Orchard notes")
+        chat = self.show_view("chat", origin)
+        chat.composer.setPlainText("Keep this draft")
+        chat._focus_search()
+        search = chat.sidebar.search
+        search.setText("orchard")
+        QTest.keyClick(search, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(chat.conversation_id, origin)
+        self.assertEqual(self.backend.calls, [])
+        with patch.object(self.backend, "edit", side_effect=sqlite3.OperationalError("busy")):
+            QTest.keyClick(search, Qt.Key.Key_Return)
+        self.assertEqual(chat.conversation_id, origin)
+        self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
+        self.assertTrue(search.hasFocus())
+        QTest.keyClick(search, Qt.Key.Key_Return)
+        self.assertEqual(chat.conversation_id, destination)
+        self.assertEqual(chat.composer.toPlainText(), "Destination draft")
+        self.assertTrue(chat.composer.hasFocus())
+        self.assertEqual(self.backend.calls, [])
+        self.assertTrue(chat._open_thread(origin))
+        self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
+
+    def test_new_chat_reveals_destination_hidden_by_search(self):
+        origin = self.backend.create(draft="Original draft")
+        self.backend.edit(origin, title="Orchard notes")
+        chat = self.show_view("chat", origin)
+        chat._focus_search()
+        search = chat.sidebar.search
+        search.setText("orchard")
+        chat.refresh()
+        self.assertEqual(search.text(), "orchard")
+        QTest.keyClick(search, Qt.Key.Key_N, Qt.KeyboardModifier.ControlModifier)
+        self.assertNotEqual(chat.conversation_id, origin)
+        self.assertFalse(search.text())
+        self.assertEqual(chat.sidebar.list.currentItem().data(ITEM_DATA), chat.conversation_id)
+        self.assertTrue(chat.composer.hasFocus())
+        self.assertFalse(chat.composer.toPlainText())
+        self.assertEqual(self.backend.calls, [])
+
+    def test_dashboard_link_preserves_matching_filter_and_reveals_hidden_target(self):
+        origin = self.backend.create()
+        destination = self.backend.create()
+        self.backend.edit(destination, title="Orchard notes")
+        chat = self.show_view("chat", origin)
+        search = chat.sidebar.search
+        search.setText("orchard")
+        self.backend.focus(destination)
+        chat.refresh()
+        self.assertEqual(search.text(), "orchard")
+        self.assertEqual(chat.sidebar.list.currentItem().data(ITEM_DATA), destination)
+        self.backend.focus(origin)
+        chat.refresh()
+        self.assertFalse(search.text())
+        self.assertEqual(chat.sidebar.list.currentItem().data(ITEM_DATA), origin)
+
+    def test_new_chat_snapshot_failure_keeps_search_focus_and_original_draft(self):
+        origin = self.backend.create(draft="Original draft")
+        chat = self.show_view("chat", origin)
+        chat._focus_search()
+        search = chat.sidebar.search
+        search.setText("orchard")
+        with patch.object(self.backend, "snapshot", side_effect=sqlite3.OperationalError("busy")):
+            chat._create_draft("Separate draft")
+        self.assertEqual(chat.conversation_id, origin)
+        self.assertEqual(chat.composer.toPlainText(), "Original draft")
+        self.assertEqual(search.text(), "orchard")
+        self.assertTrue(search.hasFocus())
+        self.assertIn("created", chat.flash.text())
+        self.assertEqual(self.backend.state["conversations"][-1]["draft"], "Separate draft")
+        self.assertEqual(self.backend.calls, [])
 
     def test_keyboard_send_and_scoped_draft_restore(self):
         chat = self.show_view("chat")
@@ -413,6 +531,50 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(chat.lead.currentData(), "peer")
         self.assertEqual(self.backend.state["conversations"][0]["models"], {"fake": "unsaved-model"})
 
+    def test_read_only_prompt_and_reply_are_distinct_from_writable_history(self):
+        cid = self.backend.create()
+        self.backend.history[cid] = [
+            {"role": "user", "text": "Inspect", "provider": "fake", "source": "prompt", "read_only": True},
+            {"role": "assistant", "text": "Found", "provider": "fake", "source": "prompt", "read_only": True},
+            {"role": "user", "text": "Change", "provider": "fake", "source": "prompt", "read_only": False},
+        ]
+        chat = self.show_view("chat", cid)
+        text = chat.transcript.toPlainText()
+        self.assertIn("You · To Fake provider · Read-only", text)
+        self.assertIn("Fake provider · Read-only\nFound", text)
+        self.assertIn("You · To Fake provider\nChange", text)
+
+    def test_ordinary_read_only_send_reviews_history_and_rechecks_output_choice(self):
+        cid = self.backend.create(draft="Inspect only")
+        chat = self.show_view("chat", cid)
+        self.assertFalse(chat.read_only_action.isVisible())
+        self.backend.state["providers"][0]["capabilities"].extend(["read_only", "terminal_output"])
+        self.backend.edit(cid, both=True)
+        chat.refresh()
+        self.assertTrue(chat.read_only_action.isVisible())
+        self.assertTrue(chat.read_only_action.isEnabled())
+        self.assertFalse(chat.send_read_only.isVisible())
+
+        def change_capture(*args):
+            chat.capture_output.setChecked(True)
+            return True
+
+        with patch("ui_main.confirm_text", side_effect=change_capture):
+            chat.read_only_action.trigger()
+        self.assertFalse(self.backend.calls)
+        chat.capture_output.setChecked(False)
+        with patch("ui_main.confirm_text", return_value=False) as confirm:
+            chat.read_only_action.trigger()
+        self.assertIn("New read-only thread", confirm.call_args.args[2])
+        self.assertEqual(confirm.call_args.args[3], "Inspect only")
+        self.assertFalse(self.backend.calls)
+        self.backend.read_thread = "existing-thread"
+        with patch("ui_main.confirm_text", return_value=True) as confirm:
+            chat.read_only_action.trigger()
+        self.assertIn("existing-thread", confirm.call_args.args[2])
+        self.assertEqual(self.backend.read_only_calls, [cid])
+        self.assertEqual(self.backend.calls, [(cid, "Inspect only", "", False)])
+
     def test_single_ready_lead_can_send_read_only_while_writes_are_paused(self):
         conversation_id = self.backend.create()
         self.backend.state["providers"] = self.backend.state["providers"][:1]
@@ -471,7 +633,8 @@ class AgentsSurfaceTests(unittest.TestCase):
                 chat._broadcast()
 
         self.assertEqual(chat.composer.toPlainText(), "Unsent prompt")
-        self.assertTrue(chat._draft_pending)
+        self.assertFalse(chat._draft_pending)
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Unsent prompt")
         self.assertIn("Neither provider started", chat.flash.text())
         self.assertTrue(chat._save_draft())
         self.assertEqual(self.backend.state["conversations"][0]["draft"], "Unsent prompt")
@@ -2813,6 +2976,32 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertFalse(chat.send.isEnabled())
         self.assertEqual(self.backend.calls, [])
 
+
+    def test_comparison_reviews_both_threads_and_invalidates_changed_output_choice(self):
+        cid = self.backend.create(draft="Compare notes")
+        self.backend.edit(cid, both=True)
+        self.backend.state["providers"][0]["capabilities"].extend(["read_only", "terminal_output"])
+        self.backend.read_thread = "first-thread"
+        self.backend.peer_thread = "second-thread"
+        chat = self.show_view("chat", cid)
+        chat.capture_output.setChecked(True)
+
+        def change_output(*_):
+            chat.capture_output.setChecked(False)
+            return True
+
+        with patch("ui_main.confirm_text", side_effect=change_output) as confirm:
+            chat._broadcast()
+        description = confirm.call_args.args[2]
+        self.assertIn("first-thread", description)
+        self.assertIn("second-thread", description)
+        self.assertIn("Lead · fake", description)
+        self.assertIn("Peer · peer", description)
+        self.assertIn("Collect for this send", description)
+        self.assertIn("two billable calls", description)
+        self.assertEqual(confirm.call_args.args[3], "Compare notes")
+        self.assertFalse(self.backend.calls)
+        self.assertEqual(chat.composer.draft_text(), "Compare notes")
 
     def test_broadcast_uses_reviewed_prompt_and_aborts_if_it_changes(self):
         conversation_id = self.backend.create()

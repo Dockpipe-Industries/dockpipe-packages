@@ -51,7 +51,32 @@ func (s *Supervisor) handleProviderWarning(raw json.RawMessage) DisconnectReason
 	return s.publishTransientUpdateLocked(TransientActivity{Tool: "Codex thread warning · Details kept private"})
 }
 
-func providerErrorLabel(classification string, repeating bool) string {
+// The stable stream can report a 401 under a transport error, then finish
+// with "other". Use only the structured status for the transient notice.
+// Keep the original category in the lifecycle and audit records.
+func providerHTTPUnauthorized(raw json.RawMessage) bool {
+	var wrapped struct {
+		Info json.RawMessage `json:"codexErrorInfo"`
+	}
+	if json.Unmarshal(raw, &wrapped) != nil {
+		return false
+	}
+	kinds, ok := objectFields(wrapped.Info, "httpConnectionFailed", "responseStreamConnectionFailed",
+		"responseStreamDisconnected", "responseTooManyFailedAttempts")
+	if !ok || len(kinds) != 1 {
+		return false
+	}
+	for _, detail := range kinds {
+		fields, valid := objectFields(detail, "httpStatusCode")
+		return valid && string(fields["httpStatusCode"]) == "401"
+	}
+	return false
+}
+
+func providerErrorLabel(classification string, repeating bool, raw json.RawMessage) string {
+	if providerHTTPUnauthorized(raw) {
+		classification = "unauthorized"
+	}
 	label := "Codex reported an error"
 	switch classification {
 	case "context_window_exceeded":
@@ -65,7 +90,7 @@ func providerErrorLabel(classification string, repeating bool) string {
 	case "internal_server_error":
 		label = "Internal server error"
 	case "unauthorized":
-		label = "Authorization failed"
+		label = "Authorization failed · Check codex login status"
 	case "bad_request":
 		label = "Request rejected"
 	case "sandbox_error":

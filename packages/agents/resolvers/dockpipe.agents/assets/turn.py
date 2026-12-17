@@ -19,7 +19,7 @@ MAX_SECONDS = 30 * 60
 CANCEL_CONFIRM_SECONDS = 6
 # A source adapter can probe its toolchain for 10 seconds and build for 120.
 MAX_INSPECTION_SECONDS = 10 + 120 + 30
-PROVIDER_CHANGES = ("thread_action", "skill_setting")
+PROVIDER_CHANGES = ("thread_action", "skill_setting", "goal_change")
 INSPECTIONS = ("inspect", "recover_fork", *PROVIDER_CHANGES)
 TERMINAL = {"success", "failure", "cancelled", "unknown"}
 _STDOUT_CHUNK_BYTES = 16 * 1024
@@ -289,6 +289,10 @@ def confirms_provider_change(request, result):
     """Match the receipt independently of the provider process exit status."""
     if result.get("type") != "done" or result.get("status") != "success":
         return False
+    if request.get("op") == "goal_change":
+        return result == {
+            "type": "done", "status": "success", "thread": request["thread"], "id": request["action"],
+        }
     if request.get("op") == "skill_setting":
         state = "enabled" if request["enabled"] else "disabled"
         return result == {"type": "done", "status": "success", "id": request["id"], "text": state}
@@ -394,12 +398,12 @@ class Turn:
             if self.writer_shutdown.is_set() or self.completion_received:
                 return False
             operation = message.get("op")
-            if operation == "start" and self.stopping:
+            if operation in ("start", "compact") and self.stopping:
                 self.cancelled_before_launch = True
                 return False
             if operation in INSPECTIONS and self._inspection_stopped_locked():
                 return False
-            if operation == "start" or operation in INSPECTIONS:
+            if operation in ("start", "compact") or operation in INSPECTIONS:
                 self.dispatch_started = True
             return True
 
@@ -438,6 +442,8 @@ class Turn:
 
     def control(self, message):
         with self.lock:
+            if self.request.get("op") == "compact" and (not isinstance(message, dict) or message.get("op") != "cancel"):
+                raise ValueError("Compaction accepts cancellation only.")
             if "review" in self.request and (not isinstance(message, dict) or message.get("op") != "cancel"):
                 raise ValueError("Native reviews accept cancellation only.")
             if self.stopping or self.completion_received or not self.process or self._exited():
@@ -455,7 +461,7 @@ class Turn:
                 return
             self.stopping = True
             self.cancelled_at = time.monotonic()
-            if self.request.get("op") == "start" and not self.dispatch_started:
+            if self.request.get("op") in ("start", "compact") and not self.dispatch_started:
                 # Stop owns writer admission here even if the writer never
                 # runs its first claim. Shutdown proof remains independent.
                 self.cancelled_before_launch = True
@@ -680,6 +686,15 @@ class Turn:
             if size > limit:
                 raise ValueError("Turn exceeded output budget.")
             event = decode(line, self.inspection)
+            if self.request.get("op") == "compact":
+                if event["type"] not in ("thread", "tool", "usage", "done"):
+                    raise ValueError("Unexpected event during context compaction.")
+                if event["type"] == "thread" and (self.received_thread or event["thread"] != self.request["thread"]):
+                    raise ValueError("Unexpected compaction thread.")
+                if event["type"] == "done" and event["status"] == "success" and (
+                    not self.received_thread or event.get("thread") != self.request["thread"]
+                ):
+                    raise ValueError("Context compaction was not confirmed.")
             if event["type"] == "thread":
                 self.received_thread = True
             if event["type"] == "done":

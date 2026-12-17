@@ -330,6 +330,10 @@ func (s *Supervisor) recover(ctx context.Context, request providersession.Recove
 		s.fail(reason)
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
 	}
+	var restoredUsageTurn string
+	if s.initialization.StableWire {
+		restoredUsageTurn = latestUsageTurn(result)
+	}
 	s.mu.Lock()
 	if s.state == providersession.StateDisconnected || s.session != snapshot.Session || s.lifecycle.active || s.lifecycle.pending != nil || s.lifecycle.cancellation != nil || s.lifecycle.selectedPolicyKey != resolved.key {
 		s.mu.Unlock()
@@ -337,11 +341,38 @@ func (s *Supervisor) recover(ctx context.Context, request providersession.Recove
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
 	}
 	s.lifecycle.threadStatus = "idle"
+	s.lifecycle.restoredUsageTurn = restoredUsageTurn
 	s.mu.Unlock()
 	if !s.emitContext(ctx, providersession.StateReady, "recovered_idle", "recovery", "completed") {
 		return LifecycleReference{}, providersession.EffectivePolicySnapshot{}, ErrRecoveryRejected
 	}
 	return s.lifecycleReference(""), effective, nil
+}
+
+// Codex can report prior usage from the last completed turn on resume,
+// including when a later compaction was interrupted.
+func latestUsageTurn(result json.RawMessage) string {
+	var history struct {
+		Thread struct {
+			Turns []struct {
+				ID     string `json:"id"`
+				Status string `json:"status"`
+			} `json:"turns"`
+		} `json:"thread"`
+	}
+	if json.Unmarshal(result, &history) != nil || len(history.Thread.Turns) == 0 {
+		return ""
+	}
+	for index := len(history.Thread.Turns) - 1; index >= 0; index-- {
+		turn := history.Thread.Turns[index]
+		if !validID(turn.ID) || !validTurnTerminal(turn.Status) {
+			return ""
+		}
+		if turn.Status == "completed" {
+			return turn.ID
+		}
+	}
+	return ""
 }
 
 // selectRecoveryPolicy owns the new child until recovery succeeds. Cancellation

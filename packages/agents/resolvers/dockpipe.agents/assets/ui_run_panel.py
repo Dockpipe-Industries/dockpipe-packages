@@ -112,12 +112,18 @@ class RunPanel(QWidget):
             kind = worker_label(run) if run.get("parent") else "Turn"
             if run.get("detached_review"):
                 kind = "Detached review"
+            elif run.get("source") == "unsent_compact":
+                kind = "Unsent context compaction"
+            elif run.get("source") == "compact":
+                kind = "Context compaction"
             elif run.get("source") == "review":
                 kind = "Read-only review"
             elif run.get("source") == "summary":
                 kind = "Worker synthesis"
             elif run.get("source") == "unsent_summary":
                 kind = "Unsent synthesis"
+            elif not run.get("parent") and run.get("read_only") and run.get("source") in ("prompt", "fork"):
+                kind = "Read-only turn"
             values = (
                 f"{name} · {kind}",
                 status_label(run.get("status")),
@@ -183,8 +189,8 @@ class RunPanel(QWidget):
         self.answer_button.setVisible(bool(run.get("question_id")) and status == "question")
         question_fields = run.get("question_fields") or ()
         self.answer_button.setText("Answer questions…" if len(question_fields) > 1 else "Answer question…")
-        review = run.get("source") == "review" or run.get("detached_review")
-        self.steer.setVisible("steer" in capabilities and status == "running" and not review)
+        fixed_scope = run.get("source") in ("review", "compact") or run.get("detached_review")
+        self.steer.setVisible("steer" in capabilities and status == "running" and not fixed_scope)
         self.stop.setVisible(status in STOPPABLE_STATUSES)
         if status == "approval":
             details = "Review the request to see the action and its scope."

@@ -75,13 +75,13 @@ class ActivityList(QTreeWidget):
         item.setText(0, title)
         item.setToolTip(0, title)
 
-    def replace_rows(self, rows):
+    def replace_rows(self, rows, *, select_first=True):
         """Replace changed rows and recover the selected identity when possible."""
         if rows == self._rows:
             return
 
         current = self.currentItem()
-        selected = current.data(0, ITEM_DATA) if current else None
+        selected = current.data(0, ITEM_DATA) if current and current.isSelected() else None
         offset = self.verticalScrollBar().value()
         with QSignalBlocker(self):
             self.clear()
@@ -92,7 +92,7 @@ class ActivityList(QTreeWidget):
                 self.addTopLevelItem(item)
                 if identity == selected:
                     self.setCurrentItem(item)
-            if self.currentItem() is None and self.topLevelItemCount():
+            if select_first and self.currentItem() is None and self.topLevelItemCount():
                 self.setCurrentItem(self.topLevelItem(0))
         self.verticalScrollBar().setValue(offset)
         self._rows = rows
@@ -122,9 +122,10 @@ class DashboardWidget(AgentsSurface):
         if view == "active":
             headings += ("Tokens",)
         self.activity = ActivityList(headings)
+        self._initial_selection = True
         self.activity.setAccessibleName(title)
         self.activity.itemActivated.connect(self._open_item)
-        self.activity.currentItemChanged.connect(self._update_open_button)
+        self.activity.itemSelectionChanged.connect(self._update_open_button)
         root.addWidget(self.activity, 1)
 
         footer = QHBoxLayout()
@@ -173,7 +174,11 @@ class DashboardWidget(AgentsSurface):
             return
 
         rows = self._dashboard_rows(snapshot)
-        self.activity.replace_rows(rows)
+        # Once a destination disappears, require a new choice even after
+        # an empty result or a temporary database error.
+        self.activity.replace_rows(rows, select_first=self._initial_selection)
+        if rows:
+            self._initial_selection = False
         status = self._link_error
         if not status:
             status = self._status_text(snapshot, rows)
@@ -182,6 +187,8 @@ class DashboardWidget(AgentsSurface):
         self._update_open_button()
 
     def _status_text(self, snapshot, rows):
+        if rows and self._selected_item() is None:
+            return "Select a conversation with a click or Space."
         workspace = snapshot.get("workspace")
         if workspace and rows:
             return Path(workspace).name or "Current workspace"
@@ -238,16 +245,31 @@ class DashboardWidget(AgentsSurface):
             return conversation.get("title") or "Untitled conversation"
         return f"Chat {conversation['id'][:8]}"
 
+    def _selected_item(self):
+        # Qt can focus the first row without selecting it when tabbing in.
+        item = self.activity.currentItem()
+        if item is not None and item.isSelected():
+            return item
+        return None
+
     def _update_open_button(self, *_):
-        self.open_button.setEnabled(self.activity.currentItem() is not None)
+        self.open_button.setEnabled(self._selected_item() is not None)
 
     def _open_current(self):
-        item = self.activity.currentItem()
+        item = self._selected_item()
         if item is not None:
             self._open_item(item)
 
     def _open_item(self, item, *_):
+        if not item.isSelected():
+            return
         conversation_id, run_id = item.data(0, ITEM_DATA)
+        # The displayed row can leave this view between timer ticks. Capture
+        # its identity before refresh, which can replace all Qt items.
+        self.refresh()
+        current = self._selected_item()
+        if current is None or current.data(0, ITEM_DATA) != (conversation_id, run_id):
+            return
         try:
             self.backend.focus(conversation_id, run_id)
         except BACKEND_ERRORS as error:

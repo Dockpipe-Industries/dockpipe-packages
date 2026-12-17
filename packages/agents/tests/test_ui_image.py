@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "resolvers" / "dockpipe.agents" / "assets"))
 
 try:
-    from PySide6.QtCore import QTimer
+    from PySide6.QtCore import QMimeData, QTimer
     from PySide6.QtGui import QColor, QImage, QPixmap
     from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLabel, QPlainTextEdit, QTabWidget
 except ModuleNotFoundError as error:
@@ -21,9 +21,9 @@ except ModuleNotFoundError as error:
         raise
     raise unittest.SkipTest("PySide6 is required for Qt surface tests.") from error
 
-from backend import ImageSteerTarget
+from backend import ImageSendTarget, ImageSteerTarget, ReviewHistory
 from test_ui_surfaces import FakeBackend
-from ui_image import ImagePreview, ImageSendTarget, MAX_IMAGE_BYTES, PNG_SIGNATURE, confirm_image, confirm_images, load_image, load_images
+from ui_image import ImagePreview, MAX_IMAGE_BYTES, PNG_SIGNATURE, confirm_image, confirm_images, load_image, load_images
 from ui_main import ConversationWindow
 
 
@@ -74,13 +74,17 @@ class ImageInputTests(unittest.TestCase):
     def test_preview_shows_exact_prompt_and_image_and_defaults_to_cancel(self):
         self.save_image(self.path, "PNG")
         attachment = load_image(self.path)
-        target = ImageSendTarget("chat", "fake", "  Describe this image  ", "", "", True)
+        target = ImageSendTarget(
+            "chat", "fake", "  Describe this image  ", "", "", True,
+            ReviewHistory("chat", "fake", "existing-thread", "run"), True,
+        )
         seen = []
 
         def inspect_dialog():
             dialog = self.app.activeModalWidget()
             try:
                 labels = dialog.findChildren(QLabel)
+                seen.extend(label.text() for label in labels if "Resume thread" in label.text())
                 preview = next(label for label in labels if label.accessibleName() == "Image to send")
                 mode = next(label.text() for label in labels if "will receive" in label.text())
                 editor = dialog.findChild(QPlainTextEdit)
@@ -92,6 +96,7 @@ class ImageInputTests(unittest.TestCase):
 
         QTimer.singleShot(0, inspect_dialog)
         self.assertFalse(confirm_image(None, attachment, target, "Fake provider"))
+        self.assertEqual(seen.pop(0), "Resume thread existing-thread · Collect command output")
         self.assertEqual(seen, [(
             "Fake provider will receive this image and message in read-only mode. This starts a provider call.",
             "  Describe this image  ", False, True,
@@ -128,6 +133,7 @@ class ImageInputTests(unittest.TestCase):
         if multiple:
             backend.state["providers"][0]["capabilities"].append("images")
         cid = backend.create()
+        backend.review_history = Mock(return_value=ReviewHistory(cid, "fake", "", ""))
         backend.edit(cid, models={"fake": "review-model"}, reasoning={"fake": "medium"})
         chat = ConversationWindow(backend, cid)
         self.addCleanup(chat.close)
@@ -159,6 +165,93 @@ class ImageInputTests(unittest.TestCase):
         self.assertEqual(chat.composer.toPlainText(), "Keep the draft")
         self.assertEqual(backend.calls, [])
 
+    def test_clipboard_requires_capability_prompt_and_explicit_action(self):
+        with patch("ui_image.QApplication") as application:
+            unavailable, _, _ = self.make_chat(image=False)
+            unavailable.composer.setPlainText("Describe")
+            self.assertFalse(unavailable.clipboard_image.isVisible())
+            chat, _, _ = self.make_chat()
+            self.assertFalse(chat.clipboard_image.isEnabled())
+            chat.composer.setPlainText("Describe")
+            chat.refresh()
+            self.assertTrue(chat.clipboard_image.isEnabled())
+            application.clipboard.assert_not_called()
+
+    def test_clipboard_rejects_nonimages_oversize_and_invalid_data_without_dispatch(self):
+        chat, backend, _ = self.make_chat()
+        chat.composer.setPlainText("Keep this draft")
+        with (
+            patch("ui_image.QApplication") as application,
+            patch("ui_main.confirm_image") as confirm,
+            patch.object(backend, "send") as send,
+        ):
+            for kind, data in (
+                ("text/uri-list", b"file:///private/test.png"),
+                ("text/plain", b"data:image/png;base64,AAAA"),
+                ("image/png", b"x" * (MAX_IMAGE_BYTES + 1)),
+                ("image/jpeg", b"not an image"),
+            ):
+                with self.subTest(kind=kind):
+                    mime = QMimeData()
+                    mime.setData(kind, data)
+                    application.clipboard.return_value.mimeData.return_value = mime
+                    chat.clipboard_image.trigger()
+                    self.assertTrue(chat.flash.text())
+                    self.assertEqual(chat.composer.draft_text(), "Keep this draft")
+            confirm.assert_not_called()
+            send.assert_not_called()
+
+    def test_clipboard_image_is_sanitized_once_and_bound_to_reviewed_history(self):
+        chat, backend, cid = self.make_chat(multiple=True)
+        chat.composer.setPlainText("Describe the screenshot")
+        mime = QMimeData()
+        mime.setData("image/png", self.path.read_bytes())
+        mime.setText("Unrelated private text")
+        expected = load_image(self.path)
+
+        def review(parent, attachment, target, provider):
+            self.assertEqual(attachment, expected)
+            self.assertNotIn(b"private source metadata", attachment.data)
+            self.assertEqual(target.draft, "Describe the screenshot")
+            mime.clear()
+            return True
+
+        with (
+            patch("ui_image.QApplication") as application,
+            patch("ui_main.confirm_image", side_effect=review),
+            patch.object(backend, "send") as send,
+        ):
+            application.clipboard.return_value.mimeData.return_value = mime
+            chat.clipboard_image.trigger()
+            application.clipboard.assert_called_once()
+        send.assert_called_once_with(
+            cid, "Describe the screenshot", model="review-model", broadcast=False, read_only=False,
+            image=expected.data_url, expected_image_route=self.reviewed_target(cid, "Describe the screenshot"),
+        )
+
+    def test_clipboard_cancel_or_changed_thread_keeps_jpeg_unsent(self):
+        chat, backend, cid = self.make_chat()
+        self.save_image(self.path, "JPEG")
+        mime = QMimeData()
+        mime.setData("image/jpeg", self.path.read_bytes())
+        chat.composer.setPlainText("Hold this message")
+
+        def change_thread(parent, attachment, target, provider):
+            self.assertEqual(attachment.media_subtype, "jpeg")
+            backend.review_history.return_value = ReviewHistory(cid, "fake", "other", "")
+            return True
+
+        with patch("ui_image.QApplication") as application, patch.object(backend, "send") as send:
+            application.clipboard.return_value.mimeData.return_value = mime
+            with patch("ui_main.confirm_image", return_value=False) as confirm:
+                chat.clipboard_image.trigger()
+                confirm.assert_called_once()
+            with patch("ui_main.confirm_image", side_effect=change_thread):
+                chat.clipboard_image.trigger()
+            send.assert_not_called()
+            self.assertIn("changed", chat.flash.text())
+            self.assertEqual(chat.composer.draft_text(), "Hold this message")
+
     def test_only_image_capable_lead_offers_action_for_nonempty_draft(self):
         chat, _, _ = self.make_chat(image=False)
         chat.composer.setPlainText("Describe this image")
@@ -167,6 +260,11 @@ class ImageInputTests(unittest.TestCase):
         supported, _, _ = self.make_chat()
         self.assertTrue(supported.send_image.isVisible())
         self.assertFalse(supported.send_image.isEnabled())
+
+    def reviewed_target(self, cid, draft):
+        return ImageSendTarget(
+            cid, "fake", draft, "review-model", "medium", False, ReviewHistory(cid, "fake", "", ""), False,
+        )
 
     def test_confirmation_sends_the_reviewed_bytes_even_if_path_changes(self):
         chat, backend, cid = self.make_chat()
@@ -193,7 +291,7 @@ class ImageInputTests(unittest.TestCase):
 
         send.assert_called_once_with(
             cid, "  Describe this image  ", model="review-model", broadcast=False, read_only=False,
-            image=observed[0], expected_image_route=("fake", "review-model", "medium"),
+            image=observed[0], expected_image_route=self.reviewed_target(cid, "  Describe this image  "),
         )
         payload = base64.b64decode(observed[0].split(",", 1)[1], validate=True)
         self.assertTrue(payload.startswith(PNG_SIGNATURE))
@@ -220,6 +318,32 @@ class ImageInputTests(unittest.TestCase):
 
         self.assertEqual(chat.composer.toPlainText(), "Keep this draft")
         self.assertIn("settings changed", chat.flash.text())
+
+    def test_review_blocks_changed_history_capture_or_saved_draft(self):
+        for change in ("thread", "run", "capture", "draft"):
+            with self.subTest(change=change):
+                chat, backend, cid = self.make_chat()
+                chat.composer.setPlainText("Describe the image")
+
+                def change_during_review(*_):
+                    if change == "thread":
+                        backend.review_history.return_value = ReviewHistory(cid, "fake", "new-thread", "")
+                    elif change == "run":
+                        backend.review_history.return_value = ReviewHistory(cid, "fake", "", "new-run")
+                    elif change == "capture":
+                        chat.capture_output.setChecked(True)
+                    else:
+                        backend.edit(cid, draft="Changed elsewhere")
+                    return True
+
+                with (
+                    patch("ui_main.QFileDialog.getOpenFileName", return_value=(str(self.path), "")),
+                    patch("ui_main.confirm_image", side_effect=change_during_review),
+                    patch.object(backend, "send") as send,
+                ):
+                    chat.send_image.trigger()
+                send.assert_not_called()
+                self.assertIn("changed", chat.flash.text())
 
     def test_read_only_review_stays_read_only_if_writer_finishes(self):
         chat, backend, cid = self.make_chat()
@@ -299,7 +423,10 @@ class ImageInputTests(unittest.TestCase):
         jpeg_path = self.path.with_suffix(".jpg")
         self.save_image(jpeg_path, "JPEG")
         attachments = load_images([jpeg_path, self.path])
-        target = ImageSendTarget("chat", "fake", "Compare the images", "", "", False)
+        target = ImageSendTarget(
+            "chat", "fake", "Compare the images", "", "", False,
+            ReviewHistory("chat", "fake", "", ""), False,
+        )
         reviewed = []
 
         def inspect_dialog():
@@ -349,7 +476,7 @@ class ImageInputTests(unittest.TestCase):
         self.assertTrue(reviewed[1].startswith("data:image/png;"))
         send.assert_called_once_with(
             cid, "Describe these images", model="review-model", broadcast=False, read_only=False,
-            images=reviewed, expected_image_route=("fake", "review-model", "medium"),
+            images=reviewed, expected_image_route=self.reviewed_target(cid, "Describe these images"),
         )
 
         chat.composer.setPlainText("Describe this image")
@@ -361,7 +488,7 @@ class ImageInputTests(unittest.TestCase):
             chat.send_image.trigger()
         send.assert_called_once_with(
             cid, "Describe this image", model="review-model", broadcast=False, read_only=False,
-            image=reviewed[0], expected_image_route=("fake", "review-model", "medium"),
+            image=reviewed[0], expected_image_route=self.reviewed_target(cid, "Describe this image"),
         )
 
     def test_multi_review_cancels_and_rechecks_capability_without_clearing_draft(self):

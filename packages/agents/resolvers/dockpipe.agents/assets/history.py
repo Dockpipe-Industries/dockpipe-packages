@@ -445,7 +445,7 @@ class History:
             # Seek directly to the exclusive cursor. A nullable OR predicate
             # forces SQLite to scan newer pages before reaching this one.
             query = f"""
-                SELECT sequence, role, provider, text, run, parent, {WORKER_NUMBER},
+                SELECT sequence, role, provider, text, run, parent, read_only, {WORKER_NUMBER},
                        CASE WHEN detached_review=1 THEN 'review' ELSE source END AS source
                 FROM messages INDEXED BY transcript_page CROSS JOIN runs AS r ON r.id=messages.run
                 WHERE transcript=? AND r.conversation=messages.transcript

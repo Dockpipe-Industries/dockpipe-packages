@@ -67,6 +67,20 @@ def event(value):
 
 
 event({"type": "system", "subtype": "init", "session_id": "native-session-123"})
+if scenario in ("auth_error", "api_error", "conflicting_error"):
+    event({
+        "type": "assistant",
+        "error": "authentication_failed" if scenario == "auth_error" else "unknown_error",
+        "message": {"model": "<synthetic>", "content": [
+            {"type": "text", "text": "private provider diagnostic"},
+            {"type": "tool_use", "id": "not-a-tool", "name": "Read"},
+        ]},
+    })
+    event({
+        "type": "result", "subtype": "success", "is_error": scenario != "conflicting_error",
+        "result": "private provider diagnostic", "usage": {"input_tokens": 4, "output_tokens": 1},
+    })
+    sys.exit(0 if scenario == "conflicting_error" else 1)
 event({"type": "stream_event", "event": {
     "type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hello"},
 }})

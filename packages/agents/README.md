@@ -34,6 +34,9 @@ Opening a page does not start either provider.
 ## Use the desktop
 
 Select **Agents** in the sidebar, choose **Actions → Open chat**, then **New**.
+When no window is registered, the page shows **Choose Actions → Open chat**
+as a reminder. Use the **Actions** menu above the list to open the window.
+The reminder does not indicate whether a provider is configured.
 On Linux/X11, leaving Agents can move chat into a separate window where
 the transcript and draft remain visible. Select **Agents** again in the
 same workspace to return to the open chat.
@@ -146,7 +149,9 @@ include other workspaces and never feed worker thresholds or chat history.
 
 To use a skill, write a message and choose **Context → Send with skill…**.
 Choose an enabled skill, then review the provider, access mode, workspace,
-model, reasoning and exact message. Cancel to keep the draft without sending.
+new or resumed thread, model, reasoning and exact message. If a different
+thread or a newer turn appears in that history, choose the skill again.
+Cancel to keep the draft without sending.
 Confirm to send to the lead only. This action leaves command-output capture
 for a later regular send. The transcript records the selected name. Sending
 again does not automatically attach the skill. The provider can retain prior
@@ -232,6 +237,17 @@ elapsed seconds and last update. Select **View goal** again to refresh.
 The lookup neither resumes the thread nor changes its goal. A missing goal
 has a separate message from an unavailable preview.
 
+For providers with goal editing enabled, use **View goal** from the
+unarchived title list. Choose **Create goal** or **Edit** to save a paused
+objective and optionally set or remove a token budget. Existing goals also
+offer **Pause** and **Complete**. Agents cannot safely clear a goal because
+the provider can delete a replacement goal on the same thread.
+Review the thread and current
+goal before confirming. Close other clients first. The provider rechecks
+the snapshot before writing but cannot prevent concurrent updates.
+These changes never activate a goal or send a prompt. If confirmation
+fails, read the goal again before considering another change.
+
 During a writable Codex turn, **Provider goal** in the transcript shows
 reported status changes. Repeated updates with the same status appear
 once. A clear appears only after a goal was reported in that turn. These
@@ -251,10 +267,25 @@ attempt. Repeated error labels appear once until the category or retry
 status changes. Wait for the turn result before deciding whether to send again.
 Agents does not resubmit the prompt.
 
+**Authorization failed** indicates that Codex reported an authorization
+error or a structured HTTP 401. After the turn ends, check `codex login status`
+in a terminal. If Codex could not save the continuation, inspect the
+original thread before using **Copy last prompt to new draft**. During a
+comparison the other provider may already have answered.
+
 **Compacting context** and **Context compacted** show when Codex shortens
 the context it uses for the conversation. The local transcript stays in
 place. An older provider may report only completion. These notices do not
 start another request or confirm that the current reply finished.
+
+To shorten context manually, choose **Chat options → Compact context…**
+after a successful Codex turn in an idle single-provider conversation.
+Check the chat, thread, access mode and model before confirming. This can
+make a billable request and lose details while retaining earlier input.
+It preserves the local transcript and unsent draft. Stop is available
+during the request. A provider error may prevent resuming that thread.
+If continuation cannot be verified, check the original conversation before
+starting another chat.
 
 When the provider supports thread changes, use **Titles** to select an
 active thread and choose **Rename…** or **Archive with descendants…**. Turn on **Archived
@@ -291,6 +322,13 @@ for review. Cancel the loading dialog to discard the result immediately.
 If a filesystem is slow, another attachment must wait until the previous
 read returns. Confirming the preview adds the text to the draft.
 
+To send a file reference, first type your message. Open **Context → Find
+workspace file**, search and select a file, then choose **Review send with
+@path…** on a supporting lead. Confirm the thread, access, message and
+relative path. This sends to the lead only. The provider can use its tools
+to read the file. No file contents are attached. Restoring the prompt
+restores the visible path as plain text without a new reference.
+
 With a compatible lead, open **Context → Find workspace file**. Enter part
 of a file name and choose **Search**. Codex ranks fuzzy matches from the
 current workspace. The list shows up to 64 relative paths. Search results
@@ -305,11 +343,21 @@ PNG or JPEG files. Leads that accept only one file show **Send image**.
 Each image can be up to 4096 × 4096 pixels. All images together must fit
 within 16,777,216 pixels and 512 KiB, both before and after preparation.
 Agents re-encodes the pixels and shows the prepared images in send order.
-Select each numbered tab to review its image. Verify the message and
-destination before sending. The selected model must accept images. Only
+Select each numbered tab to review its image. Verify the message, access,
+new or resumed thread and command output choice before sending. A changed
+saved draft, provider setting or thread history requires a fresh review.
+The selected model must accept images. Only
 the lead receives the attachments. Local history retains the text prompt and
 an attachment notice. Restoring the prompt restores text alone. The provider
 may retain the images as part of its native thread.
+
+For a copied screenshot, type your message and choose **Context → Review
+clipboard image…**. This reads one image when you choose the action. The
+clipboard must offer PNG or JPEG data, with PNG preferred. The same size
+limits and review apply. Check the preview before sending. Copying something
+else during review leaves the preview unchanged. Cancel and reopen to use
+the new image. Clipboard text, links and file paths are ignored by this
+action. If the format is unavailable, use the file picker.
 
 To send images to an active turn or worker, select it in **Activity** and
 choose **Steer…**. Enter instructions, check **Include images with these
@@ -337,6 +385,9 @@ of text per run plus a truncation notice. Clear the current chat's output in
 the viewer or exit Agents to clear all previews. Clearing also discards
 later preview events from those runs. It cannot stop an already requested
 provider stream.
+For Codex, **Waiting for command** indicates a background poll and
+**Provider sent input** marks a nonempty terminal interaction. The markers
+omit input and process IDs. Command output may still echo input.
 The viewer sends no commands. A provider can independently include command
 results in its transcript or assistant messages.
 
@@ -399,8 +450,15 @@ bytes. A plan can have 1 to 30 steps. If the draft, lead or plan changes
 while you edit, reopen the preview. Review the proposal and recipient
 before sending. Codex retains the original progress until it issues an update.
 
-Send with Ctrl+Enter, search the current
-transcript page with Ctrl+F and search thread names with Ctrl+Shift+F.
+Use Ctrl+Enter in the composer to send. The shortcut is inactive in search
+and other fields. Use Ctrl+Shift+F to search chats by title or provider.
+With a nonempty filter, press Enter to open the first visible match and
+focus the composer. Escape clears the filter and returns to the composer.
+Choose **New** or use the system New shortcut (Ctrl+N on Linux) to start
+a chat. Switching chats clears the filter only if it hides the destination.
+If a new chat was saved but could not be opened, check Chats before
+creating another. The previous draft stays in its original chat.
+Use Ctrl+F to search the current transcript page.
 Select text in the transcript to hold your reading position while replies
 stream in. **Chat options → Jump to latest message** (Ctrl+Alt+End) clears
 the selection and resumes following replies. Your search and draft stay in
@@ -450,6 +508,12 @@ verifies window ownership. Other platforms use standalone Qt windows. A dashboar
 selection queues the exact conversation and run for chat to pick up when visible.
 One instance of each view is allowed per workspace. Chat titles are hidden in
 dashboard lists by default.
+
+If the selected row disappears or the dashboard cannot read local activity,
+**Open conversation** stays disabled until you select a row again. Click a
+row or focus it and press Space, then press Enter to open it. The widget
+rechecks that the same conversation and task still appear in that view
+before queuing a link. Opening a link never answers a pending request.
 
 ### Close Agents before removal
 
@@ -531,10 +595,22 @@ are outside its scope. When session observation is unavailable, including on
 Windows and macOS, verify shutdown manually before releasing a writer.
 Read-only comparisons remain available.
 
+For a single read-only text prompt, select **Chat options → Send read-only**
+when your lead supports it. The confirmation identifies the provider, model,
+reasoning effort, command output choice and read-only thread. Only the lead
+receives this prompt, even with multiple providers enabled. It can resume
+the lead’s read-only history from a comparison or review. Regular **Send**
+continues the separate writable history. The read-only choice applies once.
+A changed thread, provider, draft or settings requires another review.
+
 **Enable multiple providers** allows individually reviewed workers from any
 available provider with read-only support. **Send to both** requires exactly
 two available providers and starts two billable read-only turns after a preview. Each provider
 has a separate read-only thread so it cannot inherit a writable conversation.
+Review the lead and peer, their models and reasoning settings, tool access
+and each new or resumed thread. Command output collection applies only to
+the lead. Agents rechecks both routes, the saved draft and the capture
+choice before starting either call. If a route changed, review both again.
 A missing provider never causes automatic failover. A thread that cannot be
 verified may require a fresh conversation. An unknown outcome is never replayed.
 
@@ -656,6 +732,16 @@ same name for providers with a thread list and message previews. Pass one
 one plain-text option with the same ID and up to 4,096 UTF-8 bytes, or no
 options when the thread has no goal.
 
+The optional `goal_changes` capability requires `thread_goal`, `threads`
+and `thread_messages`. A confirmed `goal_change` supplies the selected
+`thread`, exact preview in `expected` (empty for creation), `confirm_goal: true`
+and an `action` of `pause`, `complete` or `save_paused`. Only
+`save_paused` supplies an `objective` (up to 3,072 UTF-8 bytes). Omit
+`budget_action` to preserve the budget, use `remove` for an existing goal
+or `set` with an integer `token_budget` between 1 and 9007199254740991.
+Success requires exactly a done event with status success, the same thread
+and the action as its id, followed by verified provider shutdown.
+
 The optional `account_tokens` capability enables the inspection section of
 the same name without extending the legacy `inspect` list. For either an
 `account_tokens` or `usage` lookup, include the date, window or other context
@@ -708,6 +794,12 @@ a sequential `id` from `file-1` through `file-64` and a workspace-relative
 Exclude absolute paths, empty components, dot and parent components,
 backslashes, colons, controls and directional marks. Return names only.
 The chat host handles explicit preview and draft insertion separately.
+
+With both `file_reference` and `workspace_files`, a single lead start can
+include `file_reference` equal to the relative path at the end of the
+reviewed prompt after two newlines and an @ sign. The reference is sent
+as text with a span. No local file data is passed. This mode excludes
+images, skills, terminal output collection, worker instructions and broadcast.
 
 For `threads` and `archived_threads`, the optional single-line `search`
 string filters titles in the workspace and is limited to 256 UTF-8 bytes.

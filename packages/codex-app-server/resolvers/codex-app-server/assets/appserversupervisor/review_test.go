@@ -432,6 +432,13 @@ func startReadOnlyReviewFixture(t *testing.T, sink func(TransientActivity)) (
 ) {
 	t.Helper()
 	s, child, scanner := initializedReviewLifecycle(t, sink)
+	return startReadOnlyThreadFixture(t, s, child, scanner)
+}
+
+func startReadOnlyThreadFixture(t *testing.T, s *Supervisor, child *fakeChild, scanner *bufio.Scanner) (
+	*Supervisor, *fakeChild, *bufio.Scanner, LifecyclePolicy, LifecycleReference,
+) {
+	t.Helper()
 	policy := selectReviewPolicyForTest(t, s, scanner, child)
 	started := make(chan reviewStartResult, 1)
 	go func() {

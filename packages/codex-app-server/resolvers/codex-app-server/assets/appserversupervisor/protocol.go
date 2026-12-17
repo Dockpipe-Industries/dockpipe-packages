@@ -45,15 +45,19 @@ type InitializationConfig struct {
 	ReasoningEffort      string
 	StableWire           bool
 	Review               bool
+	ManualCompaction     bool
 	RateLimitAlert       bool
 	// ToolProgress adds safe lifecycle labels to the transient activity sink.
 	ToolProgress   bool
 	GoalProgress   bool
 	inspectionOnly bool
-	threadAction   *threadActionObservation
+	threadAction   inspectionObserver
 }
 
 func (c InitializationConfig) validate() error {
+	if c.ManualCompaction && (!c.StableWire || c.inspectionOnly || c.Review || c.GoalProgress || c.RateLimitAlert) {
+		return errors.New("manual compaction requires a dedicated stable session")
+	}
 	if c.GoalProgress && (!c.StableWire || c.inspectionOnly || c.Review) {
 		return errors.New("goal progress requires a stable prompt session")
 	}
@@ -146,7 +150,7 @@ func (c *protocolClient) initialize(parent context.Context, deadline time.Durati
 	ctx, cancel := context.WithTimeout(parent, deadline)
 	defer cancel()
 	optOut := []string{remoteControlStatusNotification, threadStartedNotification}
-	if !config.Review {
+	if !config.Review && !config.ManualCompaction {
 		optOut = append(optOut, turnStartedNotification)
 	}
 	optOut = append(optOut, threadSettingsNotification)
