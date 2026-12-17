@@ -950,6 +950,8 @@ class Backend(History):
     ):
         if confirm_goal is not True or not isinstance(thread, str) or not THREAD_ID.fullmatch(thread):
             raise ValueError("Confirm the goal change for the selected thread.")
+        if action == "clear":
+            raise ValueError("The provider cannot safely clear only the reviewed goal.")
         validate_text(expected, 4096)
         request = {
             "v": 1, "op": "goal_change", "thread": thread, "expected": expected,
@@ -974,10 +976,10 @@ class Backend(History):
             elif budget_action != "":
                 raise ValueError("Select a valid budget change.")
         elif (
-            action not in ("pause", "complete", "clear") or not expected.strip()
+            action not in ("pause", "complete") or not expected.strip()
             or objective is not None or budget_action != "" or token_budget is not None
         ):
-            raise ValueError("Review an existing goal before changing its status or clearing it.")
+            raise ValueError("Review an existing goal before changing its status.")
         return self._provider_change(provider_id, request, reviewed_provider)
 
     def _provider_change(self, provider_id, request, reviewed_provider=None):
