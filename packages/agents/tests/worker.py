@@ -136,6 +136,11 @@ elif prompt == "approve":
     emit("decision_received", id="a")
 elif prompt == "blank delegation":
     emit("delta", text=json.dumps({"delegate": "second", "objective": "   "}))
+elif prompt == "edit fixture" and not request["read_only"]:
+    Path("worker-note.txt").write_text("Edited by worker", encoding="utf-8")
+    emit("delta", text="Updated worker-note.txt")
+elif prompt == "request edits":
+    emit("delta", text=json.dumps({"delegate": "second", "objective": "approve", "access": "workspace_write"}))
 elif prompt == "split":
     emit("delta", text=json.dumps({"delegate": "second", "objective": "Inspect only this."}))
 else:

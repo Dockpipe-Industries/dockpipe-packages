@@ -439,18 +439,22 @@ class History:
         newest_first = tuple(hit for _, hit in sorted(hits, reverse=True))
         return MessageSearchResult(newest_first, limited)
 
-    def messages(self, cid, before=None):
+    def messages(self, cid, before=None, *, run_id=None):
         """Return one bounded chronological page, with a cursor for older text."""
         with self.lock:
             # Seek directly to the exclusive cursor. A nullable OR predicate
             # forces SQLite to scan newer pages before reaching this one.
+            index = "run_messages" if run_id is not None else "transcript_page"
             query = f"""
                 SELECT sequence, role, provider, text, run, parent, read_only, {WORKER_NUMBER},
                        CASE WHEN detached_review=1 THEN 'review' ELSE source END AS source
-                FROM messages INDEXED BY transcript_page CROSS JOIN runs AS r ON r.id=messages.run
+                FROM messages INDEXED BY {index} CROSS JOIN runs AS r ON r.id=messages.run
                 WHERE transcript=? AND r.conversation=messages.transcript
             """
             parameters = [cid]
+            if run_id is not None:
+                query += " AND messages.run=?"
+                parameters.append(run_id)
             if before is not None:
                 query += " AND sequence < ?"
                 parameters.append(before)

@@ -41,6 +41,16 @@ class SteeringScope:
     supports_images: bool
 
 
+@dataclass(frozen=True)
+class PendingRequest:
+    conversation: str
+    run_id: str
+    provider: str
+    parent: str
+    kind: str
+    request_id: str
+
+
 class RunPanel(QWidget):
     """Present the conversation's runs and resolve actions against current state."""
 
@@ -48,13 +58,16 @@ class RunPanel(QWidget):
     answer = Signal(str, str, str, str)
     answer_fields = Signal(str, str, object)
     delegate = Signal()
+    request_selected = Signal()
+    transcript_requested = Signal(str)
 
     def __init__(self):
         super().__init__()
         self._providers = {}
         self._runs = {}
         self._conversation = None
-        self._request_keys = set()
+        self._request_keys = []
+        self._pressed_request = None
         self._steer_scope = None
         self._expire_steer = None
         self._approval_dialog = None
@@ -68,6 +81,11 @@ class RunPanel(QWidget):
 
         heading = QHBoxLayout()
         heading.addWidget(plain_label("Activity", "threadTitle"), 1)
+        self.next_request = QPushButton("Next request")
+        self.next_request.setToolTip("Select a pending approval or question without answering it.")
+        self.next_request.clicked.connect(self._next_request)
+        self.next_request.hide()
+        heading.addWidget(self.next_request)
         self.delegate_button = QPushButton("Delegate…")
         self.delegate_button.clicked.connect(self.delegate.emit)
         heading.addWidget(self.delegate_button)
@@ -77,14 +95,21 @@ class RunPanel(QWidget):
         self.worker_status.hide()
         layout.addWidget(self.worker_status)
 
-        self.runs = ActivityList(("Agent", "Status", "Tokens", "Cost (USD)"))
+        self.runs = ActivityList(
+            ("Agent", "Status", "Tokens", "Cost (USD)"), compact_footer_label="Cost (USD) · ",
+        )
+        self.runs.header().setStretchLastSection(False)
+        self._table_width = 0
         self.runs.setAccessibleName("Conversation runs")
+        self.runs.setToolTip("Double-click a run or press Enter to follow its transcript.")
+        self.runs.itemActivated.connect(self._open_transcript)
         self.runs.setMinimumHeight(74)
         self.runs.setMaximumHeight(124)
         self.runs.currentItemChanged.connect(self._update_actions)
         layout.addWidget(self.runs, 1)
 
         self.details = plain_label("", "muted")
+        self.details.setWordWrap(True)
         layout.addWidget(self.details)
         self.token_details = plain_label("", "muted")
         self.token_details.setWordWrap(True)
@@ -93,12 +118,15 @@ class RunPanel(QWidget):
 
         actions = QHBoxLayout()
         self.review = QPushButton("Review decision…")
-        self.review.clicked.connect(self._review)
         self.answer_button = QPushButton("Answer question…")
-        self.answer_button.clicked.connect(self._answer_question)
+        for button in (self.review, self.answer_button):
+            button.pressed.connect(self._remember_request)
+            button.clicked.connect(self._open_pressed_request)
         self.steer = QPushButton("Steer…")
         self.steer.clicked.connect(self._steer)
-        self.stop = QPushButton("Stop selected")
+        self.stop = QPushButton("Stop run")
+        self.stop.setAccessibleName("Stop selected run")
+        self.stop.setToolTip("Stop only the selected run.")
         self.stop_tree = QPushButton("Stop tree")
         self.stop_tree.setToolTip("Stop this lead turn and all of its workers. Other turns keep running.")
         self._pressed_stop = None
@@ -111,6 +139,13 @@ class RunPanel(QWidget):
         layout.addLayout(actions)
         self._update_actions()
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_runs()
+
+    def _fit_runs(self):
+        self.runs.set_compact(self.width() < self._table_width)
+
     def update_runs(self, conversation,
         runs,
         providers,
@@ -120,6 +155,7 @@ class RunPanel(QWidget):
     ):
         """Refresh available actions and return whether a new request arrived."""
         self.review.setEnabled(True)
+        self.next_request.setEnabled(True)
         self.steer.setEnabled(True)
         self.answer_button.setEnabled(True)
         self._conversation = conversation.get("id")
@@ -151,7 +187,9 @@ class RunPanel(QWidget):
                 reported_cost_label(run),
             )
             rows.append((run["id"], values))
-        self.runs.replace_rows(rows)
+        if self.runs.replace_rows(rows):
+            self._table_width = self.runs.table_width(rows, "Provider name · Worker 99")
+            self._fit_runs()
         for index in range(self.runs.topLevelItemCount()):
             item = self.runs.topLevelItem(index)
             run = self._runs.get(item.data(0, ITEM_DATA), {})
@@ -167,15 +205,13 @@ class RunPanel(QWidget):
 
         requests = []
         for run in runs:
-            status = run["status"]
-            approval_id = run.get("approval_id")
-            question_id = run.get("question_id")
-            if status == "approval" and approval_id:
-                requests.append(("approval", run["id"], approval_id))
-            elif status == "question" and question_id:
-                requests.append(("question", run["id"], question_id))
+            key = self._request_key(run)
+            if key:
+                requests.append(key)
         new_request = next((key for key in requests if key not in self._request_keys), None)
-        self._request_keys = set(requests)
+        self._request_keys = requests
+        self.next_request.setVisible(bool(requests))
+        self.next_request.setText("Next request" if len(requests) > 1 else "Find request")
         if self._approval_dialog is not None:
             reviewed = self._runs.get(self._approval_dialog.run_id, {})
             if not self._approval_dialog.matches(self._conversation, reviewed):
@@ -183,9 +219,44 @@ class RunPanel(QWidget):
         if self._question_dialog is not None:
             self._question_dialog.verify(self._runs.get(self._question_key[1], {}))
         if new_request:
-            self.select_run(new_request[1])
+            self.select_run(new_request.run_id)
             return True
         return False
+
+    def _request_key(self, run):
+        status = run.get("status")
+        if status not in ("approval", "question"):
+            return None
+        request = run.get(f"{status}_id")
+        if not request:
+            return None
+        return PendingRequest(
+            self._conversation, run["id"], run["provider"], run.get("parent", ""), status, request,
+        )
+
+    def _next_request(self):
+        if not self._request_keys:
+            return
+        current = self._request_key(self._selected_run())
+        index = 0
+        if current in self._request_keys:
+            index = (self._request_keys.index(current) + 1) % len(self._request_keys)
+        if self.select_run(self._request_keys[index].run_id):
+            self.request_selected.emit()
+
+    def _remember_request(self):
+        self._pressed_request = self._request_key(self._selected_run())
+
+    def _open_pressed_request(self):
+        # A new worker request can take selection while the button is held.
+        pressed = self._pressed_request
+        self._pressed_request = None
+        if not pressed or pressed != self._request_key(self._selected_run()):
+            return
+        if self.sender() is self.review:
+            self._review()
+        elif self.sender() is self.answer_button:
+            self._answer_question()
 
     def select_run(self, run_id):
         """Select a run by persisted identity within the current conversation."""
@@ -193,8 +264,17 @@ class RunPanel(QWidget):
             item = self.runs.topLevelItem(index)
             if item.data(0, ITEM_DATA) == run_id:
                 self.runs.setCurrentItem(item)
+                self.runs.scrollToItem(item)
                 return True
         return False
+
+    def _open_transcript(self, item, _column):
+        identity = item.data(0, ITEM_DATA)
+        if identity in self._runs:
+            self.transcript_requested.emit(identity)
+
+    def selected_run_id(self):
+        return self._selected_run().get("id")
 
     def _selected_run(self):
         item = self.runs.currentItem()
@@ -234,6 +314,8 @@ class RunPanel(QWidget):
 
     def suspend_requests(self):
         """Prevent decisions when a live snapshot cannot be verified."""
+        self._pressed_request = None
+        self.next_request.setEnabled(False)
         if self._approval_dialog is not None:
             self._approval_dialog.expire()
         self.steer.setEnabled(False)

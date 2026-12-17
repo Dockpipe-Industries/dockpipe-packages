@@ -21,10 +21,13 @@ var readOnlyLaunchOptions = []string{
 	"-c", `web_search="disabled"`,
 }
 
-var readOnlyDisabledFeatures = []string{
-	"apps", "goals", "hooks", "in_app_browser", "memories", "multi_agent", "multi_agent_v2",
+// Only Agents can bind each worker to a reviewed objective and access grant.
+var delegationFeatures = []string{"multi_agent", "multi_agent_v2"}
+
+var readOnlyDisabledFeatures = slices.Concat(delegationFeatures, []string{
+	"apps", "goals", "hooks", "in_app_browser", "memories",
 	"plugins", "remote_plugin", "skill_env_var_dependency_prompt", "skill_mcp_dependency_install",
-}
+})
 
 func (s *Supervisor) verifyReadOnlyConfig(ctx context.Context, workspace string) error {
 	return s.checkReadOnlyConfig(ctx, workspace, nil)

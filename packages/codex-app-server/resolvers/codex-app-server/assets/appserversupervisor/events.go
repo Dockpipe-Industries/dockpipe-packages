@@ -613,8 +613,13 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		}
 		if method == "turn/plan/updated" {
 			activity.Tool = projectPlan(params.Explanation, params.Plan)
-		} else if validToolText(params.Diff, maxTransientToolBytes) && params.Diff != "" {
-			activity.Tool = "Diff update\n" + params.Diff
+		} else {
+			// Each notification replaces the previous patch. Keep the heading
+			// even if the body cannot be shown so an older edit expires.
+			activity.Tool = "Diff update\n"
+			if validToolText(params.Diff, maxTransientToolBytes) {
+				activity.Tool += params.Diff
+			}
 		}
 		return s.publishTransientUpdateLocked(activity)
 	case "thread/tokenUsage/updated":

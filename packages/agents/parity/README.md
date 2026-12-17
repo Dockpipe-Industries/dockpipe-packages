@@ -92,8 +92,26 @@ The largest current differences are:
   and check the next two replies after restarting. Repeat with Stop and a
   provider error. Unverified continuation must block further dispatch.
   Audio remains open.
-- Command output is opt-in for one lead send, read-only and transient. Interactive terminal, diff and
-  diff editing remain open. Select a file section with multiple hunks and check the quote excludes the
+- On the companion Dockpipe host, open **Agents** directly from main
+  navigation. Start a draft, open **Show beside → Terminal** and type a
+  harmless command in the existing Dockpipe terminal. Resize the pane,
+  switch to Git and return. Verify the same terminal session, command
+  history and draft survive. Close the pane and check focus returns to
+  chat. Open Dashboards separately and verify the saved widget layout.
+  Repeat on a host without side tools and verify chat still works.
+- Command output is opt-in for one lead send, read-only and transient.
+  Confirm terminal input never goes to the provider command. Test Codex
+  command/exec independently when that route is implemented.
+- In a disposable workspace, capture the final diff of a successful
+  writable turn. Apply one hunk, verify untouched bytes and revert it.
+  Repeat for a whole file, creation, deletion, an empty file and a rename.
+  Supply a pure rename fixture explicitly when the provider omits it.
+  For a move with edits use full Git blob IDs and verify both paths after
+  reversal. Cancel the review, change the source after preview, occupy
+  the destination and try a truncated diff in separate runs. Verify no
+  unintended writes. Record remote task retrieval separately.
+- Check the file preview independently of write access.
+  Select a file section with multiple hunks and check the quote excludes the
   next file. Repeat with a truncated ending and verify no file is opened.
   On a matching Git section, use **View current file** to compare the
   workspace text. Page through a file over 32 KiB with a four-byte character
@@ -130,8 +148,9 @@ The largest current differences are:
   remain open. A writable turn
   can present up to eight non-secret questions in one reviewed submission.
   Choice fields can explicitly allow custom answers. Secret prompts remain unsupported.
-- Package-owned readonly workers are separate provider calls; they do not establish
-  provider-native subagent parity.
+- Check read-only and separately authorized writable workers. Verify only
+  one writer runs per workspace. Package workers use separate provider calls.
+  Provider-native subagent parity remains open.
 - In Permission profiles, verify selectable and restricted IDs in a configured
   workspace. Confirm that no profiles are applied, descriptions remain hidden,
   and the list disappears when the provider drops the capability.
@@ -270,7 +289,7 @@ it does not substitute for an interaction that has not been implemented.
 | skills, plugins, mcp, extensions | List/configure supported extensions and observe effective runtime state | Missing capability, auth/elicitation cancellation, install failure, removed extension |
 | automations | Create and inspect a separately authorized scheduler-backed task | No upstream method, unsupported provider, cancellation and permission refusal |
 | remote, cloud-remote | Connect through a supported scoped remote route; reconnect to exact session | Lost connection, invalid endpoint, expired token, experimental capability absent |
-| subagents | Delegate, identify exact worker/native agent, interrupt and inspect result | Worker failure, provider capability absent, concurrent requests, no implicit context sharing |
+| subagents | Delegate read-only work, separately authorize one writer and follow its live transcript with Enter while another request arrives. Interrupt and inspect the attributed result. Check provider-native delegation separately. | Denied or reused write grant, busy workspace, wrong worker, missing capability, worker failure, implicit context sharing |
 | notifications, usage | Trigger attention and system notifications; compare token/quota values to provider evidence | Rate limit, no notification permission, unknown usage, interrupted accounting |
 | settings | Read/edit supported settings and verify managed constraints | Managed refusal, schema mismatch, invalid edit, restart persistence |
 
@@ -412,6 +431,12 @@ provider and check that only the singular wire field is used.
 2. Use a diff containing two files and multiple hunks. Choose a middle hunk,
    then narrow the selection manually. Verify only the selected lines appear
    after the existing draft. Check that neither file changes.
+   In a successful writable turn select a complete hunk using the passage
+   list. Choose **Apply hunk…** and verify the file name and changed lines.
+   Cancel first. Repeat and confirm. Check the other hunks and the other file
+   are unchanged. Revert just this hunk. Repeat after an earlier hunk shifts
+   the target and with an external edit between preview and confirmation.
+   Verify a stale review never overwrites the external edit.
 3. Repeat with an archived conversation, a changed lead, a replaced draft,
    an unavailable transcript and an oversized combined message. Verify the
    draft remains intact and the provider receives no requests.

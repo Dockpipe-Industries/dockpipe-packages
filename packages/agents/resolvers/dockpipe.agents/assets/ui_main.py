@@ -9,6 +9,7 @@ from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QBoxLayout,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -41,6 +42,7 @@ from ui_common import (
     AgentsSurface,
     plain_label,
     provider_name,
+    request_host_focus,
     worker_scope,
 )
 from ui_composer import Composer, _text_dialog, begin_file_read, confirm_text, editor_text, normalize_editor_text
@@ -56,7 +58,7 @@ from ui_skill import SkillPicker, SkillSendTarget
 from ui_skill_settings import SkillSettingsDialog
 from ui_threads import ThreadSidebar
 from ui_terminal import TerminalDialog
-from ui_transcript import EarlierMessages, Transcript
+from ui_transcript import EarlierMessages, RunTranscript, Transcript
 from worker_budget import MAX_TOKEN_THRESHOLD
 
 
@@ -93,6 +95,7 @@ class ConversationWindow(AgentsSurface):
         self._runs = []
         self._linked_run = None
         self._pending_focus = None
+        self._run_transcript = None
         self._last_prompt = ""
         self._draft_pending = False
         self._model_dirty = False
@@ -115,6 +118,7 @@ class ConversationWindow(AgentsSurface):
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
+        self._wide_sidebar_visible = None
         self.sidebar = ThreadSidebar()
         self.sidebar.create.connect(self._create_thread)
         self.sidebar.opened.connect(self._open_thread)
@@ -139,6 +143,38 @@ class ConversationWindow(AgentsSurface):
         self._poll.timeout.connect(self.refresh)
         self._bind_shortcuts()
         self.refresh()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_composer(event.size().width())
+        if self.run_panel.isVisible() and (
+            event.size().height() < event.oldSize().height() or event.size().width() < event.oldSize().width()
+        ):
+            self._request_scroll.start(0)
+        # Leave room for the model picker and composer beside a host tool.
+        # Keep Chats available without replacing the active run's Stop button.
+        if event.size().width() < 800:
+            if self._wide_sidebar_visible is None:
+                self._wide_sidebar_visible = self.show_threads.isChecked()
+                self.show_threads.setChecked(False)
+        elif self._wide_sidebar_visible is not None:
+            self.show_threads.setChecked(self._wide_sidebar_visible)
+            self._wide_sidebar_visible = None
+
+    def _fit_composer(self, width):
+        # Keep the model field usable when the host divider leaves only a
+        # narrow strip beside a tool. Reuse the editors and their selections.
+        stacked_width = 510
+        narrow = width < stacked_width
+        direction = QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight
+        if self.routing.direction() != direction:
+            self.routing.setDirection(direction)
+            self.lead.setMaximumWidth(stacked_width if narrow else 225)
+
+        separator = "\n" if width < 560 else " "
+        label = f"Collect the lead’s command output for this send{separator}(may contain sensitive text)"
+        if self.capture_output.text() != label:
+            self.capture_output.setText(label)
 
     def _header(self):
         layout = QHBoxLayout()
@@ -211,6 +247,7 @@ class ConversationWindow(AgentsSurface):
         self.recover_native_fork = menu.addAction("Recover provider fork…", self._recover_provider_fork)
         self.read_only_action = menu.addAction("Send read-only…", self._send_read_only)
         self.view_terminal = menu.addAction("Command output…", self._open_terminal)
+        self.view_run = menu.addAction("View selected run…", self._view_selected_run)
         self.review_updates = menu.addAction("Review plans and diffs…", self._open_activity_previews)
         self.start_review = menu.addAction("Start code review…", self._start_code_review)
         self.compact_context = menu.addAction("Compact context…", self._compact_context)
@@ -281,42 +318,52 @@ class ConversationWindow(AgentsSurface):
         layout.addWidget(self.transcript, 1)
 
         self.run_panel = RunPanel()
+        self.run_panel.transcript_requested.connect(self._open_run_transcript)
+        self._request_scroll = QTimer(self)
+        self._request_scroll.setSingleShot(True)
+        self._request_scroll.timeout.connect(self._reveal_pending_action)
+        self.run_panel.request_selected.connect(lambda: self._request_scroll.start(0))
         self.run_panel.execute.connect(self._run_action)
         self.run_panel.answer.connect(self._answer_question)
         self.run_panel.answer_fields.connect(self._answer_questions)
         self.run_panel.delegate.connect(self._delegate)
         self.run_panel.hide()
         self.show_activity.toggled.connect(self.run_panel.setVisible)
+        self.show_activity.toggled.connect(self.view_run.setVisible)
+        self.view_run.setVisible(False)
         self.show_activity.toggled.connect(self._size_activity_controls)
         layout.addWidget(self.run_panel)
 
-        routing = QHBoxLayout()
+        self.routing = QHBoxLayout()
         self.lead = QComboBox()
         self.lead.setAccessibleName("Conversation lead")
         self.lead.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.lead.setMinimumContentsLength(13)
         self.lead.setMaximumWidth(225)
         self.lead.activated.connect(self._change_lead)
-        routing.addWidget(self.lead)
+        self.routing.addWidget(self.lead)
 
+        models = QHBoxLayout()
         self.model = QLineEdit()
         self.model.setAccessibleName("Lead model")
         self.model.setPlaceholderText("Provider default model")
         self.model.setClearButtonEnabled(True)
         self.model.textEdited.connect(self._mark_model_dirty)
         self.model.editingFinished.connect(self._save_model)
-        routing.addWidget(self.model, 1)
+        models.addWidget(self.model, 1)
 
         self.browse_models = QPushButton("Browse models…")
         self.browse_models.clicked.connect(lambda: self._open_catalog("models"))
-        routing.addWidget(self.browse_models)
-        layout.addLayout(routing)
+        models.addWidget(self.browse_models)
+        self.routing.addLayout(models)
+        layout.addLayout(self.routing)
 
         self.composer = Composer()
         self.composer.textChanged.connect(self._draft_changed)
         layout.addWidget(self.composer)
 
-        self.capture_output = QCheckBox("Collect the lead’s command output for this send (may contain sensitive text)")
+        self.capture_output = QCheckBox()
+        self._fit_composer(self.width())
         self.capture_output.setToolTip("Preview in Chat options → Command output. Kept in memory until cleared or evicted.")
         self._capture_target = None
         layout.addWidget(self.capture_output)
@@ -417,8 +464,28 @@ class ConversationWindow(AgentsSurface):
     def _size_activity_controls(self, expanded):
         self.transcript.setMinimumHeight(64 if expanded else 90)
         self.composer.setMinimumHeight(44 if expanded else 72)
+        if expanded:
+            self._request_scroll.start(0)
+
+    def _reveal_pending_action(self):
+        # Wait for the expanded layout and scroll range. Only reveal the
+        # action, leaving keyboard focus and the decision with the user.
+        for button in (self.run_panel.review, self.run_panel.answer_button):
+            if button.isVisible():
+                self.chat_scroll.ensureWidgetVisible(button, 0, 6)
+                break
+
+    def _focus_host(self):
+        try:
+            request_host_focus()
+        except (OSError, ValueError):
+            self._show_error("Could not return focus to Dockpipe. Select the workspace toolbar.")
 
     def _bind_shortcuts(self):
+        focus_host = QShortcut(QKeySequence("F6"), self)
+        focus_host.setAutoRepeat(False)
+        focus_host.activated.connect(self._focus_host)
+
         shortcuts = (
             (QKeySequence.StandardKey.New, self._create_thread),
             (QKeySequence("Ctrl+Shift+F"), self._focus_search),
@@ -475,6 +542,7 @@ class ConversationWindow(AgentsSurface):
 
     def hideEvent(self, event):
         # A window manager may unmap a minimized chat without closing the surface.
+        self._close_run_transcript()
         if not event.spontaneous() or not self.notify_action.isChecked():
             self._poll.stop()
             self.notifications.disable()
@@ -503,6 +571,7 @@ class ConversationWindow(AgentsSurface):
                     self._pending_focus = focus
         except BACKEND_ERRORS as error:
             self.run_panel.suspend_requests()
+            self._close_run_transcript()
             self._show_error(str(error))
             return False
 
@@ -597,7 +666,49 @@ class ConversationWindow(AgentsSurface):
             self._pending_focus = None
         if new_request or linked_run:
             self.show_activity.setChecked(True)
+            self._request_scroll.start(0)
         self._refresh_actions(conversation, summary)
+        self.view_run.setEnabled(bool(self._runs))
+        self._refresh_run_transcript()
+
+    def _view_selected_run(self):
+        run_id = self.run_panel.selected_run_id()
+        if run_id:
+            self._open_run_transcript(run_id)
+
+    def _open_run_transcript(self, run_id):
+        self._close_run_transcript()
+        dialog = RunTranscript(self, self.backend, self.conversation_id, run_id)
+        self._run_transcript = dialog
+        dialog.finished.connect(self._run_transcript_finished)
+        self._refresh_run_transcript()
+        if self._run_transcript is dialog:
+            dialog.show()
+
+    def _run_transcript_finished(self):
+        dialog = self.sender()
+        if self._run_transcript is dialog:
+            self._run_transcript = None
+        dialog.deleteLater()
+
+    def _close_run_transcript(self):
+        dialog = self._run_transcript
+        if dialog is not None:
+            self._run_transcript = None
+            dialog.reject()
+
+    def _refresh_run_transcript(self):
+        dialog = self._run_transcript
+        if dialog is None:
+            return
+        if dialog.conversation != self.conversation_id:
+            self._close_run_transcript()
+            return
+        try:
+            dialog.refresh(self._providers)
+        except BACKEND_ERRORS as error:
+            self._close_run_transcript()
+            self._show_error(str(error))
 
     def _select_pending_focus(self):
         if self._pending_focus is None:
@@ -1232,6 +1343,7 @@ class ConversationWindow(AgentsSurface):
         if not self._save_draft() or not self._save_model():
             return False
 
+        self._close_run_transcript()
         self._close_catalog()
         self._close_file_search()
         self._close_skill_picker()
@@ -1250,6 +1362,8 @@ class ConversationWindow(AgentsSurface):
         selected = self.refresh(selected_chat=identity)
         if not selected:
             self.sidebar.set_threads(self._conversations.values(), self._providers, self.conversation_id)
+        elif self._wide_sidebar_visible is not None:
+            self.show_threads.setChecked(False)
         return selected
 
     def _create_thread(self):
@@ -1297,6 +1411,19 @@ class ConversationWindow(AgentsSurface):
             reader = partial(self.backend.workspace_file_page, index=index, version=version)
             return begin_file_read(reader, path)
 
+        def edit_file(preview, number, reverse, hunk):
+            check_target(preview)
+            args = (target[1], preview.writable_run, preview.body)
+
+            def prepare(_):
+                return self.backend.review_diff(*args, number, reverse, hunk=hunk)
+
+            def save():
+                check_target(preview)
+                return partial(self.backend.save_diff, *args)
+
+            return prepare, save
+
         dialog = ActivityPreviewDialog(
             self._activity_previews,
             self,
@@ -1304,6 +1431,7 @@ class ConversationWindow(AgentsSurface):
             add_revision=add_revision if target else None,
             read_file=read_file if target and file_target and file_target[1] == "codex" else None,
             check_file=check_file,
+            edit_file=edit_file if target else None,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.composer.setFocus()
@@ -2822,7 +2950,7 @@ class ConversationWindow(AgentsSurface):
         if not provider:
             return
 
-        objective = self._worker_objective()
+        objective, writable = self._worker_objective()
         if not objective:
             return
 
@@ -2836,12 +2964,20 @@ class ConversationWindow(AgentsSurface):
             self._show_error(issue)
             return
         try:
-            route = self.backend.worker_route(conversation_id, provider)
+            route = self.backend.worker_route(
+                conversation_id, provider, write_objective=objective if writable else None,
+            )
         except BACKEND_ERRORS as error:
             self._show_error(str(error))
             return
         description = worker_scope(route)
-        if not confirm_text(self, "Review worker task", description, objective, "Start worker"):
+        if route.get("workspace_write"):
+            if not confirm_text(
+                self, "Review writable worker", description, objective, "Start writable worker",
+                opt_in="Allow this worker to edit the shared workspace for this task.",
+            ):
+                return
+        elif not confirm_text(self, "Review worker task", description, objective, "Start worker"):
             return
 
         if not self.refresh() or not self._check_new_turn_allowed():
@@ -2861,10 +2997,13 @@ class ConversationWindow(AgentsSurface):
             self, "Worker objective", "Include only task instructions and context approved for this worker.",
             "", "Review objective", read_only=False,
         )
+        write_access = QCheckBox("Request workspace write access for this worker")
+        write_access.setObjectName("workerWriteAccess")
+        dialog.layout().insertWidget(2, write_access)
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted:
-                return editor_text(editor).strip()
-            return None
+                return editor_text(editor).strip(), write_access.isChecked()
+            return "", False
         finally:
             dialog.deleteLater()
 

@@ -2164,14 +2164,19 @@
       "schema_file": "ServerNotification.json",
       "operation": "turn/diff/updated",
       "status": "implemented",
-      "ui": "Transcript tool text preview",
-      "limitation": "Bounded diff preview through tool activity. Apply, revert and full native qualification remain open.",
+      "ui": "Chat options > Review plans and diffs",
+      "limitation": "Bounded tool preview. Local file and hunk edits require a complete text section from the last diff of a successful writable turn. Full native qualification remains open.",
       "anchors": [
         {
           "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
           "literal": "\"turn/diff/updated\""
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_diff_edit.py",
+          "symbol": "DiffEditDialog"
         }
-      ]
+      ],
+      "test": "packages/agents/tests/test_diff_edit.py and README.md native matrix: files-diffs"
     },
     {
       "id": "ServerNotification:turn/moderationMetadata",
@@ -2251,7 +2256,7 @@
       "id": "desktop:chat",
       "operation": "thread/start + turn/start",
       "status": "implemented",
-      "ui": "New > Composer > Send",
+      "ui": "Dockpipe main navigation > Agents > New > Composer > Send",
       "test": "README.md native matrix: chat",
       "anchors": [
         {
@@ -2260,7 +2265,7 @@
         }
       ],
       "supported_route": "thread/start + turn/start",
-      "limitation": "Source/fixture route exists; requires native real-provider transcript and restart evidence."
+      "limitation": "Direct chat entry requires the companion Dockpipe host integration. Native real-provider transcript and restart qualification remains open."
     },
     {
       "id": "desktop:accounts",
@@ -2419,24 +2424,50 @@
     {
       "id": "desktop:tools-terminal",
       "operation": "item/commandExecution/outputDelta + command/exec",
-      "ui": "Collect the lead’s command output for this send > Chat options > Command output",
+      "ui": "Chat options > Command output for an opted-in send. On an integrated Dockpipe host, Show beside > Terminal opens the existing workspace terminal.",
       "test": "README.md native matrix: tools-terminal",
       "anchors": [
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_terminal.py",
           "symbol": "TerminalDialog"
+        },
+        {
+          "path": "packages/agents/tests/test_terminal.py",
+          "symbol": "test_command_output_view_is_read_only_and_clearable"
         }
       ],
-      "supported_route": "Tool requests and results in chat, one MCP progress marker per call, command output deltas and completed command summaries in a transient read-only viewer",
-      "limitation": "Output is bounded. No independent terminal session, resize or stdin controls."
+      "supported_route": "Tool requests, MCP progress and bounded read-only lead output in Agents. Interactive input and resizing belong to the Dockpipe terminal.",
+      "limitation": "The companion host integration is required for side tools. The workspace terminal cannot feed stdin to a provider command. Codex command/exec controls remain open."
     },
     {
       "id": "desktop:files-diffs",
       "operation": "turn/diff/updated + fs/readFile",
-      "ui": "Review plans and diffs > Select a file section > View current file",
+      "ui": "Chat options > Review plans and diffs > Select a file or hunk > View current file, Apply or Revert",
       "test": "README.md native matrix: files-diffs",
-      "supported_route": "turn/diff/updated",
-      "limitation": "File section and hunk quotes plus explicit paged local UTF-8 comparison for matching Git paths. Reviewed apply/revert and full native proof remain open."
+      "supported_route": "Review a local Git text section, apply or revert a file or hunk, create or delete a file, or move a whole file including verified move-and-edit sections. Quote selections and page through local file contents.",
+      "limitation": "Editing requires a complete section from the last diff of a successful writable turn. A pure rename must be present in the diff. Binary and permission changes and native qualification remain open.",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_diff_edit.py",
+          "symbol": "DiffEditDialog"
+        },
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/diff_edit.py",
+          "symbol": "publish_edit"
+        },
+        {
+          "path": "packages/agents/tests/test_diff_edit.py",
+          "symbol": "test_file_creation_and_deletion_both_reverse_through_chat"
+        },
+        {
+          "path": "packages/agents/tests/test_diff_edit.py",
+          "symbol": "test_rename_and_reverse_recheck_both_paths_and_preserve_bytes"
+        },
+        {
+          "path": "packages/agents/tests/test_diff_edit.py",
+          "symbol": "test_codex_move_and_edit_round_trips_through_chat"
+        }
+      ]
     },
     {
       "id": "desktop:approvals",
@@ -2494,16 +2525,28 @@
     {
       "id": "desktop:subagents",
       "operation": "turn/start + provider-native collaboration items",
-      "ui": "Delegate a task",
+      "ui": "Delegate a task > Review worker access. Select a worker and press Enter or double-click for its transcript.",
       "test": "README.md native matrix: subagents",
       "anchors": [
         {
           "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_main.py",
           "symbol": "_delegate"
+        },
+        {
+          "path": "packages/agents/tests/test_sessions.py",
+          "symbol": "test_proposed_writable_worker_needs_its_own_decision_and_holds_workspace"
+        },
+        {
+          "path": "packages/agents/tests/test_sessions.py",
+          "symbol": "test_writable_worker_binds_objective_and_expires_after_one_dispatch"
+        },
+        {
+          "path": "packages/agents/tests/test_ui_surfaces.py",
+          "symbol": "test_run_transcript_stays_with_one_worker_across_another_request"
         }
       ],
-      "supported_route": "Package-managed read-only worker requests",
-      "limitation": "Package-owned readonly workers are separate provider calls, not provider-native subagent parity."
+      "supported_route": "Read-only workers and separately authorized workspace writes scoped to one dispatch. Inspect the selected run while other workers continue.",
+      "limitation": "Package workers use separate provider calls. Provider-native subagent parity remains open."
     },
     {
       "id": "desktop:notifications",
@@ -2595,9 +2638,20 @@
       "id": "cli:diff-apply",
       "surface": "cli",
       "operation": "codex apply",
-      "ui": "No apply control",
-      "test": "README.md native matrix: diff-apply",
-      "limitation": "No reviewed patch selection/application; arbitrary shell execution is not a parity route."
+      "ui": "Review plans and diffs > Select a file or hunk > Apply or Revert",
+      "test": "packages/agents/tests/test_diff_edit.py and README.md native matrix: diff-apply",
+      "limitation": "Agents reviews local changes only. The codex apply CLI route, remote task retrieval, binary and permission changes remain open.",
+      "supported_route": "Review a local Git text section, apply or revert a file or hunk, create or delete a file, or move a whole file including verified move-and-edit sections.",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/diff_edit.py",
+          "symbol": "prepare_edit"
+        },
+        {
+          "path": "packages/agents/tests/test_diff_edit.py",
+          "symbol": "test_publication_refuses_collision_and_stale_removal"
+        }
+      ]
     },
     {
       "id": "cli:cloud-remote",

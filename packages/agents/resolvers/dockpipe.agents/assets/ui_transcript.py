@@ -3,7 +3,7 @@
 from PySide6.QtGui import QFont, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QPushButton, QTextBrowser, QVBoxLayout
 
-from ui_common import BACKEND_ERRORS, plain_label, provider_name, worker_label
+from ui_common import BACKEND_ERRORS, plain_label, provider_name, status_label, worker_label
 
 
 class Transcript(QTextBrowser):
@@ -242,6 +242,50 @@ class Transcript(QTextBrowser):
     @staticmethod
     def _document_length(text):
         return len(text.replace("\r\n", "\n").encode("utf-16-le")) // 2
+
+
+class RunTranscript(QDialog):
+    """Keep one local run in view even when another worker requests attention."""
+
+    def __init__(self, parent, backend, conversation, run_id):
+        super().__init__(parent)
+        self.setWindowTitle("Run transcript")
+        self.resize(640, 480)
+        self.backend = backend
+        self.conversation = conversation
+        self.run_id = run_id
+        layout = QVBoxLayout(self)
+        self.heading = plain_label("", "threadTitle")
+        self.heading.setWordWrap(True)
+        layout.addWidget(self.heading)
+        self.scope = plain_label("", "muted")
+        self.scope.setWordWrap(True)
+        layout.addWidget(self.scope)
+        self.transcript = Transcript()
+        self.transcript.setAccessibleName("Selected run transcript")
+        self.transcript.set_history_loader(self._load)
+        layout.addWidget(self.transcript.earlier_button)
+        layout.addWidget(self.transcript, 1)
+        close = QPushButton("Close")
+        close.clicked.connect(self.close)
+        layout.addWidget(close)
+
+    def _load(self, conversation, before=None):
+        return self.backend.messages(conversation, before=before, run_id=self.run_id)
+
+    def refresh(self, providers):
+        run = self.backend.selected_run(self.conversation, self.run_id)
+        messages = self._load(self.conversation)
+        name = provider_name(providers, run["provider"])
+        role = worker_label(run) if run.get("parent") else "Turn"
+        self.heading.setText(f"{name} · {role} · {status_label(run['status'])}")
+        scope = f"Run {self.run_id}"
+        if run.get("read_only"):
+            scope = "Read-only · " + scope
+        if run.get("parent"):
+            scope += f"\nParent run {run['parent']}"
+        self.scope.setText(scope)
+        self.transcript.update_messages(self.conversation, messages, providers, set())
 
 
 class EarlierMessages(QDialog):

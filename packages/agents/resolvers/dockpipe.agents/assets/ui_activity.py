@@ -21,6 +21,7 @@ from ui_common import (
     AgentsSurface,
     plain_label,
     provider_name,
+    request_host_focus,
     status_label,
     worker_label,
     usage_label,
@@ -43,8 +44,9 @@ EMPTY_MESSAGES = {
 class ActivityList(QTreeWidget):
     """Retain keyboard selection as activity changes."""
 
-    def __init__(self, headings):
+    def __init__(self, headings, *, compact_footer_label=""):
         super().__init__()
+        self._compact_footer_label = compact_footer_label
         self.setHeaderLabels(headings)
         self.setRootIsDecorated(False)
         self.setAlternatingRowColors(True)
@@ -55,6 +57,22 @@ class ActivityList(QTreeWidget):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self._rows = None
         self._compact = False
+
+    def table_width(self, rows, maximum_title):
+        """Measure the visible columns, reserving room for a vertical scrollbar."""
+        metrics = self.fontMetrics()
+        header = self.headerItem()
+        widths = [metrics.horizontalAdvance(header.text(i)) for i in range(self.columnCount())]
+        title_limit = metrics.horizontalAdvance(maximum_title)
+        for _, values in rows:
+            for index, value in enumerate(values):
+                width = metrics.horizontalAdvance(value)
+                if index == 0:
+                    width = min(width, title_limit)
+                widths[index] = max(widths[index], width)
+
+        scrollbar = self.verticalScrollBar().sizeHint().width()
+        return 2 * self.frameWidth() + scrollbar + sum(width + 8 for width in widths)
 
     def set_compact(self, compact):
         if self._compact == compact:
@@ -72,7 +90,7 @@ class ActivityList(QTreeWidget):
         if self._compact:
             details = " · ".join(values[1:3])
             if len(values) == 4:
-                details += f"\n{values[3]}"
+                details += f"\n{self._compact_footer_label}{values[3]}"
             title = f"{title}\n{details}"
         item.setText(0, title)
         item.setToolTip(0, title)
@@ -162,22 +180,9 @@ class DashboardWidget(AgentsSurface):
         self.open_button.setText("Open" if self.width() < 400 else "Open conversation")
 
     def _task_table_width(self, rows):
-        metrics = self.activity.fontMetrics()
-        header = self.activity.headerItem()
-        widths = [metrics.horizontalAdvance(header.text(i)) for i in range(4)]
-        maximum_title = metrics.horizontalAdvance("Chat 00000000 · Worker 9")
-        for _, values in rows:
-            for index, value in enumerate(values):
-                width = metrics.horizontalAdvance(value)
-                if index == 0:
-                    # Allow long custom titles to elide without hiding other columns.
-                    width = min(width, maximum_title)
-                widths[index] = max(widths[index], width)
-
         margins = self.layout().contentsMargins()
-        frame = margins.left() + margins.right() + 2 * self.activity.frameWidth()
-        scrollbar = self.activity.verticalScrollBar().sizeHint().width()
-        return max(400, frame + scrollbar + sum(width + 8 for width in widths))
+        table = self.activity.table_width(rows, "Chat 00000000 · Worker 9")
+        return max(400, margins.left() + margins.right() + table)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -334,3 +339,12 @@ class DashboardWidget(AgentsSurface):
             self.refresh()
         else:
             self._link_error = ""
+            self._request_chat_focus()
+
+    def _request_chat_focus(self):
+        # The link is already saved locally. Only the launch ID belongs in
+        # workflow output. Older launchers can still pick up the queued link.
+        try:
+            request_host_focus()
+        except (OSError, ValueError):
+            self.status.setText("Link saved. Open Agents to view the conversation.")

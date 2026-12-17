@@ -81,6 +81,8 @@ def snapshot(state):
                     "process_start_token": token,
                 },
             }
+            if view in {"active", "attention", "recent"}:
+                item["dashboard_widget"] = True
             if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", data.get("launch", "")):
                 item["launch_id"] = data["launch"]
             resources.append(item)

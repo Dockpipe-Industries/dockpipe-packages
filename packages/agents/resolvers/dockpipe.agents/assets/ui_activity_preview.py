@@ -1,4 +1,4 @@
-"""Read-only views of the bounded plan and diff text already in the transcript."""
+"""Bounded plan and diff previews with explicit workspace actions."""
 
 from dataclasses import dataclass
 import re
@@ -16,8 +16,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from diff_edit import selected_section
 from ui_common import plain_label, provider_name
 from ui_composer import normalize_editor_text
+from ui_diff_edit import DiffEditDialog
 from ui_diff_file import DiffFilePreview
 from ui_plan_revision import PlanRevisionDialog
 
@@ -34,6 +36,7 @@ class ActivityPreview:
     kind: str
     body: str
     steps: tuple[tuple[str, str], ...] = ()
+    writable_run: str = ""
 
 
 def activity_previews(messages, providers):
@@ -59,7 +62,10 @@ def activity_previews(messages, providers):
         counts[kind] += 1
         provider = provider_name(providers, message["provider"])
         title = f"{heading} {counts[kind]} · {provider}"
-        previews.append(ActivityPreview(title, kind, body, steps))
+        writable_run = ""
+        if kind == "diff" and message.get("read_only", True) == 0:
+            writable_run = message.get("run", "")
+        previews.append(ActivityPreview(title, kind, body, steps, writable_run))
     previews.reverse()
     return previews
 
@@ -116,9 +122,12 @@ class DiffHighlighter(QSyntaxHighlighter):
 
 
 class ActivityPreviewDialog(QDialog):
-    """Review updates from the current conversation without filesystem access."""
+    """Show transcript updates and require a separate review before editing files."""
 
-    def __init__(self, previews, parent, *, add_quote=None, add_revision=None, read_file=None, check_file=None):
+    def __init__(
+        self, previews, parent, *, add_quote=None, add_revision=None, read_file=None, check_file=None,
+        edit_file=None,
+    ):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle("Plan and diff previews")
@@ -126,10 +135,11 @@ class ActivityPreviewDialog(QDialog):
         self.previews = previews
         self.add_quote = add_quote
         self.add_revision = add_revision
+        self.edit_file = edit_file
         self.latest_plan = next((item for item in previews if item.kind == "plan"), None)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(plain_label("Provider updates · Read-only", "muted"))
+        layout.addWidget(plain_label("Provider updates", "muted"))
 
         selector = QHBoxLayout()
         label = plain_label("&Update")
@@ -150,6 +160,7 @@ class ActivityPreviewDialog(QDialog):
         self.files.activated.connect(lambda index: self._select_passage(self.files, index))
         layout.addWidget(self.files)
 
+        self._hunk_targets = {}
         self.passages = QComboBox()
         self.passages.setAccessibleName("Select a plan step or diff hunk")
         self.passages.activated.connect(lambda index: self._select_passage(self.passages, index))
@@ -183,6 +194,13 @@ class ActivityPreviewDialog(QDialog):
         self.notice = plain_label("", "muted")
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
+        self.apply_file = buttons.addButton("Apply file…", QDialogButtonBox.ButtonRole.ActionRole)
+        self.revert_file = buttons.addButton("Revert file…", QDialogButtonBox.ButtonRole.ActionRole)
+        self.apply_file.clicked.connect(lambda: self._edit(False))
+        self.revert_file.clicked.connect(lambda: self._edit(True))
+        for button in (self.apply_file, self.revert_file):
+            button.setAutoDefault(False)
+            button.hide()
         self.revise_button = buttons.addButton("Revise plan…", QDialogButtonBox.ButtonRole.ActionRole)
         self.revise_button.setAutoDefault(False)
         self.revise_button.clicked.connect(self._revise)
@@ -205,6 +223,7 @@ class ActivityPreviewDialog(QDialog):
         self.notice.setVisible(self.add_quote is not None)
         self.quote_button.setVisible(self.add_quote is not None)
         self.quote_button.setEnabled(False)
+        self._hunk_targets.clear()
         self.files.hide()
         self.files.clear()
         self.files.addItem("Select a file section…")
@@ -249,6 +268,7 @@ class ActivityPreviewDialog(QDialog):
     def _index_diff(self):
         """Index displayed ranges only. A preview can stop mid-hunk."""
         git_sections = []
+        file_hunk = 0
         unified_sections = []
         document = self.diff.document()
         block = document.begin()
@@ -256,6 +276,7 @@ class ActivityPreviewDialog(QDialog):
             line = block.text()
             if line.startswith("diff --git "):
                 git_sections.append((block.position(), line.removeprefix("diff --git ")))
+                file_hunk = 0
             elif line.startswith("--- ") and block.next().text().startswith("+++ "):
                 destination = block.next().text()[4:].split("\t", 1)[0]
                 if destination == "/dev/null":
@@ -287,7 +308,13 @@ class ActivityPreviewDialog(QDialog):
                     break
                 end = block.position() + block.length() - 1
                 block = block.next()
-            self.passages.addItem(f"Diff hunk {self.passages.count()}", (start, end))
+            file_hunk += 1
+            label = f"Diff hunk {self.passages.count()}"
+            if git_sections:
+                number = len(git_sections)
+                self._hunk_targets[self.passages.count()] = (number, file_hunk)
+                label = f"File {number} · Hunk {file_hunk}"
+            self.passages.addItem(label, (start, end))
 
         # A Git section includes its own --- / +++ pair and may have only
         # rename or mode metadata. Prefer its outer boundaries throughout.
@@ -302,7 +329,57 @@ class ActivityPreviewDialog(QDialog):
             label = name if len(name) <= 100 else name[:48] + "…" + name[-48:]
             self.files.addItem(f"File {index + 1} · {label}", (start, end))
 
+    def _edit_target(self):
+        if self.files.currentIndex() > 0:
+            return self.files.currentIndex(), None
+        cursor = self.diff.textCursor()
+        if self.passages.currentData() != (cursor.selectionStart(), cursor.selectionEnd()):
+            return 0, None
+        number, hunk = self._hunk_targets.get(self.passages.currentIndex(), (0, None))
+        if hunk is not None:
+            preview = self.previews[self.selector.currentIndex()]
+            try:
+                section = selected_section(preview.body, number)
+            except ValueError:
+                return 0, None
+            if section.action == "move_edit":
+                return 0, None
+        return number, hunk
+
+    def _show_edit_actions(self):
+        preview = self.previews[self.selector.currentIndex()]
+        number, hunk = self._edit_target()
+        editable = number > 0 and self.edit_file is not None and bool(preview.writable_run)
+        scope = "hunk" if hunk is not None else "file"
+        self.apply_file.setText(f"Apply {scope}…")
+        self.revert_file.setText(f"Revert {scope}…")
+        self.apply_file.setVisible(editable)
+        self.revert_file.setVisible(editable)
+
+    def _edit(self, reverse):
+        preview = self.previews[self.selector.currentIndex()]
+        number, hunk = self._edit_target()
+        if not self.edit_file or number <= 0 or not preview.writable_run:
+            return
+        try:
+            prepare, save = self.edit_file(preview, number, reverse, hunk)
+        except ValueError as error:
+            self.notice.setText(str(error))
+            return
+        dialog = DiffEditDialog(self, reverse, prepare, save)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.comparison.reset()
+                self.passages.setCurrentIndex(0)
+                self.files.setCurrentIndex(0)
+                self._select_passage(self.files, 0)
+                self._show_edit_actions()
+                self.notice.setText("Dockpipe saved the reviewed change. Select the file again to check its contents.")
+        finally:
+            dialog.deleteLater()
+
     def _file_changed(self, index):
+        self._show_edit_actions()
         if index <= 0:
             self.comparison.reset()
             return
@@ -331,6 +408,7 @@ class ActivityPreviewDialog(QDialog):
         for selector in (self.files, self.passages):
             if selector.currentData() != (cursor.selectionStart(), cursor.selectionEnd()):
                 selector.setCurrentIndex(0)
+        self._show_edit_actions()
 
     def _revise(self):
         preview = self.previews[self.selector.currentIndex()]
