@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from diff_edit import quoted_git_paths
+from diff_edit import quoted_git_paths, selected_section
 from ui_common import plain_label, provider_name, worker_label
 from ui_composer import normalize_editor_text
 from ui_diff_edit import DiffEditDialog
@@ -354,7 +354,16 @@ class ActivityPreviewDialog(QDialog):
         cursor = self.diff.textCursor()
         if self.passages.currentData() != (cursor.selectionStart(), cursor.selectionEnd()):
             return 0, None
-        return self._hunk_targets.get(self.passages.currentIndex(), (0, None))
+        number, hunk = self._hunk_targets.get(self.passages.currentIndex(), (0, None))
+        if hunk is not None:
+            preview = self.previews[self.selector.currentIndex()]
+            try:
+                section = selected_section(preview.body, number)
+            except ValueError:
+                return 0, None
+            if section.action == "move_edit":
+                return 0, None
+        return number, hunk
 
     def _show_edit_actions(self):
         preview = self.previews[self.selector.currentIndex()]

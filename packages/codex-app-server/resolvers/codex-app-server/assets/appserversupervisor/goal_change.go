@@ -25,8 +25,10 @@ func (request ThreadGoalChange) Validate() error {
 	if !validID(request.Thread) || !validToolText(request.Expected, maxInspectionMessageBytes) {
 		return errInvalidThreadAction
 	}
+	// Codex 0.144.1 can clear only by thread ID. Another client can
+	// replace the reviewed goal before dispatch, so never send a clear.
 	switch request.Action {
-	case "clear", "pause", "complete":
+	case "pause", "complete":
 		if request.Expected == "" || request.Objective != "" || request.BudgetAction != "" || request.TokenBudget != 0 {
 			return errInvalidThreadAction
 		}
@@ -169,9 +171,6 @@ func (s *Supervisor) changeGoal(ctx context.Context, workspace string, observer 
 
 func (request ThreadGoalChange) writeParams() (string, map[string]any) {
 	params := map[string]any{"threadId": request.Thread}
-	if request.Action == "clear" {
-		return "thread/goal/clear", params
-	}
 	params["status"] = "paused"
 	if request.Action == "complete" {
 		params["status"] = "complete"
@@ -189,10 +188,6 @@ func (request ThreadGoalChange) writeParams() (string, map[string]any) {
 }
 
 func (request ThreadGoalChange) confirmReply(before *threadGoal, raw json.RawMessage) (*threadGoal, bool) {
-	if request.Action == "clear" {
-		fields, ok := objectFields(raw, "cleared")
-		return nil, ok && string(fields["cleared"]) == "true"
-	}
 	goal, err := readGoalReply(raw, request.Thread)
 	if err != nil || goal == nil {
 		return nil, false
@@ -242,22 +237,14 @@ func (o *goalChangeObserver) handleNotification(method string, raw json.RawMessa
 	if !ok || json.Unmarshal(fields["threadId"], &id) != nil || id != o.request.Thread {
 		return DisconnectCorrelationMismatch
 	}
-	var goal *threadGoal
-	if o.request.Action == "clear" {
-		if method != "thread/goal/cleared" || len(fields) != 1 {
-			return DisconnectUnsupportedEvent
-		}
-	} else {
-		if method != "thread/goal/updated" || len(fields["turnId"]) != 0 && string(fields["turnId"]) != "null" {
-			return DisconnectUnsupportedEvent
-		}
-		value, err := parseThreadGoal(fields["goal"], id)
-		if err != nil {
-			return DisconnectMalformedEnvelope
-		}
-		goal = &value
+	if method != "thread/goal/updated" || len(fields["turnId"]) != 0 && string(fields["turnId"]) != "null" {
+		return DisconnectUnsupportedEvent
+	}
+	goal, err := parseThreadGoal(fields["goal"], id)
+	if err != nil {
+		return DisconnectMalformedEnvelope
 	}
 	o.received = true
-	o.receipt <- goal
+	o.receipt <- &goal
 	return ""
 }

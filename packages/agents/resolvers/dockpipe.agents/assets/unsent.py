@@ -59,13 +59,16 @@ class UnsentJournal:
                     continue
                 result = history.db.execute("""
                     UPDATE runs SET status=?, source='unsent_' || source
-                    WHERE id=? AND status='unknown' AND source IN ('prompt','summary')
+                    WHERE id=? AND status='unknown' AND source IN ('prompt','summary','compact')
                 """, (status, rid))
                 if not result.rowcount:
                     continue
                 if stopped == 1 and status != "unknown":
                     history._release_writer(rid)
-                history.append(rid, "system", "Recovered after restart. This prompt was not sent.")
+                if history.run(rid)["source"] == "unsent_compact":
+                    history.append(rid, "system", "Recovered after restart. Compaction was not sent.")
+                else:
+                    history.append(rid, "system", "Recovered after restart. This prompt was not sent.")
 
             for cid, first, second in batches:
                 guard = history.db.execute("""

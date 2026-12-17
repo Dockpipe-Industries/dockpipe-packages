@@ -452,6 +452,18 @@ func TestTotalOnlyUpdateInvalidatesWorkerUsage(t *testing.T) {
 	}
 }
 
+func TestBridgeInvalidatesEarlierDiffWhenReplacementCannotBeShown(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "replace diff", StateDir: state}
+	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
+	checkEvents(t, messages, "success", "thread", "tool", "tool", "tool", "tool", "tool", "delta", "done")
+	for index, body := range []string{"+first", "", "", "", "+last"} {
+		if messages[index+1].Text != "Diff update\n"+body {
+			t.Fatalf("unexpected diff projection at position %d", index)
+		}
+	}
+}
+
 func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
 	workspace, state := fakeEnvironment(t)
 	start := inputMessage{Version: 1, Operation: "start", Prompt: "stream and steer", StateDir: state, ReadOnly: true, Reasoning: "low"}
@@ -2070,6 +2082,15 @@ func runFakeCodex() error {
 					params["availableDecisions"] = []string{"decline", "cancel"}
 				}
 				_ = encoder.Encode(fakeEnvelope{ID: &id, Method: "item/commandExecution/requestApproval", Params: params})
+				continue
+			}
+			if prompt == "replace diff" {
+				for _, diff := range []string{"+first", "", strings.Repeat("x", 8193), "+hidden\u202e", "+last"} {
+					notice("turn/diff/updated", map[string]string{"threadId": threadID, "turnId": turnID, "diff": diff})
+				}
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", "finished")
+				terminalNotice("completed")
 				continue
 			}
 			if prompt == "stream and steer" {

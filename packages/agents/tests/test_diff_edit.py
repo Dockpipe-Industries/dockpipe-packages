@@ -282,6 +282,14 @@ class DiffPlanTests(unittest.TestCase):
         self.assertEqual(plan_edit(parsed, second, False, hunk=1).result, AFTER)
         self.assertEqual(plan_edit(parsed, AFTER, True, hunk=1).result, second)
 
+    def test_shifted_hunk_must_not_also_match_its_original_position(self):
+        lines = ["@@ -1 +1,2 @@", "-old", "+new", "+extra", "@@ -3 +4 @@", "-repeat", "+changed"]
+        section = FileSection("note", lines)
+        for reverse, repeated in ((False, b"repeat\n"), (True, b"changed\n")):
+            content = b"new\nextra\n" + repeated * 2
+            with self.subTest(reverse=reverse), self.assertRaisesRegex(ValueError, "both positions"):
+                plan_edit(section, content, reverse, hunk=2)
+
     def test_hunk_review_rejects_missing_ambiguous_and_malformed_sections(self):
         for number in (0, -1, 3):
             with self.subTest(number=number), self.assertRaises(ValueError):
@@ -688,6 +696,16 @@ class DiffWorkspaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             publish_edit(self.workspace, change)
         self.assertEqual(self.file.read_bytes(), BEFORE + b" external")
+
+    def test_empty_replacement_invalidates_review_and_save(self):
+        review = self.backend.review_diff(*self.target, 1, False)
+        with self.backend.db:
+            self.backend.append(self.rid, "tool", "Diff update\n")
+        with self.assertRaises(ValueError):
+            self.backend.review_diff(*self.target, 1, False)
+        with self.assertRaises(ValueError):
+            self.backend.save_diff(*self.target, review)
+        self.assertEqual(self.file.read_bytes(), BEFORE)
 
     def test_refuse_newer_diff_or_read_only_turn(self):
         with self.backend.db:
