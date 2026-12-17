@@ -451,29 +451,60 @@ class History:
         def cancelled_or_expired():
             return (cancelled is not None and cancelled.is_set()) or time.monotonic() >= deadline
 
+        boundary_rows = 0
+        boundary_size = 0
+
+        def reply_boundary(search, cid, run):
+            # Only a contiguous reply crossing this cursor can repeat a hit.
+            # Bound its lookahead separately from the older page.
+            nonlocal boundary_rows, boundary_size
+            newer = search.execute("""
+                SELECT role, run, text FROM messages INDEXED BY transcript_page
+                WHERE transcript=? AND sequence>=? ORDER BY sequence
+            """, (cid, before))
+            prefix = ""
+            tail = ""
+            overlap = len(query) - 1
+            for part in newer:
+                if part["role"] != "assistant" or part["run"] != run:
+                    break
+                text = part["text"]
+                boundary_rows += 1
+                boundary_size += len(text)
+                if boundary_rows > SEARCH_ROWS or boundary_size > SEARCH_CHARACTERS or cancelled_or_expired():
+                    return None
+                candidate = tail + text
+                if pattern.search(candidate[::-1]):
+                    return run, (), True
+                if overlap:
+                    prefix += text[:overlap - len(prefix)]
+                    tail = candidate[-overlap:]
+            # A match ending in the prefix belongs to the newer page.
+            parts = ((before, prefix, len(prefix)),) if prefix else ()
+            return run, parts, False
+
         uri = self._history_path.resolve().as_uri() + "?mode=ro"
         try:
             with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as search:
                 search.set_progress_handler(cancelled_or_expired, 1000)
                 search.row_factory = sqlite3.Row
-                if conversation is None:
-                    rows = search.execute("""
-                        SELECT sequence, run, role, text, conversation, title, archived
-                        FROM messages
-                        JOIN runs ON runs.id=messages.run
-                        JOIN conversations ON conversations.id=runs.conversation
-                        ORDER BY sequence DESC LIMIT ?
-                    """, (SEARCH_ROWS + 1,))
-                else:
-                    # Apply the budget to this transcript, even if other chats are busy.
-                    rows = search.execute("""
-                        SELECT sequence, run, role, text, conversation, title, archived
-                        FROM messages INDEXED BY transcript_page
-                        CROSS JOIN runs ON runs.id=messages.run
-                        CROSS JOIN conversations ON conversations.id=runs.conversation
-                        WHERE transcript=? AND runs.conversation=messages.transcript
-                        ORDER BY sequence DESC LIMIT ?
-                    """, (conversation, SEARCH_ROWS + 1))
+                # Seek below the cursor before applying the page's scan budget.
+                conditions = []
+                parameters = []
+                if conversation is not None:
+                    conditions.append("transcript=? AND runs.conversation=messages.transcript")
+                    parameters.append(conversation)
+                if before is not None:
+                    conditions.append("sequence < ?")
+                    parameters.append(before)
+                where = " WHERE " + " AND ".join(conditions) if conditions else ""
+                rows = search.execute("""
+                    SELECT sequence, run, role, text, conversation, title, archived
+                    FROM messages
+                    CROSS JOIN runs ON runs.id=messages.run
+                    CROSS JOIN conversations ON conversations.id=runs.conversation
+                """ + where + " ORDER BY sequence DESC LIMIT ?", (*parameters, SEARCH_ROWS + 1))
+                seen_chats = set()
                 for index, row in enumerate(rows):
                     scanned += len(row["text"])
                     if index == SEARCH_ROWS or scanned > SEARCH_CHARACTERS or cancelled_or_expired():
@@ -481,6 +512,14 @@ class History:
                         break
 
                     cid = row["conversation"]
+                    if before is not None and cid not in seen_chats:
+                        seen_chats.add(cid)
+                        if row["role"] == "assistant":
+                            boundary = reply_boundary(search, cid, row["run"])
+                            if boundary is None:
+                                scan_limited = True
+                                break
+                            continuations[cid] = boundary
                     if row["role"] == "assistant":
                         previous_run, prefix, found = continuations.get(cid, ("", (), False))
                         if previous_run != row["run"]:

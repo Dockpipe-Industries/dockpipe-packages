@@ -2208,19 +2208,26 @@ class Backend(History):
 
     def worker_options(self, cid):
         with self.lock:
-            chat = self.conversation(cid)
-            if chat["archived"] or not self.owner or self.storage_failure:
-                return []
-            try:
-                targets = self._targets(chat)
-            except ValueError:
-                return []
-            settings = {field: json.loads(chat[field]) for field in ("models", "reasoning")}
-            return [
-                provider.id for provider in targets
-                if "read_only" in provider.capabilities
-                and not unsupported_saved_settings(settings, provider.id, provider.capabilities, provider.reasoning_efforts)
-            ]
+            return self._worker_options(self.conversation(cid))
+
+    def _worker_options(self, chat, *, reviewed=None):
+        if chat["archived"] or not self.owner or self.storage_failure:
+            return []
+        try:
+            targets = self._targets(chat)
+        except ValueError:
+            return []
+        settings = {field: json.loads(chat[field]) for field in ("models", "reasoning")}
+        if reviewed is not None:
+            settings["models"][reviewed["provider"]] = reviewed["model"]
+            settings["reasoning"][reviewed["provider"]] = reviewed["reasoning"]
+        return [
+            provider.id for provider in targets
+            if "read_only" in provider.capabilities
+            and not unsupported_saved_settings(
+                settings, provider.id, provider.capabilities, provider.reasoning_efforts,
+            )
+        ]
 
     def worker_token_threshold(self):
         with self.lock:
@@ -2377,7 +2384,7 @@ class Backend(History):
                 raise ValueError("Worker settings changed. Review the task again.")
             parent = route["parent"]
             worker = route["_worker"]
-            if worker.id not in self.worker_options(cid):
+            if worker.id not in self._worker_options(chat, reviewed=route):
                 raise ValueError("Enable this provider before delegating.")
             self._reserve(1)
             request = self._request(

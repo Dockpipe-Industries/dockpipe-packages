@@ -114,6 +114,19 @@ class LocalHistorySearchTests(SearchFixture):
         with self.assertRaisesRegex(ValueError, "up to 200"):
             self.history.search_messages("a" * 201)
 
+    def test_new_messages_do_not_consume_the_older_search_window(self):
+        cid, run = self.add_chat()
+        for text in ("old needle", "middle needle", "new needle"):
+            self.append(run, "tool", text)
+        with patch("history.SEARCH_LIMIT", 2), patch("history.SEARCH_ROWS", 3):
+            first = self.history.search_messages("needle")
+            self.assertTrue(first.has_older)
+            self.append(run, "tool", "new unrelated activity")
+            for scope in (None, cid):
+                with self.subTest(scope=scope):
+                    page = self.history.search_messages("needle", before=first.hits[-1].sequence, conversation=scope)
+                    self.assertEqual([hit.excerpt for hit in page.hits], ["old needle"])
+
     def test_split_hit_is_ranked_by_ending_sequence_before_result_limit(self):
         split, split_run = self.add_chat("Split reply")
         other, other_run = self.add_chat("Other chat")

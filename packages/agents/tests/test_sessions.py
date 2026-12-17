@@ -844,6 +844,27 @@ class ConversationTests(unittest.TestCase):
         self.assertFalse(self.backend.snapshot()["runs"])
         self.assertEqual(self.backend.conversation(self.cid)["draft"], "Compare")
 
+    def test_reviewed_worker_override_can_replace_an_unavailable_effort(self):
+        provider = self.providers["first"]
+        self.providers["first"] = replace(
+            provider, capabilities=provider.capabilities + ("reasoning",), reasoning_efforts=("low", "high"),
+        )
+        self.backend.edit(self.cid, reasoning={"first": "high"})
+        self.backend.send(self.cid, "lead", read_only=True)
+        self.wait("success")
+        self.providers["first"] = replace(self.providers["first"], reasoning_efforts=("low",))
+        self.assertNotIn("first", self.backend.worker_options(self.cid))
+        with self.assertRaises(ValueError):
+            self.backend.delegate(self.cid, "first", "inherit")
+
+        route = self.backend.worker_route(
+            self.cid, "first", read_objective="inspect", settings=WorkerSettings("", "low"),
+        )
+        self.backend.delegate(self.cid, "first", "inspect", reviewed_route=route)
+        self.wait("success", 2)
+        self.assertEqual(self.requests("first")[-1]["reasoning"], "low")
+        self.assertNotIn("first", self.backend.worker_options(self.cid))
+
     def test_worker_model_and_effort_are_scoped_to_one_fresh_thread(self):
         provider = self.providers["first"]
         self.providers["first"] = replace(
