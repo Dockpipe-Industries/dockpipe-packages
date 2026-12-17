@@ -29,6 +29,11 @@ type forkResult struct {
 
 func newForkFixture(t *testing.T, cleanParentShutdown bool) forkFixture {
 	t.Helper()
+	return newChildFixture(t, cleanParentShutdown, false)
+}
+
+func newChildFixture(t *testing.T, cleanParentShutdown, review bool) forkFixture {
+	t.Helper()
 	parent := providersession.RecoveryRequest{
 		Session: providersession.SessionRef{Provider: "test", SessionID: "parent-thread"}, RecoveryEvidence: "parent-evidence",
 	}
@@ -51,6 +56,7 @@ func newForkFixture(t *testing.T, cleanParentShutdown bool) forkFixture {
 	child := newFakeChild()
 	initialization := testInitialization()
 	initialization.StableWire = true
+	initialization.Review = review
 	launcher := fakeLauncher{start: func(context.Context) (Child, error) { return child, nil }}
 	s, err := NewWithStoresAndIdentity(
 		providersession.SessionRef{Provider: "test", SessionID: "provisional-child"}, launcher, testDeadlines(), initialization,
@@ -63,9 +69,15 @@ func newForkFixture(t *testing.T, cleanParentShutdown bool) forkFixture {
 	if err := startInitialized(t, s, child, ""); err != nil {
 		t.Fatal(err)
 	}
-	policy := selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})
+	scanner := bufio.NewScanner(child.stdinR)
+	var policy LifecyclePolicy
+	if review {
+		policy = selectReviewPolicyForTest(t, s, scanner, child)
+	} else {
+		policy = selectLifecyclePolicyForTest(t, s, PinnedModel, PinnedReasoningEffort, NativePolicySelection{}, CapabilitySelection{})
+	}
 	saveRecoverySnapshot(t, snapshots, validRecoverySnapshot(policy, parent.Session, parent.RecoveryEvidence))
-	return forkFixture{s, child, bufio.NewScanner(child.stdinR), policy, parent, snapshots, audits}
+	return forkFixture{s, child, scanner, policy, parent, snapshots, audits}
 }
 
 func (f forkFixture) begin() <-chan forkResult {

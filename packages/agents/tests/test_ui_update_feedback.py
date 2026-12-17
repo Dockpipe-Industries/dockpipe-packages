@@ -72,6 +72,23 @@ class UpdateFeedbackTests(unittest.TestCase):
         cursor.select(QTextCursor.SelectionType.Document)
         editor.setTextCursor(cursor)
 
+    def test_diff_comparison_is_hidden_without_a_capable_codex_lead(self):
+        backend, conversation_id, chat, draft = self.create_chat()
+        backend.history[conversation_id][-1]["text"] = (
+            "Diff update\ndiff --git a/name b/name\n--- a/name\n+++ b/name\n@@ -1 +1 @@\n-a\n+b"
+        )
+        backend.state["providers"][0]["capabilities"].append("workspace_files")
+        chat.refresh()
+
+        def inspect(dialog):
+            self.choose_preview(dialog, "diff")
+            dialog.files.setCurrentIndex(1)
+            self.assertTrue(dialog.comparison.isHidden())
+
+        self.open_preview(chat, inspect)
+        self.assertEqual(chat.composer.draft_text(), draft)
+        self.assertEqual(backend.inspections, [])
+
     def test_quote_selected_plan_appends_title_and_exact_plain_text_without_sending(self):
         self.assert_quotes_selection("plan")
 

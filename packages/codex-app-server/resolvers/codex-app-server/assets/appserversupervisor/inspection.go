@@ -24,6 +24,7 @@ type InspectionSection string
 const (
 	InspectModels                InspectionSection = "models"
 	InspectPermissionProfiles    InspectionSection = "permission_profiles"
+	InspectHooks                 InspectionSection = "hooks"
 	InspectFeatureFlags          InspectionSection = "feature_flags"
 	InspectConfigRequirements    InspectionSection = "config_requirements"
 	InspectModelProvider         InspectionSection = "model_provider_capabilities"
@@ -55,7 +56,7 @@ var (
 // Supported reports whether a section has a bounded native read projection.
 func (s InspectionSection) Supported() bool {
 	switch s {
-	case InspectModels, InspectModelProvider, InspectConfigRequirements, InspectPermissionProfiles, InspectFeatureFlags,
+	case InspectModels, InspectModelProvider, InspectConfigRequirements, InspectPermissionProfiles, InspectFeatureFlags, InspectHooks,
 		InspectAccount, InspectUsage, InspectAccountTokens, InspectThreadGoal,
 		InspectSkills, InspectSkillChoices, InspectMCP, InspectPlugins,
 		InspectThreads, InspectArchivedThreads, InspectThreadMessages, InspectForkPoints,
@@ -64,6 +65,11 @@ func (s InspectionSection) Supported() bool {
 	default:
 		return false
 	}
+}
+
+func (s InspectionSection) inheritsFeature(feature string) bool {
+	return (s == InspectThreadGoal && feature == "goals") ||
+		(s == InspectHooks && feature == "hooks")
 }
 
 func (s InspectionSection) supportsPages() bool {
@@ -183,7 +189,7 @@ func InspectPageWithRequest(parent context.Context,
 	defer cancel()
 
 	launcher := inspectionLauncher(executable)
-	launcher.inspectGoal = request.Section == InspectThreadGoal
+	launcher.inspectSection = request.Section
 	supervisor, err := newInspectionSupervisor(launcher, nil)
 	if err != nil {
 		return InspectionPage{}, err
@@ -301,6 +307,12 @@ func (s *Supervisor) inspect(ctx context.Context,
 
 func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient, workspace string, section InspectionSection) ([]InspectionOption, error) {
 	switch section {
+	case InspectHooks:
+		result, err := s.lifecycleRequest(ctx, client, "hooks/list", map[string]any{"cwds": []string{workspace}})
+		if err != nil {
+			return nil, err
+		}
+		return projectHooks(result, workspace)
 	case InspectFeatureFlags:
 		result, err := s.lifecycleRequest(ctx, client, "experimentalFeature/list", map[string]any{
 			"limit": maxFeatureFlags,

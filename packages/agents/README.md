@@ -67,6 +67,14 @@ this workspace. The optional `permission_profiles` lookup is read-only.
 It neither identifies nor changes the permissions in use by a chat.
 Profile names stay in this view and are not added to saved history.
 
+Choose **Chat options → Provider catalog → Hooks** when the lead supports
+the optional `hooks` capability. This lookup inherits the native hook setting
+with plugins disabled. This workspace snapshot shows hook events,
+handler types, sources, enabled and managed state, trust and timeouts.
+Check the warning and error counts even if the list is empty. Enabled hooks
+may still need trust. The view omits commands, paths and diagnostic text.
+It cannot execute hooks, grant trust or edit configuration.
+
 Choose **Chat options → Provider catalog → Feature flags** to compare
 each feature’s current and default settings and lifecycle stage. Providers
 advertise this read-only snapshot through the optional `feature_flags`
@@ -174,6 +182,12 @@ once. A clear appears only after a goal was reported in that turn. These
 labels omit the objective and usage. Goal completion does not establish
 whether the current turn succeeded.
 
+**Hook** entries show the event and reported status for the active Codex
+turn. For example, **Hook · Prompt submission · Failed** describes one
+hook. The reply can still finish successfully. Hook output and paths stay
+out of these labels. Thread-only notices and late asynchronous completions
+from earlier turns do not appear in the current transcript.
+
 **Compacting context** and **Context compacted** show when Codex shortens
 the context it uses for the conversation. The local transcript stays in
 place. An older provider may report only completion. These notices do not
@@ -270,18 +284,57 @@ provider, model, reasoning effort and target before confirming a billable
 read-only call. Branch and commit targets require a Git checkout. Codex resolves the ref at execution time.
 Use a commit ID when the revision must stay fixed.
 
+The confirmation names the read-only thread to resume or indicates a new
+thread. If its local binding changes or another read-only lead run starts
+before dispatch, review the scope again. Agents cannot detect changes made
+directly in the provider outside this workspace's history.
+
 The result appears in chat under **Read-only review**. A review uses
 the lead's read-only thread, including its existing provider context.
 It leaves your draft in place. **Stop all** can interrupt the review.
 Reviews do not start workers, accept steering or use command previews.
 
+If the lead supports detached reviews and has a saved read-only thread,
+select **Review in a new chat** before confirming the scope. Codex copies
+the read-only history into a separate thread. The original chat retains
+its draft and history. Both chats share the same workspace files. Use
+**Send read-only** to continue in the new chat. A failed or interrupted
+review may leave a copy at the provider. Check history before retrying
+and use **Recover provider fork** if the chat offers it.
+
+**File change · Patch updated** appears once when Codex revises a
+proposed change. Check the latest patch in the approval dialog. If a new
+revision cannot be shown completely, Agents declines the request instead
+of presenting an older patch. The notice does not mean a file was written.
+
 **Chat options → Review plans and diffs** opens the plan steps and patch
 previews already received from Codex. The viewer is read-only. A preview may
 be truncated and does not establish which changes reached disk.
-Choose a plan step or diff hunk, or select any passage by hand. **Quote in draft**
-adds the selected lines to the current draft. Type your feedback below the quote,
+Choose a plan step, file section or diff hunk, or select any passage by hand.
+File sections use Git diff headers or paired unified diff headers. Selecting
+one highlights only the displayed lines and never opens the named path.
+With a Codex lead that supports workspace files, **View current file**
+reads the displayed path only on request. Matching unquoted Git headers
+are required. This shows the current workspace snapshot below the patch,
+even when it differs from the preview. Use **Next page** and **Previous page**
+for larger files. Pages cover about 32 KiB each and keep UTF-8 characters
+and CRLF line endings together. Each read checks for links and validates
+the selected page as UTF-8 text. If the file identity, size or timestamps
+change, choose **View current file** again to start over. Changing sections
+discards the snapshot. It stays out of chat history and draft quotes.
+Attachments and workspace search previews retain their 32 KiB limit.
+
+**Quote in draft** adds the selected lines to the current draft. Type your feedback below the quote,
 check the intended recipient, then send when ready. Quoting neither applies a
 patch nor sends a message. Archived chats retain read-only previews.
+
+On the latest structured plan, choose **Revise plan** to edit a copy.
+Add, remove or reorder steps, then choose **Add revision to draft**.
+The draft receives a numbered proposal without progress labels or the
+provider's explanation. Each step must fit on one line within 512 UTF-8
+bytes. A plan can have 1 to 30 steps. If the draft, lead or plan changes
+while you edit, reopen the preview. Review the proposal and recipient
+before sending. Codex retains the original progress until it issues an update.
 
 Send with Ctrl+Enter, search the current
 transcript page with Ctrl+F and search thread names with Ctrl+Shift+F.
@@ -443,6 +496,12 @@ When Codex reports the model's context window, Activity shows the last
 call's input as a share of that window, rounded down to a whole percent.
 This snapshot cannot predict the space available after compaction or
 measure cumulative worker usage.
+
+When Codex requests additional permissions, Agents automatically declines
+the request and ends the turn. It grants no new permissions. The status
+also identifies automatic denials of commands and workspace changes when
+Agents cannot offer a one-time review. If the outcome is uncertain, check
+the workspace before retrying.
 
 Use **Activity → Review decision…** to check the provider, role, conversation,
 run and request. Codex labels the exact command and working directory or the
@@ -651,6 +710,13 @@ review once as assistant text. When `resume` is available, send a provisional
 confirming that the thread can resume. If that receipt is missing or
 mismatched, Agents records an unknown outcome. Failed and cancelled reviews
 leave established bindings intact and never create a new binding.
+
+A provider with `detached_review`, `review`, `read_only`, `resume`,
+`thread_fork` and `fork_recovery` can receive a separate review. Agents
+adds `delivery: "detached"` inside the target and sends the read-only
+`fork_thread` and a unique `fork_attempt` instead of `thread`. Only a
+confirmed new child may bind to the review chat. Use the same fork
+recovery and continuation rules described below.
 
 One process handles one turn. The first UTF-8 JSON line contains `v: 1`,
 `op: "start"`, `prompt`, `read_only` and the private `state_dir`. Optional

@@ -884,6 +884,33 @@ class AgentsSurfaceTests(unittest.TestCase):
         picker.apply.click()
         self.assertEqual(self.backend.state["conversations"][0]["models"]["fake"], "second")
 
+    def test_hook_snapshot_requires_a_capable_lead_and_cannot_edit_settings(self):
+        identity = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        chat = self.show_view("chat", identity)
+        action = chat.catalog_actions["hooks"]
+        self.assertFalse(action.isVisible())
+        provider["capabilities"].append("hooks")
+        chat.refresh()
+        self.assertTrue(action.isVisible())
+        self.assertFalse(self.backend.inspections)
+        before = self.backend.snapshot()
+        action.trigger()
+        lead, section, pending = self.backend.inspections[-1]
+        self.assertEqual((lead, section), ("fake", "hooks"))
+        summary = "Hooks: 0 · Warnings: 1 · Errors: 1"
+        pending.set_result([{"id": "hook-summary", "text": summary}])
+        dialog = chat._catalog
+        dialog.poll_result()
+        self.assertEqual(dialog.details.toPlainText(), summary)
+        self.assertEqual(dialog.details.accessibleName(), "Workspace hooks")
+        self.assertTrue(dialog.details.isReadOnly())
+        self.assertIsNone(dialog.apply)
+        self.assertEqual(self.backend.snapshot(), before)
+        provider["capabilities"].remove("hooks")
+        chat.refresh()
+        self.assertIsNone(chat._catalog)
+
     def test_feature_flags_are_explicit_read_only_and_close_on_capability_loss(self):
         identity = self.backend.create()
         provider = self.backend.state["providers"][0]

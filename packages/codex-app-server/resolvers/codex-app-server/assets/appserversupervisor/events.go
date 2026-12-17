@@ -114,6 +114,12 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		}
 		return ""
 	}
+	if s.initialization.StableWire && s.initialization.ToolProgress && (method == "hook/started" || method == "hook/completed") {
+		if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
+			return reason
+		}
+		return s.handleHookNotification(method, raw)
+	}
 	if s.initialization.StableWire && method == "configWarning" {
 		if _, valid := objectFields(raw, "summary", "details", "path", "range"); !valid {
 			return DisconnectMalformedEnvelope
@@ -158,6 +164,19 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			total, valid := tokenUsageTotal(params.TokenUsage)
 			if !valid || total == 0 || total > maxSafeEventCounter {
 				return DisconnectUnsupportedEvent
+			}
+			return ""
+		}
+	}
+	if method == "thread/status/changed" {
+		s.mu.RLock()
+		parent := s.lifecycle.detachedParent
+		s.mu.RUnlock()
+		if parent != "" && params.ThreadID == parent {
+			// Resuming the parent may report idle before the review reply.
+			// This is never evidence of the child's idle state.
+			if threadStatus(params.Status) != "idle" {
+				return DisconnectEventOrdering
 			}
 			return ""
 		}
@@ -402,6 +421,9 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		if !s.validDelta(params) {
 			return eventMismatch(params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID || params.ItemID != s.lifecycle.itemID)
 		}
+		if method == "item/fileChange/outputDelta" && s.lifecycle.itemType != "fileChange" {
+			return DisconnectUnsupportedEvent
+		}
 		if method == "item/mcpToolCall/progress" && s.initialization.ToolProgress {
 			if s.lifecycle.itemType != "mcpToolCall" || params.Message == nil {
 				return DisconnectUnsupportedEvent
@@ -437,6 +459,12 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		s.lifecycle.itemChanges = nil
 		if len(raw) <= 2*maxTransientToolBytes {
 			s.lifecycle.itemChanges = projectFileChanges(params.Changes)
+		}
+		// Refresh the approval scope on every revision, even after the
+		// first notice. Never expose patch contents through progress.
+		if s.initialization.ToolProgress && !s.lifecycle.itemStreamed {
+			s.lifecycle.itemStreamed = true
+			return s.publishTransientUpdateLocked(TransientActivity{Tool: "File change · Patch updated"})
 		}
 		return ""
 	case "thread/compacted":

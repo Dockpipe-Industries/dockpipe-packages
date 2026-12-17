@@ -75,7 +75,13 @@ import sys
 
 request = json.loads(sys.stdin.readline())
 mode = Path(__file__).with_name("mode").read_text(encoding="utf-8")
-print(json.dumps({"type": "thread", "thread": request.get("thread", "readonly-native")}), flush=True)
+thread = request.get("thread", "readonly-native")
+if request.get("review", {}).get("delivery") == "detached":
+    assert request["fork_thread"] == "readonly-native"
+    assert len(request["fork_attempt"]) == 64
+    assert "thread" not in request and request["read_only"]
+    thread = "review-child"
+print(json.dumps({"type": "thread", "thread": thread}), flush=True)
 if mode in ("approval", "question"):
     event = {"type": mode, "id": "forbidden-request", "text": "Do something?"}
     if mode == "question":
@@ -94,7 +100,7 @@ else:
     status = "success"
 done = {"type": "done", "status": status}
 if mode == "success":
-    done["thread"] = request.get("thread", "readonly-native")
+    done["thread"] = thread
 elif mode == "mismatch":
     done["thread"] = "unexpected"
 print(json.dumps(done), flush=True)
@@ -179,6 +185,86 @@ print(json.dumps(done), flush=True)
         self.assertEqual(self.backend.last_prompt(self.cid), "Ordinary prompt")
         self.assertEqual(self.backend._parent(self.backend.conversation(self.cid)), parent)
         self.assertFalse(self.backend._draft_recovery)
+
+    def detached_source(self):
+        self.backend.providers["fixture"] = replace(
+            self.provider, capabilities=self.provider.capabilities + ("detached_review", "thread_fork", "fork_recovery")
+        )
+        with self.backend.db:
+            self.backend.db.execute(
+                "INSERT INTO threads VALUES (?,?,?,?)", (self.cid, "fixture", True, "readonly-native")
+            )
+        return self.backend.review_history(self.cid, "fixture")
+
+    def start_detached(self, history):
+        return self.backend.review(
+            self.cid, "fixture", {"type": "uncommittedChanges"},
+            expected_settings=("", ""), expected_history=history, detached=True,
+        )
+
+    def test_detached_review_preserves_parent_and_binds_only_the_confirmed_child(self):
+        history = self.detached_source()
+        child = self.start_detached(history)
+        run = self.wait_run(lambda row: row["status"] == "success")
+        self.assertEqual(run["conversation"], child)
+        self.assertEqual(run["source"], "fork")
+        self.assertTrue(run["detached_review"])
+        self.assertEqual(self.backend.review_history(child, "fixture").thread, "review-child")
+        self.assertEqual(self.backend.review_history(self.cid, "fixture"), history)
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "Keep my exact unfinished draft")
+        self.assertEqual(self.backend.messages(self.cid), [])
+        self.assertTrue(all(message["source"] == "review" for message in self.backend.messages(child)))
+        self.assertFalse(self.backend.db.execute("SELECT 1 FROM pending_forks").fetchone())
+        with self.assertRaisesRegex(ValueError, "lead conversation"):
+            self.backend._parent(self.backend.conversation(child))
+
+    def test_detached_review_rechecks_capabilities_and_source(self):
+        fresh = self.backend.review_history(self.cid, "fixture")
+        with self.assertRaises(ValueError):
+            self.start_detached(fresh)
+        history = self.detached_source()
+        with self.assertRaisesRegex(ValueError, "history changed"):
+            self.start_detached(fresh)
+        self.backend.providers["fixture"] = self.provider
+        with self.assertRaisesRegex(ValueError, "separate chat"):
+            self.start_detached(history)
+        self.assertEqual(len(self.backend.snapshot()["conversations"]), 1)
+        self.assertFalse(self.backend.snapshot()["runs"])
+
+    def test_detached_review_rejects_a_mismatched_child_receipt(self):
+        self.mode.write_text("mismatch", encoding="utf-8")
+        history = self.detached_source()
+        child = self.start_detached(history)
+        self.wait_run(lambda row: row["status"] == "unknown")
+        self.assertFalse(self.backend.review_history(child, "fixture").thread)
+        self.assertEqual(self.backend.review_history(self.cid, "fixture"), history)
+        with self.assertRaisesRegex(ValueError, "fork was not confirmed"):
+            self.backend.send(child, "Continue", read_only=True)
+
+    def test_review_rechecks_history_before_scheduling(self):
+        target = {"type": "uncommittedChanges"}
+        fresh = self.backend.review_history(self.cid, "fixture")
+        with self.backend.db:
+            self.backend.db.execute(
+                "INSERT INTO threads VALUES (?,?,?,?)", (self.cid, "fixture", True, "readonly-native")
+            )
+        bound = self.backend.review_history(self.cid, "fixture")
+        self.assertEqual(bound.thread, "readonly-native")
+        with patch.object(self.backend, "_start") as dispatch:
+            with self.assertRaisesRegex(ValueError, "history changed"):
+                self.backend.review(self.cid, "fixture", target, expected_history=fresh)
+            with self.backend.db:
+                rid = self.backend.add_run(self.cid, "fixture", "Later prompt", read_only=True)
+                self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (rid,))
+            with self.assertRaisesRegex(ValueError, "history changed"):
+                self.backend.review(self.cid, "fixture", target, expected_history=bound)
+            dispatch.assert_not_called()
+        self.assertEqual([run["id"] for run in self.backend.snapshot()["runs"]], [rid])
+
+        current = self.backend.review_history(self.cid, "fixture")
+        with patch.object(self.backend, "_start", side_effect=self.capture_dispatch):
+            self.backend.review(self.cid, "fixture", target, expected_history=current)
+        self.assertEqual(self.requests[0]["thread"], "readonly-native")
 
     def test_lead_and_saved_settings_are_rechecked_without_dispatch(self):
         self.backend.edit(self.cid, models={"fixture": "saved-model"}, reasoning={"fixture": "high"})

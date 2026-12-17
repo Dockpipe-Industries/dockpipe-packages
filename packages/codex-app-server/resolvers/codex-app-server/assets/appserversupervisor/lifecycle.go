@@ -142,6 +142,7 @@ type lifecycleState struct {
 	requestCounter         uint64
 	startPending           bool
 	review                 reviewStage
+	detachedParent         string
 	reviewInterruptID      string
 	reviewInterruptReady   chan struct{}
 	readOnly               bool
@@ -667,11 +668,12 @@ type turnStartInput struct {
 	items    []any
 	hasImage bool
 	review   *ReviewTarget
+	detached bool
 	skillID  string
 }
 
 // startTurn shares the ordered transport, claim, and correlation boundaries
-// for ordinary prompts and native inline reviews.
+// for ordinary prompts and native inline reviews. Detached reviews join at dispatch.
 func (s *Supervisor) startTurn(ctx context.Context,
 	reference LifecycleReference,
 	policy LifecyclePolicy,
@@ -740,11 +742,22 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	s.lifecycle.startPending = true
 	onWritten := s.turnWrittenSink
 	s.mu.Unlock()
+	return s.dispatchTurn(ctx, client, threadID, policy, input, beforeWrite, onWritten, started)
+}
+
+// dispatchTurn runs with lifecycleMu held and the start notification buffer armed.
+func (s *Supervisor) dispatchTurn(ctx context.Context, client *protocolClient, threadID string,
+	policy LifecyclePolicy, input turnStartInput, beforeWrite func() error, onWritten func(string), started time.Time,
+) (LifecycleReference, error) {
 	var params map[string]any
 	method, projectReply := "turn/start", projectTurn
 	if input.review != nil {
 		method, projectReply = "review/start", projectReviewStart
-		params = map[string]any{"threadId": threadID, "delivery": "inline", "target": input.review}
+		delivery := "inline"
+		if input.detached {
+			delivery = "detached"
+		}
+		params = map[string]any{"threadId": threadID, "delivery": delivery, "target": input.review}
 	} else {
 		params = policy.params()
 		if s.initialization.StableWire {
@@ -763,7 +776,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	// Publish the thread only after the complete write. The protocol reader
 	// waits for applied and any pre-reply activity is still buffered.
 	written := func() {
-		if onWritten != nil {
+		if onWritten != nil && !input.detached {
 			onWritten(threadID)
 		}
 	}
@@ -795,13 +808,29 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	if reason != "" {
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
-	if returnedThread != "" && returnedThread != threadID {
+	if input.detached {
+		if returnedThread == "" || returnedThread == threadID {
+			return LifecycleReference{}, s.rejectLifecycle(DisconnectCorrelationMismatch)
+		}
+	} else if returnedThread != "" && returnedThread != threadID {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectCorrelationMismatch)
 	}
 	s.mu.Lock()
 	if !s.ownsLifecycleClientLocked(client) {
 		s.mu.Unlock()
 		return LifecycleReference{}, ErrLifecycleUnavailable
+	}
+	if input.detached {
+		if returnedThread == s.session.SessionID || s.lifecycle.detachedParent != threadID || s.lifecycle.threadID != "" {
+			s.mu.Unlock()
+			return LifecycleReference{}, s.rejectLifecycle(DisconnectCorrelationMismatch)
+		}
+		s.session.SessionID = returnedThread
+		s.audit.updateSession(s.session)
+		s.lifecycle.threadID = returnedThread
+		s.lifecycle.threadStatus = "idle"
+		s.lifecycle.threadNotified = true
+		s.lifecycle.detachedParent = ""
 	}
 	s.lifecycle.deferredIdle = false
 	s.lifecycle.lastFinishedTurn = ""
@@ -832,6 +861,9 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		operation, outcome = "lifecycle", "accepted"
 	}
 	s.mu.Unlock()
+	if input.detached && onWritten != nil {
+		onWritten(returnedThread)
+	}
 	if reason := s.publishOrderedContext(ctx, event, operation, outcome, "running", nil); reason != "" {
 		s.fail(reason)
 		return LifecycleReference{}, ErrLifecycleUnavailable

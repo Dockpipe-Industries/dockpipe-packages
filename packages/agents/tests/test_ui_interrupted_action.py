@@ -22,6 +22,7 @@ class InterruptedActionTests(unittest.TestCase):
         parent = self.backend.add_run(self.cid, status="success")
         self.backend.add_run(self.cid, status="success", parent=parent["id"])
         self.backend.review = Mock()
+        self.backend.review_history = Mock()
         self.backend.thread_action = Mock(side_effect=lambda *args, **kwargs: Future())
         self.backend.confirm_action_stopped = Mock(side_effect=self.release)
         self.lookups = []

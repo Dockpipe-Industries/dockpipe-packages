@@ -1,6 +1,6 @@
 """Choose the native code-review scope before confirming a provider call."""
 
-from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QLineEdit, QPlainTextEdit, QVBoxLayout
+from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLineEdit, QPlainTextEdit, QVBoxLayout
 
 import backend
 from ui_common import plain_label
@@ -10,7 +10,7 @@ from ui_composer import editor_text
 class CodeReviewDialog(QDialog):
     """Collect an explicit scope without starting a provider turn."""
 
-    def __init__(self, parent):
+    def __init__(self, parent, *, allow_detached=False):
         super().__init__(parent)
         self.setWindowTitle("Choose code review scope")
         self.resize(560, 380)
@@ -26,6 +26,9 @@ class CodeReviewDialog(QDialog):
         self.scope.addItem("Custom instructions", "custom")
         self.scope.setCurrentIndex(-1)
         layout.addWidget(self.scope)
+        self.detached = QCheckBox("Review in a new chat using a copy of the read-only thread")
+        self.detached.setVisible(allow_detached)
+        layout.addWidget(self.detached)
 
         self.scope_note = plain_label("", "muted")
         self.scope_note.setWordWrap(True)
