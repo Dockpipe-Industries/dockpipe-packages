@@ -238,9 +238,14 @@ class DashboardWidget(AgentsSurface):
             item = self.activity.topLevelItem(index)
             details = self._usage_details.get(item.data(0, ITEM_DATA), "")
             for column in columns:
-                if item.data(column, Qt.ItemDataRole.AccessibleDescriptionRole) != details:
-                    item.setData(column, Qt.ItemDataRole.AccessibleDescriptionRole, details)
-                    item.setToolTip(column, details)
+                description = details
+                if column == 0:
+                    description = item.text(0)
+                    if details:
+                        description += "\n" + details
+                if item.data(column, Qt.ItemDataRole.AccessibleDescriptionRole) != description:
+                    item.setData(column, Qt.ItemDataRole.AccessibleDescriptionRole, description)
+                    item.setToolTip(column, description)
 
     def _dashboard_rows(self, snapshot):
         providers = {provider["id"]: provider for provider in snapshot.get("providers", [])}

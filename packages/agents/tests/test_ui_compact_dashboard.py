@@ -114,6 +114,8 @@ class CompactDashboardTests(unittest.TestCase):
                     widget.resize(width, 240)
                     self.app.processEvents()
                     column = 0 if width == 310 else 3
+                    if column == 0:
+                        self.assertTrue(item.toolTip(0).startswith(item.text(0) + "\n"))
                     self.assertIn("Run total · 1,234", item.toolTip(column))
                     self.assertEqual(item.data(column, Qt.ItemDataRole.AccessibleDescriptionRole), item.toolTip(column))
                 worker.pop("run_tokens")
