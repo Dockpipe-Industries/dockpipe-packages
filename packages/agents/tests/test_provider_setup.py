@@ -18,6 +18,7 @@ from backend import Backend
 from providers import Provider, check_setup
 
 try:
+    from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 except ModuleNotFoundError as error:
@@ -102,7 +103,8 @@ class ProviderSetupViewTests(unittest.TestCase):
             backend = Backend(workspace, root / "state", {})
             window = ConversationWindow(backend)
             try:
-                self.assertIn("Provider setup", window.setup.text())
+                self.assertIn("Codex", window.setup.text())
+                self.assertFalse(window.setup_button.isHidden())
                 seen = []
 
                 def inspect(dialog):
@@ -111,8 +113,11 @@ class ProviderSetupViewTests(unittest.TestCase):
                     return 0
 
                 with patch.object(ProviderSetupDialog, "exec", inspect), patch("providers.dockpipe") as lookup:
+                    QTest.keyClick(window.setup_button, Qt.Key.Key_Space)
                     window.provider_setup.trigger()
                     lookup.assert_not_called()
+                self.assertEqual(len(seen), 2)
+                self.assertEqual(seen[0], seen[1])
                 self.assertIn("Codex · Resolver not detected", seen[0])
                 self.assertIn("Claude · Resolver not detected", seen[0])
 
@@ -131,6 +136,26 @@ class ProviderSetupViewTests(unittest.TestCase):
                 self.assertIs(backend.providers["claude"], provider)
                 self.assertEqual(before, list(backend.db.iterdump()))
                 dialog.reject()
+            finally:
+                window.close()
+                backend.close()
+
+    def test_setup_button_tracks_provider_availability(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            missing = Provider("claude", "Claude", (), root / "adapter.py", error="Missing tools")
+            ready = Provider("codex", "Codex", (), root / "codex.py")
+            backend = Backend(workspace, root / "state", {"claude": missing})
+            window = ConversationWindow(backend)
+            try:
+                self.assertFalse(window.setup_button.isHidden())
+                self.assertIn("Missing tools", window.setup.text())
+                window._providers["codex"] = ready.describe()
+                window._refresh_setup({}, {})
+                self.assertTrue(window.setup_button.isHidden())
+                self.assertTrue(window.provider_setup.isEnabled())
             finally:
                 window.close()
                 backend.close()

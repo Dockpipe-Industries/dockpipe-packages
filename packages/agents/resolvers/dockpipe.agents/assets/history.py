@@ -18,6 +18,16 @@ SEARCH_ROWS = 40_000
 SEARCH_CHARACTERS = 16_000_000
 SEARCH_SECONDS = 2
 
+# Match the dispatch order used by preview_summary, including siblings
+# outside the current transcript page or the recent activity window.
+WORKER_NUMBER = """
+    CASE WHEN r.parent != '' THEN (
+        SELECT COUNT(*) FROM runs AS sibling
+        WHERE sibling.parent = r.parent AND sibling.parent != ''
+          AND sibling.rowid <= r.rowid
+    ) END AS worker_number
+"""
+
 
 @dataclass(frozen=True)
 class MessageSearchHit:
@@ -108,6 +118,7 @@ class History:
                 second_run TEXT REFERENCES runs ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS conversation_runs ON runs(conversation);
+            CREATE INDEX IF NOT EXISTS worker_siblings ON runs(parent) WHERE parent != '';
             CREATE TABLE IF NOT EXISTS messages (
                 sequence INTEGER PRIMARY KEY,
                 run TEXT REFERENCES runs ON DELETE CASCADE,
@@ -273,7 +284,11 @@ class History:
 
     def selected_run(self, cid, run_id):
         with self.lock:
-            run = self.run(run_id)
+            run = self.db.execute(f"""
+                SELECT r.*, {WORKER_NUMBER} FROM runs AS r WHERE r.id=?
+            """, (run_id,)).fetchone()
+            if run is None:
+                raise ValueError("The task is no longer available.")
             if run["conversation"] != cid:
                 raise ValueError("The task is no longer in this conversation.")
             return dict(run)
@@ -429,11 +444,11 @@ class History:
         with self.lock:
             # Seek directly to the exclusive cursor. A nullable OR predicate
             # forces SQLite to scan newer pages before reaching this one.
-            query = """
-                SELECT sequence, role, provider, text, run, parent,
+            query = f"""
+                SELECT sequence, role, provider, text, run, parent, {WORKER_NUMBER},
                        CASE WHEN detached_review=1 THEN 'review' ELSE source END AS source
-                FROM messages INDEXED BY transcript_page CROSS JOIN runs ON runs.id=messages.run
-                WHERE transcript=? AND runs.conversation=messages.transcript
+                FROM messages INDEXED BY transcript_page CROSS JOIN runs AS r ON r.id=messages.run
+                WHERE transcript=? AND r.conversation=messages.transcript
             """
             parameters = [cid]
             if before is not None:
@@ -480,8 +495,8 @@ class History:
             item["both"] = bool(item["both"])
             item["archived"] = bool(item["archived"])
             conversations.append(item)
-        runs = self.db.execute("""
-            SELECT * FROM runs
+        runs = self.db.execute(f"""
+            SELECT r.*, {WORKER_NUMBER} FROM runs AS r
             WHERE status IN ('running','approval','question','cancelling')
                OR rowid IN (
                     SELECT rowid FROM runs
@@ -505,8 +520,8 @@ class History:
             return conversations, []
         # All live tasks are visible. Only eligible terminal alerts share
         # the dashboard limit, independently of the chat activity history.
-        runs = self.db.execute("""
-            SELECT r.id, r.conversation, r.provider, r.parent, r.status, r.input, r.output
+        runs = self.db.execute(f"""
+            SELECT r.id, r.conversation, r.provider, r.parent, r.status, r.input, r.output, {WORKER_NUMBER}
             FROM runs AS r
             JOIN conversations AS c ON c.id=r.conversation
             WHERE c.archived=0 AND (

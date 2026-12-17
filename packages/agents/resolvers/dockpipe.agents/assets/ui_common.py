@@ -43,6 +43,11 @@ def status_label(status):
     return STATUS_LABELS.get(status, "Unknown")
 
 
+def worker_label(record):
+    number = record.get("worker_number")
+    return f"Worker {number}" if number else "Worker"
+
+
 def worker_scope(route):
     """Describe exactly what a fresh read-only worker receives."""
     model = route["model"] or "Provider default"

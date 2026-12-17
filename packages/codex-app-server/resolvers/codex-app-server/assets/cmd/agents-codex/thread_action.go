@@ -18,11 +18,17 @@ func decodeInitialFrame(line []byte) (inputMessage, appserversupervisor.ThreadAc
 		Operation string `json:"op"`
 	}
 	var action appserversupervisor.ThreadActionRequest
-	if json.Unmarshal(line, &header) == nil && header.Operation == "recover_fork" {
+	if err := json.Unmarshal(line, &header); err != nil {
+		return inputMessage{}, action, errRequestFields
+	}
+	switch header.Operation {
+	case "skill_setting":
+		request, err := decodeSkillSetting(line)
+		return request, action, err
+	case "recover_fork":
 		request, err := decodeForkRecovery(line)
 		return request, action, err
-	}
-	if len(line) <= maxThreadActionBytes && json.Unmarshal(line, &header) == nil && header.Operation == "thread_action" {
+	case "thread_action":
 		validated, ok := decodeThreadAction(line)
 		if !ok {
 			return inputMessage{}, action, errors.New("invalid thread action")
@@ -31,7 +37,7 @@ func decodeInitialFrame(line []byte) (inputMessage, appserversupervisor.ThreadAc
 	}
 
 	request, err := decodeMessage(line)
-	if err != nil || request.Version != 1 || request.Operation == "thread_action" {
+	if err != nil || request.Version != 1 || request.Operation == "thread_action" || request.Operation == "skill_setting" {
 		return inputMessage{}, action, errors.New("invalid initial frame")
 	}
 	return request, action, nil

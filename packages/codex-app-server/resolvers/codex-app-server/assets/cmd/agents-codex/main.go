@@ -102,7 +102,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	switch request.Operation {
 	case "recover_fork":
 		// Closed local recovery frame was validated before any provider work.
-	case "thread_action":
+	case "thread_action", "skill_setting":
 		// Validated separately above.
 	case "start":
 		if (request.ForkAttempt != nil || request.ForkPoint != nil) && request.ForkThread == nil {
@@ -174,6 +174,9 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	codex, err := codexExecutable()
 	if err != nil {
 		return terminal("failure", err.Error())
+	}
+	if request.Operation == "skill_setting" {
+		return applySkillSetting(ctx, scanner, workspace, codex, *request.skillSetting)
 	}
 	if request.Operation == "thread_action" {
 		return applyThreadAction(ctx, scanner, workspace, codex, action)

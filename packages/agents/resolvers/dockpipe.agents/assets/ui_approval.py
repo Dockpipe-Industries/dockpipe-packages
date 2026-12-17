@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QPlainTextEdit, QVBoxLayout
 
-from ui_common import plain_label, worker_scope
+from ui_common import plain_label, worker_label, worker_scope
 
 
 ACTION_TITLES = {
@@ -30,7 +30,7 @@ class ApprovalDialog(QDialog):
         action = ACTION_TITLES.get(run.get("approval_kind"), "Review a one-time request")
         self.heading = plain_label(action, "threadTitle")
         layout.addWidget(self.heading)
-        role = "Worker" if run.get("parent") else "Lead"
+        role = worker_label(run) if run.get("parent") else "Lead"
         self.source = plain_label(f"{name} · {role} · {title}")
         self.source.setWordWrap(True)
         layout.addWidget(self.source)

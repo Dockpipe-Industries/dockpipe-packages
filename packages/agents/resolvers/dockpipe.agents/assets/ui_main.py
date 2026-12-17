@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from backend import DETACHED_REVIEW_CAPABILITIES, PartialStartError, unsupported_saved_settings
 from ui_activity import DASHBOARD_TITLES, DashboardWidget
+from ui_summary import confirm_summary
 from ui_activity_preview import ActivityPreviewDialog, activity_previews
 from ui_provider_setup import ProviderSetupDialog
 from ui_provider_threads import ProviderThreadsDialog
@@ -51,6 +52,7 @@ from ui_review import CodeReviewDialog, review_scope_text
 from ui_run_panel import RunPanel
 from ui_search import WorkspaceSearch
 from ui_skill import SkillPicker, SkillSendTarget
+from ui_skill_settings import SkillSettingsDialog
 from ui_threads import ThreadSidebar
 from ui_terminal import TerminalDialog
 from ui_transcript import EarlierMessages, Transcript
@@ -252,9 +254,14 @@ class ConversationWindow(AgentsSurface):
         self.chat_scroll.setWidget(body)
         panel_layout.addWidget(self.chat_scroll, 1)
 
+        setup_row = QHBoxLayout()
         self.setup = plain_label("", "muted")
         self.setup.setWordWrap(True)
-        layout.addWidget(self.setup)
+        setup_row.addWidget(self.setup, 1)
+        self.setup_button = QPushButton("Provider setup…")
+        self.setup_button.clicked.connect(self._open_provider_setup)
+        setup_row.addWidget(self.setup_button)
+        layout.addLayout(setup_row)
 
         self.transcript = Transcript()
         self.transcript.set_history_loader(self.backend.messages)
@@ -571,9 +578,9 @@ class ConversationWindow(AgentsSurface):
         ready = self._ready_providers()
         message = ""
         if not self._providers:
-            message = "Choose Workspace settings → Provider setup to connect Codex, Claude or both."
+            message = "Connect Codex, Claude or both to send messages."
         elif not ready:
-            message = "No provider is ready. Open Workspace settings → Provider setup."
+            message = "No provider is ready."
             for item in self._providers.values():
                 if item.get("error"):
                     message += f"\n{item.get('name', item['id'])} · {item['error']}"
@@ -602,7 +609,8 @@ class ConversationWindow(AgentsSurface):
         if notice:
             message = f"{message}\n{notice}" if message else notice
         if self._uncertain_action():
-            message = f"{message}\n{INTERRUPTED_ACTION_NOTICE}" if message else INTERRUPTED_ACTION_NOTICE
+            action_notice = self._interrupted_action_notice()
+            message = f"{message}\n{action_notice}" if message else action_notice
         fork_notice = ""
         if self._fork_recovery is not None and self._fork_recovery[0] == self.conversation_id:
             fork_notice = "Looking up the saved provider fork receipt…"
@@ -625,6 +633,7 @@ class ConversationWindow(AgentsSurface):
             message = f"{message}\n{recovery}" if message else recovery
         self.setup.setText(message)
         self.setup.setVisible(bool(message))
+        self.setup_button.setVisible(not ready)
 
     def _refresh_route(self, conversation, provider):
         lead = conversation.get("lead")
@@ -775,8 +784,20 @@ class ConversationWindow(AgentsSurface):
                 ))
             ):
                 self._close_catalog()
-            elif section == "threads":
-                self._catalog.set_actions_blocked(INTERRUPTED_ACTION_NOTICE if self._uncertain_action() else "")
+            elif section in ("threads", "skill_settings"):
+                self._catalog.set_actions_blocked(self._provider_change_notice())
+
+    def _interrupted_action_notice(self):
+        if self._uncertain_action().get("action") == "skill_setting":
+            return "Check Skill settings, then verify shutdown in Workspace settings. Changes are paused."
+        return INTERRUPTED_ACTION_NOTICE
+
+    def _provider_change_notice(self):
+        if self._uncertain_action():
+            return self._interrupted_action_notice()
+        if self._snapshot.get("provider_change_active"):
+            return "Wait for the current provider change and cleanup to finish."
+        return ""
 
     @staticmethod
     def _catalog_sections(conversation, provider):
@@ -786,7 +807,7 @@ class ConversationWindow(AgentsSurface):
         advertised = set(provider.get("inspect", ())).intersection(CATALOG_SECTIONS)
         for section in (
             "account_tokens", "model_provider_capabilities", "config_requirements",
-            "permission_profiles", "feature_flags", "hooks",
+            "permission_profiles", "feature_flags", "hooks", "mcp_status", "skill_settings",
         ):
             if section in provider.get("capabilities", ()):
                 advertised.add(section)
@@ -797,6 +818,33 @@ class ConversationWindow(AgentsSurface):
         if conversation.get("archived") or "model" not in provider.get("capabilities", ()):
             advertised.discard("models")
         return advertised
+
+    def _check_mcp_status(self, identity, lead):
+        target = self.backend.mcp_status_target(lead)
+        workspace = self._snapshot.get("workspace", "")
+        description = (
+            "The provider may start configured local server processes, contact remote servers "
+            "and use existing sign-in information. Only continue if you trust these servers."
+        )
+        scope = (
+            f"Provider: {target.name} ({lead})\nWorkspace: {workspace}\n\n"
+            "Check all MCP servers available to the provider. This can include servers "
+            "configured outside the workspace. The provider lists tools and authentication status. "
+            "Agents shows only server names, tool counts and authentication status. "
+            "It will not invoke tools or start a sign-in flow."
+        )
+        if not confirm_text(
+            self, "Check MCP server status", description, scope, "Check status",
+            opt_in="Allow the provider to start and contact configured servers for this check.",
+        ):
+            return None
+        if (
+            not self.refresh() or self.conversation_id != identity or self._conversation().get("lead") != lead
+            or self._snapshot.get("workspace", "") != workspace
+        ):
+            self._show_error("The selected workspace or provider changed.")
+            return None
+        return self.backend.inspect(lead, "mcp_status", reviewed_provider=target)
 
     def _open_catalog(self, section):
         conversation = self._conversation()
@@ -814,18 +862,55 @@ class ConversationWindow(AgentsSurface):
             def change_thread(*args, **kwargs):
                 if not self.refresh() or self._catalog is not dialog:
                     raise ValueError("The active provider thread browser changed.")
-                if self._uncertain_action():
-                    raise ValueError(INTERRUPTED_ACTION_NOTICE)
+                if self._provider_change_notice():
+                    raise ValueError(self._provider_change_notice())
                 return action(*args, **kwargs)
+
+            local_link = getattr(self.backend, "local_thread_link", None)
+
+            def open_link(thread, expected):
+                if not self.refresh() or self._catalog is not dialog:
+                    return "The active thread browser changed. Reopen provider threads."
+                if local_link(lead, thread) != expected:
+                    return "The local chat link changed. Search again."
+                if not self._open_thread(expected[0]):
+                    return "Could not switch chats. Check your current draft and settings."
+                if self._catalog is dialog:
+                    self._close_catalog()
+                return ""
 
             dialog = ProviderThreadsDialog(
                 provider, self.backend.inspect, self, thread_action=change_thread if callable(action) else None,
+                local_link=local_link, open_link=open_link,
             )
-            dialog.set_actions_blocked(INTERRUPTED_ACTION_NOTICE if self._uncertain_action() else "")
+            dialog.set_actions_blocked(self._provider_change_notice())
             self._show_catalog(dialog, conversation["id"], lead, section)
             return
         try:
-            future = self.backend.inspect(lead, section)
+            if section == "skill_settings":
+                target = self.backend.skill_settings_target(lead)
+
+                def change_setting(identifier, expected, enabled):
+                    if not self.refresh() or self._catalog is not dialog or self._provider_change_notice():
+                        raise ValueError("The active chat changed or a previous change needs verification.")
+                    return self.backend.change_skill_setting(
+                        lead, identifier, expected, enabled=enabled, reviewed_provider=target, confirm_profile=True,
+                    )
+
+                dialog = SkillSettingsDialog(
+                    self, target.name, self._snapshot.get("workspace", ""),
+                    lambda: self.backend.inspect(lead, section, reviewed_provider=target),
+                    change_setting, self._confirm,
+                )
+                dialog.set_actions_blocked(self._provider_change_notice())
+                self._show_catalog(dialog, conversation["id"], lead, section)
+                return
+            if section == "mcp_status":
+                future = self._check_mcp_status(conversation["id"], lead)
+                if future is None:
+                    return
+            else:
+                future = self.backend.inspect(lead, section)
         except BACKEND_ERRORS:
             self._show_error("Could not load provider information. Check the provider setup and sign-in.")
             return
@@ -2148,7 +2233,7 @@ class ConversationWindow(AgentsSurface):
 
     def _check_new_turn_allowed(self):
         if self._uncertain_action():
-            self._show_error(INTERRUPTED_ACTION_NOTICE)
+            self._show_error(self._interrupted_action_notice())
             return False
         if self._conversation().get("native_fork_blocked"):
             self._show_error("The provider has not confirmed this fork. Use another chat to send a message.")
@@ -2172,6 +2257,12 @@ class ConversationWindow(AgentsSurface):
             f"Action ID · {action_id}\nProvider ID · {provider}\nAction · {action}\n"
             f"Native thread · {thread}\nStarted (UTC) · {started}"
         )
+        if action == "skill_setting":
+            description = (
+                "Verify that the provider process has stopped. Reopen Skill settings and check the profile "
+                "before resuming work. This change may affect other workspaces.\n\n"
+                f"Action ID · {action_id}\nProvider ID · {provider}\nStarted (UTC) · {started}"
+            )
         if details.get("include_descendants"):
             description += "\n\nThe archive may have affected descendants in other workspaces. Check them as well."
         if not self._confirm("Confirm interrupted provider action stopped", description, "Confirm stopped and refreshed"):
@@ -2488,7 +2579,7 @@ class ConversationWindow(AgentsSurface):
             f"Workspace: {review.workspace}\n"
             f"{context}. This starts another provider call and may be billed."
         )
-        if not confirm_text(self, "Review worker reports", description, review.prompt, "Ask lead to summarize"):
+        if not confirm_summary(self, description, review):
             return
         if not self.refresh() or not self._check_new_turn_allowed():
             return

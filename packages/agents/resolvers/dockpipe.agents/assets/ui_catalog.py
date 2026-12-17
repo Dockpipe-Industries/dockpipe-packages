@@ -18,8 +18,26 @@ from PySide6.QtWidgets import (
 from ui_common import BACKEND_ERRORS, plain_label
 
 
+FILTERABLE_SNAPSHOTS = {
+    "feature_flags": (
+        "Filter by name, stage or setting",
+        "Current and default settings from a separate provider process. "
+        "An existing thread can use different settings.",
+    ),
+    "plugins": (
+        "Filter by plugin, status or marketplace number",
+        "Configured settings only. Marketplace numbers group plugins within this view. "
+        "A setting does not confirm installation or availability.",
+    ),
+    "skills": (
+        "Filter by skill or status",
+        "Skills reported for this workspace. Filtering does not activate a skill.",
+    ),
+}
+
 SNAPSHOT_SECTIONS = {
-    "usage", "account_tokens", "model_provider_capabilities", "config_requirements", "permission_profiles", "feature_flags", "hooks",
+    *FILTERABLE_SNAPSHOTS,
+    "usage", "account_tokens", "model_provider_capabilities", "config_requirements", "permission_profiles", "hooks", "mcp_status",
 }
 
 CATALOG_SECTIONS = {
@@ -34,8 +52,10 @@ CATALOG_SECTIONS = {
     "usage": "Usage",
     "account_tokens": "Account token history",
     "skills": "Skills",
+    "skill_settings": "Skill settings…",
     "plugins": "Plugins",
     "mcp": "MCP servers",
+    "mcp_status": "Check MCP server status…",
 }
 EFFORT_LABELS = {
     "": "Provider default",
@@ -118,6 +138,14 @@ class ProviderCatalogDialog(QDialog):
         if section in SNAPSHOT_SECTIONS:
             self.entries.hide()
             self.details.setAccessibleName("Provider usage snapshot")
+        if section == "mcp_status":
+            self.details.setAccessibleName("MCP server status")
+            scope = plain_label(
+                "Reported authentication and tool counts. A zero count does not establish whether "
+                "the server is reachable. Tool names, schemas and credentials are omitted.", "muted"
+            )
+            scope.setWordWrap(True)
+            layout.insertWidget(1, scope)
         if section == "hooks":
             self.details.setAccessibleName("Workspace hooks")
             scope = plain_label(
@@ -126,20 +154,18 @@ class ProviderCatalogDialog(QDialog):
             )
             scope.setWordWrap(True)
             layout.insertWidget(1, scope)
-        if section == "feature_flags":
-            self.details.setAccessibleName("Feature flags")
-            self.flag_filter = QLineEdit()
-            self.flag_filter.setAccessibleName("Filter feature flags")
-            self.flag_filter.setPlaceholderText("Filter by name, stage or setting")
-            self.flag_filter.setClearButtonEnabled(True)
-            self.flag_filter.setMaxLength(128)
-            self.flag_filter.setEnabled(False)
-            self.flag_filter.textChanged.connect(self._filter_flags)
-            layout.insertWidget(2, self.flag_filter)
-            scope = plain_label(
-                "Current and default settings from a separate provider process. "
-                "An existing thread can use different settings.", "muted"
-            )
+        if section in FILTERABLE_SNAPSHOTS:
+            placeholder, explanation = FILTERABLE_SNAPSHOTS[section]
+            self.details.setAccessibleName(CATALOG_SECTIONS[section])
+            self.snapshot_filter = QLineEdit()
+            self.snapshot_filter.setAccessibleName(f"Filter {CATALOG_SECTIONS[section].lower()}")
+            self.snapshot_filter.setPlaceholderText(placeholder)
+            self.snapshot_filter.setClearButtonEnabled(True)
+            self.snapshot_filter.setMaxLength(128)
+            self.snapshot_filter.setEnabled(False)
+            self.snapshot_filter.textChanged.connect(self._filter_snapshot)
+            layout.insertWidget(2, self.snapshot_filter)
+            scope = plain_label(explanation, "muted")
             scope.setWordWrap(True)
             layout.insertWidget(1, scope)
         if section == "permission_profiles":
@@ -242,9 +268,9 @@ class ProviderCatalogDialog(QDialog):
         if not records:
             self.status.setText("The provider returned no results for this view.")
 
-        if self.section == "feature_flags" and records:
-            self.flag_filter.setEnabled(True)
-            self._filter_flags(self.flag_filter.text())
+        if self.section in FILTERABLE_SNAPSHOTS and records:
+            self.snapshot_filter.setEnabled(True)
+            self._filter_snapshot(self.snapshot_filter.text())
             return
 
         if self.section in SNAPSHOT_SECTIONS:
@@ -268,16 +294,17 @@ class ProviderCatalogDialog(QDialog):
         elif self._entries:
             self.entries.setCurrentRow(0)
 
-    def _filter_flags(self, text):
+    def _filter_snapshot(self, text):
         query = text.strip().casefold()
-        matches = [
-            line
-            for entry in self._entries
-            for line in entry.description.splitlines()
-            if line.strip() and query in line.casefold()
-        ]
+        matches = []
+        for entry in self._entries:
+            # Flag records can pack several settings. Extension descriptions
+            # belong to one result and must stay together when filtering.
+            rows = entry.description.splitlines() if self.section == "feature_flags" else [entry.description]
+            matches.extend(row for row in rows if row.strip() and query in row.casefold())
         self.details.setPlainText("\n".join(matches))
-        self.status.setText("No matching feature flags. Clear the filter to see all flags.")
+        name = CATALOG_SECTIONS[self.section].lower()
+        self.status.setText(f"No matching {name}. Clear the filter to see all results.")
         self.status.setVisible(not matches)
 
     def _filter_models(self, text):

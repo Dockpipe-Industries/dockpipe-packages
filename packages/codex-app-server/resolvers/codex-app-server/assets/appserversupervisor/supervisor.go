@@ -270,6 +270,12 @@ type Supervisor struct {
 	recoveryEvidence       string
 	lifecycle              lifecycleState
 	lastNotification       string
+	configurationWarning   noticeState
+	skillsChanged          noticeState
+	sessionWarning         noticeState
+	threadWarningShown     bool
+	mcpStartup             mcpStartupProgress
+	deprecationNotice      noticeState
 	activitySink           func(TransientActivity)
 	turnWrittenSink        func(string)
 	terminalSink           func(string)
@@ -1077,6 +1083,7 @@ func (s *Supervisor) clearPrivateStateLocked() {
 	}
 	s.lifecycle.clearReview()
 	s.lifecycle = lifecycleState{}
+	s.mcpStartup = mcpStartupProgress{}
 	if s.completedTurnTextRef == (providersession.Correlation{}) {
 		s.completedTurnText = ""
 	}

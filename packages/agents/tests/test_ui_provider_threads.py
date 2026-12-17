@@ -47,6 +47,68 @@ class ProviderThreadsTests(unittest.TestCase):
         ])
         browser.poll_result()
 
+    def test_open_linked_chat_preserves_both_drafts_and_cancels_preview(self):
+        target = self.backend.create(draft="Existing draft")
+        self.backend.local_thread_link = Mock(
+            side_effect=lambda provider, thread: (target, True) if thread == "t2" else None,
+        )
+        self.chat.composer.setPlainText("Keep my first draft")
+        browser = self.open_browser()
+        self.load_titles(browser)
+        self.assertFalse(browser.local_button.isEnabled())
+        browser.threads.setCurrentRow(1)
+        self.assertTrue(browser.local_button.isEnabled())
+        self.assertIn("read-only", browser.local_button.text())
+        browser.preview_button.click()
+        preview = self.pending[-1]
+        browser.local_button.click()
+        self.assertTrue(preview.cancelled())
+        self.backend.local_thread_link.assert_called_with("fake", "t2")
+        self.assertIsNone(self.chat._catalog)
+        self.assertEqual(self.chat.conversation_id, target)
+        self.assertEqual(self.chat.composer.toPlainText(), "Existing draft")
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Keep my first draft")
+        self.assertFalse(self.backend.calls)
+
+    def test_failed_draft_save_prevents_linked_chat_switch(self):
+        target = self.backend.create()
+        self.backend.local_thread_link = Mock(return_value=(target, False))
+        browser = self.open_browser()
+        self.load_titles(browser)
+        self.chat.composer.setPlainText("Unsaved draft")
+        with patch.object(self.backend, "edit", side_effect=OSError("disk full")):
+            browser.local_button.click()
+        self.assertIs(self.chat._catalog, browser)
+        self.assertEqual(self.chat.conversation_id, self.chat_id)
+        self.assertEqual(self.chat.composer.toPlainText(), "Unsaved draft")
+        self.assertIn("Could not switch", browser.status.text())
+        self.assertFalse(self.backend.calls)
+
+    def test_current_chat_link_closes_browser_without_overwriting_draft(self):
+        self.backend.local_thread_link = Mock(return_value=(self.chat_id, False))
+        browser = self.open_browser()
+        self.load_titles(browser)
+        self.chat.composer.setPlainText("Current draft")
+        self.assertIn("writable", browser.local_button.text())
+        browser.local_button.click()
+        self.assertIsNone(self.chat._catalog)
+        self.assertEqual(self.chat.composer.toPlainText(), "Current draft")
+        self.assertFalse(self.backend.calls)
+
+    def test_changed_link_cannot_redirect_to_another_local_chat(self):
+        original = self.backend.create()
+        replacement = self.backend.create()
+        self.backend.local_thread_link = Mock(return_value=(original, False))
+        browser = self.open_browser()
+        self.load_titles(browser)
+        self.backend.local_thread_link.return_value = (replacement, False)
+        browser.local_button.click()
+        self.assertEqual(self.chat.conversation_id, self.chat_id)
+        self.assertIs(self.chat._catalog, browser)
+        self.assertIn("changed", browser.status.text())
+        self.assertFalse(browser.local_button.isEnabled())
+        self.assertFalse(self.backend.calls)
+
     def test_goal_is_explicit_and_late_response_cannot_follow_selection(self):
         self.provider["capabilities"].extend(["thread_goal", "thread_pages"])
         self.chat.refresh()

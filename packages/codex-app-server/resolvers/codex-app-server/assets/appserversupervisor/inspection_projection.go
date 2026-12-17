@@ -343,11 +343,14 @@ func projectInspectionConfig(raw json.RawMessage, section InspectionSection) ([]
 	}
 	sort.Strings(names)
 
+	// Number marketplaces by first appearance in this sorted snapshot.
+	// Do not expose their configured names or change the opaque option IDs.
+	marketplaces := make(map[string]int)
 	options := make([]InspectionOption, 0, len(entries))
 	for _, key := range names {
 		id, name := key, key
+		var source string
 		if section == InspectPlugins {
-			var source string
 			var found bool
 			name, source, found = strings.Cut(key, "@")
 			if found && !validConfigName(source) {
@@ -363,7 +366,14 @@ func projectInspectionConfig(raw json.RawMessage, section InspectionSection) ([]
 			return nil, errInspectionResponse
 		}
 		enabled := entry.Enabled == nil || *entry.Enabled
-		options = append(options, InspectionOption{ID: id, Text: statusLabel(name, enabled)})
+		label := statusLabel(name, enabled)
+		if source != "" {
+			if _, exists := marketplaces[source]; !exists {
+				marketplaces[source] = len(marketplaces) + 1
+			}
+			label += fmt.Sprintf(" · Marketplace %d", marketplaces[source])
+		}
+		options = append(options, InspectionOption{ID: id, Text: label})
 	}
 	return options, nil
 }

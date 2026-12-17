@@ -120,11 +120,17 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		}
 		return s.handleHookNotification(method, raw)
 	}
-	if s.initialization.StableWire && method == "configWarning" {
-		if _, valid := objectFields(raw, "summary", "details", "path", "range"); !valid {
-			return DisconnectMalformedEnvelope
-		}
-		return ""
+	if s.initialization.ToolProgress && method == mcpStartupNotification {
+		return s.handleMCPStartup(raw)
+	}
+	if s.initialization.ToolProgress && method == globalWarningNotification {
+		return s.handleProviderWarning(raw)
+	}
+	if method == skillsChangedNotification && s.initialization.StableWire && s.initialization.ToolProgress && !s.initialization.inspectionOnly {
+		return s.handleConfigurationNotice(method, raw)
+	}
+	if s.initialization.StableWire && (method == "configWarning" || method == "deprecationNotice") {
+		return s.handleConfigurationNotice(method, raw)
 	}
 	if s.initialization.StableWire && (method == "thread/goal/cleared" ||
 		method == "thread/goal/updated" && s.initialization.GoalProgress) {
@@ -194,7 +200,7 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		}
 	}
 	earlyToolProgress := s.initialization.ToolProgress &&
-		(method == "item/mcpToolCall/progress" || method == "thread/compacted")
+		(method == "item/mcpToolCall/progress" || method == "thread/compacted" || method == "error")
 	if earlyToolProgress || isEarlyTurnNotification(method) || s.initialization.StableWire && method == "turn/completed" {
 		if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
 			return reason
@@ -421,6 +427,19 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		if !s.validDelta(params) {
 			return eventMismatch(params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID || params.ItemID != s.lifecycle.itemID)
 		}
+		switch method {
+		case "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded":
+			if s.lifecycle.itemType != "reasoning" {
+				return DisconnectUnsupportedEvent
+			}
+			// Project only the first sign of progress. Neither raw reasoning
+			// nor summary fragments belong in assistant text or tool labels.
+			hasProgress := method == "item/reasoning/summaryPartAdded" || params.Delta != ""
+			if s.initialization.ToolProgress && hasProgress && !s.lifecycle.itemStreamed {
+				activity.Tool = "Reasoning in progress"
+				s.lifecycle.itemStreamed = true
+			}
+		}
 		if method == "item/fileChange/outputDelta" && s.lifecycle.itemType != "fileChange" {
 			return DisconnectUnsupportedEvent
 		}
@@ -550,6 +569,13 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			return DisconnectUnsupportedEvent
 		}
 		s.lifecycle.errorCount++
+		if s.initialization.ToolProgress {
+			label := providerErrorLabel(classification, repeating)
+			if label != s.lifecycle.lastErrorLabel {
+				activity.Tool = label
+				s.lifecycle.lastErrorLabel = label
+			}
+		}
 		summary, correlation = "error_"+classification, s.eventCorrelation(s.lifecycle.turnID, "")
 	case "turn/completed":
 		event, reason := s.terminalEventLocked(params)
@@ -703,6 +729,8 @@ func (s *Supervisor) receiveEarlyNotification(method string, raw json.RawMessage
 // the exact accepted turn before releasing the protocol reader.
 func (s *Supervisor) flushEarlyNotifications(ctx context.Context) DisconnectReason {
 	s.mu.Lock()
+	s.publishConfigurationNoticesLocked()
+	s.publishMCPStartupLocked()
 	pending := s.lifecycle.earlyNotifications
 	s.lifecycle.earlyNotifications = nil
 	s.lifecycle.earlyNotificationBytes = 0
@@ -854,6 +882,8 @@ func notificationShapeAllowed(method string, raw json.RawMessage) bool {
 		return validItemShape(fields["item"])
 	case "turn/started", "turn/completed":
 		return nestedObjectFields(fields["turn"], "id", "status", "items", "itemsView", "startedAt", "completedAt", "durationMs", "error") && (len(fields["turn"]) == 0 || validTurnErrorShape(fields["turn"]))
+	case "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded":
+		return validReasoningProgress(method, fields)
 	case "thread/tokenUsage/updated":
 		return validTokenUsageShape(fields["tokenUsage"])
 	case "warning":
@@ -995,6 +1025,21 @@ func (s *Supervisor) validTurnNotification(params eventParams) bool {
 
 func (s *Supervisor) validActiveItem(params eventParams) bool {
 	return s.validActiveTurn(params) && s.lifecycle.itemID != "" && params.Item.ID == s.lifecycle.itemID
+}
+
+func validReasoningProgress(method string, fields map[string]json.RawMessage) bool {
+	indexField := "summaryIndex"
+	if method == "item/reasoning/textDelta" {
+		indexField = "contentIndex"
+	}
+	var index *int64
+	if json.Unmarshal(fields[indexField], &index) != nil || index == nil || *index < 0 {
+		return false
+	}
+	// eventParams decodes the string. Distinguish an empty chunk from null
+	// or a missing field without decoding a second copy of the text.
+	delta := fields["delta"]
+	return method == "item/reasoning/summaryPartAdded" || (len(delta) > 0 && delta[0] == '"')
 }
 
 func (s *Supervisor) validDelta(params eventParams) bool {

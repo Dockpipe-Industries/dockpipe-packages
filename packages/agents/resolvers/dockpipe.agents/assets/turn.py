@@ -19,7 +19,8 @@ MAX_SECONDS = 30 * 60
 CANCEL_CONFIRM_SECONDS = 6
 # A source adapter can probe its toolchain for 10 seconds and build for 120.
 MAX_INSPECTION_SECONDS = 10 + 120 + 30
-INSPECTIONS = ("inspect", "thread_action", "recover_fork")
+PROVIDER_CHANGES = ("thread_action", "skill_setting")
+INSPECTIONS = ("inspect", "recover_fork", *PROVIDER_CHANGES)
 TERMINAL = {"success", "failure", "cancelled", "unknown"}
 _STDOUT_CHUNK_BYTES = 16 * 1024
 _STDOUT_WAIT_SECONDS = 0.05
@@ -284,6 +285,20 @@ def decode(line, inspection=False):
     return event
 
 
+def confirms_provider_change(request, result):
+    """Match the receipt independently of the provider process exit status."""
+    if result.get("type") != "done" or result.get("status") != "success":
+        return False
+    if request.get("op") == "skill_setting":
+        state = "enabled" if request["enabled"] else "disabled"
+        return result == {"type": "done", "status": "success", "id": request["id"], "text": state}
+    return (
+        request.get("op") == "thread_action"
+        and result.get("thread") == request["thread"]
+        and result.get("id") == request["action"]
+    )
+
+
 def session_drained(leader):
     """Check the entire private session while its exited leader pins the ID."""
     if sys.platform != "linux":
@@ -320,7 +335,7 @@ class Turn:
             self.command = provider.command(recover_fork=True)
         else:
             self.command = provider.command()
-        if sys.platform == "linux" and request.get("op") == "thread_action":
+        if sys.platform == "linux" and request.get("op") in PROVIDER_CHANGES:
             guard = Path(__file__).resolve().with_name("action_guard.py")
             self.command = [sys.executable, "-I", "-B", str(guard), str(provider.adapter)]
         self.owns_group = os.name == "posix" and hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
@@ -805,12 +820,7 @@ class Turn:
             if self._line(final=True):
                 raise ValueError("Unexpected data after completion.")
             code = self._finish_process()
-            if (
-                self.request.get("op") == "thread_action" and not self.writer_stopped
-                and result["status"] == "success"
-                and result.get("thread") == self.request["thread"]
-                and result.get("id") == self.request["action"]
-            ):
+            if not self.writer_stopped and confirms_provider_change(self.request, result):
                 self.confirmed_action_shutdown = True
             with self.lock:
                 timely = self.cancelled_at is None and time.monotonic() < self.deadline_at

@@ -58,6 +58,52 @@ class InterruptedActionTests(unittest.TestCase):
         browser.poll_result()
         return browser
 
+    def test_skill_recovery_allows_refresh_but_blocks_review_in_open_and_new_dialogs(self):
+        provider = self.backend.state["providers"][0]
+        provider["capabilities"].append("skill_settings")
+        self.backend.skill_settings_target = Mock(return_value=Mock())
+        self.backend.skill_settings_target.return_value.name = "Fake"
+        self.backend.change_skill_setting = Mock()
+        self.chat.refresh()
+        row = {"id": "setting-" + "c" * 64, "text": "Sample · user · Enabled"}
+
+        def load():
+            self.chat.catalog_actions["skill_settings"].trigger()
+            dialog = self.chat._catalog
+            self.lookups[-1].set_result([row])
+            dialog._finish_request()
+            dialog.skills.setCurrentRow(0)
+            return dialog
+
+        dialog = load()
+        self.assertTrue(dialog.review_button.isEnabled())
+        self.backend.state["provider_change_active"] = True
+        self.chat.refresh()
+        self.assertFalse(dialog.review_button.isEnabled())
+        self.assertIn("cleanup", dialog.blocked_notice.text())
+        self.backend.state["provider_change_active"] = False
+        self.interrupt()
+        self.backend.state["uncertain_action"].update(action="skill_setting", include_descendants=False)
+        self.chat.refresh()
+        self.assertIn("Skill settings", self.chat.setup.text())
+        self.assertFalse(dialog.review_button.isEnabled())
+        dialog.close()
+        dialog = load()
+        self.assertFalse(dialog.review_button.isEnabled())
+        self.assertTrue(dialog.refresh_button.isEnabled())
+        dialog.refresh_button.click()
+        self.lookups[-1].set_result([row])
+        dialog._finish_request()
+        dialog.skills.setCurrentRow(0)
+        self.assertFalse(dialog.review_button.isEnabled())
+        self.assertTrue(dialog.blocked_notice.isVisible())
+        with patch.object(self.chat, "_confirm", return_value=True) as confirm:
+            self.chat.confirm_action.trigger()
+            self.assertIn("Skill settings", confirm.call_args.args[1])
+        self.assertTrue(dialog.review_button.isEnabled())
+        self.assertFalse(dialog.blocked_notice.isVisible())
+        self.backend.change_skill_setting.assert_not_called()
+
     def test_interrupted_action_pauses_new_turns_but_keeps_inspection_available(self):
         self.assertTrue(self.chat.send.isEnabled())
         self.assertTrue(self.chat.broadcast.isEnabled())

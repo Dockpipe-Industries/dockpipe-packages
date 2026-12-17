@@ -47,7 +47,7 @@ class ThreadActionTarget:
 class ProviderThreadsDialog(QDialog):
     """Keep only the current lookup and never adopt the provider's continuation."""
 
-    def __init__(self, provider, inspect, parent, *, thread_action=None):
+    def __init__(self, provider, inspect, parent, *, thread_action=None, local_link=None, open_link=None):
         super().__init__(parent)
         self.provider_id = provider["id"]
         self.provider_name = provider["name"]
@@ -60,6 +60,9 @@ class ProviderThreadsDialog(QDialog):
         self.thread_actions = callable(thread_action) and self.supports_thread_actions(provider)
         self.archive_descendants = self.thread_actions and self.supports_archive_descendants(provider)
         self._thread_action = thread_action
+        self._local_link = local_link
+        self._open_link = open_link
+        self._selected_link = None
         self.future = None
         self._action_future = None
         self._pending_action = None
@@ -129,6 +132,12 @@ class ProviderThreadsDialog(QDialog):
         self.match_button.hide()
         results.addWidget(self.match_button)
         results.addWidget(self.preview_button)
+        self.local_button = QPushButton("Open linked chat")
+        self.local_button.setAutoDefault(False)
+        self.local_button.setVisible(callable(local_link) and callable(open_link))
+        self.local_button.setEnabled(False)
+        self.local_button.clicked.connect(self._open_local_chat)
+        results.addWidget(self.local_button)
         self.goal_button = QPushButton("View goal")
         self.goal_button.setAutoDefault(False)
         self.goal_button.setVisible(self.goal_preview)
@@ -306,6 +315,7 @@ class ProviderThreadsDialog(QDialog):
         self._clear_preview()
         self._preview_section = None
         self.message_pages.reset()
+        self._update_local_link()
         selected = self.threads.currentItem() is not None
         self.preview_button.setEnabled(selected and "thread_messages" in self.sections)
         self.goal_button.setEnabled(selected and self.goal_preview)
@@ -315,6 +325,43 @@ class ProviderThreadsDialog(QDialog):
             self.status.setText("Up to 8 matching threads per page. Message excerpts may be truncated.")
         else:
             self.status.setText("Up to 32 matches per page. Titles may include prompt excerpts.")
+
+    def _update_local_link(self):
+        self._selected_link = None
+        self.local_button.setEnabled(False)
+        self.local_button.setText("Open linked chat")
+        self.local_button.setToolTip("Only threads already linked to this workspace’s chats can be opened.")
+        item = self.threads.currentItem()
+        if self._closed or item is None or not callable(self._local_link) or not callable(self._open_link):
+            return
+        thread = item.data(Qt.ItemDataRole.UserRole)
+        try:
+            link = self._local_link(self.provider_id, thread)
+        except BACKEND_ERRORS:
+            self.local_button.setToolTip("Could not check local history. Search again.")
+            return
+        if link is not None:
+            self._selected_link = (thread, link)
+            mode = "read-only" if link[1] else "writable"
+            self.local_button.setText(f"Open linked chat ({mode} thread)")
+            self.local_button.setToolTip("Open saved history without changing the lead or sending a message.")
+            self.local_button.setEnabled(True)
+
+    def _open_local_chat(self):
+        if self._closed or self._pending_action or self._selected_link is None:
+            return
+        thread, link = self._selected_link
+        item = self.threads.currentItem()
+        if item is None or item.data(Qt.ItemDataRole.UserRole) != thread:
+            return
+        try:
+            error = self._open_link(thread, link)
+        except BACKEND_ERRORS:
+            error = "Could not check local history. Search again."
+        if error and not self._closed:
+            self._selected_link = None
+            self.local_button.setEnabled(False)
+            self.status.setText(error)
 
     def search(self):
         if self._closed or self._pending_action:
@@ -486,6 +533,7 @@ class ProviderThreadsDialog(QDialog):
             self.thread_pages, self.message_pages,
         ):
             control.setEnabled(enabled)
+        self.local_button.setEnabled(enabled and self._selected_link is not None)
         if not enabled:
             self.preview_button.setEnabled(False)
             self.goal_button.setEnabled(False)

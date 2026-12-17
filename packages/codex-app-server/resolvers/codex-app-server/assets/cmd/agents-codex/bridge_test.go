@@ -188,6 +188,106 @@ func TestToolProgressDoesNotAttachToAnotherTool(t *testing.T) {
 	}
 }
 
+func TestMCPStartupSummarizesOnlyMatchingServers(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	t.Setenv("AGENTS_CODEX_FIXTURE_MCP_STARTUP", "1")
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "server startup", StateDir: state}
+	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) {
+		return nil, false
+	})
+	checkEvents(t, messages, "success", "thread", "tool", "tool", "delta", "done")
+	if messages[1].Text != "MCP startup · 1 ready · 1 starting" ||
+		messages[2].Text != "MCP startup · 1 ready · 1 awaiting sign-in" ||
+		messages[3].Text != "Assistant reply" {
+		t.Fatal("expected a bounded startup snapshot and the final assistant reply")
+	}
+}
+
+func TestProviderWarningsAndErrorsKeepTheirScope(t *testing.T) {
+	for _, prompt := range []string{"provider notices", "early notices", "wrong warning target", "invalid warning", "stale error"} {
+		t.Run(prompt, func(t *testing.T) {
+			_, state := fakeEnvironment(t)
+			if prompt == "provider notices" {
+				t.Setenv("AGENTS_CODEX_FIXTURE_GLOBAL_WARNING", "1")
+			}
+			start := inputMessage{Version: 1, Operation: "start", Prompt: prompt, StateDir: state}
+			messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) {
+				return nil, false
+			})
+			switch prompt {
+			case "invalid warning", "stale error":
+				checkEvents(t, messages, "unknown", "thread", "done")
+			case "early notices":
+				checkEvents(t, messages, "success", "thread", "tool", "tool", "delta", "done")
+				if messages[1].Text != "Codex thread warning · Details kept private" ||
+					messages[2].Text != "Context window exceeded" || messages[3].Text != "Recovered reply" {
+					t.Fatal("early warnings must wait for acknowledgement and preserve the terminal result")
+				}
+			case "wrong warning target":
+				checkEvents(t, messages, "success", "thread", "delta", "done")
+			default:
+				checkEvents(t, messages, "success", "thread", "tool", "tool", "tool", "tool", "delta", "done")
+				if messages[1].Text != "Codex session warning · Details kept private" ||
+					messages[2].Text != "Codex thread warning · Details kept private" ||
+					messages[3].Text != "Server overloaded · Codex will retry" ||
+					messages[4].Text != "Server overloaded" ||
+					messages[5].Text != "Recovered reply" {
+					t.Fatal("expected fixed warning labels and the final reply")
+				}
+			}
+		})
+	}
+}
+
+func TestConfigurationNoticesAreBoundedAndPrivate(t *testing.T) {
+	for _, phase := range []string{"startup", "during turn", "malformed"} {
+		t.Run(phase, func(t *testing.T) {
+			_, state := fakeEnvironment(t)
+			t.Setenv("AGENTS_CODEX_FIXTURE_NOTICES", phase)
+			start := inputMessage{Version: 1, Operation: "start", Prompt: "configuration notices", StateDir: state}
+			messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) {
+				return nil, false
+			})
+			if phase == "malformed" {
+				checkEvents(t, messages, "unknown", "thread", "done")
+				return
+			}
+			checkEvents(t, messages, "success", "thread", "tool", "tool", "delta", "done")
+			if messages[1].Text != "Codex configuration warning · Check local settings" ||
+				messages[2].Text != "Codex deprecation notice · Check local settings" ||
+				messages[3].Text != "Reply after notices" {
+				t.Fatal("expected only the two fixed notices and the assistant reply")
+			}
+		})
+	}
+}
+
+func TestReasoningProgressKeepsTextPrivate(t *testing.T) {
+	for _, prompt := range []string{
+		"reasoning content", "reasoning summary", "reasoning part",
+		"misdirected reasoning", "stale reasoning", "invalid reasoning", "empty reasoning",
+	} {
+		t.Run(prompt, func(t *testing.T) {
+			_, state := fakeEnvironment(t)
+			start := inputMessage{Version: 1, Operation: "start", Prompt: prompt, StateDir: state}
+			messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) {
+				return nil, false
+			})
+			switch prompt {
+			case "empty reasoning":
+				checkEvents(t, messages, "success", "thread", "delta", "done")
+			case "misdirected reasoning", "stale reasoning", "invalid reasoning":
+				checkEvents(t, messages, "unknown", "thread", "done")
+			default:
+				checkEvents(t, messages, "success", "thread", "tool", "delta", "done")
+				if messages[1].Text != "Reasoning in progress" || messages[2].Text != "Final answer" {
+					t.Fatal("expected a single fixed label and the final answer")
+				}
+			}
+		})
+	}
+}
+
 func TestContextCompactionKeepsTheReplyAndSuppressesLegacyDuplicates(t *testing.T) {
 	for _, prompt := range []string{"compaction", "legacy compaction", "unrelated compaction"} {
 		t.Run(prompt, func(t *testing.T) {
@@ -976,6 +1076,13 @@ func runFakeCodex() error {
 	response := func(result any) { _ = encoder.Encode(fakeEnvelope{ID: &request.ID, Result: result}) }
 	notice := func(method string, params any) { _ = encoder.Encode(fakeEnvelope{Method: method, Params: params}) }
 	const turnID, itemID = "turn-fixture", "item-fixture"
+	configurationNotices := func() {
+		notice("configWarning", map[string]any{
+			"summary": "private summary", "details": "private details", "path": "/private/config.toml",
+			"range": nil,
+		})
+		notice("deprecationNotice", map[string]string{"summary": "private setting", "details": "private guidance"})
+	}
 	var quotaEnabled bool
 	threadID := "thread-fixture"
 	terminalNotice := func(status string) {
@@ -1023,9 +1130,21 @@ func runFakeCodex() error {
 			if err := json.Unmarshal(request.Params, &settings); err != nil {
 				return err
 			}
+			if os.Getenv("AGENTS_CODEX_FIXTURE_GLOBAL_WARNING") != "" && slices.Contains(settings.Capabilities.OptOut, "warning") {
+				return errors.New("chat did not subscribe to warnings")
+			}
+			if os.Getenv("AGENTS_CODEX_FIXTURE_MCP_STARTUP") != "" && slices.Contains(settings.Capabilities.OptOut, "mcpServer/startupStatus/updated") {
+				return errors.New("missing MCP startup subscription")
+			}
 			quotaEnabled = !slices.Contains(settings.Capabilities.OptOut, "account/rateLimits/updated")
 			response(map[string]string{"userAgent": "codex/0.144.1", "codexHome": "/fixture", "platformFamily": "unix", "platformOs": "linux"})
 		case "initialized":
+			if os.Getenv("AGENTS_CODEX_FIXTURE_GLOBAL_WARNING") != "" {
+				notice("warning", map[string]any{"threadId": nil, "message": "private startup"})
+			}
+			if os.Getenv("AGENTS_CODEX_FIXTURE_NOTICES") == "startup" {
+				configurationNotices()
+			}
 		case "config/read":
 			features := make(map[string]bool)
 			for _, name := range []string{"apps", "goals", "hooks", "in_app_browser", "memories", "multi_agent", "multi_agent_v2", "plugins", "remote_plugin", "skill_env_var_dependency_prompt", "skill_mcp_dependency_install"} {
@@ -1132,6 +1251,16 @@ func runFakeCodex() error {
 				}
 			}
 			response(map[string]any{"thread": thread, "cwd": params.Cwd, "approvalPolicy": params.Approval, "approvalsReviewer": params.Reviewer, "sandbox": sandbox, "model": params.Model, "modelProvider": params.Provider})
+			if os.Getenv("AGENTS_CODEX_FIXTURE_MCP_STARTUP") != "" {
+				for _, name := range []string{"private-a", "private-b"} {
+					notice("mcpServer/startupStatus/updated", map[string]string{
+						"name": name, "threadId": threadID, "status": "starting",
+					})
+				}
+				notice("mcpServer/startupStatus/updated", map[string]string{
+					"name": "private-other", "threadId": "unrelated", "status": "failed",
+				})
+			}
 			if forked {
 				noticeUsage(notice, threadID, "parent-turn")
 			}
@@ -1233,6 +1362,18 @@ func runFakeCodex() error {
 				}
 				notice(method, map[string]any{"threadId": threadID, "turnId": turnID, "run": run})
 			}
+			if prompt == "server startup" {
+				notice("mcpServer/startupStatus/updated", map[string]string{
+					"name": "private-a", "threadId": threadID, "status": "ready",
+				})
+			}
+			if prompt == "early notices" {
+				notice("warning", map[string]string{"threadId": threadID, "message": "private early warning"})
+				notice("error", map[string]any{
+					"threadId": threadID, "turnId": turnID, "willRetry": false,
+					"error": map[string]string{"message": "private early error", "codexErrorInfo": "contextWindowExceeded"},
+				})
+			}
 			if prompt == "hook progress" {
 				hookNotice("hook/started", "running")
 			}
@@ -1299,6 +1440,96 @@ func runFakeCodex() error {
 				notice("item/mcpToolCall/progress", map[string]string{
 					"threadId": threadID, "turnId": turnID, "itemId": itemID, "message": "wrong type",
 				})
+				continue
+			case "provider notices", "early notices", "wrong warning target", "invalid warning", "stale error":
+				notice("warning", map[string]string{"threadId": "unrelated", "message": "private other"})
+				switch prompt {
+				case "invalid warning":
+					notice("warning", map[string]any{"threadId": threadID, "message": nil})
+				case "provider notices", "stale error":
+					target := turnID
+					if prompt == "stale error" {
+						target = "other-turn"
+					} else {
+						notice("warning", map[string]string{"message": "private global"})
+						for i := 0; i < 2; i++ {
+							notice("warning", map[string]string{"threadId": threadID, "message": "private local"})
+						}
+					}
+					for _, repeating := range []bool{true, true, false} {
+						notice("error", map[string]any{
+							"threadId": threadID, "turnId": target, "willRetry": repeating,
+							"error": map[string]string{"message": "private error", "codexErrorInfo": "serverOverloaded"},
+						})
+					}
+				}
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", "Recovered reply")
+				terminalNotice("completed")
+				continue
+			case "server startup":
+				for i := 0; i < 2; i++ {
+					notice("mcpServer/startupStatus/updated", map[string]string{
+						"name": "private-b", "threadId": threadID, "status": "failed",
+						"error": "private diagnostic", "failureReason": "reauthenticationRequired",
+					})
+				}
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", "Assistant reply")
+				terminalNotice("completed")
+				continue
+			case "configuration notices":
+				if os.Getenv("AGENTS_CODEX_FIXTURE_NOTICES") == "malformed" {
+					notice("configWarning", map[string]any{"summary": nil})
+				}
+				if os.Getenv("AGENTS_CODEX_FIXTURE_NOTICES") != "startup" {
+					configurationNotices()
+					configurationNotices()
+				}
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", "Reply after notices")
+				terminalNotice("completed")
+				continue
+			case "reasoning content", "reasoning summary", "reasoning part",
+				"misdirected reasoning", "stale reasoning", "invalid reasoning", "empty reasoning":
+				kind := "reasoning"
+				if prompt == "misdirected reasoning" {
+					kind = "agentMessage"
+				}
+				itemNotice("item/started", kind, "", "")
+				fields := map[string]any{"threadId": threadID, "turnId": turnID, "itemId": itemID}
+				method := "item/reasoning/textDelta"
+				switch prompt {
+				case "reasoning part":
+					method = "item/reasoning/summaryPartAdded"
+					fields["summaryIndex"] = 0
+				case "reasoning summary":
+					method = "item/reasoning/summaryTextDelta"
+					fields["summaryIndex"] = 0
+					fields["delta"] = "private summary"
+				default:
+					fields["contentIndex"] = 0
+					fields["delta"] = "private content"
+					if prompt == "empty reasoning" {
+						fields["delta"] = ""
+					}
+					if prompt == "stale reasoning" {
+						fields["itemId"] = "earlier-item"
+					}
+					if prompt == "invalid reasoning" {
+						delete(fields, "contentIndex")
+					}
+				}
+				notice(method, fields)
+				notice(method, fields)
+				if prompt == "reasoning part" {
+					fields["delta"] = "private summary"
+					notice("item/reasoning/summaryTextDelta", fields)
+				}
+				itemNotice("item/completed", kind, "", "")
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", "Final answer")
+				terminalNotice("completed")
 				continue
 			case "compaction", "legacy compaction", "unrelated compaction":
 				legacy := map[string]string{"threadId": threadID, "turnId": turnID}

@@ -6,6 +6,7 @@ package appserversupervisor
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -101,11 +102,12 @@ type InitializationInfo struct {
 }
 
 type protocolClient struct {
-	stdin      io.WriteCloser
-	failFunc   func(DisconnectReason)
-	liveness   time.Duration
-	stableWire bool
-	readDone   chan struct{}
+	profileDigest [sha256.Size]byte
+	stdin         io.WriteCloser
+	failFunc      func(DisconnectReason)
+	liveness      time.Duration
+	stableWire    bool
+	readDone      chan struct{}
 
 	mu                sync.Mutex
 	nextID            uint64
@@ -147,11 +149,20 @@ func (c *protocolClient) initialize(parent context.Context, deadline time.Durati
 	if !config.Review {
 		optOut = append(optOut, turnStartedNotification)
 	}
-	optOut = append(optOut, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification)
+	optOut = append(optOut, threadSettingsNotification)
+	if !config.ToolProgress {
+		optOut = append(optOut, mcpStartupNotification)
+	}
+	optOut = append(optOut, mcpOAuthNotification)
+	if !config.ToolProgress {
+		optOut = append(optOut, globalWarningNotification)
+	}
 	if !config.RateLimitAlert {
 		optOut = append(optOut, accountRateLimitsNotification)
 	}
-	optOut = append(optOut, skillsChangedNotification)
+	if !config.StableWire || !config.ToolProgress || config.inspectionOnly {
+		optOut = append(optOut, skillsChangedNotification)
+	}
 	if config.inspectionOnly {
 		optOut = append(optOut, "account/updated")
 	}
@@ -168,6 +179,13 @@ func (c *protocolClient) initialize(parent context.Context, deadline time.Durati
 	if reason != "" {
 		c.fail(reason)
 		return InitializationInfo{}, errors.New("initialization gate rejected response")
+	}
+	if config.inspectionOnly {
+		var profile initializeResponse
+		if err := json.Unmarshal(result, &profile); err != nil || profile.CodexHome == "" {
+			return InitializationInfo{}, errors.New("inspection profile missing")
+		}
+		c.profileDigest = sha256.Sum256([]byte(profile.CodexHome))
 	}
 	if err := c.notify(ctx, "initialized", map[string]any{}); err != nil {
 		return InitializationInfo{}, err

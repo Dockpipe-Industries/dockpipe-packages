@@ -884,6 +884,112 @@ class AgentsSurfaceTests(unittest.TestCase):
         picker.apply.click()
         self.assertEqual(self.backend.state["conversations"][0]["models"]["fake"], "second")
 
+    def test_skill_settings_confirmation_requires_same_chat_and_selected_row(self):
+        identity = self.backend.create(draft="Keep this draft")
+        other = self.backend.create()
+        chat = self.show_view("chat", identity)
+        action = chat.catalog_actions["skill_settings"]
+        self.assertFalse(action.isVisible())
+        self.backend.state["providers"][0]["capabilities"].append("skill_settings")
+        target = Provider("fake", "Fake", ("skill_settings",), Path("fixture"))
+        self.backend.skill_settings_target = lambda lead: target
+        chat.refresh()
+        self.assertTrue(action.isVisible())
+        choices = Future()
+        identifier = "setting-" + "b" * 64
+        expected = "Example · user · Disabled"
+        choices.set_result([{"id": identifier, "text": expected}])
+        with patch.object(self.backend, "inspect", return_value=choices) as inspect:
+            action.trigger()
+            inspect.assert_called_once_with("fake", "skill_settings", reviewed_provider=target)
+        dialog = chat._catalog
+        dialog._finish_request()
+        dialog.skills.setCurrentRow(0)
+        with patch.object(self.backend, "change_skill_setting", create=True) as change:
+            with patch.object(dialog, "_confirm", return_value=False) as confirm:
+                dialog.review_button.click()
+                self.assertIn("all workspaces", confirm.call_args.args[1])
+                self.assertIn(expected, confirm.call_args.args[1])
+                self.assertEqual(confirm.call_args.args[2], "Enable for profile")
+            change.assert_not_called()
+            with patch.object(dialog, "_confirm", side_effect=lambda *args: chat._open_thread(other)):
+                dialog.review_button.click()
+            change.assert_not_called()
+            self.assertIsNone(chat._catalog)
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Keep this draft")
+
+    def test_skill_settings_sends_once_and_closing_does_not_cancel_an_accepted_write(self):
+        identity = self.backend.create()
+        self.backend.state["providers"][0]["capabilities"].append("skill_settings")
+        target = Provider("fake", "Fake", ("skill_settings",), Path("fixture"))
+        self.backend.skill_settings_target = lambda lead: target
+        chat = self.show_view("chat", identity)
+        choices = Future()
+        identifier = "setting-" + "a" * 64
+        expected = "Sample · repo · Enabled"
+        choices.set_result([{"id": identifier, "text": expected}])
+        pending = Future()
+        with patch.object(self.backend, "inspect", return_value=choices), patch.object(
+            self.backend, "change_skill_setting", create=True, return_value=pending,
+        ) as change, patch.object(chat, "_confirm", return_value=True):
+            chat.catalog_actions["skill_settings"].trigger()
+            dialog = chat._catalog
+            dialog._finish_request()
+            dialog.skills.setCurrentRow(0)
+            dialog.review_button.click()
+            dialog.review_button.click()
+            change.assert_called_once_with(
+                "fake", identifier, expected, enabled=False, reviewed_provider=target, confirm_profile=True,
+            )
+            self.assertFalse(dialog.refresh_button.isEnabled())
+            dialog.close()
+            self.assertFalse(pending.cancelled())
+            pending.set_result(None)
+
+    def test_mcp_status_needs_explicit_consent_and_a_stable_chat(self):
+        identity = self.backend.create()
+        other = self.backend.create()
+        provider = self.backend.state["providers"][0]
+        chat = self.show_view("chat", identity)
+        action = chat.catalog_actions["mcp_status"]
+        self.assertFalse(action.isVisible())
+        provider["capabilities"].append("mcp_status")
+        target = Provider("fake", "Fake", ("mcp_status",), Path("fixture"))
+        self.backend.mcp_status_target = lambda lead: target
+        chat.refresh()
+        self.assertTrue(action.isVisible())
+        with patch("ui_main.confirm_text", return_value=False) as confirm:
+            action.trigger()
+            self.assertIn("contact", confirm.call_args.kwargs["opt_in"])
+        self.assertFalse(self.backend.inspections)
+
+        def switch_before_confirming(*args, **kwargs):
+            chat._open_thread(other)
+            return True
+
+        with patch("ui_main.confirm_text", side_effect=switch_before_confirming), patch.object(
+            chat, "_show_error",
+        ) as show_error:
+            action.trigger()
+            show_error.assert_called_once_with("The selected workspace or provider changed.")
+        self.assertFalse(self.backend.inspections)
+        pending = Future()
+        with patch("ui_main.confirm_text", return_value=True), patch.object(
+            self.backend, "inspect", return_value=pending,
+        ) as inspect:
+            action.trigger()
+            inspect.assert_called_once_with("fake", "mcp_status", reviewed_provider=target)
+        text = "example · OAuth · Tools: 2"
+        pending.set_result([{"id": "example", "text": text}])
+        dialog = chat._catalog
+        dialog.poll_result()
+        self.assertEqual(dialog.details.toPlainText(), text)
+        self.assertTrue(dialog.details.isReadOnly())
+        self.assertIsNone(dialog.apply)
+        provider["capabilities"].remove("mcp_status")
+        chat.refresh()
+        self.assertIsNone(chat._catalog)
+
     def test_hook_snapshot_requires_a_capable_lead_and_cannot_edit_settings(self):
         identity = self.backend.create()
         provider = self.backend.state["providers"][0]
@@ -911,6 +1017,42 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.refresh()
         self.assertIsNone(chat._catalog)
 
+    def test_extension_filters_keep_readable_rows_without_opaque_ids_or_extra_reads(self):
+        identity = self.backend.create()
+        self.backend.state["providers"][0]["inspect"] = ["plugins", "skills"]
+        chat = self.show_view("chat", identity)
+        before = self.backend.snapshot()
+        for section in ("plugins", "skills"):
+            with self.subTest(section=section):
+                chat.catalog_actions[section].trigger()
+                lead, requested, future = self.backend.inspections[-1]
+                self.assertEqual((lead, requested), ("fake", section))
+                first = "sample · Enabled · Marketplace 1"
+                second = "sample · Disabled · Marketplace 2"
+                if section == "skills":
+                    first = "sample · Enabled"
+                    second = "another · Disabled"
+                future.set_result([
+                    {"id": "opaque-a", "text": first},
+                    {"id": "opaque-b", "text": second},
+                ])
+                dialog = chat._catalog
+                dialog.poll_result()
+                self.assertTrue(dialog.entries.isHidden())
+                self.assertTrue(dialog.details.isReadOnly())
+                self.assertIsNone(dialog.apply)
+                self.assertEqual(dialog.details.toPlainText(), first + "\n" + second)
+                dialog.snapshot_filter.setText(" DisABLED ")
+                self.assertEqual(dialog.details.toPlainText(), second)
+                dialog.snapshot_filter.setText("opaque")
+                self.assertEqual(dialog.details.toPlainText(), "")
+                self.assertFalse(dialog.status.isHidden())
+                dialog.snapshot_filter.clear()
+                self.assertEqual(dialog.details.toPlainText(), first + "\n" + second)
+                dialog.close()
+        self.assertEqual(len(self.backend.inspections), 2)
+        self.assertEqual(self.backend.snapshot(), before)
+
     def test_feature_flags_are_explicit_read_only_and_close_on_capability_loss(self):
         identity = self.backend.create()
         provider = self.backend.state["providers"][0]
@@ -933,12 +1075,12 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertTrue(dialog.details.isReadOnly())
         self.assertIsNone(dialog.apply)
         self.assertEqual(dialog.details.toPlainText(), label)
-        dialog.flag_filter.setText(" STABLE ")
+        dialog.snapshot_filter.setText(" STABLE ")
         self.assertEqual(dialog.details.toPlainText(), label.splitlines()[1])
-        dialog.flag_filter.setText("missing")
+        dialog.snapshot_filter.setText("missing")
         self.assertFalse(dialog.status.isHidden())
         self.assertEqual(dialog.details.toPlainText(), "")
-        dialog.flag_filter.clear()
+        dialog.snapshot_filter.clear()
         self.assertTrue(dialog.status.isHidden())
         self.assertEqual(dialog.details.toPlainText(), label)
         self.assertEqual(len(self.backend.inspections), 1)
@@ -1413,6 +1555,35 @@ class AgentsSurfaceTests(unittest.TestCase):
         usage.poll_result()
         self.assertIn("Could not load", usage.status.text())
         self.assertNotIn("sensitive", usage.status.text())
+
+    def test_same_provider_workers_keep_dispatch_numbers_when_replies_arrive_in_reverse(self):
+        cid = self.backend.create()
+        parent = self.backend.add_run(cid, status="success")
+        first = self.backend.add_run(cid, parent=parent["id"], worker_number=1)
+        second = self.backend.add_run(cid, parent=parent["id"], worker_number=2)
+        self.backend.history[cid] = [
+            {
+                "role": role, "provider": "fake", "text": text, "run": run["id"],
+                "parent": parent["id"], "worker_number": run["worker_number"],
+            }
+            for run, role, text in [
+                (first, "user", "first objective"),
+                (second, "user", "second objective"),
+                (second, "tool", "working"),
+                (second, "assistant", "early"),
+                (first, "assistant", "late"),
+            ]
+        ]
+        chat = self.show_view("chat", cid)
+        transcript = chat.transcript.toPlainText()
+        self.assertIn("Worker 1 objective", transcript)
+        self.assertIn("Worker 2 · Tool", transcript)
+        self.assertIn("Worker 2\nearly", transcript)
+        self.assertIn("Worker 1\nlate", transcript)
+        self.assertTrue(chat.run_panel.select_run(second["id"]))
+        self.assertIn("Worker 2", chat.run_panel.runs.currentItem().text(0))
+        active = self.show_view("active")
+        self.assertIn("Worker 2", active.activity.topLevelItem(1).text(0))
 
     def test_widgets_open_exact_worker_and_preserve_usage_states(self):
         conversation_id = self.backend.create()
@@ -2445,7 +2616,7 @@ class AgentsSurfaceTests(unittest.TestCase):
             patch.object(self.backend, "edit", side_effect=ValueError("Invalid model ID")),
             patch.object(self.backend, "preview_summary", create=True) as preview,
             patch.object(self.backend, "summarize", create=True) as dispatch,
-            patch("ui_main.confirm_text") as confirm,
+            patch("ui_main.confirm_summary") as confirm,
         ):
             chat.summarize.trigger()
         preview.assert_not_called()
@@ -2473,16 +2644,16 @@ class AgentsSurfaceTests(unittest.TestCase):
         with (
             patch.object(self.backend, "preview_summary", create=True, side_effect=preview_saved_model) as preview,
             patch.object(self.backend, "summarize", create=True) as dispatch,
-            patch("ui_main.confirm_text", return_value=True) as confirm,
+            patch("ui_main.confirm_summary", return_value=True) as confirm,
         ):
             chat.summarize.trigger()
         preview.assert_called_once_with(conversation_id)
-        description, text = confirm.call_args.args[2:4]
+        description, reviewed = confirm.call_args.args[1:]
         self.assertIn("corrected-model", description)
         self.assertIn("high", description)
         self.assertIn("Resume the lead thread", description)
         self.assertNotIn("private-thread", description)
-        self.assertEqual(text, review.prompt)
+        self.assertIs(reviewed, review)
         dispatch.assert_called_once_with(conversation_id, review)
 
     def _chat_with_worker_reports(self):
@@ -2503,6 +2674,56 @@ class AgentsSurfaceTests(unittest.TestCase):
             self.backend.db.execute("UPDATE runs SET status='success'")
         return self.show_view("chat", conversation_id), parent
 
+    def test_summary_review_matches_exact_prompt_and_keeps_empty_failures_distinct(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            second = self.backend.add_run(cid, "fake", "<i>other</i>", parent=parent, source="worker")
+            self.backend.db.execute("UPDATE runs SET status='failure' WHERE id=?", (second,))
+            retry = self.backend.add_run(cid, "fake", "earlier request", source="summary")
+            self.backend.db.execute("UPDATE runs SET status='cancelled' WHERE id=?", (retry,))
+        review = self.backend.preview_summary(cid)
+        dialog = SummaryDialog(chat, "Both reports", review)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.assertIn("Workers completed: 1 of 2", dialog.overview.text())
+        self.assertIn("Previous cancelled summary attempts", dialog.overview.text())
+        self.assertEqual(dialog.selector.count(), 2)
+        self.assertEqual(dialog.selector.currentText(), "Worker 1 · fake · Completed")
+        self.assertEqual(dialog.objective.toPlainText(), "Worker task")
+        self.assertEqual(dialog.answer.toPlainText(), "Worker report")
+        dialog.selector.setCurrentIndex(1)
+        self.assertEqual(dialog.selector.currentText(), "Worker 2 · fake · Failed")
+        self.assertEqual(dialog.objective.toPlainText(), "<i>other</i>")
+        self.assertEqual(dialog.answer.toPlainText(), "")
+        self.assertIn("No response", dialog.answer.placeholderText())
+        dialog.tabs.setCurrentWidget(dialog.prompt)
+        self.assertEqual(dialog.prompt.toPlainText(), review.prompt)
+        for editor in (dialog.prompt, dialog.objective, dialog.answer):
+            self.assertTrue(editor.isReadOnly())
+        QTest.keyClick(dialog, Qt.Key.Key_Return)
+        self.assertFalse(dialog.isVisible())
+        self.assertEqual(dialog.result(), 0)
+
+    def test_generated_summary_and_unsent_requests_are_attributed_separately(self):
+        cid = self.backend.create()
+        run = self.backend.add_run(cid, source="summary", status="success")
+        self.backend.history[cid] = [
+            {"role": "user", "provider": "fake", "source": "unsent_summary", "text": "first attempt"},
+            {"role": "user", "provider": "fake", "source": "summary", "text": "reviewed prompt"},
+            {"role": "assistant", "provider": "fake", "source": "summary", "text": "lead reply"},
+        ]
+        chat = self.show_view("chat", cid)
+        text = chat.transcript.toPlainText()
+        self.assertIn("Unsent synthesis request", text)
+        self.assertIn("Synthesis request · To", text)
+        self.assertIn("Worker synthesis", text)
+        self.assertNotIn("You · To", text)
+        self.assertTrue(chat.run_panel.select_run(run["id"]))
+        self.assertIn("Worker synthesis", chat.run_panel.runs.currentItem().text(0))
+
     def test_summary_action_explains_active_and_unresolved_workspace_writers(self):
         chat, parent = self._chat_with_worker_reports()
         self.assertTrue(chat.summarize.isEnabled())
@@ -2515,7 +2736,7 @@ class AgentsSurfaceTests(unittest.TestCase):
 
         with self.backend.db:
             self.backend.set_preference("workspace_writer", "unresolved-writer")
-        with patch("ui_main.confirm_text") as confirm:
+        with patch("ui_main.confirm_summary") as confirm:
             chat._summarize()
         confirm.assert_not_called()
         self.assertIn("Verify the previous writer", chat.flash.text())
@@ -2528,11 +2749,11 @@ class AgentsSurfaceTests(unittest.TestCase):
         chat.refresh()
         self.assertTrue(chat.summarize.isEnabled())
         with (
-            patch("ui_main.confirm_text", return_value=True) as confirm,
+            patch("ui_main.confirm_summary", return_value=True) as confirm,
             patch.object(self.backend, "send") as send,
         ):
             chat.summarize.trigger()
-        self.assertIn("in read-only mode", confirm.call_args.args[2])
+        self.assertIn("in read-only mode", confirm.call_args.args[1])
         send.assert_called_once()
         self.assertTrue(send.call_args.kwargs["read_only"])
 
@@ -2544,7 +2765,7 @@ class AgentsSurfaceTests(unittest.TestCase):
             return True
 
         with (
-            patch("ui_main.confirm_text", side_effect=change_model),
+            patch("ui_main.confirm_summary", side_effect=change_model),
             patch.object(self.backend, "send") as send,
         ):
             chat.summarize.trigger()
@@ -2562,7 +2783,7 @@ class AgentsSurfaceTests(unittest.TestCase):
             return True
 
         with (
-            patch("ui_main.confirm_text", side_effect=reserve_while_reviewing),
+            patch("ui_main.confirm_summary", side_effect=reserve_while_reviewing),
             patch("threading.Thread.start") as dispatch,
         ):
             chat.summarize.trigger()
