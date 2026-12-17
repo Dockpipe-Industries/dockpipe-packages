@@ -64,7 +64,10 @@ def bridge_binary(source, go, environment):
         with tempfile.TemporaryDirectory(dir=cache) as staging:
             candidate = Path(staging) / binary.name
             subprocess.run(
-                [go, "build", "-trimpath", "-buildvcs=false", "-o", str(candidate), "./cmd/agents-codex"],
+                [
+                    go, "build", "-mod=readonly", "-trimpath", "-buildvcs=false",
+                    "-o", str(candidate), "./cmd/agents-codex",
+                ],
                 cwd=source, env=environment, stdout=sys.stderr, check=True, timeout=120,
             )
             if os.name == "posix":
@@ -143,7 +146,10 @@ def main():
     environment.update(
         GOENV="off", GOWORK="off", GOTOOLCHAIN="local", GO111MODULE="on", CGO_ENABLED="0"
     )
-    binary = bridge_binary(Path(__file__).resolve().parent, os.path.abspath(go), environment)
+    # Private module patterns can request direct downloads even with a proxy disabled.
+    build_environment = environment.copy()
+    build_environment.update(GOPROXY="off", GONOPROXY="none")
+    binary = bridge_binary(Path(__file__).resolve().parent, os.path.abspath(go), build_environment)
     environment.pop("DOCKPIPE_AGENTS_CODEX_LOCAL_ONLY", None)
     try:
         environment["DOCKPIPE_AGENTS_CODEX_BIN"] = installed_tool("codex")

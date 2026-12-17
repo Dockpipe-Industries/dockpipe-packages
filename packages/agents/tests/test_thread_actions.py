@@ -128,11 +128,127 @@ else:
 
         def finish(turn):
             code = original_finish(turn)
-            if turn.request.get("op") == "thread_action" and code == 0 and not turn.forced_kill:
+            if turn.request.get("op") in ("thread_action", "skill_setting", "goal_change") and code == 0 and not turn.forced_kill:
                 turn.writer_stopped = True
             return code
 
         return patch.object(Turn, "_finish_process", finish)
+
+    def test_goal_change_requires_review_and_leaves_no_local_objective(self):
+        target = replace(self.provider, capabilities=("thread_goal", "goal_changes"),
+                         inspection=("threads", "thread_messages"))
+        self.providers["fixture"] = target
+        request = {
+            "v": 1, "op": "goal_change", "action": "save_paused", "thread": "native",
+            "expected": "", "confirm_goal": True, "objective": "Review private notes",
+            "budget_action": "set", "token_budget": 800,
+        }
+        arguments = dict(request, reviewed_provider=target)
+        del arguments["v"], arguments["op"]
+
+        with self.assertRaisesRegex(ValueError, "cannot safely clear"):
+            self.backend.change_goal(
+                "fixture", "native", "Reviewed goal", "clear", reviewed_provider=target, confirm_goal=True,
+            )
+
+        for override in (
+            {"reviewed_provider": self.provider}, {"confirm_goal": 1}, {"action": "active"},
+            {"objective": " "}, {"objective": "é" * 1537}, {"objective": "a\u202eb"},
+            {"token_budget": True}, {"token_budget": 2 ** 53}, {"budget_action": "remove"},
+            {"action": "clear"}, {"thread": ""}, {"expected": None},
+        ):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                self.backend.change_goal("fixture", **(arguments | override))
+        self.assertFalse(self.entered.exists())
+        receipt = {"type": "done", "status": "success", "thread": "native", "id": "save_paused"}
+        fixture = {"mode": "normal", "request": request, "events": [receipt]}
+        self.fixture.write_text(json.dumps(fixture), encoding="utf-8")
+        before = list(self.backend.db.iterdump())
+        with self.verified_fixture_shutdown():
+            self.backend.change_goal("fixture", **arguments).result(timeout=5)
+        self.assertEqual(before, list(self.backend.db.iterdump()))
+
+        for invalid in (dict(receipt, id="clear"), dict(receipt, thread="other"), dict(receipt, text="extra")):
+            fixture["events"] = [invalid]
+            self.fixture.write_text(json.dumps(fixture), encoding="utf-8")
+            with self.verified_fixture_shutdown(), self.assertRaisesRegex(ValueError, "not confirmed"):
+                self.backend.change_goal("fixture", **arguments).result(timeout=5)
+            interrupted = self.backend.snapshot()["uncertain_action"]
+            self.assertEqual(interrupted["action"], "save_paused")
+            self.assertNotIn(request["objective"], str(interrupted))
+            self.backend.confirm_action_stopped(interrupted["id"])
+
+    def test_profile_change_checks_target_consent_and_exact_receipt(self):
+        identifier = "setting-" + "a" * 64
+        expected = "Example · user · Enabled"
+        target = replace(self.provider, capabilities=("skill_settings",))
+        self.providers["fixture"] = target
+        request = {
+            "v": 1, "op": "skill_setting", "id": identifier, "expected": expected,
+            "enabled": False, "confirm_profile": True,
+        }
+
+        def change(provider, confirmed):
+            return self.backend.change_skill_setting(
+                "fixture", identifier, expected, enabled=False,
+                reviewed_provider=provider, confirm_profile=confirmed,
+            )
+
+        with self.assertRaises(ValueError):
+            change(self.provider, True)
+        with self.assertRaises(ValueError):
+            change(target, False)
+        self.assertFalse(self.entered.exists())
+        receipt = {"type": "done", "status": "success", "id": identifier, "text": "disabled"}
+        fixture = {"mode": "normal", "request": request, "events": [receipt]}
+        self.fixture.write_text(json.dumps(fixture), encoding="utf-8")
+        before = list(self.backend.db.iterdump())
+        with self.verified_fixture_shutdown():
+            change(target, True).result(timeout=5)
+        self.assertEqual(before, list(self.backend.db.iterdump()))
+
+        for invalid in (dict(receipt, text="enabled"), dict(receipt, thread="unrelated")):
+            fixture["events"] = [invalid]
+            self.fixture.write_text(json.dumps(fixture), encoding="utf-8")
+            with self.verified_fixture_shutdown(), self.assertRaisesRegex(ValueError, "not confirmed"):
+                change(target, True).result(timeout=5)
+            interrupted = self.backend.snapshot()["uncertain_action"]
+            self.assertEqual(interrupted["action"], "skill_setting")
+            self.assertNotIn(identifier, str(interrupted))
+            self.assertNotIn(expected, str(interrupted))
+            self.backend.confirm_action_stopped(interrupted["id"])
+            self.assertEqual(before, list(self.backend.db.iterdump()))
+
+    def test_skill_change_keeps_exact_receipt_when_shutdown_fails(self):
+        target = replace(self.provider, capabilities=("skill_settings",))
+        self.providers["fixture"] = target
+        identifier = "setting-" + "c" * 64
+        expected = "Sample · repo · Disabled"
+        request = {
+            "v": 1, "op": "skill_setting", "id": identifier, "expected": expected,
+            "enabled": True, "confirm_profile": True,
+        }
+        success = {"type": "done", "status": "success", "id": identifier, "text": "enabled"}
+        for receipt, confirmed in (
+            (success, True),
+            (dict(success, text="disabled"), False),
+            (dict(success, thread="unrelated"), False),
+        ):
+            with self.subTest(receipt=receipt):
+                fixture = {"mode": "nonzero", "request": request, "events": [receipt]}
+                self.fixture.write_text(json.dumps(fixture), encoding="utf-8")
+                future = self.backend.change_skill_setting(
+                    "fixture", identifier, expected, enabled=True, reviewed_provider=target, confirm_profile=True,
+                )
+                with self.assertRaises(ValueError) as error:
+                    future.result(timeout=5)
+                self.assertEqual(isinstance(error.exception, ConfirmedThreadActionShutdownError), confirmed)
+                if confirmed:
+                    self.assertIn("Skill change was confirmed", str(error.exception))
+                interrupted = self.backend.snapshot()["uncertain_action"]
+                with self.assertRaisesRegex(ValueError, "skill change"):
+                    self.backend.send(self.cid, "blocked", read_only=True)
+                self.backend.confirm_action_stopped(interrupted["id"])
 
     def test_wire_actions_are_correlated_transient_and_preserve_reviewed_name(self):
         before = "\n".join(self.backend.db.iterdump())

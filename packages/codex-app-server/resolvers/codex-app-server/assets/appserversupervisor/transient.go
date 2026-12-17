@@ -77,10 +77,14 @@ type TransientActivity struct {
 	OutputTokens          *uint64
 	CachedInputTokens     *uint64
 	ReasoningOutputTokens *uint64
+	ModelContextWindow    *uint64
+	ThreadTokens          *uint64
+	UsageTotalOnly        bool
+	RateLimitReached      bool
 }
 
 func (a TransientActivity) hasValue() bool {
-	return a.Delta != "" || a.Tool != "" || (a.InputTokens != nil && a.OutputTokens != nil)
+	return a.Delta != "" || a.Tool != "" || a.RateLimitReached || a.UsageTotalOnly || (a.InputTokens != nil && a.OutputTokens != nil)
 }
 
 func transientToolLabel(itemType string) string {
@@ -109,9 +113,10 @@ func (s *Supervisor) SetActivitySink(sink func(TransientActivity)) error {
 }
 
 // SetTurnWrittenSink installs a synchronous callback for complete prompt
-// and review writes. It runs before the start reply and buffered activity
-// are applied. The callback must return promptly without reentering the
-// supervisor. Delivery is not evidence of completion or resumability.
+// and review writes. Detached reviews report only the validated child ID
+// after the reply. All callbacks precede buffered activity and must return
+// promptly without reentering the supervisor. Delivery is not evidence
+// of completion or resumability.
 func (s *Supervisor) SetTurnWrittenSink(sink func(string)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

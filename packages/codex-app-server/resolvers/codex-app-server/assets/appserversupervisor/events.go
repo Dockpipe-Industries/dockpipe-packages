@@ -20,11 +20,16 @@ const (
 	maxCompletedTurnTextBytes        = 256 * 1024
 )
 
+const terminalInteraction = "item/commandExecution/terminalInteraction"
+
 type eventParams struct {
+	ProcessID string          `json:"processId"`
+	Stdin     *string         `json:"stdin"`
 	ThreadID  string          `json:"threadId"`
 	TurnID    string          `json:"turnId"`
 	ItemID    string          `json:"itemId"`
 	Delta     string          `json:"delta"`
+	Message   *string         `json:"message"`
 	RequestID json.RawMessage `json:"requestId"`
 	Status    json.RawMessage `json:"status"`
 	Thread    struct {
@@ -42,6 +47,7 @@ type eventParams struct {
 		Text             string            `json:"text"`
 		Review           string            `json:"review"`
 		Changes          []json.RawMessage `json:"changes"`
+		ProcessID        string            `json:"processId"`
 		AggregatedOutput string            `json:"aggregatedOutput"`
 		ExitCode         *int              `json:"exitCode"`
 	} `json:"item"`
@@ -75,6 +81,55 @@ func (s *Supervisor) handleNotification(method string, raw json.RawMessage) Disc
 	return s.handleNotificationContext(context.Background(), method, raw)
 }
 
+// A thread notification cannot establish the outcome of an unfinished turn.
+// Only attribute the disconnect to a thread loss for the active local thread.
+func (s *Supervisor) threadLossReason(method string, raw json.RawMessage) DisconnectReason {
+	fields, ok := objectFields(raw, "threadId")
+	var threadID string
+	if !ok || json.Unmarshal(fields["threadId"], &threadID) != nil || !validID(threadID) {
+		return DisconnectMalformedEnvelope
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.started || !s.initialized || !s.lifecycle.active || s.state == providersession.StateDisconnected {
+		return DisconnectLifecycleRejected
+	}
+	if threadID != s.lifecycle.threadID {
+		return DisconnectCorrelationMismatch
+	}
+	if method == "thread/deleted" {
+		return DisconnectThreadDeleted
+	}
+	return DisconnectThreadClosed
+}
+
+// Classify an already rejected notification for recovery guidance only.
+// Never accept a native worker as an Agents run or project its private payload.
+func (s *Supervisor) rejectedNativeDelegation(method string, raw json.RawMessage) bool {
+	if !s.initialization.StableWire || (method != "item/started" && method != "item/completed") {
+		return false
+	}
+	fields, ok := objectFields(raw, notificationFields(method)...)
+	if !ok {
+		return false
+	}
+	item, ok := objectFields(fields["item"], "id", "type", "senderThreadId", "receiverThreadIds",
+		"status", "tool", "agentsStates", "model", "prompt", "reasoningEffort")
+	if !ok {
+		return false
+	}
+	var params eventParams
+	var sender string
+	if json.Unmarshal(raw, &params) != nil || params.Item.Type != "collabAgentToolCall" ||
+		!validID(params.Item.ID) || json.Unmarshal(item["senderThreadId"], &sender) != nil || sender != params.ThreadID {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.started && s.initialized && s.state != providersession.StateDisconnected && s.validActiveTurn(params)
+}
+
 func (s *Supervisor) handleNotificationContext(ctx context.Context, method string, raw json.RawMessage) DisconnectReason {
 	if ctx.Err() != nil {
 		return DisconnectRequestDeadline
@@ -97,31 +152,80 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 	if len(raw) == 0 || !json.Valid(raw) {
 		return DisconnectMalformedEnvelope
 	}
-	if s.initialization.StableWire && method == "configWarning" {
-		if _, valid := objectFields(raw, "summary", "details", "path", "range"); !valid {
-			return DisconnectMalformedEnvelope
+	if s.initialization.StableWire && (method == "account/updated" || method == "account/login/completed") {
+		return s.accountNoticeReason(method, raw)
+	}
+	if s.initialization.StableWire && (method == "thread/closed" || method == "thread/deleted") {
+		return s.threadLossReason(method, raw)
+	}
+	if s.initialization.RateLimitAlert && method == accountRateLimitsNotification {
+		// Account notices have no turn identity. Never use them as lifecycle
+		// evidence, usage counts or input to a worker budget.
+		if !reportsRateLimit(raw) {
+			return ""
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.started && s.initialized && s.state != providersession.StateDisconnected &&
+			(s.lifecycle.active || s.lifecycle.startPending) && s.activitySink != nil {
+			s.mu.Unlock()
+			s.activitySink(TransientActivity{RateLimitReached: true})
+			s.mu.Lock()
 		}
 		return ""
 	}
-	if s.initialization.StableWire && method == "thread/goal/cleared" {
-		// Codex 0.144.1 may send this after thread/resume even with goals
-		// disabled. It carries no lifecycle transition or turn evidence.
-		fields, ok := objectFields(raw, "threadId")
-		var threadID string
-		if !ok || json.Unmarshal(fields["threadId"], &threadID) != nil || !validID(threadID) {
-			return DisconnectMalformedEnvelope
+	if s.initialization.StableWire && s.initialization.ToolProgress && (method == "model/safetyBuffering/updated" || method == "model/verification") {
+		if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
+			return reason
 		}
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		if !s.started || !s.initialized || s.state == providersession.StateDisconnected || s.lifecycle.threadID == "" {
-			return DisconnectLifecycleRejected
+		return s.handleModelNotice(method, raw)
+	}
+	if s.initialization.StableWire && s.initialization.ToolProgress && (method == autoReviewStarted || method == autoReviewCompleted) {
+		if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
+			return reason
 		}
-		if threadID != s.lifecycle.threadID {
-			return DisconnectCorrelationMismatch
+		return s.handleAutoReview(method, raw)
+	}
+	if s.initialization.StableWire && s.initialization.ToolProgress && (method == "hook/started" || method == "hook/completed") {
+		if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
+			return reason
 		}
-		return ""
+		return s.handleHookNotification(method, raw)
+	}
+	if s.initialization.ToolProgress && method == mcpStartupNotification {
+		return s.handleMCPStartup(raw)
+	}
+	if s.initialization.ToolProgress && method == globalWarningNotification {
+		return s.handleProviderWarning(method, raw)
+	}
+	if s.initialization.StableWire && method == guardianWarningNotification {
+		return s.handleProviderWarning(method, raw)
+	}
+	if method == remoteControlStatusNotification && s.initialization.StableWire && s.initialization.ToolProgress && !s.initialization.inspectionOnly {
+		return s.handleRemoteStatus(raw)
+	}
+	if method == windowsSetupNotification && s.initialization.StableWire && s.initialization.ToolProgress && !s.initialization.inspectionOnly {
+		return s.handleWindowsSetupNotice(raw)
+	}
+	if method == skillsChangedNotification && s.initialization.StableWire && s.initialization.ToolProgress && !s.initialization.inspectionOnly {
+		return s.handleConfigurationNotice(method, raw)
+	}
+	if s.initialization.StableWire && (method == "configWarning" || method == "deprecationNotice" || method == windowsWarningNotification) {
+		return s.handleConfigurationNotice(method, raw)
+	}
+	if s.initialization.StableWire && (method == "thread/goal/cleared" ||
+		method == "thread/goal/updated" && s.initialization.GoalProgress) {
+		if s.initialization.GoalProgress {
+			if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
+				return reason
+			}
+		}
+		return s.handleGoalNotification(method, raw)
 	}
 	if !notificationShapeAllowed(method, raw) {
+		if s.rejectedNativeDelegation(method, raw) {
+			return DisconnectNativeDelegation
+		}
 		return DisconnectUnsupportedEvent
 	}
 	var params eventParams
@@ -136,14 +240,22 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 	if containsModelReroute(raw) {
 		return DisconnectModelRerouted
 	}
-	// A history-inclusive fork may restore the copied usage before the
-	// first live turn. Consume it once, before buffering early prompt events.
+	// A resume can restore a context estimate. A history-inclusive fork
+	// may restore copied usage before the first live turn. Consume each
+	// once before buffering early prompt events.
 	if s.initialization.StableWire && method == "thread/tokenUsage/updated" {
 		s.mu.Lock()
-		restored := !s.lifecycle.active &&
-			params.ThreadID == s.lifecycle.threadID && s.lifecycle.copiedUsageTurns[params.TurnID]
+		sameThread := !s.lifecycle.active && params.ThreadID == s.lifecycle.threadID
+		resumed := sameThread && params.TurnID != "" && params.TurnID == s.lifecycle.restoredUsageTurn
+		restored := resumed || sameThread && s.lifecycle.copiedUsageTurns[params.TurnID]
 		if restored {
+			s.lifecycle.restoredUsageTurn = ""
 			s.lifecycle.copiedUsageTurns = nil
+			if resumed && compactionEstimate(params.TokenUsage) {
+				s.lifecycle.restoredEstimate = *params.TokenUsage.Last.TotalTokens
+				s.mu.Unlock()
+				return ""
+			}
 		}
 		s.mu.Unlock()
 		if restored {
@@ -152,6 +264,36 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 				return DisconnectUnsupportedEvent
 			}
 			return ""
+		}
+	}
+	if method == "thread/status/changed" {
+		s.mu.RLock()
+		parent := s.lifecycle.detachedParent
+		s.mu.RUnlock()
+		if parent != "" && params.ThreadID == parent {
+			// Resuming the parent may report idle before the review reply.
+			// This is never evidence of the child's idle state.
+			if threadStatus(params.Status) != "idle" {
+				return DisconnectEventOrdering
+			}
+			return ""
+		}
+	}
+	if method == terminalInteraction {
+		if !s.initialization.StableWire || params.Stdin == nil || !validID(params.ProcessID) {
+			return DisconnectUnsupportedEvent
+		}
+		// Only retain whether input was sent, even in the pre-acknowledgement queue.
+		if *params.Stdin != "" {
+			*params.Stdin = "sent"
+		}
+		var err error
+		raw, err = json.Marshal(map[string]string{
+			"threadId": params.ThreadID, "turnId": params.TurnID, "itemId": params.ItemID,
+			"processId": params.ProcessID, "stdin": *params.Stdin,
+		})
+		if err != nil {
+			return DisconnectMalformedEnvelope
 		}
 	}
 	if s.initialization.StableWire && params.Item.Type == "userMessage" {
@@ -166,7 +308,9 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			return DisconnectMalformedEnvelope
 		}
 	}
-	if isEarlyTurnNotification(method) || s.initialization.StableWire && method == "turn/completed" {
+	earlyToolProgress := s.initialization.ToolProgress &&
+		(method == "item/mcpToolCall/progress" || method == "thread/compacted" || method == "error")
+	if earlyToolProgress || isEarlyTurnNotification(method) || s.initialization.StableWire && method == "turn/completed" {
 		if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
 			return reason
 		}
@@ -212,6 +356,7 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 	persistIdle := false
 	var activity TransientActivity
 	var terminalText string
+	var commandProgress bool
 	switch method {
 	case "thread/started":
 		if !validID(params.Thread.ID) {
@@ -295,6 +440,10 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		if !validItemStarted(params.Item.Type, params.Item.Status) {
 			return DisconnectUnsupportedLifecycle
 		}
+		if s.lifecycle.manualCompaction != noCompaction && (!s.lifecycle.turnNotified ||
+			s.lifecycle.manualCompaction != compactionPending || params.Item.Type != "contextCompaction") {
+			return DisconnectEventOrdering
+		}
 		if params.Item.Type == reviewEnterItem && s.lifecycle.review != reviewPending ||
 			params.Item.Type == reviewExitItem && s.lifecycle.review != reviewEntered {
 			return DisconnectEventOrdering
@@ -312,12 +461,26 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		}
 		s.lifecycle.itemID = params.Item.ID
 		s.lifecycle.itemType = params.Item.Type
+		if params.Item.Type == "mcpToolCall" && s.initialization.StableWire {
+			s.lifecycle.mcpServer, s.lifecycle.mcpTool = mcpChoiceOrigin(raw)
+		}
+		s.lifecycle.commandProcess = params.Item.ProcessID
+		s.lifecycle.commandWaiting = false
+		s.lifecycle.commandEndedWithCR = false
+		s.lifecycle.commandReported = false
 		s.lifecycle.itemChanges = nil
 		if s.initialization.StableWire && params.Item.Type == "fileChange" && len(raw) <= 2*maxTransientToolBytes {
 			s.lifecycle.itemChanges = projectFileChanges(params.Item.Changes)
 		}
 		s.lifecycle.itemStreamed = false
 		activity.Tool = transientToolLabel(params.Item.Type)
+		if s.initialization.ToolProgress {
+			if params.Item.Type == "contextCompaction" {
+				activity.Tool = "Compacting context"
+			} else if activity.Tool != "" {
+				activity.Tool += " · Requested"
+			}
+		}
 		if s.terminalSink != nil && params.Item.Type == "commandExecution" {
 			terminalText = "\n[Command started]\n"
 		}
@@ -340,18 +503,51 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		if !validItemType(params.Item.Type) {
 			return DisconnectUnsupportedEvent
 		}
-		if params.Item.Type != s.lifecycle.itemType || !validItemCompleted(params.Item.Type, params.Item.Status) {
+		if params.Item.Type != s.lifecycle.itemType || !validItemCompleted(params.Item.Type, params.Item.Status, s.initialization.StableWire) {
 			return DisconnectUnsupportedLifecycle
 		}
 		if s.terminalSink != nil && params.Item.Type == "commandExecution" {
 			terminalText = terminalCompletion(params, s.lifecycle.itemStreamed)
 		}
+		if label := transientToolLabel(params.Item.Type); s.initialization.ToolProgress && label != "" {
+			switch params.Item.Status {
+			case "completed":
+				activity.Tool = label + " · Completed"
+			case "failed":
+				activity.Tool = label + " · Failed"
+			case "declined":
+				activity.Tool = label + " · Declined"
+			}
+		}
 		switch params.Item.Type {
+		case "contextCompaction":
+			if s.lifecycle.manualCompaction == compactionPending {
+				s.lifecycle.manualCompaction = compactionFinished
+			} else if s.initialization.ToolProgress {
+				s.lifecycle.compactionNoticeTurn = params.TurnID
+				activity.Tool = "Context compacted"
+			}
 		case reviewEnterItem:
 			s.lifecycle.review = reviewEntered
 		case reviewExitItem:
 			s.lifecycle.review = reviewExited
 			s.completedTurnText = params.Item.Review
+		case "plan":
+			// Experimental deltas can disagree with the completed plan.
+			// Only the final text belongs in a literal, read-only preview.
+			if s.initialization.StableWire && s.initialization.ToolProgress {
+				if params.Item.Status == "failed" {
+					activity.Tool = "Plan failed"
+					break
+				}
+				const heading = "Plan update\n"
+				text := params.Item.Text
+				if validToolText(text, maxTransientToolBytes-len(heading)) && strings.TrimSpace(text) != "" {
+					activity.Tool = heading + text
+				} else {
+					activity.Tool = "Plan completed · Preview unavailable"
+				}
+			}
 		case "agentMessage":
 			if !validAssistantText(params.Item.Text) {
 				return DisconnectUnsupportedEvent
@@ -366,18 +562,90 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		itemID := s.lifecycle.itemID
 		s.lifecycle.itemID = ""
 		s.lifecycle.itemType = ""
+		s.lifecycle.mcpServer, s.lifecycle.mcpTool = "", ""
+		s.lifecycle.commandProcess = ""
 		s.lifecycle.itemChanges = nil
 		summary, correlation = "item_completed", s.eventCorrelation(s.lifecycle.turnID, itemID)
+	case terminalInteraction:
+		if !s.validDelta(params) || params.ProcessID != s.lifecycle.commandProcess {
+			return DisconnectCorrelationMismatch
+		}
+		if s.lifecycle.itemType != "commandExecution" {
+			return DisconnectUnsupportedEvent
+		}
+		waiting := *params.Stdin == ""
+		if waiting && s.lifecycle.commandWaiting {
+			return ""
+		}
+		s.lifecycle.commandWaiting = waiting
+		commandProgress = waiting
+		if s.terminalSink != nil {
+			if waiting {
+				terminalText = "\n[Waiting for command]\n"
+			} else {
+				terminalText = "\n[Provider sent input]\n"
+			}
+		}
+		summary, correlation = "item_progress", s.eventCorrelation(s.lifecycle.turnID, s.lifecycle.itemID)
 	case "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress", "item/plan/delta":
 		if !s.validDelta(params) {
 			return eventMismatch(params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID || params.ItemID != s.lifecycle.itemID)
 		}
-		if method == "item/commandExecution/outputDelta" && s.terminalSink != nil {
+		switch method {
+		case "item/plan/delta":
+			if s.lifecycle.itemType != "plan" {
+				return DisconnectUnsupportedEvent
+			}
+			// Report progress once without retaining tentative plan text.
+			if s.initialization.StableWire && s.initialization.ToolProgress && params.Delta != "" && !s.lifecycle.itemStreamed {
+				activity.Tool = "Drafting plan"
+				s.lifecycle.itemStreamed = true
+			}
+		case "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded":
+			if s.lifecycle.itemType != "reasoning" {
+				return DisconnectUnsupportedEvent
+			}
+			// Project only the first sign of progress. Neither raw reasoning
+			// nor summary fragments belong in assistant text or tool labels.
+			hasProgress := method == "item/reasoning/summaryPartAdded" || params.Delta != ""
+			if s.initialization.ToolProgress && hasProgress && !s.lifecycle.itemStreamed {
+				activity.Tool = "Reasoning in progress"
+				s.lifecycle.itemStreamed = true
+			}
+		}
+		if method == "item/fileChange/outputDelta" && s.lifecycle.itemType != "fileChange" {
+			return DisconnectUnsupportedEvent
+		}
+		if method == "item/mcpToolCall/progress" && s.initialization.ToolProgress {
+			if s.lifecycle.itemType != "mcpToolCall" || params.Message == nil {
+				return DisconnectUnsupportedEvent
+			}
+			// Never copy server-supplied progress into the transcript. One
+			// marker per call also bounds output for chatty tools.
+			if !s.lifecycle.itemStreamed && *params.Message != "" {
+				activity.Tool = "MCP tool call · Progress reported"
+				s.lifecycle.itemStreamed = true
+			}
+		}
+		if method == "item/commandExecution/outputDelta" {
 			if s.lifecycle.itemType != "commandExecution" {
 				return DisconnectUnsupportedEvent
 			}
-			terminalText = params.Delta
-			s.lifecycle.itemStreamed = s.lifecycle.itemStreamed || terminalText != ""
+			commandProgress = params.Delta != ""
+			if s.terminalSink != nil && params.Delta != "" {
+				terminalText = params.Delta
+				// A trailing CR was already displayed as a line break.
+				if s.lifecycle.commandEndedWithCR {
+					terminalText = strings.TrimPrefix(terminalText, "\n")
+				}
+				// New output ends a group of polls. A split CRLF's second
+				// byte alone does not mean the command made progress.
+				if terminalText != "" {
+					s.lifecycle.commandWaiting = false
+				}
+				s.lifecycle.commandEndedWithCR = strings.HasSuffix(terminalText, "\r")
+				s.lifecycle.itemStreamed = true
+			}
 		}
 		if method == "item/agentMessage/delta" {
 			if s.lifecycle.itemType != "agentMessage" || !validAssistantText(params.Delta) {
@@ -397,20 +665,49 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		if len(raw) <= 2*maxTransientToolBytes {
 			s.lifecycle.itemChanges = projectFileChanges(params.Changes)
 		}
+		// Refresh the approval scope on every revision, even after the
+		// first notice. Never expose patch contents through progress.
+		if s.initialization.ToolProgress && !s.lifecycle.itemStreamed {
+			s.lifecycle.itemStreamed = true
+			return s.publishTransientUpdateLocked(TransientActivity{Tool: "File change · Patch updated"})
+		}
 		return ""
+	case "thread/compacted":
+		if !s.initialization.ToolProgress || !s.initialization.StableWire {
+			return DisconnectUnsupportedEvent
+		}
+		if !s.validActiveTurn(params) {
+			return DisconnectCorrelationMismatch
+		}
+		// The deprecated notice has no item ID. An active compaction must
+		// still finish through its own correlated item/completed event.
+		if s.lifecycle.manualCompaction != noCompaction || s.lifecycle.itemType == "contextCompaction" || s.lifecycle.compactionNoticeTurn == params.TurnID {
+			return ""
+		}
+		s.lifecycle.compactionNoticeTurn = params.TurnID
+		return s.publishTransientUpdateLocked(TransientActivity{Tool: "Context compacted"})
 	case "turn/plan/updated", "turn/diff/updated":
 		if !s.initialization.StableWire || !s.validActiveTurn(params) {
 			return DisconnectUnsupportedEvent
 		}
 		if method == "turn/plan/updated" {
 			activity.Tool = projectPlan(params.Explanation, params.Plan)
-		} else if validToolText(params.Diff, maxTransientToolBytes) && params.Diff != "" {
-			activity.Tool = "Diff update\n" + params.Diff
+		} else {
+			// Each notification replaces the previous patch. Keep the heading
+			// even if the body cannot be shown so an older edit expires.
+			activity.Tool = "Diff update\n"
+			if validToolText(params.Diff, maxTransientToolBytes) {
+				activity.Tool += params.Diff
+			}
 		}
 		return s.publishTransientUpdateLocked(activity)
 	case "thread/tokenUsage/updated":
 		if !s.validActiveTurn(params) {
 			return eventMismatch(params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID)
+		}
+		if compactionEstimate(params.TokenUsage) && (s.lifecycle.manualCompaction != noCompaction ||
+			s.lifecycle.restoredEstimate == *params.TokenUsage.Last.TotalTokens) {
+			return ""
 		}
 		total, valid := tokenUsageTotal(params.TokenUsage)
 		if !valid || total == 0 || total > maxSafeEventCounter {
@@ -420,10 +717,21 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			return DisconnectEventOrdering
 		}
 		s.lifecycle.tokenTotal = total
+		activity.UsageTotalOnly = params.TokenUsage.TotalTokens != nil
 		activity.InputTokens = params.TokenUsage.Last.InputTokens
 		activity.OutputTokens = params.TokenUsage.Last.OutputTokens
 		activity.CachedInputTokens = params.TokenUsage.Last.CachedInputTokens
 		activity.ReasoningOutputTokens = params.TokenUsage.Last.ReasoningOutputTokens
+		if window := params.TokenUsage.ModelContextWindow; window != nil && *window > 0 {
+			activity.ModelContextWindow = window
+		}
+		// Keep the last-call display counters separate from the cumulative
+		// thread snapshot. Each component is bounded by maxSafeEventCounter.
+		counts := params.TokenUsage.Total
+		if counts.InputTokens != nil && counts.OutputTokens != nil {
+			tokens := *counts.InputTokens + *counts.OutputTokens
+			activity.ThreadTokens = &tokens
+		}
 		summary, correlation = safeTokenSummary(total), s.eventCorrelation(s.lifecycle.turnID, "")
 	case "warning":
 		if !s.validActiveTurn(params) {
@@ -456,6 +764,13 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			return DisconnectUnsupportedEvent
 		}
 		s.lifecycle.errorCount++
+		if s.initialization.ToolProgress {
+			label := providerErrorLabel(classification, repeating, params.Error)
+			if label != s.lifecycle.lastErrorLabel {
+				activity.Tool = label
+				s.lifecycle.lastErrorLabel = label
+			}
+		}
 		summary, correlation = "error_"+classification, s.eventCorrelation(s.lifecycle.turnID, "")
 	case "turn/completed":
 		event, reason := s.terminalEventLocked(params)
@@ -484,6 +799,12 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		return reason
 	default:
 		return DisconnectUnsupportedEvent
+	}
+	// A poll can show progress before any output arrives. Keep it separate
+	// from itemStreamed so completion can still supply the full preview.
+	if commandProgress && s.initialization.ToolProgress && !s.lifecycle.commandReported {
+		activity.Tool = "Command execution · In progress"
+		s.lifecycle.commandReported = true
 	}
 	if persistIdle {
 		event, done := s.reserveIdleLocked()
@@ -579,7 +900,7 @@ type earlyNotification struct {
 
 func isEarlyTurnNotification(method string) bool {
 	switch method {
-	case "turn/started", "item/started", "item/updated", "item/completed", "item/commandExecution/outputDelta", "item/agentMessage/delta", "item/reasoning/textDelta",
+	case terminalInteraction, "turn/started", "item/started", "item/updated", "item/completed", "item/commandExecution/outputDelta", "item/agentMessage/delta", "item/reasoning/textDelta",
 		"item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/fileChange/patchUpdated", "thread/tokenUsage/updated",
 		"item/plan/delta", "turn/plan/updated", "turn/diff/updated":
 		return true
@@ -602,6 +923,12 @@ func (s *Supervisor) receiveEarlyNotification(method string, raw json.RawMessage
 	}
 	s.lifecycle.earlyNotifications = append(s.lifecycle.earlyNotifications, earlyNotification{method: method, raw: raw})
 	s.lifecycle.earlyNotificationBytes += len(raw)
+	if wait := s.lifecycle.compactionWait; wait != nil && method == turnStartedNotification {
+		close(wait.ready)
+		s.mu.Unlock()
+		<-wait.applied
+		s.mu.Lock()
+	}
 	return true, ""
 }
 
@@ -609,6 +936,8 @@ func (s *Supervisor) receiveEarlyNotification(method string, raw json.RawMessage
 // the exact accepted turn before releasing the protocol reader.
 func (s *Supervisor) flushEarlyNotifications(ctx context.Context) DisconnectReason {
 	s.mu.Lock()
+	s.publishConfigurationNoticesLocked()
+	s.publishMCPStartupLocked()
 	pending := s.lifecycle.earlyNotifications
 	s.lifecycle.earlyNotifications = nil
 	s.lifecycle.earlyNotificationBytes = 0
@@ -671,11 +1000,13 @@ func notificationClass(method string) string {
 		return "turn_complete"
 	case "error":
 		return "error"
+	case autoReviewStarted, autoReviewCompleted:
+		return "auto_review"
 	case "warning":
 		return "warning"
-	case "deprecationNotice", "guardianWarning", "windows/worldWritableWarning":
+	case "deprecationNotice", guardianWarningNotification, windowsWarningNotification:
 		return "environment_warning"
-	case "item/commandExecution/terminalInteraction":
+	case terminalInteraction:
 		return "terminal_interaction"
 	case "item/fileChange/patchUpdated":
 		return "file_patch"
@@ -705,7 +1036,7 @@ func notificationClass(method string) string {
 		return "integration"
 	case "fs/changed", "fuzzyFileSearch/sessionCompleted", "fuzzyFileSearch/sessionUpdated":
 		return "filesystem"
-	case "windowsSandbox/setupCompleted":
+	case windowsSetupNotification:
 		return "sandbox_status"
 	default:
 		return "other"
@@ -760,6 +1091,8 @@ func notificationShapeAllowed(method string, raw json.RawMessage) bool {
 		return validItemShape(fields["item"])
 	case "turn/started", "turn/completed":
 		return nestedObjectFields(fields["turn"], "id", "status", "items", "itemsView", "startedAt", "completedAt", "durationMs", "error") && (len(fields["turn"]) == 0 || validTurnErrorShape(fields["turn"]))
+	case "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded":
+		return validReasoningProgress(method, fields)
 	case "thread/tokenUsage/updated":
 		return validTokenUsageShape(fields["tokenUsage"])
 	case "warning":
@@ -783,6 +1116,8 @@ func notificationFields(method string) []string {
 		return []string{"threadId", "turn"}
 	case "item/started", "item/updated", "item/completed":
 		return []string{"threadId", "turnId", "item", "startedAtMs", "completedAtMs"}
+	case terminalInteraction:
+		return []string{"threadId", "turnId", "itemId", "processId", "stdin"}
 	case "item/agentMessage/delta", "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/plan/delta":
 		return []string{"threadId", "turnId", "itemId", "delta"}
 	case "item/reasoning/textDelta":
@@ -795,6 +1130,8 @@ func notificationFields(method string) []string {
 		return []string{"threadId", "turnId", "itemId", "changes"}
 	case "item/reasoning/summaryPartAdded":
 		return []string{"threadId", "turnId", "itemId", "summaryIndex"}
+	case "thread/compacted":
+		return []string{"threadId", "turnId"}
 	case "turn/plan/updated":
 		return []string{"threadId", "turnId", "explanation", "plan"}
 	case "turn/diff/updated":
@@ -901,6 +1238,21 @@ func (s *Supervisor) validActiveItem(params eventParams) bool {
 	return s.validActiveTurn(params) && s.lifecycle.itemID != "" && params.Item.ID == s.lifecycle.itemID
 }
 
+func validReasoningProgress(method string, fields map[string]json.RawMessage) bool {
+	indexField := "summaryIndex"
+	if method == "item/reasoning/textDelta" {
+		indexField = "contentIndex"
+	}
+	var index *int64
+	if json.Unmarshal(fields[indexField], &index) != nil || index == nil || *index < 0 {
+		return false
+	}
+	// eventParams decodes the string. Distinguish an empty chunk from null
+	// or a missing field without decoding a second copy of the text.
+	delta := fields["delta"]
+	return method == "item/reasoning/summaryPartAdded" || (len(delta) > 0 && delta[0] == '"')
+}
+
 func (s *Supervisor) validDelta(params eventParams) bool {
 	return s.validActiveTurn(params) && s.lifecycle.itemID != "" && validID(params.ItemID) && params.ItemID == s.lifecycle.itemID
 }
@@ -1000,7 +1352,12 @@ func validItemStarted(kind, status string) bool {
 	return status == "" && itemAllowsNoStatus(kind)
 }
 
-func validItemCompleted(kind, status string) bool {
+func validItemCompleted(kind, status string, stableWire bool) bool {
+	// A declined tool is a terminal item, not a decision about the enclosing turn.
+	if status == "declined" {
+		return stableWire && (kind == "commandExecution" || kind == "fileChange")
+	}
+
 	if status == "completed" || status == "failed" {
 		return true
 	}

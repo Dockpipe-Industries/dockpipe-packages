@@ -92,6 +92,87 @@ class AdapterTests(unittest.TestCase):
                     if not stream.closed:
                         stream.close()
 
+    def test_explicit_effort_is_checked_and_forwarded_once_on_resume(self):
+        descriptor = json.loads(ADAPTER.with_name("agents-provider.json").read_text())
+        self.assertIn("reasoning", descriptor["capabilities"])
+        self.assertEqual(tuple(descriptor["reasoning_efforts"]), adapter.REASONING_EFFORTS)
+        for level in descriptor["reasoning_efforts"]:
+            with self.subTest(level=level):
+                events, captured = self.run_adapter(request={
+                    "v": 1, "op": "start", "prompt": "Review", "model": "opus",
+                    "reasoning": level, "thread": "native-session-123", "read_only": True,
+                })
+                self.assertEqual(events[-1]["status"], "success")
+                args = captured["arguments"]
+                self.assertEqual(args.count("--effort"), 1)
+                self.assertEqual(args[args.index("--effort") + 1], level)
+                self.assertEqual(args[args.index("--resume") + 1], "native-session-123")
+                self.assertIn("--safe-mode", args)
+
+    def test_effort_requires_exact_cli_support_only_when_selected(self):
+        request = {"v": 1, "op": "start", "prompt": "Hello"}
+        events, captured = self.run_adapter("no_effort", request=request)
+        self.assertEqual(events[-1]["status"], "success")
+        self.assertNotIn("--effort", captured["arguments"])
+        for scenario in ("no_effort", "limited_effort"):
+            events, captured = self.run_adapter(scenario, request={**request, "reasoning": "max"})
+            self.assertIsNone(captured)
+            self.assertEqual(events[-1]["status"], "failure")
+            self.assertIn("Provider default", events[-1]["text"])
+        for invalid in ("none", "ultra", "HIGH", "--model", "", None, 1, ["low"]):
+            with self.assertRaisesRegex(adapter.AdapterError, "Invalid Claude reasoning"):
+                adapter.StartRequest.parse(json.dumps({**request, "reasoning": invalid}))
+
+    def test_writable_turns_exclude_native_delegation_on_start_and_resume(self):
+        for thread in ("", "native-session-123"):
+            with self.subTest(thread=thread):
+                request = {"v": 1, "op": "start", "prompt": "Hello"}
+                if thread:
+                    request["thread"] = thread
+                events, captured = self.run_adapter(request=request)
+                self.assertEqual(events[-1]["status"], "success")
+                arguments = captured["arguments"]
+                self.assertEqual(arguments.count("--disallowedTools"), 1)
+                denied = arguments[arguments.index("--disallowedTools") + 1].split(",")
+                self.assertCountEqual(denied, ["Agent", "Task", "TeamCreate", "TeamDelete", "SendMessage", "Workflow"])
+                self.assertNotIn("--tools", arguments)
+
+    def test_missing_native_delegation_filter_blocks_dispatch(self):
+        events, captured = self.run_adapter("no_tool_filter")
+        self.assertIsNone(captured)
+        self.assertEqual(events[-1]["status"], "failure")
+        self.assertIn("native delegation", events[-1]["text"])
+
+    def test_similar_option_names_cannot_satisfy_required_cli_flags(self):
+        request = {"v": 1, "op": "start", "prompt": "Do not send", "read_only": True}
+        for option in (
+            "--print", "--input-format", "--output-format", "--include-partial-messages",
+            "--verbose", "--resume", "--model", "--permission-mode", "--tools",
+            "--safe-mode", "--strict-mcp-config",
+        ):
+            with self.subTest(option=option):
+                events, captured = self.run_adapter(
+                    "similar_option", request, extra_environment={"FAKE_CLAUDE_REPLACED_OPTION": option},
+                )
+                self.assertIsNone(captured)
+                self.assertEqual(events[-1]["status"], "failure")
+                self.assertIn("capabilities", events[-1]["text"])
+
+    def test_unavailable_sign_in_check_preserves_privacy_and_blocks_dispatch(self):
+        for scenario in ("auth_unavailable", "auth_malformed", "auth_invalid_flag", "signed_out"):
+            with self.subTest(scenario=scenario):
+                events, captured = self.run_adapter(scenario)
+                self.assertIsNone(captured)
+                self.assertEqual(events[-1]["status"], "failure")
+                message = events[-1]["text"]
+                self.assertIn("did not send the prompt", message)
+                self.assertNotIn("private diagnostic", json.dumps(events))
+                if scenario == "signed_out":
+                    self.assertIn("signed out", message)
+                else:
+                    self.assertIn("claude auth status", message)
+                    self.assertNotIn("signed out", message)
+
     def test_stream_resume_usage_and_safe_arguments(self):
         events, captured = self.run_adapter(request={
             "v": 1, "op": "start", "prompt": "--dangerously-skip-permissions $(touch /tmp/no)",
@@ -99,24 +180,113 @@ class AdapterTests(unittest.TestCase):
         })
         self.assertEqual(events[-1]["status"], "success")
         self.assertEqual([event["text"] for event in events if event["type"] == "delta"], ["Hello"])
-        self.assertIn({"type": "usage", "input": 12, "output": 3}, events)
+        self.assertIn({"type": "usage", "input": 12, "output": 3, "run_tokens": 15}, events)
         self.assertIn({"type": "thread", "thread": "native-session-123"}, events)
         self.assertIn({"type": "tool", "text": "Read"}, events)
         arguments = captured["arguments"]
         self.assertEqual(arguments[arguments.index("--resume") + 1], "native-session-123")
         self.assertEqual(arguments[arguments.index("--tools") + 1], "")
-        self.assertEqual(arguments[arguments.index("--disallowedTools") + 1], "mcp__*")
+        denied = arguments[arguments.index("--disallowedTools") + 1].split(",")
+        self.assertIn("mcp__*", denied)
+        self.assertIn("Agent", denied)
         self.assertIn("--strict-mcp-config", arguments)
         self.assertIn("--safe-mode", arguments)
         self.assertEqual(arguments[arguments.index("--permission-mode") + 1], "default")
         self.assertNotIn(captured["prompt"], arguments)
         self.assertNotIn("--dangerously-skip-permissions", arguments)
 
+    def test_nested_text_cannot_replace_or_duplicate_the_resumed_reply(self):
+        events, captured = self.run_adapter("nested_text", request={
+            "v": 1, "op": "start", "prompt": "Continue", "thread": "native-session-123",
+        })
+        self.assertEqual(events[-1]["status"], "success")
+        arguments = captured["arguments"]
+        self.assertEqual(arguments[arguments.index("--resume") + 1], "native-session-123")
+        self.assertEqual([event["text"] for event in events if event["type"] == "delta"], ["Hello", "Follow-up"])
+        self.assertNotIn("private", json.dumps(events))
+
+    def test_nested_assistant_text_is_not_a_worker_answer(self):
+        emit = mock.Mock()
+        events = adapter.ClaudeEvents(emit)
+        events.accept({
+            "type": "assistant", "parent_tool_use_id": "nested",
+            "message": {"content": [
+                {"type": "text", "text": "private child reply"},
+                {"type": "tool_use", "id": "call", "name": "Read"},
+            ]},
+        })
+        events.accept({
+            "type": "user", "parent_tool_use_id": "nested",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "call", "is_error": False}]},
+        })
+        self.assertEqual(emit.call_args_list, [
+            mock.call("tool", text="Read · Requested"),
+            mock.call("tool", text="Read · Completed"),
+        ])
+
+    def test_tool_outcomes_are_correlated_without_exposing_content(self):
+        events, _ = self.run_adapter("tools")
+        self.assertEqual(events[-1]["status"], "success")
+        self.assertNotIn("private", json.dumps(events))
+        labels = [event["text"] for event in events if event["type"] == "tool"]
+        self.assertEqual(labels, [
+            "Read", "Read · Requested", "Glob · Requested", "Grep · Requested",
+            "Grep · Failed", "Read · Result received", "Glob · Completed",
+        ])
+
+    def test_tool_result_requires_one_matching_request_within_parent(self):
+        labels = []
+        stream = adapter.ClaudeEvents(lambda kind, text: labels.append(text))
+
+        def request(parent, name):
+            block = {"type": "tool_use", "id": "a", "name": name}
+            stream.accept({
+                "type": "assistant", "parent_tool_use_id": parent,
+                "message": {"content": [block]},
+            })
+
+        def result(parent):
+            block = {"type": "tool_result", "tool_use_id": "a", "is_error": 0}
+            stream.accept({
+                "type": "user", "parent_tool_use_id": parent,
+                "message": {"content": [block]},
+            })
+
+        result(None)
+        request(None, "Read")
+        result("child")
+        request("child", "Glob")
+        request("child", "Grep")
+        result("child")
+        result(None)
+        result(None)
+        request(None, "Read")
+        result(None)
+        self.assertEqual(labels, [
+            "Read · Requested", "Glob · Requested", "Grep", "Read · Result received", "Read",
+        ])
+
+    def test_tool_tracking_is_bounded_and_names_are_plain_identifiers(self):
+        labels = []
+        stream = adapter.ClaudeEvents(lambda kind, text: labels.append(text))
+        with mock.patch.object(adapter, "MAX_TOOL_CALLS", 1):
+            stream.accept({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "a", "name": "Read"},
+                {"type": "tool_use", "id": "b", "name": "Glob"},
+                {"type": "tool_use", "id": [], "name": {"private": 1}},
+                {"type": "tool_use", "id": "c", "name": "Read · Completed"},
+            ]}})
+            stream.accept({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "b", "is_error": True},
+                {"type": "tool_result", "tool_use_id": "a", "is_error": False},
+            ]}})
+        self.assertEqual(labels, ["Read · Requested", "Glob", "tool", "tool", "Read · Completed"])
+
     def test_result_carries_rounded_usd_micros_with_token_counts(self):
         events, _ = self.run_adapter("cost")
         self.assertEqual(events[-1]["status"], "success")
         usage = [event for event in events if event["type"] == "usage"]
-        self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3, "cost_usd_micros": 12346}])
+        self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3, "run_tokens": 15, "cost_usd_micros": 12346}])
 
     def test_unrepresentable_cost_preserves_valid_result_and_usage(self):
         for scenario in ("extreme_exponent", "extreme_integer"):
@@ -124,7 +294,113 @@ class AdapterTests(unittest.TestCase):
                 events, _ = self.run_adapter(scenario)
                 self.assertEqual(events[-1]["status"], "success")
                 usage = [event for event in events if event["type"] == "usage"]
-                self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3}])
+                self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3, "run_tokens": 15}])
+
+    def test_large_text_fits_agents_frames_after_utf8_and_json_escaping(self):
+        for text in ("a" * 270000, "🌱" * 70000, "\x01" * 50000, '\t"\\' * 50000):
+            for streamed in (False, True):
+                with self.subTest(streamed=streamed, first=text[0]):
+                    fragments = []
+
+                    def emit(kind, **fields):
+                        self.assertEqual(kind, "delta")
+                        line = json.dumps({"type": kind, **fields}, ensure_ascii=False) + "\n"
+                        self.assertLessEqual(len(line.encode("utf-8")), 256 * 1024)
+                        self.assertTrue(fields["text"])
+                        fragments.append(fields["text"])
+
+                    events = adapter.ClaudeEvents(emit)
+                    if streamed:
+                        events.accept({"type": "stream_event", "event": {
+                            "type": "content_block_delta", "delta": {"type": "text_delta", "text": text},
+                        }})
+                    events.accept({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+                    self.assertEqual("".join(fragments), text)
+
+    def test_empty_stream_text_keeps_complete_message_fallback(self):
+        emit = mock.Mock()
+        events = adapter.ClaudeEvents(emit)
+        events.accept({
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": ""}},
+        })
+        events.accept({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": ""},
+            {"type": "text", "text": "Complete message"},
+            {"type": "text", "text": ""},
+            {"type": "text", "text": " continued"},
+        ]}})
+        self.assertEqual(emit.call_args_list, [
+            mock.call("delta", text="Complete message"),
+            mock.call("delta", text=" continued"),
+        ])
+
+    def test_empty_text_keeps_whitespace_tools_and_terminal_usage(self):
+        emit = mock.Mock()
+        events = adapter.ClaudeEvents(emit)
+        for text in ("", " ", "", "\n", ""):
+            events.accept({
+                "type": "stream_event",
+                "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}},
+            })
+        events.accept({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": " \n"},
+            {"type": "tool_use", "id": "write-1", "name": "Write"},
+        ]}})
+        events.accept({"type": "assistant", "message": {"content": [{"type": "text", "text": ""}]}})
+        events.accept({"type": "result", "is_error": True, "usage": {"input_tokens": 3, "output_tokens": 0}})
+        self.assertEqual(emit.call_args_list, [
+            mock.call("delta", text=" "),
+            mock.call("delta", text="\n"),
+            mock.call("tool", text="Write · Requested"),
+            mock.call("usage", input=3, output=0, run_tokens=3),
+        ])
+        self.assertTrue(events.result["is_error"])
+
+    def test_usage_counts_cache_reads_and_writes_once(self):
+        emit = mock.Mock()
+        events = adapter.ClaudeEvents(emit)
+        events.accept({
+            "type": "result",
+            "usage": {
+                "input_tokens": 2,
+                "output_tokens": 4,
+                "cache_read_input_tokens": 16016,
+                "cache_creation_input_tokens": 9952,
+                "cache_creation": {"ephemeral_5m_input_tokens": 9952},
+            },
+        })
+        emit.assert_called_once_with("usage", input=25970, output=4, cached_input=16016, run_tokens=25974)
+
+    def test_cache_counts_preserve_zero_and_storage_limits(self):
+        emit = mock.Mock()
+        events = adapter.ClaudeEvents(emit)
+        usage = {
+            "input_tokens": 1,
+            "output_tokens": 1,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 2**63 - 2,
+        }
+        events.accept({"type": "result", "usage": usage})
+        emit.assert_called_once_with("usage", input=2**63 - 1, output=1, cached_input=0)
+
+        emit.reset_mock()
+        events = adapter.ClaudeEvents(emit)
+        usage["cache_creation_input_tokens"] += 1
+        with self.assertRaises(adapter.AdapterError):
+            events.accept({"type": "result", "usage": usage})
+        emit.assert_not_called()
+
+    def test_rejects_invalid_cache_counts(self):
+        for field in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            for invalid in (False, -1, None, "1", 1.5, 2**63):
+                with self.subTest(field=field, invalid=invalid):
+                    emit = mock.Mock()
+                    events = adapter.ClaudeEvents(emit)
+                    usage = {"input_tokens": 1, "output_tokens": 2, field: invalid}
+                    with self.assertRaises(adapter.AdapterError):
+                        events.accept({"type": "result", "usage": usage})
+                    emit.assert_not_called()
 
     def test_cost_handles_zero_precision_and_signed_storage_limit(self):
         for amount, expected in (
@@ -148,7 +424,7 @@ class AdapterTests(unittest.TestCase):
                     "usage": {"input_tokens": 3, "output_tokens": 1},
                     "total_cost_usd": amount,
                 })
-                emit.assert_called_once_with("usage", input=3, output=1)
+                emit.assert_called_once_with("usage", input=3, output=1, run_tokens=4)
 
     def test_refuses_a_different_session_and_preserves_unknown_usage(self):
         emit = mock.Mock()
@@ -159,6 +435,87 @@ class AdapterTests(unittest.TestCase):
         events.accept({"type": "result", "subtype": "success"})
         emit.assert_not_called()
 
+    def test_error_suppresses_later_deltas_without_skipping_session_checks(self):
+        emit = mock.Mock()
+        events = adapter.ClaudeEvents(emit, "initial")
+        events.accept({"type": "assistant", "error": "authentication_failed"})
+        events.accept({"type": "stream_event", "event": {
+            "type": "content_block_delta", "delta": {"type": "text_delta", "text": "private"},
+        }})
+        events.accept({"type": "assistant", "message": {"content": [{"type": "text", "text": "private"}]}})
+        emit.assert_not_called()
+        with self.assertRaises(adapter.AdapterError):
+            events.accept({"type": "result", "session_id": "other"})
+
+    def test_structured_assistant_errors_never_become_replies_or_tool_activity(self):
+        for scenario in ("auth_error", "api_error", "conflicting_error"):
+            with self.subTest(scenario=scenario):
+                events, _ = self.run_adapter(scenario)
+                self.assertEqual([item["type"] for item in events], ["thread", "usage", "done"])
+                self.assertEqual(events[-1]["status"], "failure")
+                self.assertEqual(events[1]["run_tokens"], 5)
+                self.assertNotIn("private provider diagnostic", json.dumps(events))
+                if scenario == "auth_error":
+                    self.assertIn("claude auth status", events[-1]["text"])
+                    self.assertIn("may have received the prompt", events[-1]["text"])
+
+    def test_missing_cli_during_resume_explains_that_the_prompt_was_withheld(self):
+        request = adapter.StartRequest("Private draft", thread="private-thread", read_only=True)
+        cancelled = threading.Event()
+        emit = mock.Mock()
+        for stage in ("probe", "turn"):
+            with self.subTest(stage=stage):
+                failure = FileNotFoundError("private executable path")
+                with mock.patch.object(adapter.subprocess, "Popen", side_effect=failure) as launch:
+                    with self.assertRaises(adapter.AdapterError) as raised:
+                        if stage == "probe":
+                            adapter.validate_cli(["claude"], cancelled, request.read_only)
+                        else:
+                            adapter.run_turn(["claude"], request, cancelled, emit)
+                launch.assert_called_once()
+                emit.assert_not_called()
+                message = str(raised.exception)
+                self.assertIn("did not send the prompt", message)
+                self.assertNotIn("private", message.lower())
+
+    def test_resume_withholds_prompt_until_cli_version_is_unambiguous(self):
+        initial, _ = self.run_adapter()
+        self.assertEqual(initial[-1]["status"], "success")
+        thread = next(event["thread"] for event in initial if event["type"] == "thread")
+        request = {
+            "v": 1, "op": "start", "thread": thread,
+            "prompt": "Continue the private draft", "read_only": True,
+        }
+        for scenario in ("missing", "version"):
+            with self.subTest(scenario=scenario):
+                events, captured = self.run_adapter(scenario, request)
+                self.assertIsNone(captured)
+                self.assertEqual([event["type"] for event in events], ["done"])
+                self.assertEqual(events[0]["status"], "failure")
+                self.assertIn("did not send the prompt", events[0]["text"])
+
+        for version in ("2.1.99invalid", "2.1.99.4", "2.1.99 (Claude Code)\n3.0.0", "2.１.99"):
+            with self.subTest(version=version):
+                events, captured = self.run_adapter(
+                    "version_output", request, extra_environment={"FAKE_CLAUDE_VERSION": version},
+                )
+                self.assertIsNone(captured)
+                self.assertEqual([event["type"] for event in events], ["done"])
+                self.assertEqual(events[0]["status"], "failure")
+                self.assertIn("Unsupported Claude CLI version", events[0]["text"])
+                self.assertNotIn(thread, events[0]["text"])
+                self.assertNotIn(request["prompt"], events[0]["text"])
+
+        for version in ("2.1.99", "2.1.99 (Claude Code)", "2.1.99-rc.1+build.7 (Claude Code)"):
+            with self.subTest(version=version):
+                events, captured = self.run_adapter(
+                    "version_output", request, extra_environment={"FAKE_CLAUDE_VERSION": version},
+                )
+                self.assertEqual(events[-1]["status"], "success")
+                arguments = captured["arguments"]
+                self.assertEqual(arguments[arguments.index("--resume") + 1], thread)
+                self.assertEqual(captured["prompt"], request["prompt"])
+
     def test_expected_failures(self):
         for scenario in (
             "missing", "version", "capabilities", "signed_out", "malformed",
@@ -168,6 +525,52 @@ class AdapterTests(unittest.TestCase):
                 events, _ = self.run_adapter(scenario)
                 self.assertEqual(events[-1]["status"], "failure")
                 self.assertNotIn("secret token", json.dumps(events))
+
+    def test_malformed_identity_and_terminal_evidence_cannot_become_success(self):
+        for scenario in (
+            "invalid_session", "invalid_terminal_session", "invalid_error_flag",
+            "invalid_denials", "trailing_assistant",
+        ):
+            with self.subTest(scenario=scenario):
+                events, _ = self.run_adapter(scenario)
+                self.assertEqual(events[-1]["status"], "failure")
+                self.assertNotIn("private", json.dumps(events))
+                if scenario == "invalid_session":
+                    self.assertEqual([event["type"] for event in events], ["done"])
+
+    def test_only_resumable_session_ids_reach_the_consumer(self):
+        for session in (None, True, 1, [], {}, "", "--resume", "a\nb", "a" * 257):
+            with self.subTest(session=session):
+                emit = mock.Mock()
+                events = adapter.ClaudeEvents(emit)
+                with self.assertRaises(adapter.AdapterError):
+                    events.accept({"type": "system", "session_id": session})
+                emit.assert_not_called()
+
+        session = "a" * 256
+        emit = mock.Mock()
+        events = adapter.ClaudeEvents(emit)
+        events.accept({"type": "system", "session_id": session})
+        events.accept({"type": "result", "session_id": session, "permission_denials": []})
+        events.accept({"type": "system", "session_id": session})
+        emit.assert_called_once_with("thread", thread=session)
+        request = {"v": 1, "op": "start", "prompt": "continue", "thread": session}
+        self.assertEqual(adapter.StartRequest.parse(json.dumps(request)).thread, session)
+
+    def test_terminal_result_cannot_acquire_identity_or_content_from_later_events(self):
+        for record in (
+            {"type": "system", "session_id": "late"},
+            {"type": "stream_event"},
+            {"type": "user"},
+            {"type": "assistant"},
+        ):
+            with self.subTest(record=record):
+                emit = mock.Mock()
+                events = adapter.ClaudeEvents(emit)
+                events.accept({"type": "result", "subtype": "success"})
+                with self.assertRaises(adapter.AdapterError):
+                    events.accept(record)
+                emit.assert_not_called()
 
     def test_unknown_exit_is_not_success(self):
         events, _ = self.run_adapter("no_result")

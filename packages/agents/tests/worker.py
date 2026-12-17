@@ -51,6 +51,18 @@ if prompt == "mismatch":
     thread = "someone-else"
 
 emit("thread", thread=thread)
+if prompt == "comparison failure" and root.name == "provider-second":
+    emit("done", status="failure", text="Fixture unavailable after dispatch")
+    sys.exit()
+
+if prompt == "change worker thread":
+    emit("thread", thread="changed-worker-thread")
+if prompt in ("conflicting worker receipt", "conflicting lead receipt"):
+    emit("done", status="success", thread="changed-worker-thread")
+    sys.exit()
+if prompt == "matching receipt":
+    emit("done", status="success", thread=thread)
+    sys.exit()
 if prompt in ("done then delayed eof", "done then delayed exit", "done with quick cleanup"):
     emit("done", status="success")
     release = root / "release-done-cleanup"
@@ -127,19 +139,36 @@ elif prompt in ("ask", "select one"):
         emit("done", status="failure")
         sys.exit()
     emit("answer_received", id="q1")
-elif prompt == "approve":
-    emit("approval", id="a", text="Read selected file?")
+elif prompt == "expire write request":
+    emit("approval", id="pending", text="Edit the fixture file?")
+    command = json.loads(sys.stdin.readline())
+    if command == {"op": "cancel"}:
+        emit("done", status="cancelled")
+    else:
+        emit("done", status="failure")
+    sys.exit()
+elif prompt in ("approve", "review fixture edit"):
+    writing = prompt == "review fixture edit"
+    emit("approval", id="a", text="Edit fixture file?" if writing else "Read selected file?")
     decision = json.loads(sys.stdin.readline())
     if decision != {"op": "decision", "id": "a", "allow": True}:
         emit("done", status="failure")
         sys.exit()
     emit("decision_received", id="a")
+    if writing and not request["read_only"]:
+        Path("worker-note.txt").write_text("Reviewed edit", encoding="utf-8")
+        emit("delta", text="Saved the reviewed edit")
 elif prompt == "blank delegation":
     emit("delta", text=json.dumps({"delegate": "second", "objective": "   "}))
+elif prompt == "edit fixture" and not request["read_only"]:
+    Path("worker-note.txt").write_text("Edited by worker", encoding="utf-8")
+    emit("delta", text="Updated worker-note.txt")
+elif prompt == "request edits":
+    emit("delta", text=json.dumps({"delegate": "second", "objective": "approve", "access": "workspace_write"}))
 elif prompt == "split":
     emit("delta", text=json.dumps({"delegate": "second", "objective": "Inspect only this."}))
 else:
     emit("delta", text="answer from " + root.name)
     emit("tool", text="Inspection complete")
-emit("usage", input=42, output=10)
+emit("usage", input=42, output=10, run_tokens=52)
 emit("done", status="success")

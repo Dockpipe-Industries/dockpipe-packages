@@ -6,6 +6,7 @@ package appserversupervisor
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -27,6 +28,9 @@ const (
 	mcpStartupNotification          = "mcpServer/startupStatus/updated"
 	mcpOAuthNotification            = "mcpServer/oauthLogin/completed"
 	globalWarningNotification       = "warning"
+	guardianWarningNotification     = "guardianWarning"
+	windowsWarningNotification      = "windows/worldWritableWarning"
+	windowsSetupNotification        = "windowsSandbox/setupCompleted"
 	accountRateLimitsNotification   = "account/rateLimits/updated"
 	skillsChangedNotification       = "skills/changed"
 	willRepeatField                 = "will" + "Re" + "try"
@@ -44,11 +48,28 @@ type InitializationConfig struct {
 	ReasoningEffort      string
 	StableWire           bool
 	Review               bool
-	inspectionOnly       bool
-	threadAction         *threadActionObservation
+	ManualCompaction     bool
+	RateLimitAlert       bool
+	// ToolProgress adds safe lifecycle labels to the transient activity sink.
+	ToolProgress   bool
+	GoalProgress   bool
+	inspectionOnly bool
+	threadAction   inspectionObserver
 }
 
 func (c InitializationConfig) validate() error {
+	if c.ManualCompaction && (!c.StableWire || c.inspectionOnly || c.Review || c.GoalProgress || c.RateLimitAlert) {
+		return errors.New("manual compaction requires a dedicated stable session")
+	}
+	if c.GoalProgress && (!c.StableWire || c.inspectionOnly || c.Review) {
+		return errors.New("goal progress requires a stable prompt session")
+	}
+	if c.ToolProgress && (!c.StableWire || c.inspectionOnly) {
+		return errors.New("tool progress requires a stable turn session")
+	}
+	if c.RateLimitAlert && (!c.StableWire || c.inspectionOnly || c.Review) {
+		return errors.New("rate limit alerts require a stable prompt session")
+	}
 	if c.Review && (!c.StableWire || c.inspectionOnly) {
 		return errors.New("inline review requires a stable turn session")
 	}
@@ -88,11 +109,12 @@ type InitializationInfo struct {
 }
 
 type protocolClient struct {
-	stdin      io.WriteCloser
-	failFunc   func(DisconnectReason)
-	liveness   time.Duration
-	stableWire bool
-	readDone   chan struct{}
+	profileDigest [sha256.Size]byte
+	stdin         io.WriteCloser
+	failFunc      func(DisconnectReason)
+	liveness      time.Duration
+	stableWire    bool
+	readDone      chan struct{}
 
 	mu                sync.Mutex
 	nextID            uint64
@@ -130,12 +152,28 @@ func (c *protocolClient) respond(ctx context.Context, id uint64, result map[stri
 func (c *protocolClient) initialize(parent context.Context, deadline time.Duration, config InitializationConfig) (InitializationInfo, error) {
 	ctx, cancel := context.WithTimeout(parent, deadline)
 	defer cancel()
-	optOut := []string{remoteControlStatusNotification, threadStartedNotification}
-	if !config.Review {
+	var optOut []string
+	if !config.StableWire || !config.ToolProgress || config.inspectionOnly {
+		optOut = append(optOut, remoteControlStatusNotification)
+	}
+	optOut = append(optOut, threadStartedNotification)
+	if !config.Review && !config.ManualCompaction {
 		optOut = append(optOut, turnStartedNotification)
 	}
-	optOut = append(optOut, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification,
-		accountRateLimitsNotification, skillsChangedNotification)
+	optOut = append(optOut, threadSettingsNotification)
+	if !config.ToolProgress {
+		optOut = append(optOut, mcpStartupNotification)
+	}
+	optOut = append(optOut, mcpOAuthNotification)
+	if !config.ToolProgress {
+		optOut = append(optOut, globalWarningNotification)
+	}
+	if !config.RateLimitAlert {
+		optOut = append(optOut, accountRateLimitsNotification)
+	}
+	if !config.StableWire || !config.ToolProgress || config.inspectionOnly {
+		optOut = append(optOut, skillsChangedNotification)
+	}
 	if config.inspectionOnly {
 		optOut = append(optOut, "account/updated")
 	}
@@ -152,6 +190,13 @@ func (c *protocolClient) initialize(parent context.Context, deadline time.Durati
 	if reason != "" {
 		c.fail(reason)
 		return InitializationInfo{}, errors.New("initialization gate rejected response")
+	}
+	if config.inspectionOnly {
+		var profile initializeResponse
+		if err := json.Unmarshal(result, &profile); err != nil || profile.CodexHome == "" {
+			return InitializationInfo{}, errors.New("inspection profile missing")
+		}
+		c.profileDigest = sha256.Sum256([]byte(profile.CodexHome))
 	}
 	if err := c.notify(ctx, "initialized", map[string]any{}); err != nil {
 		return InitializationInfo{}, err

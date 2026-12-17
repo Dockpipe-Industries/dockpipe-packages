@@ -9,29 +9,34 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
 func projectInspectionModels(raw json.RawMessage) ([]InspectionOption, error) {
 	var response modelCatalogResponse
-	if !uniqueJSONObjectKeys(raw) || json.Unmarshal(raw, &response) != nil || response.Data == nil ||
+	if !uniqueJSONObjectKeys(raw, "data", "nextCursor") || json.Unmarshal(raw, &response) != nil || response.Data == nil ||
 		len(response.Data) > maxInspectionRows || catalogHasNextPage(response.NextCursor) {
 		return nil, errInspectionResponse
 	}
+	defaultModel, _ := advertisedModelMetadata(raw)
 	options := make([]InspectionOption, 0, len(response.Data))
 	seen := make(map[string]bool, len(response.Data))
 	for _, item := range response.Data {
 		var model modelCatalogEntry
-		if !uniqueJSONObjectKeys(item) || json.Unmarshal(item, &model) != nil || !validID(model.ID) ||
+		if !uniqueJSONObjectKeys(item, "id", "isDefault", "inputModalities", "supportedReasoningEfforts") ||
+			json.Unmarshal(item, &model) != nil || !validID(model.ID) ||
 			seen[model.ID] || len(model.SupportedReasoningEfforts) > maxInspectionEfforts {
 			return nil, errInspectionResponse
 		}
 		seen[model.ID] = true
-		option := InspectionOption{ID: model.ID, Text: model.ID}
+		model.IsDefault = model.ID == defaultModel
+		option := InspectionOption{ID: model.ID, Text: inspectionModelDetails(model)}
 		efforts := make(map[string]bool, len(model.SupportedReasoningEfforts))
 		for _, item := range model.SupportedReasoningEfforts {
 			var effort modelCatalogEffort
-			if !uniqueJSONObjectKeys(item) || json.Unmarshal(item, &effort) != nil || !validID(effort.ReasoningEffort) || efforts[effort.ReasoningEffort] {
+			if !uniqueJSONObjectKeys(item, "reasoningEffort") || json.Unmarshal(item, &effort) != nil ||
+				!validID(effort.ReasoningEffort) || efforts[effort.ReasoningEffort] {
 				return nil, errInspectionResponse
 			}
 			efforts[effort.ReasoningEffort] = true
@@ -116,34 +121,136 @@ func inspectionPlanName(plan string) string {
 }
 
 type inspectionUsageWindow struct {
-	UsedPercent       *int `json:"usedPercent"`
-	WindowDurationMin *int `json:"windowDurationMins"`
+	UsedPercent       *int   `json:"usedPercent"`
+	WindowDurationMin *int   `json:"windowDurationMins"`
+	ResetsAt          *int64 `json:"resetsAt"`
+}
+
+func usageLimitNotice(reason string) string {
+	switch reason {
+	case "rate_limit_reached":
+		return "Rate limit reached"
+	case "workspace_owner_credits_depleted":
+		return "Workspace owner credits depleted"
+	case "workspace_member_credits_depleted":
+		return "Workspace member credits depleted"
+	case "workspace_owner_usage_limit_reached":
+		return "Workspace owner usage limit reached"
+	case "workspace_member_usage_limit_reached":
+		return "Workspace member usage limit reached"
+	default:
+		return ""
+	}
 }
 
 func projectInspectionUsage(raw json.RawMessage) ([]InspectionOption, error) {
 	var response struct {
-		RateLimits *struct {
-			Primary   *inspectionUsageWindow `json:"primary"`
-			Secondary *inspectionUsageWindow `json:"secondary"`
-		} `json:"rateLimits"`
+		RateLimits json.RawMessage  `json:"rateLimits"`
+		Buckets    *json.RawMessage `json:"rateLimitsByLimitId"`
 	}
-	if !uniqueJSONObjectKeys(raw) || json.Unmarshal(raw, &response) != nil || response.RateLimits == nil {
+	if !uniqueJSONObjectKeys(raw, "rateLimits", "rateLimitsByLimitId") || json.Unmarshal(raw, &response) != nil {
+		return nil, errInspectionResponse
+	}
+	var primary struct {
+		ID string `json:"limitId"`
+	}
+	if json.Unmarshal(response.RateLimits, &primary) != nil {
+		return nil, errInspectionResponse
+	}
+	options, err := projectQuotaWindows(response.RateLimits)
+	if err != nil || response.Buckets == nil {
+		return options, err
+	}
+
+	// App Server keys snapshots without an explicit limit ID as "codex".
+	if primary.ID == "" {
+		primary.ID = "codex"
+	}
+	var buckets map[string]json.RawMessage
+	if !uniqueJSONObjectKeys(*response.Buckets) || json.Unmarshal(*response.Buckets, &buckets) != nil || len(buckets) > maxInspectionRows {
+		return nil, errInspectionResponse
+	}
+	keys := make([]string, 0, len(buckets))
+	for key := range buckets {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	defaultRows := options
+	number := 0
+	for _, key := range keys {
+		var bucket struct {
+			ID *string `json:"limitId"`
+		}
+		if strings.TrimSpace(key) == "" || json.Unmarshal(buckets[key], &bucket) != nil || (bucket.ID != nil && *bucket.ID != key) {
+			return nil, errInspectionResponse
+		}
+		rows, err := projectQuotaWindows(buckets[key])
+		if err != nil {
+			return nil, err
+		}
+		if key == primary.ID {
+			if !sameQuotaWindows(defaultRows, rows) {
+				return nil, errInspectionResponse
+			}
+			continue
+		}
+		if len(options)+len(rows) > maxInspectionRows {
+			return nil, errInspectionResponse
+		}
+		if len(rows) == 0 {
+			continue
+		}
+
+		// Neither provider-controlled names nor account-specific keys are display text.
+		number++
+		for _, row := range rows {
+			row.ID = fmt.Sprintf("quota-%d-%s", number, row.ID)
+			row.Text = fmt.Sprintf("Additional quota %d · %s", number, row.Text)
+			options = append(options, row)
+		}
+	}
+	return options, nil
+}
+
+func sameQuotaWindows(left, right []InspectionOption) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index, row := range left {
+		if row.ID != right[index].ID || row.Text != right[index].Text {
+			return false
+		}
+	}
+	return true
+}
+
+func projectQuotaWindows(raw json.RawMessage) ([]InspectionOption, error) {
+	var limits accountRateLimits
+	if !uniqueJSONObjectKeys(raw, "limitId", "rateLimitReachedType", "primary", "secondary", "individualLimit") ||
+		json.Unmarshal(raw, &limits) != nil {
 		return nil, errInspectionResponse
 	}
 	windows := []struct {
 		id     string
 		name   string
-		window *inspectionUsageWindow
+		window *json.RawMessage
 	}{
-		{id: "primary", name: "Primary window", window: response.RateLimits.Primary},
-		{id: "secondary", name: "Secondary window", window: response.RateLimits.Secondary},
+		{id: "primary", name: "Primary window", window: limits.Primary},
+		{id: "secondary", name: "Secondary window", window: limits.Secondary},
 	}
-	options := make([]InspectionOption, 0, len(windows))
+	options := make([]InspectionOption, 0, len(windows)+2)
+	if notice := usageLimitNotice(limits.ReachedType); notice != "" {
+		options = append(options, InspectionOption{ID: "limit", Text: notice})
+	}
 	for _, entry := range windows {
 		if entry.window == nil {
 			continue
 		}
-		window := entry.window
+		var window inspectionUsageWindow
+		if !uniqueJSONObjectKeys(*entry.window, "usedPercent", "windowDurationMins", "resetsAt") ||
+			json.Unmarshal(*entry.window, &window) != nil {
+			return nil, errInspectionResponse
+		}
 		if window.UsedPercent == nil || *window.UsedPercent < 0 || *window.UsedPercent > 100 {
 			return nil, errInspectionResponse
 		}
@@ -154,9 +261,52 @@ func projectInspectionUsage(raw json.RawMessage) ([]InspectionOption, error) {
 			}
 			label = fmt.Sprintf("%s (%d min)", label, *window.WindowDurationMin)
 		}
-		options = append(options, InspectionOption{ID: entry.id, Text: fmt.Sprintf("%s · %d%% remaining", label, 100-*window.UsedPercent)})
+		row, err := quotaOption(entry.id, label, 100-*window.UsedPercent, window.ResetsAt)
+		if err != nil {
+			return nil, err
+		}
+		options = append(options, row)
+	}
+	if limits.Individual != nil {
+		row, err := projectIndividualLimit(*limits.Individual)
+		if err != nil {
+			return nil, err
+		}
+		options = append(options, row)
 	}
 	return options, nil
+}
+
+func projectIndividualLimit(raw json.RawMessage) (InspectionOption, error) {
+	var limit struct {
+		Limit            *string `json:"limit"`
+		Used             *string `json:"used"`
+		RemainingPercent *int    `json:"remainingPercent"`
+		ResetsAt         *int64  `json:"resetsAt"`
+	}
+	if !uniqueJSONObjectKeys(raw, "limit", "used", "remainingPercent", "resetsAt") ||
+		json.Unmarshal(raw, &limit) != nil || limit.Limit == nil || limit.Used == nil ||
+		limit.RemainingPercent == nil || limit.ResetsAt == nil {
+		return InspectionOption{}, errInspectionResponse
+	}
+	// The provider supplies the percentage directly. Never display the amounts.
+	return quotaOption("individual", "Individual spending limit", *limit.RemainingPercent, limit.ResetsAt)
+}
+
+func quotaOption(id, label string, remaining int, resetsAt *int64) (InspectionOption, error) {
+	if remaining < 0 || remaining > 100 {
+		return InspectionOption{}, errInspectionResponse
+	}
+	text := fmt.Sprintf("%s · %d%% remaining", label, remaining)
+	if resetsAt != nil {
+		const maxUnixSecond = 253402300799
+		if *resetsAt < 0 || *resetsAt > maxUnixSecond {
+			return InspectionOption{}, errInspectionResponse
+		}
+		reset := time.Unix(*resetsAt, 0).UTC()
+		text += " · Reset " + reset.Format("2006-01-02 15:04:05 UTC")
+	}
+	return InspectionOption{ID: id, Text: text}, nil
 }
 
 func projectInspectionSkills(raw json.RawMessage, workspace string) ([]InspectionOption, error) {
@@ -227,11 +377,14 @@ func projectInspectionConfig(raw json.RawMessage, section InspectionSection) ([]
 	}
 	sort.Strings(names)
 
+	// Number marketplaces by first appearance in this sorted snapshot.
+	// Do not expose their configured names or change the opaque option IDs.
+	marketplaces := make(map[string]int)
 	options := make([]InspectionOption, 0, len(entries))
 	for _, key := range names {
 		id, name := key, key
+		var source string
 		if section == InspectPlugins {
-			var source string
 			var found bool
 			name, source, found = strings.Cut(key, "@")
 			if found && !validConfigName(source) {
@@ -247,7 +400,14 @@ func projectInspectionConfig(raw json.RawMessage, section InspectionSection) ([]
 			return nil, errInspectionResponse
 		}
 		enabled := entry.Enabled == nil || *entry.Enabled
-		options = append(options, InspectionOption{ID: id, Text: statusLabel(name, enabled)})
+		label := statusLabel(name, enabled)
+		if source != "" {
+			if _, exists := marketplaces[source]; !exists {
+				marketplaces[source] = len(marketplaces) + 1
+			}
+			label += fmt.Sprintf(" · Marketplace %d", marketplaces[source])
+		}
+		options = append(options, InspectionOption{ID: id, Text: label})
 	}
 	return options, nil
 }

@@ -144,26 +144,33 @@ func (s *Supervisor) inspectThreadMessages(ctx context.Context,
 	return projectInspectionThreadMessages(turns, workspace, request.Thread, request.Search, cursor)
 }
 
+func (s *Supervisor) verifyInspectionThread(ctx context.Context,
+	client *protocolClient,
+	workspace, threadID string,
+) error {
+	metadata, err := s.lifecycleRequest(ctx, client, "thread/read", map[string]any{"threadId": threadID, "includeTurns": false})
+	if err != nil {
+		return err
+	}
+	thread, err := scopedInspectionThread(metadata, workspace, threadID)
+	if err != nil || !emptyInspectionTurns(thread.Turns) {
+		return errInspectionResponse
+	}
+	return nil
+}
+
 func (s *Supervisor) readInspectionThreadHistory(ctx context.Context,
 	client *protocolClient,
 	workspace, threadID string,
 ) (json.RawMessage, error) {
-	metadata, err := s.lifecycleRequest(ctx, client, "thread/read", map[string]any{"threadId": threadID, "includeTurns": false})
-	if err != nil {
+	if err := s.verifyInspectionThread(ctx, client, workspace, threadID); err != nil {
 		return nil, err
-	}
-	thread, err := scopedInspectionThread(metadata, workspace, threadID)
-	if err != nil {
-		return nil, err
-	}
-	if !emptyInspectionTurns(thread.Turns) {
-		return nil, errInspectionResponse
 	}
 	history, err := s.lifecycleRequest(ctx, client, "thread/read", map[string]any{"threadId": threadID, "includeTurns": true})
 	if err != nil {
 		return nil, err
 	}
-	thread, err = scopedInspectionThread(history, workspace, threadID)
+	thread, err := scopedInspectionThread(history, workspace, threadID)
 	if err != nil {
 		return nil, err
 	}

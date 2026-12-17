@@ -19,7 +19,8 @@ MAX_SECONDS = 30 * 60
 CANCEL_CONFIRM_SECONDS = 6
 # A source adapter can probe its toolchain for 10 seconds and build for 120.
 MAX_INSPECTION_SECONDS = 10 + 120 + 30
-INSPECTIONS = ("inspect", "thread_action", "recover_fork")
+PROVIDER_CHANGES = ("thread_action", "skill_setting", "goal_change")
+INSPECTIONS = ("inspect", "recover_fork", *PROVIDER_CHANGES)
 TERMINAL = {"success", "failure", "cancelled", "unknown"}
 _STDOUT_CHUNK_BYTES = 16 * 1024
 _STDOUT_WAIT_SECONDS = 0.05
@@ -229,7 +230,7 @@ def decode(line, inspection=False):
         raise ValueError("Expected a provider event.")
 
     kind = event.get("type")
-    allowed = ("thread", "delta", "tool", "terminal", "approval", "decision_received", "question", "answer_received", "usage", "done")
+    allowed = ("thread", "delta", "tool", "terminal", "approval", "decision_received", "question", "answer_received", "usage", "rate_limit_reached", "done")
     if inspection:
         allowed = ("option", "done")
     if not isinstance(kind, str) or kind not in allowed:
@@ -240,6 +241,9 @@ def decode(line, inspection=False):
             raise ValueError("Invalid event field.")
         if key in event:
             event[key].encode("utf-8")
+
+    if kind == "rate_limit_reached" and set(event) != {"type"}:
+        raise ValueError("Invalid rate limit alert.")
 
     if kind == "option":
         efforts = event.get("efforts", [])
@@ -267,14 +271,36 @@ def decode(line, inspection=False):
     if kind == "done" and (not isinstance(event.get("status"), str) or event["status"] not in TERMINAL):
         raise ValueError("Invalid terminal status.")
     if kind == "usage":
-        optional = ("cached_input", "reasoning_output", "cost_usd_micros")
+        optional = ("cached_input", "reasoning_output", "cost_usd_micros", "run_tokens", "context_window")
         for field in ("input", "output", *optional):
             if field in optional and field not in event:
                 continue
             count = event.get(field)
             if type(count) is not int or not 0 <= count < 2**63:
                 raise ValueError("Invalid provider usage.")
+        if event.get("context_window") == 0:
+            raise ValueError("A reported context window must be positive.")
+        if "run_tokens" in event and event["run_tokens"] < event["input"] + event["output"]:
+            raise ValueError("Run usage cannot be lower than the reported call.")
     return event
+
+
+def confirms_provider_change(request, result):
+    """Match the receipt independently of the provider process exit status."""
+    if result.get("type") != "done" or result.get("status") != "success":
+        return False
+    if request.get("op") == "goal_change":
+        return result == {
+            "type": "done", "status": "success", "thread": request["thread"], "id": request["action"],
+        }
+    if request.get("op") == "skill_setting":
+        state = "enabled" if request["enabled"] else "disabled"
+        return result == {"type": "done", "status": "success", "id": request["id"], "text": state}
+    return (
+        request.get("op") == "thread_action"
+        and result.get("thread") == request["thread"]
+        and result.get("id") == request["action"]
+    )
 
 
 def session_drained(leader):
@@ -308,17 +334,22 @@ def session_drained(leader):
 class Turn:
     def __init__(self, workspace: Path, provider, request, callback, *, inspection_deadline=None):
         self.workspace = workspace
+        self.provider = provider
+        self.installation_current = getattr(provider, "installation_current", None)
         if request.get("op") == "recover_fork":
             self.command = provider.command(recover_fork=True)
         else:
             self.command = provider.command()
-        if sys.platform == "linux" and request.get("op") == "thread_action":
+        if sys.platform == "linux" and request.get("op") in PROVIDER_CHANGES:
             guard = Path(__file__).resolve().with_name("action_guard.py")
             self.command = [sys.executable, "-I", "-B", str(guard), str(provider.adapter)]
         self.owns_group = os.name == "posix" and hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
         self.request = request
         self.terminal_conversation = None
-        self.received_thread = False
+        self.terminal_bytes_remaining = 0
+        self.terminal_wire_bytes = 0
+        self.terminal_ended_with_cr = False
+        self.received_thread = None
         self.review_thread = None
         self.fork_child = None
         self.inspection = request.get("op") in INSPECTIONS
@@ -332,6 +363,8 @@ class Turn:
         self.launch_failed = False
         self.cancelled_before_launch = False
         self.dispatch_started = False
+        self.blocked_request_id = None
+        self._expected_receipts = set()
         self.startup_failed_before_dispatch = False
         self.confirmed_action_shutdown = False
         self.writer_stopped = False
@@ -354,6 +387,7 @@ class Turn:
         self.writer_wakeup.set()
         self.writer = threading.Thread(target=self._write, daemon=True)
         self.start_gate = None
+        self.comparison_gate = None
         # Desktop shutdown can stop waiting before Popen returns. Keep an
         # inspection owner alive through interpreter shutdown to reap it.
         self.worker = threading.Thread(target=self._run, daemon=not self.inspection)
@@ -371,14 +405,39 @@ class Turn:
             if self.writer_shutdown.is_set() or self.completion_received:
                 return False
             operation = message.get("op")
-            if operation == "start" and self.stopping:
+            if operation in ("start", "compact") and self._launch_stopped_locked():
                 self.cancelled_before_launch = True
                 return False
-            if operation in INSPECTIONS and self._inspection_stopped_locked():
+            if operation in INSPECTIONS and self._launch_stopped_locked():
                 return False
-            if operation == "start" or operation in INSPECTIONS:
+            if operation in ("start", "compact") or operation in INSPECTIONS:
                 self.dispatch_started = True
+            elif operation != "cancel" and self._launch_stopped_locked():
+                # Stop may win after dequeue but before this writer claims input.
+                return False
+            if operation in ("answer", "decision"):
+                self._expected_receipts.add((operation + "_received", message["id"]))
             return True
+
+    def _verify_interactive_reply(self, message):
+        """Keep resolver lookup off the UI thread and outside the Stop lock."""
+        operation = message.get("op")
+        if operation != "answer" and not (operation == "decision" and message.get("allow") is True):
+            return True
+        if self.installation_current is None:
+            return True
+        with self.lock:
+            if self.writer_shutdown.is_set() or self.completion_received or self._launch_stopped_locked():
+                return False
+        if self.installation_current():
+            # _claim_write checks for completion and Stop again after discovery.
+            return True
+        with self.lock:
+            if self.writer_shutdown.is_set() or self.completion_received or self._launch_stopped_locked():
+                return False
+            self.blocked_request_id = message["id"]
+        self.cancel()
+        return False
 
     def _write(self):
         try:
@@ -391,8 +450,15 @@ class Turn:
                             message = self.commands.get_nowait()
                         except queue.Empty:
                             break
+                        if not self._verify_interactive_reply(message):
+                            continue
                         payload = json.dumps(message, ensure_ascii=False).encode("utf-8") + b"\n"
-                        if not self._claim_write(message) or not self._write_frame(write_chunk, payload):
+                        if not self._claim_write(message):
+                            if message is self.request:
+                                return
+                            # Drop stale input and leave the writer available for Stop.
+                            continue
+                        if not self._write_frame(write_chunk, payload):
                             return
         except (OSError, ValueError):
             if not self.writer_shutdown.is_set() and not self._exited():
@@ -415,9 +481,11 @@ class Turn:
 
     def control(self, message):
         with self.lock:
+            if self.request.get("op") == "compact" and (not isinstance(message, dict) or message.get("op") != "cancel"):
+                raise ValueError("Compaction accepts cancellation only.")
             if "review" in self.request and (not isinstance(message, dict) or message.get("op") != "cancel"):
                 raise ValueError("Native reviews accept cancellation only.")
-            if self.stopping or self.completion_received or not self.process or self._exited():
+            if self._launch_stopped_locked() or self.completion_received or not self.process or self._exited():
                 raise ValueError("The turn is no longer accepting input.")
             try:
                 self.commands.put_nowait(message)
@@ -432,7 +500,7 @@ class Turn:
                 return
             self.stopping = True
             self.cancelled_at = time.monotonic()
-            if self.request.get("op") == "start" and not self.dispatch_started:
+            if self.request.get("op") in ("start", "compact") and not self.dispatch_started:
                 # Stop owns writer admission here even if the writer never
                 # runs its first claim. Shutdown proof remains independent.
                 self.cancelled_before_launch = True
@@ -448,6 +516,14 @@ class Turn:
                 target = self.kill
                 delay = 5
             if self.process and not self.completion_received and not self._exited():
+                # Producers share this lock. The writer can still own a single
+                # frame, but queued input must never delay or displace Stop.
+                if self.dispatch_started:
+                    while True:
+                        try:
+                            self.commands.get_nowait()
+                        except queue.Empty:
+                            break
                 try:
                     self.commands.put_nowait({"op": "cancel"})
                     self.writer_wakeup.set()
@@ -657,8 +733,25 @@ class Turn:
             if size > limit:
                 raise ValueError("Turn exceeded output budget.")
             event = decode(line, self.inspection)
+            if event["type"] in ("decision_received", "answer_received"):
+                # History records intent before the writer checks the resolver.
+                # Only an admitted reply can have a corresponding receipt.
+                receipt = (event["type"], event["id"])
+                with self.lock:
+                    if receipt not in self._expected_receipts:
+                        raise ValueError("Unexpected control receipt.")
+                    self._expected_receipts.remove(receipt)
+            if self.request.get("op") == "compact":
+                if event["type"] not in ("thread", "tool", "usage", "done"):
+                    raise ValueError("Unexpected event during context compaction.")
+                if event["type"] == "thread" and (self.received_thread or event["thread"] != self.request["thread"]):
+                    raise ValueError("Unexpected compaction thread.")
+                if event["type"] == "done" and event["status"] == "success" and (
+                    not self.received_thread or event.get("thread") != self.request["thread"]
+                ):
+                    raise ValueError("Context compaction was not confirmed.")
             if event["type"] == "thread":
-                self.received_thread = True
+                self.received_thread = event["thread"]
             if event["type"] == "done":
                 with self.lock:
                     self.completion_received = True
@@ -678,12 +771,13 @@ class Turn:
             start_new_session=os.name == "posix",
         )
 
-    def _inspection_stopped_locked(self):
-        return self.stopping or time.monotonic() >= self.deadline_at
+    def _launch_stopped_locked(self):
+        # A delayed timer callback must not admit an expired first frame.
+        return self.stopping or (self.deadline_at is not None and time.monotonic() >= self.deadline_at)
 
     def _launch_inspection(self):
         with self.lock:
-            if self._inspection_stopped_locked():
+            if self._launch_stopped_locked():
                 self.cancelled_before_launch = True
                 return False
         # Popen can block. Leave the state lock available for cancellation, and
@@ -691,11 +785,11 @@ class Turn:
         process = self._spawn()
         with self.lock:
             self.process = process
-            return not self._inspection_stopped_locked()
+            return not self._launch_stopped_locked()
 
     def _launch_chat(self):
         with self.lock:
-            if self.stopping:
+            if self._launch_stopped_locked():
                 self.cancelled_before_launch = True
                 return False
             self.launch_pending = True
@@ -711,12 +805,11 @@ class Turn:
         with self.lock:
             self.process = process
             self.launch_pending = False
-            if self.stopping:
+            if self._launch_stopped_locked():
                 # The initial writer has never run. Finalization owns the late
                 # process and must reap it before reporting the unsent prompt.
                 self.cancelled_before_launch = True
                 return False
-            self.deadline_at = time.monotonic() + MAX_SECONDS
             return True
 
     def _startup_session_drained(self, deadline):
@@ -737,6 +830,22 @@ class Turn:
                 return False
             time.sleep(min(0.01, remaining))
 
+    def _verify_launch(self):
+        """Check installed routes in parallel before either comparison adapter starts."""
+        current = False
+        try:
+            current = self.installation_current is None or self.installation_current()
+        finally:
+            if not current and self.comparison_gate is not None:
+                self.comparison_gate.abort()
+        if not current or self.comparison_gate is None:
+            return current
+        try:
+            self.comparison_gate.wait()
+        except threading.BrokenBarrierError:
+            return False
+        return True
+
     def _run(self):
         if self.start_gate is not None and not self.start_gate():
             return
@@ -749,6 +858,21 @@ class Turn:
         }
         try:
             try:
+                # Run the bounded resolver lookup off the UI thread. The launch
+                # methods recheck cancellation after the lookup returns.
+                if not self._verify_launch():
+                    with self.lock:
+                        self.cancelled_before_launch = self.stopping
+                        self.launch_failed = not self.stopping
+                    message = "Cannot verify the selected provider. Reopen Agents before retrying."
+                    if self.comparison_gate is not None:
+                        message = "Could not verify both providers. Neither prompt was sent. Check provider setup."
+                    terminal = {
+                        "type": "done",
+                        "status": "failure",
+                        "text": message,
+                    }
+                    return
                 if self.inspection:
                     if self.deadline_at is None:
                         self.deadline_at = time.monotonic() + MAX_INSPECTION_SECONDS
@@ -759,12 +883,15 @@ class Turn:
                         terminal = {"type": "done", "status": "cancelled"}
                         return
                 else:
+                    # Include process creation in the turn budget. A stalled
+                    # launch retains its cleanup owner after cancellation.
+                    self.deadline_at = time.monotonic() + MAX_SECONDS
                     deadline = threading.Timer(MAX_SECONDS, self.cancel)
                     deadline.daemon = True
+                    deadline.start()
                     if not self._launch_chat():
                         terminal = {"type": "done", "status": "cancelled"}
                         return
-                    deadline.start()
                 self.reader.start()
                 self.writer.start()
             except RuntimeError as error:
@@ -785,12 +912,7 @@ class Turn:
             if self._line(final=True):
                 raise ValueError("Unexpected data after completion.")
             code = self._finish_process()
-            if (
-                self.request.get("op") == "thread_action" and not self.writer_stopped
-                and result["status"] == "success"
-                and result.get("thread") == self.request["thread"]
-                and result.get("id") == self.request["action"]
-            ):
+            if not self.writer_stopped and confirms_provider_change(self.request, result):
                 self.confirmed_action_shutdown = True
             with self.lock:
                 timely = self.cancelled_at is None and time.monotonic() < self.deadline_at

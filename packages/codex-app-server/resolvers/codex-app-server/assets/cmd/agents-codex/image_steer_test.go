@@ -199,9 +199,10 @@ func TestBridgeRejectsSteeringDuringProviderWaits(t *testing.T) {
 				return nil, false
 			})
 			if prompt == "request approval" {
+				messages = checkApprovedTool(t, messages, "Command execution")
 				checkEvents(t, messages, "success", "thread", "tool", "approval", "tool", "tool", "decision_received", "done")
 			} else {
-				checkEvents(t, messages, "unknown", "thread", "question", "tool", "tool", "done")
+				checkEvents(t, messages, "cancelled", "thread", "question", "tool", "tool", "done")
 			}
 			for i, message := range messages {
 				if message.Type == "approval" || message.Type == "question" {

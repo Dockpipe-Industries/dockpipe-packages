@@ -264,6 +264,16 @@ func TestReviewCancelsNativeTurnWithoutPublishingPlaceholder(t *testing.T) {
 		activity <- value
 	})
 	turn := startFixtureReview(t, s, child, scanner, policy, thread)
+	checkReviewCancellation(t, s, child, scanner, turn, 6)
+	if len(activity) != 0 {
+		t.Fatal("an interrupted review projected a placeholder as assistant text")
+	}
+}
+
+func checkReviewCancellation(t *testing.T, s *Supervisor, child *fakeChild, scanner *bufio.Scanner,
+	turn LifecycleReference, interruptID uint64,
+) {
+	t.Helper()
 	client := requireLifecycleClient(t, s)
 	before := protocolRequestID(client)
 	cancelled := make(chan error, 1)
@@ -277,7 +287,7 @@ func TestReviewCancelsNativeTurnWithoutPublishingPlaceholder(t *testing.T) {
 	reviewNativeStart(t, child, "thread-1", "review-engine-turn")
 	requireReviewSummary(t, s, "turn_started")
 	requireReviewSummary(t, s, "cancellation_requested")
-	params := requestParams(t, lifecycleRequest(t, scanner, "turn/interrupt", 6))
+	params := requestParams(t, lifecycleRequest(t, scanner, "turn/interrupt", interruptID))
 	expected := map[string]any{"threadId": "thread-1", "turnId": "review-engine-turn"}
 	if !reflect.DeepEqual(params, expected) {
 		t.Fatalf("interrupt was not scoped to the review: %#v", params)
@@ -287,7 +297,7 @@ func TestReviewCancelsNativeTurnWithoutPublishingPlaceholder(t *testing.T) {
 	requireReviewSummary(t, s, "item_started")
 	reviewItem(t, child, "completed", "review-exit", reviewExitItem, placeholder)
 	requireReviewSummary(t, s, "item_completed")
-	acknowledgeInterrupt(t, child, 6, `{}`)
+	acknowledgeInterrupt(t, child, interruptID, `{}`)
 	if err := <-cancelled; err != nil {
 		t.Fatal(err)
 	}
@@ -297,9 +307,6 @@ func TestReviewCancelsNativeTurnWithoutPublishingPlaceholder(t *testing.T) {
 	}
 	if text, ok := s.CompletedTurnText(); ok || text != "" {
 		t.Fatal("an interrupted review returned an assistant result")
-	}
-	if len(activity) != 0 {
-		t.Fatal("an interrupted review projected a placeholder as assistant text")
 	}
 }
 
@@ -425,6 +432,36 @@ func startReadOnlyReviewFixture(t *testing.T, sink func(TransientActivity)) (
 ) {
 	t.Helper()
 	s, child, scanner := initializedReviewLifecycle(t, sink)
+	return startReadOnlyThreadFixture(t, s, child, scanner)
+}
+
+func startReadOnlyThreadFixture(t *testing.T, s *Supervisor, child *fakeChild, scanner *bufio.Scanner) (
+	*Supervisor, *fakeChild, *bufio.Scanner, LifecyclePolicy, LifecycleReference,
+) {
+	t.Helper()
+	policy := selectReviewPolicyForTest(t, s, scanner, child)
+	started := make(chan reviewStartResult, 1)
+	go func() {
+		thread, err := s.StartThread(context.Background(), policy)
+		started <- reviewStartResult{thread, err}
+	}()
+	_ = lifecycleRequest(t, scanner, "thread/start", 4)
+	reviewFixtureResponse(t, child, 4, map[string]any{
+		"thread": map[string]any{"id": "thread-1", "cwd": policy.Workspace},
+		"cwd":    policy.Workspace, "model": policy.Model, "modelProvider": policy.ModelProvider,
+		"approvalPolicy": policy.ApprovalPolicy, "approvalsReviewer": policy.Reviewer,
+		"sandbox": map[string]any{"type": "readOnly", "networkAccess": false},
+	})
+	result := <-started
+	if result.err != nil {
+		t.Fatal(result.err)
+	}
+	_ = nextEvent(t, s)
+	return s, child, scanner, policy, result.turn
+}
+
+func selectReviewPolicyForTest(t *testing.T, s *Supervisor, scanner *bufio.Scanner, child *fakeChild) LifecyclePolicy {
+	t.Helper()
 	policy, err := AgentLifecyclePolicy(t.TempDir(), PinnedModel, PinnedReasoningEffort, true)
 	if err != nil {
 		t.Fatal(err)
@@ -446,24 +483,7 @@ func startReadOnlyReviewFixture(t *testing.T, sink func(TransientActivity)) (
 	if err := <-selected; err != nil {
 		t.Fatal(err)
 	}
-	started := make(chan reviewStartResult, 1)
-	go func() {
-		thread, err := s.StartThread(context.Background(), policy)
-		started <- reviewStartResult{thread, err}
-	}()
-	_ = lifecycleRequest(t, scanner, "thread/start", 4)
-	reviewFixtureResponse(t, child, 4, map[string]any{
-		"thread": map[string]any{"id": "thread-1", "cwd": policy.Workspace},
-		"cwd":    policy.Workspace, "model": policy.Model, "modelProvider": policy.ModelProvider,
-		"approvalPolicy": policy.ApprovalPolicy, "approvalsReviewer": policy.Reviewer,
-		"sandbox": map[string]any{"type": "readOnly", "networkAccess": false},
-	})
-	result := <-started
-	if result.err != nil {
-		t.Fatal(result.err)
-	}
-	_ = nextEvent(t, s)
-	return s, child, scanner, policy, result.turn
+	return policy
 }
 
 func initializedReviewLifecycle(t *testing.T, sink func(TransientActivity)) (*Supervisor, *fakeChild, *bufio.Scanner) {

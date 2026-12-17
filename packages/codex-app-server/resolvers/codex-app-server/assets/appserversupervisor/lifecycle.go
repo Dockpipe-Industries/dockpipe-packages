@@ -113,32 +113,51 @@ func (g *lifecycleSlot) Unlock() {
 type lifecycleState struct {
 	threadID               string
 	lastFinishedTurn       string
+	goalProgressTurn       string
+	goalProgressStatus     string
+	compactionNoticeTurn   string
+	restoredUsageTurn      string
+	restoredEstimate       uint64
+	manualCompaction       compactionStage
+	compactionWait         *compactionWait
 	copiedUsageTurns       map[string]bool
 	turnID                 string
 	itemID                 string
 	itemType               string
+	mcpServer              string
+	mcpTool                string
 	itemChanges            []providerFileChange
 	idlePublishing         chan struct{}
 	deferredIdle           bool
 	earlyNotifications     []earlyNotification
 	earlyNotificationBytes int
 	itemStreamed           bool
+	commandProcess         string
+	commandWaiting         bool
+	commandEndedWithCR     bool
+	commandReported        bool
 	active                 bool
 	steerable              bool
 	threadNotified         bool
 	turnNotified           bool
 	threadStatus           string
 	warningNotified        bool
+	modelBuffering         bool
+	modelVerificationShown bool
+	autoReviews            map[string]autoReviewState
 	errorCount             uint8
+	lastErrorLabel         string
 	tokenTotal             uint64
 	policyKey              [sha256.Size]byte
 	selectedPolicyKey      [sha256.Size]byte
 	declaredRoots          map[string]bool
 	pending                *pendingRequest
 	cancellation           *pendingCancellation
+	withdrawnQuestionID    *uint64
 	requestCounter         uint64
 	startPending           bool
 	review                 reviewStage
+	detachedParent         string
 	reviewInterruptID      string
 	reviewInterruptReady   chan struct{}
 	readOnly               bool
@@ -661,14 +680,17 @@ func (s *Supervisor) waitForIdlePublicationLocked(ctx context.Context) bool {
 }
 
 type turnStartInput struct {
-	items    []any
-	hasImage bool
-	review   *ReviewTarget
-	skillID  string
+	fileReferences []string
+	items          []any
+	hasImage       bool
+	review         *ReviewTarget
+	compact        bool
+	detached       bool
+	skillIDs       []string
 }
 
 // startTurn shares the ordered transport, claim, and correlation boundaries
-// for ordinary prompts and native inline reviews.
+// for ordinary prompts and native inline reviews. Detached reviews join at dispatch.
 func (s *Supervisor) startTurn(ctx context.Context,
 	reference LifecycleReference,
 	policy LifecyclePolicy,
@@ -687,7 +709,16 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
 	policy = resolved.policy
-	if len(input.items) == 0 && input.review == nil {
+	for _, path := range input.fileReferences {
+		regular, err := workspaceRegularFile(ctx, policy.Workspace, path)
+		if ctx.Err() != nil {
+			return LifecycleReference{}, ctx.Err()
+		}
+		if err != nil || !regular {
+			return LifecycleReference{}, ErrFileReferenceUnavailable
+		}
+	}
+	if input.compact != s.initialization.ManualCompaction || (!input.compact && len(input.items) == 0 && input.review == nil) {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
 	s.mu.Lock()
@@ -713,13 +744,15 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		s.mu.Unlock()
 		return LifecycleReference{}, ErrImageModelUnsupported
 	}
-	if input.skillID != "" {
+	if len(input.skillIDs) > 0 {
 		s.mu.Unlock()
-		skill, err := s.selectCurrentSkill(ctx, client, policy.Workspace, input.skillID)
+		skills, err := s.selectCurrentSkills(ctx, client, policy.Workspace, input.skillIDs)
 		if err != nil {
 			return LifecycleReference{}, err
 		}
-		input.items = append(input.items, skill)
+		for _, skill := range skills {
+			input.items = append(input.items, skill)
+		}
 		s.mu.Lock()
 		if !s.waitForIdlePublicationLocked(ctx) || !s.ownsLifecycleClientLocked(client) {
 			s.mu.Unlock()
@@ -737,11 +770,25 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	s.lifecycle.startPending = true
 	onWritten := s.turnWrittenSink
 	s.mu.Unlock()
+	return s.dispatchTurn(ctx, client, threadID, policy, input, beforeWrite, onWritten, started)
+}
+
+// dispatchTurn runs with lifecycleMu held and the start notification buffer armed.
+func (s *Supervisor) dispatchTurn(ctx context.Context, client *protocolClient, threadID string,
+	policy LifecyclePolicy, input turnStartInput, beforeWrite func() error, onWritten func(string), started time.Time,
+) (LifecycleReference, error) {
 	var params map[string]any
 	method, projectReply := "turn/start", projectTurn
-	if input.review != nil {
+	if input.compact {
+		method = "thread/compact/start"
+		params = map[string]any{"threadId": threadID}
+	} else if input.review != nil {
 		method, projectReply = "review/start", projectReviewStart
-		params = map[string]any{"threadId": threadID, "delivery": "inline", "target": input.review}
+		delivery := "inline"
+		if input.detached {
+			delivery = "detached"
+		}
+		params = map[string]any{"threadId": threadID, "delivery": delivery, "target": input.review}
 	} else {
 		params = policy.params()
 		if s.initialization.StableWire {
@@ -751,7 +798,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		params["input"] = input.items
 	}
 	applied := make(chan struct{})
-	defer close(applied)
+	defer func() { close(applied) }()
 	var writeHooks []func() error
 	if beforeWrite != nil {
 		writeHooks = append(writeHooks, beforeWrite)
@@ -760,7 +807,7 @@ func (s *Supervisor) startTurn(ctx context.Context,
 	// Publish the thread only after the complete write. The protocol reader
 	// waits for applied and any pre-reply activity is still buffered.
 	written := func() {
-		if onWritten != nil {
+		if onWritten != nil && !input.detached {
 			onWritten(threadID)
 		}
 	}
@@ -788,11 +835,22 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		s.fail(client.failureReason())
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
-	returnedThread, turnID, steerable, reason := projectReply(result)
+	var returnedThread, turnID string
+	var steerable bool
+	var reason DisconnectReason
+	if input.compact {
+		turnID, reason = s.compactionStart(ctx, client, result, &applied)
+	} else {
+		returnedThread, turnID, steerable, reason = projectReply(result)
+	}
 	if reason != "" {
 		return LifecycleReference{}, s.rejectLifecycle(reason)
 	}
-	if returnedThread != "" && returnedThread != threadID {
+	if input.detached {
+		if returnedThread == "" || returnedThread == threadID {
+			return LifecycleReference{}, s.rejectLifecycle(DisconnectCorrelationMismatch)
+		}
+	} else if returnedThread != "" && returnedThread != threadID {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectCorrelationMismatch)
 	}
 	s.mu.Lock()
@@ -800,13 +858,34 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		s.mu.Unlock()
 		return LifecycleReference{}, ErrLifecycleUnavailable
 	}
+	if input.detached {
+		if returnedThread == s.session.SessionID || s.lifecycle.detachedParent != threadID || s.lifecycle.threadID != "" {
+			s.mu.Unlock()
+			return LifecycleReference{}, s.rejectLifecycle(DisconnectCorrelationMismatch)
+		}
+		s.session.SessionID = returnedThread
+		s.audit.updateSession(s.session)
+		s.lifecycle.threadID = returnedThread
+		s.lifecycle.threadStatus = "idle"
+		s.lifecycle.threadNotified = true
+		s.lifecycle.detachedParent = ""
+	}
 	s.lifecycle.deferredIdle = false
 	s.lifecycle.lastFinishedTurn = ""
+	s.lifecycle.withdrawnQuestionID = nil
 	s.lifecycle.copiedUsageTurns = nil
+	s.lifecycle.restoredUsageTurn = ""
 	s.completedTurnText = ""
 	s.completedTurnTextRef = providersession.Correlation{}
 	s.lifecycle.turnID, s.lifecycle.itemID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.startPending = turnID, "", true, steerable, false
 	s.lifecycle.turnNotified, s.lifecycle.warningNotified, s.lifecycle.errorCount, s.lifecycle.tokenTotal = false, false, 0, 0
+	s.lifecycle.lastErrorLabel = ""
+	s.lifecycle.autoReviews = nil
+	s.lifecycle.modelBuffering = false
+	s.lifecycle.modelVerificationShown = false
+	if input.compact {
+		s.lifecycle.manualCompaction = compactionPending
+	}
 	if input.review != nil {
 		s.lifecycle.review = reviewPending
 		s.lifecycle.reviewInterruptReady = make(chan struct{})
@@ -829,6 +908,9 @@ func (s *Supervisor) startTurn(ctx context.Context,
 		operation, outcome = "lifecycle", "accepted"
 	}
 	s.mu.Unlock()
+	if input.detached && onWritten != nil {
+		onWritten(returnedThread)
+	}
 	if reason := s.publishOrderedContext(ctx, event, operation, outcome, "running", nil); reason != "" {
 		s.fail(reason)
 		return LifecycleReference{}, ErrLifecycleUnavailable

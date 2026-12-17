@@ -13,6 +13,8 @@ import (
 )
 
 const (
+	// MaxTurnSkills bounds the complete set reviewed for one text turn.
+	MaxTurnSkills            = 4
 	skillIDPrefix            = "skill-"
 	maxSkillCatalogRows      = 256
 	maxSkillDescriptionBytes = 16 * 1024
@@ -53,21 +55,45 @@ func (s *Supervisor) StartSkillTurnWithClaim(ctx context.Context,
 	skillID string,
 	beforeWrite func() error,
 ) (LifecycleReference, error) {
-	if !s.initialization.StableWire || !validSkillID(skillID) {
+	return s.StartSkillsTurnWithClaim(ctx, reference, policy, text, []string{skillID}, beforeWrite)
+}
+
+// StartSkillsTurnWithClaim resolves every selection in one fresh workspace
+// catalog before claiming the turn. Preserve the caller's reviewed order.
+func (s *Supervisor) StartSkillsTurnWithClaim(ctx context.Context,
+	reference LifecycleReference,
+	policy LifecyclePolicy,
+	text string,
+	skillIDs []string,
+	beforeWrite func() error,
+) (LifecycleReference, error) {
+	if !s.initialization.StableWire || len(skillIDs) == 0 || len(skillIDs) > MaxTurnSkills {
 		return LifecycleReference{}, ErrSkillUnavailable
+	}
+	seen := make(map[string]bool, len(skillIDs))
+	for _, id := range skillIDs {
+		if seen[id] || !validSkillID(id) {
+			return LifecycleReference{}, ErrSkillUnavailable
+		}
+		seen[id] = true
 	}
 	if !validTransientPrompt(text) {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
-	input := turnStartInput{items: []any{nativePromptInputItem{Type: "text", Text: text}}, skillID: skillID}
+	input := turnStartInput{items: []any{nativePromptInputItem{Type: "text", Text: text}}, skillIDs: append([]string(nil), skillIDs...)}
 	return s.startTurn(ctx, reference, policy, input, beforeWrite)
 }
 
 func validSkillID(id string) bool {
-	if !strings.HasPrefix(id, skillIDPrefix) || len(id) != len(skillIDPrefix)+2*sha256.Size {
+	digest, ok := strings.CutPrefix(id, skillIDPrefix)
+	return ok && validSkillDigest(digest)
+}
+
+func validSkillDigest(digest string) bool {
+	if len(digest) != 2*sha256.Size {
 		return false
 	}
-	for _, value := range id[len(skillIDPrefix):] {
+	for _, value := range digest {
 		if !('0' <= value && value <= '9') && !('a' <= value && value <= 'f') {
 			return false
 		}
@@ -85,23 +111,30 @@ func (s *Supervisor) currentSkillChoices(ctx context.Context, client *protocolCl
 	return projectSkillChoices(result, workspace)
 }
 
-func (s *Supervisor) selectCurrentSkill(ctx context.Context, client *protocolClient, workspace, id string) (nativeSkillInput, error) {
+func (s *Supervisor) selectCurrentSkills(ctx context.Context, client *protocolClient, workspace string, ids []string) ([]nativeSkillInput, error) {
 	choices, err := s.currentSkillChoices(ctx, client, workspace)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nativeSkillInput{}, ctx.Err()
+			return nil, ctx.Err()
 		}
-		return nativeSkillInput{}, ErrSkillUnavailable
+		return nil, ErrSkillUnavailable
 	}
+	available := make(map[string]nativeSkillInput, len(choices))
 	for _, choice := range choices {
-		if choice.id == id {
-			return choice.input, nil
-		}
+		available[choice.id] = choice.input
 	}
-	return nativeSkillInput{}, ErrSkillUnavailable
+	selected := make([]nativeSkillInput, 0, len(ids))
+	for _, id := range ids {
+		item, ok := available[id]
+		if !ok {
+			return nil, ErrSkillUnavailable
+		}
+		selected = append(selected, item)
+	}
+	return selected, nil
 }
 
-func projectSkillChoices(raw json.RawMessage, workspace string) ([]selectableSkill, error) {
+func skillCatalogRows(raw json.RawMessage, workspace string) ([]json.RawMessage, error) {
 	if !utf8.Valid(raw) {
 		return nil, errInspectionResponse
 	}
@@ -124,6 +157,14 @@ func projectSkillChoices(raw json.RawMessage, workspace string) ([]selectableSki
 		}
 	}
 
+	return rows, nil
+}
+
+func projectSkillChoices(raw json.RawMessage, workspace string) ([]selectableSkill, error) {
+	rows, err := skillCatalogRows(raw, workspace)
+	if err != nil {
+		return nil, err
+	}
 	enabled := make([]nativeSkillMetadata, 0, len(rows))
 	names := make([]string, 0, len(rows))
 	pathCounts := make(map[string]int, len(rows))

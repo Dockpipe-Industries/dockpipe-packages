@@ -34,13 +34,15 @@ type setupResult struct {
 }
 
 type turnPrompt struct {
-	skillID string
-	review  *appserversupervisor.ReviewTarget
-	text    string
-	images  appserversupervisor.InlineImages
+	fileReferences []string
+	skillIDs       []string
+	review         *appserversupervisor.ReviewTarget
+	text           string
+	images         appserversupervisor.InlineImages
 }
 
 type adapter struct {
+	compact         bool
 	review          bool
 	questionForms   bool
 	start           promptDispatch
@@ -50,6 +52,7 @@ type adapter struct {
 	claim           idleClaim
 	reservation     *idleReservation
 	forkReservation *idleReservation
+	forkReleaseErr  error
 	forkPoint       string
 	forkParent      string
 	forkAttempt     string
@@ -92,19 +95,28 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	if err != nil {
 		return terminal("failure", "Invalid Codex adapter request.")
 	}
+	if request.RateLimitAlert && (request.Operation != "start" || request.hasSkills() || request.Review != nil || request.ForkThread != nil) {
+		return terminal("failure", "Rate limit alerts require an ordinary prompt.")
+	}
 	var prompt turnPrompt
+	if request.FileReference != nil || request.FileReferences != nil {
+		prompt.fileReferences, err = request.selectedFiles(line)
+		if err != nil {
+			return terminal("failure", "Invalid Codex file reference.")
+		}
+	}
 	var inspectionRequest appserversupervisor.InspectionRequest
 	var inspectionCursor string
 	switch request.Operation {
 	case "recover_fork":
 		// Closed local recovery frame was validated before any provider work.
-	case "thread_action":
+	case "thread_action", "skill_setting", "compact", "goal_change":
 		// Validated separately above.
 	case "start":
 		if (request.ForkAttempt != nil || request.ForkPoint != nil) && request.ForkThread == nil {
 			return terminal("failure", "A fork attempt requires its native parent.")
 		}
-		if request.ForkThread != nil {
+		if request.ForkThread != nil && request.Review == nil {
 			if _, err := request.forkParent(line); err != nil {
 				return terminal("failure", "Invalid Codex fork request.")
 			}
@@ -123,9 +135,10 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		if err != nil {
 			return terminal("failure", "Codex requires valid inline PNG or JPEG images within the attachment limits.")
 		}
-		prompt = turnPrompt{text: request.Prompt, images: images}
-		if request.SkillID != nil {
-			prompt.skillID, err = request.selectedSkill(line)
+		prompt.text = request.Prompt
+		prompt.images = images
+		if request.hasSkills() {
+			prompt.skillIDs, err = request.selectedSkills(line)
 			if err != nil {
 				return terminal("failure", "Invalid Codex skill selection.")
 			}
@@ -140,7 +153,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 		request.Image = nil
 		request.Images = nil
 	case "inspect":
-		if request.ForkPoint != nil || request.ForkAttempt != nil || request.ForkThread != nil || request.SkillID != nil || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
+		if request.ForkPoint != nil || request.ForkAttempt != nil || request.ForkThread != nil || request.hasSkills() || request.Review != nil || request.Answers != nil || request.QuestionForms || request.Prompt != "" || request.Model != "" ||
 			request.Reasoning != "" || request.ReadOnly || request.ID != "" ||
 			request.Text != nil || request.Choice != nil || request.Allow != nil || request.Image != nil || request.Images != nil || request.TerminalOutput {
 			return terminal("failure", "Invalid Codex inspection request.")
@@ -170,6 +183,12 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 	codex, err := codexExecutable()
 	if err != nil {
 		return terminal("failure", err.Error())
+	}
+	if request.Operation == "goal_change" {
+		return applyGoalChange(ctx, scanner, workspace, codex, *request.goalChange)
+	}
+	if request.Operation == "skill_setting" {
+		return applySkillSetting(ctx, scanner, workspace, codex, *request.skillSetting)
 	}
 	if request.Operation == "thread_action" {
 		return applyThreadAction(ctx, scanner, workspace, codex, action)
@@ -259,7 +278,7 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	if request.Thread != "" {
 		reservation, err = reserveIdle(claimPath(state, workspace, request.Thread), process, request)
 		if err != nil {
-			return nil, errors.New("This thread has no verified idle state for the requested workspace and policy.")
+			return nil, errors.New("Codex did not send this request. It could not verify the idle thread for this workspace and policy. Check the original thread before starting a new chat.")
 		}
 		claim = reservation.claim
 		claim.Directory = process
@@ -295,12 +314,22 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 	}
 	deadlines := appserversupervisor.Deadlines{Startup: 15 * time.Second, Request: providerRequestDeadline, Liveness: 3 * time.Minute, Shutdown: 1500 * time.Millisecond, Kill: 2 * time.Second}
 	initialization := appserversupervisor.InitializationConfig{
-		Review:        request.Review != nil,
-		SchemaVersion: "v2", RequiredCapabilities: []string{"stableV2"}, ClientName: "dockpipe-agents", ClientVersion: "0.1.0",
+		ManualCompaction: request.Operation == "compact",
+		Review:           request.Review != nil,
+		RateLimitAlert:   request.RateLimitAlert,
+		ToolProgress:     true,
+		GoalProgress:     !claim.ReadOnly && request.Review == nil && request.Operation != "compact",
+		SchemaVersion:    "v2", RequiredCapabilities: []string{"stableV2"}, ClientName: "dockpipe-agents", ClientVersion: "0.1.0",
 		Model: appserversupervisor.PinnedModel, ReasoningEffort: appserversupervisor.PinnedReasoningEffort, StableWire: true,
 	}
 	identity := appserversupervisor.DurableIdentity{RecoveryEvidence: claim.Evidence, ProcessIncarnationID: "process-" + process, ConnectionID: "connection-" + process}
 	launcher := appserversupervisor.HostLauncher{Executable: codex, Args: []string{"app-server", "--stdio"}, ReadOnly: claim.ReadOnly, StableWire: true}
+	if request.Review != nil && forkParent != "" {
+		launcher, err = appserversupervisor.DetachedReviewLauncher(codex, policy)
+		if err != nil {
+			return nil, errors.Join(err, finishReservations(reservation, forkReservation))
+		}
+	}
 	current := evidenceDirectory(state, claim.Directory)
 	snapshots := stagedStore{current: appserversupervisor.FileSnapshotStore{Root: filepath.Join(current, "snapshots")}}
 	audit := stagedStore{current: appserversupervisor.FileAuditStore{Root: filepath.Join(current, "audit")}}
@@ -314,21 +343,16 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 		audit.prior = appserversupervisor.FileAuditStore{Root: filepath.Join(prior, "audit")}
 	}
 	supervisor, err := appserversupervisor.NewWithStoresAndIdentity(session, launcher, deadlines, initialization, snapshots, audit, identity)
-	if err != nil || supervisor.SetActivitySink(output.activity) != nil {
+	if err != nil || supervisor.SetActivitySink(output.activitySink(priorReservation == nil)) != nil {
 		return nil, errors.Join(errors.New("Could not construct the Codex supervisor."), finishReservations(reservation, forkReservation))
-	}
-	if err := supervisor.SetTurnWrittenSink(func(threadID string) {
-		output.write(outputMessage{Type: "thread", Thread: threadID})
-	}); err != nil {
-		return nil, errors.Join(err, finishReservations(reservation, forkReservation))
 	}
 	if request.TerminalOutput {
 		if err := supervisor.SetTerminalSink(output.terminal); err != nil {
 			return nil, errors.Join(err, finishReservations(reservation, forkReservation))
 		}
 	}
-	keepForkAttempt = true
-	return &adapter{
+	bridge := &adapter{
+		compact:         initialization.ManualCompaction,
 		review:          request.Review != nil,
 		supervisor:      supervisor,
 		policy:          policy,
@@ -344,14 +368,32 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 		model:           request.Model,
 		reasoning:       request.Reasoning,
 		questionForms:   request.QuestionForms,
-	}, nil
+	}
+	if err := supervisor.SetTurnWrittenSink(bridge.announceThread); err != nil {
+		return nil, errors.Join(err, finishReservations(reservation, forkReservation))
+	}
+	keepForkAttempt = true
+	return bridge, nil
+}
+
+// The detached callback runs synchronously on setup after child validation.
+// Agents can resume the parent as soon as the child frame reaches the host.
+func (a *adapter) announceThread(threadID string) {
+	if a.review && a.forkParent != "" {
+		a.forkReleaseErr = a.releaseForkParent()
+		if a.forkReleaseErr != nil {
+			return
+		}
+	}
+	a.output.write(outputMessage{Type: "thread", Thread: threadID})
 }
 
 func (a *adapter) setup(ctx context.Context, prompt turnPrompt) (result setupResult) {
 	defer func() {
-		result.err = errors.Join(result.err, a.releaseForkParent())
+		result.err = errors.Join(result.err, a.forkReleaseErr, a.releaseForkParent())
 	}()
 	var thread appserversupervisor.LifecycleReference
+	var reviewParent *providersession.RecoveryRequest
 	var err error
 	if a.thread == "" {
 		if err := a.supervisor.Start(ctx); err != nil {
@@ -379,10 +421,16 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) (result setupRes
 				Session:          providersession.SessionRef{Provider: providerName, SessionID: a.forkParent},
 				RecoveryEvidence: a.forkReservation.claim.Evidence,
 			}
-			thread, err = a.supervisor.ForkThreadAt(ctx, a.policy, parent, a.forkPoint)
-			err = errors.Join(err, a.releaseForkParent())
-			if err == nil && thread.Session.SessionID == a.forkParent {
-				err = errors.New("Codex returned the parent as its fork child")
+			if prompt.review != nil {
+				// review/start creates the child itself. Hold the parent idle
+				// reservation until setup returns with the correlated reply.
+				reviewParent = &parent
+			} else {
+				thread, err = a.supervisor.ForkThreadAt(ctx, a.policy, parent, a.forkPoint)
+				err = errors.Join(err, a.releaseForkParent())
+				if err == nil && thread.Session.SessionID == a.forkParent {
+					err = errors.New("Codex returned the parent as its fork child")
+				}
 			}
 		} else {
 			thread, err = a.supervisor.StartThreadForAttachments(ctx, a.policy, prompt.images)
@@ -424,10 +472,16 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) (result setupRes
 		return a.start.commit()
 	}
 	var turn appserversupervisor.LifecycleReference
-	if prompt.review != nil {
+	if a.compact {
+		turn, err = a.supervisor.StartCompactionWithClaim(ctx, thread, a.policy, beforeWrite)
+	} else if reviewParent != nil {
+		turn, err = a.supervisor.StartDetachedReviewWithClaim(ctx, *reviewParent, a.policy, *prompt.review, beforeWrite)
+	} else if prompt.review != nil {
 		turn, err = a.supervisor.StartReviewWithClaim(ctx, thread, a.policy, *prompt.review, beforeWrite)
-	} else if prompt.skillID != "" {
-		turn, err = a.supervisor.StartSkillTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.skillID, beforeWrite)
+	} else if len(prompt.fileReferences) > 0 {
+		turn, err = a.supervisor.StartFileReferencesTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.fileReferences, beforeWrite)
+	} else if len(prompt.skillIDs) > 0 {
+		turn, err = a.supervisor.StartSkillsTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.skillIDs, beforeWrite)
 	} else {
 		turn, err = a.supervisor.StartPromptImagesTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.images, beforeWrite)
 	}
@@ -464,6 +518,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 	var pendingDecision string
 	var queuedDecision *inputMessage
 	var automaticDenial *providersession.ApprovalRequest
+	var automaticDenialReason string
 	var approvalAnswered bool
 	var currentQuestion *question
 	var answer <-chan error
@@ -494,6 +549,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			return
 		}
 		cancelRequested = true
+		currentQuestion = nil
 		// One absolute deadline covers setup, decisions, steering, interrupt
 		// delivery and terminal confirmation. A second Stop cannot extend it.
 		shutdownDeadline = time.Now().Add(hostStopDeadline)
@@ -551,7 +607,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			approval = event.Approval
 			approvalAnswered = false
 			details := a.supervisor.ApprovalPresentation(approval.Correlation)
-			if prompt.review != nil || cancelRequested || details == "" || !slices.Contains(approval.AllowedDecisions, providersession.DecisionApprove) {
+			if a.compact || prompt.review != nil || cancelRequested || details == "" || !slices.Contains(approval.AllowedDecisions, providersession.DecisionApprove) {
 				automaticDenial = approval
 				approval = nil
 			} else {
@@ -567,7 +623,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			if cancelRequested || completed.Type != "" {
 				return
 			}
-			if prompt.review != nil {
+			if a.compact || prompt.review != nil {
 				requestStop(false)
 				return
 			}
@@ -599,6 +655,10 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 		case event.Summary == "turn_completed" || event.Summary == "turn_failed" || event.Summary == "turn_interrupted" || event.State == providersession.StateCancelled:
 			switch event.Summary {
 			case "turn_completed":
+				if a.compact {
+					completed = terminal("success", "Context compacted.")
+					break
+				}
 				var text string
 				if prompt.review != nil {
 					var confirmed bool
@@ -613,7 +673,9 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				a.output.completeText(text)
 				completed = terminal("success", "")
 			case "turn_failed":
-				if prompt.review != nil {
+				if a.compact {
+					completed = terminal("failure", "Codex could not compact this conversation.")
+				} else if prompt.review != nil {
 					completed = terminal("failure", "Codex could not complete the review.")
 				} else {
 					completed = terminal("failure", "Codex reported a failed turn.")
@@ -627,20 +689,16 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			idleExpiry = nil
 			disconnect = event.Summary
 			if completed.Type == "" && setup == nil {
-				completed = disconnectedTurn(disconnect, cancelRequested)
+				completed = disconnectedTurn(disconnect, cancelRequested, automaticDenialReason)
 			}
 		}
 	}
 
 	for completed.Type == "" || setup != nil || pendingDecision != "" || answer != nil || (!knownIdle && idleExpiry != nil) {
 		waitingForAnswerHandoff := answerHandoffPending()
-		if cancelRequested && completed.Type == "" && !waitingForAnswerHandoff && setup == nil &&
-			a.supervisor.State() == providersession.StateWaitingForUserInput {
-			completed = terminal("unknown", "Cancellation closed the Codex session while it was waiting for an answer.")
-			break
-		}
 		if automaticDenial != nil && decision == nil && completed.Type == "" {
 			correlation := automaticDenial.Correlation
+			automaticDenialReason = automaticDenial.Reason
 			decision = dispatch(func() error {
 				return a.supervisor.Decide(childCtx, providersession.ApprovalDecision{
 					Correlation: correlation, Decision: providersession.DecisionDeny,
@@ -676,7 +734,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			setup = nil
 			active = result
 			if result.err == nil && disconnect != "" && completed.Type == "" {
-				completed = disconnectedTurn(disconnect, cancelRequested)
+				completed = disconnectedTurn(disconnect, cancelRequested, automaticDenialReason)
 			}
 			if result.err == nil && deferred != nil && !cancelRequested && completed.Type == "" && pending == nil {
 				pending = a.control(childCtx, result.turn, *deferred, approval)
@@ -686,10 +744,16 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			}
 			if result.err != nil && completed.Type == "" {
 				switch {
+				case result.attempted && a.supervisor.ModelRerouted():
+					completed = disconnectedTurn(string(appserversupervisor.DisconnectModelRerouted), cancelRequested, automaticDenialReason)
 				case result.attempted:
 					completed = terminal("unknown", "The turn outcome could not be confirmed.")
 				case cancelRequested:
 					completed = terminal("cancelled", "")
+				case errors.Is(result.err, appserversupervisor.ErrReadOnlyVersion):
+					completed = terminal("failure", appserversupervisor.ErrReadOnlyVersion.Error())
+				case errors.Is(result.err, appserversupervisor.ErrFileReferenceUnavailable):
+					completed = terminal("failure", "The selected file reference could not be verified. Select the file again.")
 				case errors.Is(result.err, appserversupervisor.ErrSkillUnavailable):
 					completed = terminal("failure", "The selected Codex skill could not be verified. Refresh the skill list before sending.")
 				case errors.Is(result.err, appserversupervisor.ErrImageModelUnsupported):
@@ -706,7 +770,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 				requestStop(waitingForAnswerHandoff)
 				continue
 			}
-			if prompt.review != nil {
+			if a.compact || prompt.review != nil {
 				// A reviewed scope cannot be changed mid-turn.
 				continue
 			}
@@ -831,9 +895,33 @@ func drainStopHandoff(events <-chan providersession.Event,
 	}
 }
 
-func disconnectedTurn(reason string, cancelRequested bool) outputMessage {
+func disconnectedTurn(reason string, cancelRequested bool, automaticDenialReason string) outputMessage {
+	switch appserversupervisor.DisconnectReason(reason) {
+	case appserversupervisor.DisconnectEventOrdering:
+		return terminal("unknown", "Agents received Codex updates in an unsupported event order and disconnected before confirming the turn outcome. Check the original thread and workspace before retrying.")
+	case appserversupervisor.DisconnectModelRerouted:
+		return terminal("unknown", "Codex reported a model routing change. The turn outcome is unknown. Check the original thread and workspace before retrying.")
+	case appserversupervisor.DisconnectAccountNotice:
+		return terminal("unknown", "Codex sent an account notice. The turn outcome is unknown. Check Provider catalog → Account and the original thread before retrying.")
+	case appserversupervisor.DisconnectNativeDelegation:
+		return terminal("unknown", "Codex reported native subagent activity. The resolver disconnected because native delegation is disabled. "+
+			"The turn outcome is unknown. Check the original thread and workspace before retrying. Review each worker’s task and access separately.")
+	case appserversupervisor.DisconnectThreadClosed:
+		return terminal("unknown", "Codex reported that this thread closed. The turn outcome is unknown. Check the original thread before retrying.")
+	case appserversupervisor.DisconnectThreadDeleted:
+		return terminal("unknown", "Codex reported that this thread was deleted. The turn outcome is unknown. Check workspace changes before starting a new chat.")
+	}
 	if reason == string(appserversupervisor.DisconnectApprovalDenied) && !cancelRequested {
-		return terminal("failure", "The requested approval was declined.")
+		switch automaticDenialReason {
+		case providersession.ApprovalReasonPermission:
+			return terminal("failure", "Agents automatically declined a request for additional permissions. No permissions were granted.")
+		case providersession.ApprovalReasonWorkspaceChange:
+			return terminal("failure", "Agents automatically declined a workspace change because it could not offer a one-time review.")
+		case providersession.ApprovalReasonCommandExecution:
+			return terminal("failure", "Agents automatically declined a command because it could not offer a one-time review.")
+		default:
+			return terminal("failure", "The requested approval was declined.")
+		}
 	}
 	return terminal("unknown", "Codex disconnected before confirming the turn outcome.")
 }
@@ -868,9 +956,9 @@ func (a *adapter) finishBy(active setupResult, completed outputMessage, knownIdl
 	} else if reservationErr != nil {
 		return continuationLost(completed)
 	}
-	// The early thread event is provisional. Confirm the exact review or fork
+	// The early thread event is provisional. Confirm the exact compaction, review or fork
 	// binding only after the verified successor has been published.
-	if (a.review || a.forkParent != "") && active.attempted && completed.Status == "success" {
+	if (a.compact || a.review || a.forkParent != "") && active.attempted && completed.Status == "success" {
 		completed.Thread = active.turn.Session.SessionID
 	}
 	return completed

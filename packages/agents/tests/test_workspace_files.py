@@ -51,6 +51,144 @@ print(json.dumps({"type": "done", "status": "success"}))
         self.assertEqual(self.backend.workspace_file_text(name), "é" * 16384)
         self.assertEqual(list(self.backend.db.iterdump()), before)
 
+    def test_missing_path_is_distinct_from_empty_file_and_removal_between_pages(self):
+        path = self.folder / "text"
+        with self.assertRaisesRegex(ValueError, "path was not found"):
+            self.backend.workspace_file_page("src/text", index=0, version=None)
+        path.write_bytes(b"")
+        empty = self.backend.workspace_file_page("src/text", index=0, version=None)
+        self.assertEqual((empty.text, empty.count), ("", 1))
+
+        path.write_bytes(b"a" * 40000)
+        first = self.backend.workspace_file_page("src/text", index=0, version=None)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "workspace file changed"):
+            self.backend.workspace_file_page("src/text", index=1, version=first.version)
+        path.write_bytes(b"")
+        with patch("workspace_files.os.open", side_effect=PermissionError()):
+            with self.assertRaisesRegex(ValueError, "Could not read"):
+                self.backend.workspace_file_page("src/text", index=0, version=None)
+
+    def test_comparison_pages_preserve_utf8_and_crlf_without_expanding_attachments(self):
+        path = self.folder / "text"
+        before = list(self.backend.db.iterdump())
+        for char in ("🌱", "中", "é", "\r\n"):
+            for split in range(1, len(char.encode())):
+                with self.subTest(char=char, split=split):
+                    text = "a" * (32768 - split) + char + "b" * 32768
+                    path.write_bytes(text.encode())
+                    first = self.backend.workspace_file_page("src/text", index=0, version=None)
+                    self.assertEqual(first.count, 3)
+                    self.assertEqual(first.text, "a" * (32768 - split))
+                    pages = [
+                        self.backend.workspace_file_page("src/text", index=index, version=first.version)
+                        for index in (2, 1, 0)
+                    ]
+                    self.assertEqual("".join(page.text for page in reversed(pages)), text)
+                    with self.assertRaises(ValueError):
+                        self.backend.workspace_file_text("src/text")
+        self.assertEqual(list(self.backend.db.iterdump()), before)
+
+    def test_line_start_follows_split_first_character_to_next_page(self):
+        from workspace_files import MAX_FILE_BYTES
+
+        for character in ("🌱", "中", "é", "\r\n"):
+            for split in range(1, len(character.encode())):
+                with self.subTest(character=character, split=split):
+                    prefix = b"x" * (MAX_FILE_BYTES - split - 1) + b"\n"
+                    (self.folder / "text").write_bytes(prefix + character.encode() + b"next")
+                    first = self.backend.workspace_file_page("src/text", index=0, version=None)
+                    page = self.backend.workspace_file_page("src/text", index=None, version=first.version, line=2)
+                    self.assertEqual((page.index, page.line_offset, page.text), (1, 0, character + "next"))
+
+    def test_line_search_uses_git_lines_and_the_original_snapshot(self):
+        path = self.folder / "text"
+        path.write_bytes(b"x" * 32767 + b"\r\n" + "🌲\r\nlast\n".encode())
+        first = self.backend.workspace_file_page("src/text", index=0, version=None)
+
+        def jump(number):
+            return self.backend.workspace_file_page("src/text", index=None, version=first.version, line=number)
+
+        self.assertEqual(jump(1).line_offset, 0)
+        second = jump(2)
+        self.assertEqual((second.index, second.line_offset), (1, 2))
+        last = jump(3)
+        self.assertEqual(last.text[last.line_offset:], "last\n")
+        for invalid in (0, -1, False, "2", 4, 5):
+            with self.subTest(line=invalid), self.assertRaises(ValueError):
+                jump(invalid)
+        path.write_bytes(b"new\ntext\n")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            jump(2)
+
+    def test_line_search_limits_scanning_without_limiting_page_access(self):
+        path = self.folder / "text"
+        path.write_bytes(b"x" * (1 << 20) + b"\nlast")
+        read = self.backend.workspace_file_page
+        first = read("src/text", index=0, version=None)
+        with self.assertRaisesRegex(ValueError, "1 MiB"):
+            read("src/text", index=None, version=first.version, line=2)
+        self.assertEqual(read("src/text", index=32, version=first.version).text, "\nlast")
+
+    def test_literal_search_wraps_across_page_edges_and_checks_the_snapshot(self):
+        path = self.folder / "text"
+        before = list(self.backend.db.iterdump())
+        needle = "🌲private"
+        for split in (1, 4, 8):
+            with self.subTest(split=split):
+                prefix = b"x" * (32768 - split)
+                path.write_bytes(prefix + (needle + "\r\n" + needle).encode())
+                read = self.backend.workspace_file_page
+                first = read("src/text", index=0, version=None)
+
+                def search(query, after=-1):
+                    return read("src/text", index=None, version=first.version, find=query, after=after)
+
+                hit = search(needle)
+                self.assertEqual(hit.match_byte, len(prefix))
+                self.assertEqual(hit.text[hit.line_offset:][:len(needle)], needle)
+                self.assertEqual(hit.line_number, 1)
+                second = search(needle, hit.match_byte)
+                self.assertEqual(second.text[second.line_offset:], needle)
+                self.assertEqual(second.line_number, 2)
+                self.assertEqual(search(needle, second.match_byte), hit)
+                self.assertIsNone(search("Private"))
+                path.write_text("replacement", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    search(needle, hit.match_byte)
+        self.assertEqual(list(self.backend.db.iterdump()), before)
+
+    def test_literal_search_is_bounded_and_requires_an_open_snapshot(self):
+        path = self.folder / "text"
+        path.write_bytes(b"x" * ((1 << 20) - 1) + "🌲later".encode())
+        read = self.backend.workspace_file_page
+        first = read("src/text", index=0, version=None)
+        self.assertIsNone(read("src/text", index=None, version=first.version, find="later"))
+        with self.assertRaisesRegex(ValueError, "snapshot"):
+            read("src/text", index=None, version=None, find="x")
+        for invalid in ("", "two\nlines", "x" * 129, "\0", False):
+            with self.subTest(query=invalid), self.assertRaises(ValueError):
+                read("src/text", index=None, version=first.version, find=invalid)
+
+    def test_comparison_rejects_changed_file_and_invalid_pages(self):
+        path = self.folder / "text"
+        path.write_bytes(b"x" * 32768 + b"end")
+        first = self.backend.workspace_file_page("src/text", index=0, version=None)
+        self.assertEqual(first.text, "x" * 32768)
+        for index in (-1, 2, True, 0.5):
+            with self.assertRaises(ValueError):
+                self.backend.workspace_file_page("src/text", index=index, version=first.version)
+        path.write_bytes(b"x" * 32768 + b"changed")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.backend.workspace_file_page("src/text", index=1, version=first.version)
+        for suffix in (b"\x00", b"\xff", b"\xf0\x9f", b"\x80" * 4):
+            path.write_bytes(b"x" * 32768 + suffix)
+            with self.assertRaises(ValueError):
+                self.backend.workspace_file_page("src/text", index=1, version=None)
+        path.write_bytes(b"")
+        empty = self.backend.workspace_file_page("src/text", index=0, version=None)
+        self.assertEqual((empty.text, empty.count), ("", 1))
+
     def test_search_requires_capability_and_only_a_bounded_query(self):
         with patch("backend.Turn") as launch:
             for search in (None, "", " ", "\t", "a\nb", "é" * 129, "\u202equery"):
@@ -115,6 +253,8 @@ print(json.dumps({"type": "done", "status": "success"}))
         for name in ("src/linked", "src/directory/note"):
             with self.assertRaises(ValueError):
                 self.backend.workspace_file_text(name)
+            with self.assertRaises(ValueError):
+                self.backend.workspace_file_page(name, index=0, version=None)
 
     @unittest.skipUnless(os.name == "posix", "Uses directory-relative POSIX opens")
     def test_a_different_file_at_open_is_rejected_before_reading(self):

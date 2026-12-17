@@ -15,20 +15,33 @@ const (
 	providerSandboxReadOnly     = "read-only"
 )
 
+// ErrReadOnlyVersion identifies a version mismatch before any turn is sent.
+var ErrReadOnlyVersion = errors.New("Read-only mode requires Codex CLI 0.144.1. Check the installed version before retrying.")
+
 var readOnlyLaunchOptions = []string{
 	"-c", `sandbox_mode="read-only"`,
 	"-c", `approval_policy="never"`,
 	"-c", `web_search="disabled"`,
 }
 
-var readOnlyDisabledFeatures = []string{
-	"apps", "goals", "hooks", "in_app_browser", "memories", "multi_agent", "multi_agent_v2",
+// Only Agents can bind each worker to a reviewed objective and access grant.
+var delegationFeatures = []string{"multi_agent", "multi_agent_v2"}
+
+var readOnlyDisabledFeatures = slices.Concat(delegationFeatures, []string{
+	"apps", "goals", "hooks", "in_app_browser", "memories",
 	"plugins", "remote_plugin", "skill_env_var_dependency_prompt", "skill_mcp_dependency_install",
-}
+})
 
 func (s *Supervisor) verifyReadOnlyConfig(ctx context.Context, workspace string) error {
-	if !s.initialization.StableWire || s.Initialization().ProviderVersion != "0.144.1" {
-		return errors.New("read-only policy requires Codex CLI 0.144.1")
+	return s.checkReadOnlyConfig(ctx, workspace, nil)
+}
+
+func (s *Supervisor) checkReadOnlyConfig(ctx context.Context, workspace string, review *LifecyclePolicy) error {
+	if !s.initialization.StableWire {
+		return errors.New("read-only policy requires the stable protocol")
+	}
+	if s.Initialization().ProviderVersion != "0.144.1" {
+		return ErrReadOnlyVersion
 	}
 	client, ready := s.lifecycleReady()
 	if !ready {
@@ -50,6 +63,9 @@ func (s *Supervisor) verifyReadOnlyConfig(ctx context.Context, workspace string)
 	if json.Unmarshal(result, &response) != nil || response.Config.Approval != providerApprovalPolicyNever ||
 		response.Config.Sandbox != providerSandboxReadOnly || response.Config.Search != "disabled" {
 		return errors.New("Codex did not confirm the required read-only configuration")
+	}
+	if review != nil && !matchesDetachedReviewConfig(result, *review) {
+		return errors.New("Codex did not confirm detached review settings")
 	}
 	for _, feature := range readOnlyDisabledFeatures {
 		if enabled, found := response.Config.Features[feature]; !found || enabled == nil || *enabled {

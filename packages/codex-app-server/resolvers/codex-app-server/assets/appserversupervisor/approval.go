@@ -57,6 +57,7 @@ type pendingRequest struct {
 }
 
 type pendingUserInputQuestion struct {
+	mcpChoice      bool
 	questionID     string
 	answerByOption map[string]string
 }
@@ -101,7 +102,7 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 	if json.Unmarshal(raw, &params) != nil {
 		return DisconnectMalformedEnvelope
 	}
-	if !serverRequestShapeAllowed(method, raw) {
+	if method != mcpChoiceRequest && !serverRequestShapeAllowed(method, raw) {
 		return DisconnectUnsupportedEvent
 	}
 	if s.initialization.StableWire && method == "item/commandExecution/requestApproval" && optionalPolicySuggestion(params) {
@@ -122,7 +123,15 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 		}
 	}
 	var inputQuestions []providerUserInputQuestion
-	if kind == pendingUserInput {
+	var mcpServer string
+	if method == mcpChoiceRequest {
+		question, server, ok := parseMCPChoice(raw)
+		if !s.initialization.StableWire || !ok {
+			return DisconnectUnsupportedEvent
+		}
+		mcpServer = server
+		inputQuestions = []providerUserInputQuestion{question}
+	} else if kind == pendingUserInput {
 		var ok bool
 		inputQuestions, ok = parseProviderUserInputQuestions(params.Questions, s.initialization.StableWire)
 		if !ok {
@@ -139,6 +148,20 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 		s.lastNotification = "approval_inactive"
 		s.mu.Unlock()
 		return DisconnectEventOrdering
+	}
+	if method == mcpChoiceRequest {
+		if s.lifecycle.itemType != "mcpToolCall" || s.lifecycle.mcpServer != mcpServer || s.lifecycle.mcpTool == "" {
+			s.mu.Unlock()
+			return DisconnectCorrelationMismatch
+		}
+		params.ItemID = s.lifecycle.itemID
+		question := &inputQuestions[0]
+		fieldLabel := " · Field "
+		if strings.Contains(question.id, ", ") {
+			fieldLabel = " · Fields "
+		}
+		question.summary = "MCP server " + mcpServer + " · Tool " + s.lifecycle.mcpTool +
+			fieldLabel + question.id + ". Sending a value shares it with this server. Server message: " + question.summary
 	}
 	if !validID(params.ThreadID) || !validID(params.TurnID) || !validID(params.ItemID) {
 		s.mu.Unlock()
@@ -179,6 +202,7 @@ func (s *Supervisor) handleServerRequest(providerID uint64, method string, raw j
 			return DisconnectUnsupportedEvent
 		}
 		pending.prompt = &prompt
+		input[0].mcpChoice = method == mcpChoiceRequest
 		pending.input = input
 	} else {
 		approval := providersession.ApprovalRequest{
@@ -283,7 +307,7 @@ func classifyServerRequest(method string, params serverRequestParams) (pendingKi
 			return 0, "", nil, DisconnectUnsupportedEvent
 		}
 		return pendingPermission, providersession.ApprovalReasonPermission, []string{providersession.DecisionDeny}, ""
-	case "item/tool/requestUserInput":
+	case "item/tool/requestUserInput", mcpChoiceRequest:
 		return pendingUserInput, "", nil, ""
 	default:
 		return 0, "", nil, DisconnectUnsupportedEvent
@@ -456,6 +480,12 @@ func parseProviderUserInputQuestion(raw json.RawMessage, stableWire bool) (provi
 		if !ok {
 			return providerUserInputQuestion{}, false
 		}
+		if stableWire {
+			label, ok = nativeChoiceLabel(option.Label, label, parsed.options)
+			if !ok {
+				return providerUserInputQuestion{}, false
+			}
+		}
 		if _, duplicate := displayLabels[label]; duplicate {
 			return providerUserInputQuestion{}, false
 		}
@@ -464,6 +494,32 @@ func parseProviderUserInputQuestion(raw json.RawMessage, stableWire bool) (provi
 		parsed.options = append(parsed.options, providerUserInputOption{answer: option.Label, label: label, description: option.Description})
 	}
 	return parsed, true
+}
+
+// The provider receives the original label. Make whitespace and nonprinting
+// characters survive the single-line display without changing that answer.
+func nativeChoiceLabel(value, normalized string, previous []providerUserInputOption) (string, bool) {
+	const prefix = "Quoted: "
+	reserved := len(value) >= len(prefix) && strings.EqualFold(value[:len(prefix)], prefix)
+	hidden := strings.IndexFunc(value, func(r rune) bool {
+		return !unicode.IsPrint(r)
+	})
+	if !reserved && value == normalized && hidden < 0 {
+		return value, true
+	}
+
+	label := prefix + strings.ReplaceAll(strconv.Quote(value), " ", "\\u0020")
+	if len(label) > 128 {
+		return "", false
+	}
+	// The bridge may shorten a case-insensitive duplicate to add a number.
+	// Never allow that to truncate a quoted answer.
+	for _, option := range previous {
+		if strings.EqualFold(option.label, label) {
+			return "", false
+		}
+	}
+	return label, true
 }
 
 func normalizeUserInputDisplayText(value string, maximum int) (string, bool) {
@@ -699,6 +755,9 @@ func (s *Supervisor) RespondUserInput(parent context.Context, response providers
 func userInputResult(response providersession.UserInputResponse, questions []pendingUserInputQuestion) (map[string]any, bool) {
 	if len(questions) != 1+len(response.Additional) {
 		return nil, false
+	}
+	if questions[0].mcpChoice {
+		return mcpChoiceResult(response, questions[0])
 	}
 	type nativeAnswer struct {
 		Answers []string `json:"answers"`
@@ -959,7 +1018,24 @@ func (s *Supervisor) handleServerRequestResolved(params eventParams) DisconnectR
 		return DisconnectMalformedEnvelope
 	}
 	s.mu.Lock()
-	if !s.started || !s.initialized || !s.lifecycle.active || s.lifecycle.pending == nil || params.ThreadID != s.lifecycle.threadID {
+	if !s.started || !s.initialized || params.ThreadID != s.lifecycle.threadID {
+		s.mu.Unlock()
+		return DisconnectEventOrdering
+	}
+	// A normal completion or failure can win the race with Stop. Only
+	// the exact withdrawn ID survives until the next turn starts.
+	stopping := s.lifecycle.active && s.lifecycle.cancellation != nil
+	finished := !s.lifecycle.active && s.lifecycle.lastFinishedTurn != ""
+	if withdrawn := s.lifecycle.withdrawnQuestionID; withdrawn != nil && (stopping || finished) && s.lifecycle.pending == nil {
+		if *withdrawn != providerID {
+			s.mu.Unlock()
+			return DisconnectCorrelationMismatch
+		}
+		s.lifecycle.withdrawnQuestionID = nil
+		s.mu.Unlock()
+		return ""
+	}
+	if !s.lifecycle.active || s.lifecycle.pending == nil {
 		s.mu.Unlock()
 		return DisconnectEventOrdering
 	}
@@ -1059,7 +1135,9 @@ func (s *Supervisor) approvalPresentationLocked(kind pendingKind, params serverR
 			}
 		}
 	case pendingFileChange:
-		if s.lifecycle.itemType != "fileChange" {
+		// The stable request refers to the latest file item by ID. A second
+		// patch has no defined binding to that item's paths or revision.
+		if s.lifecycle.itemType != "fileChange" || params.Patch != "" {
 			return ""
 		}
 		return presentFileChanges(s.lifecycle.itemChanges, s.lifecycle.declaredRoots)

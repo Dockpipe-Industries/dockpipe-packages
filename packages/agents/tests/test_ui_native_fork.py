@@ -10,7 +10,7 @@ from test_ui_surfaces import QApplication, FakeBackend, QTimer, create_window
 
 from PySide6.QtWidgets import QDialog
 
-from backend import MAX_PROMPT, NativeForkTarget, ThreadPage
+from backend import MAX_PROMPT, NativeForkTarget, ReviewHistory, ThreadPage
 from ui_composer import editor_text
 from ui_native_fork import NativeForkDialog
 
@@ -280,6 +280,7 @@ class NativeForkTests(unittest.TestCase):
         self.assertEqual(self.backend.calls, [])
 
     def test_confirmed_read_only_child_has_explicit_mode_choices(self):
+        self.backend.review_history = Mock(return_value=ReviewHistory(self.cid, "fake", "", ""))
         self.provider["capabilities"].append("read_only")
         self.backend.edit(self.cid, native_fork_blocked=False, native_fork_provider="fake", native_fork_mode="read_only")
         self.chat.refresh()
@@ -292,6 +293,8 @@ class NativeForkTests(unittest.TestCase):
         with patch("ui_main.confirm_text", return_value=False) as confirm:
             self.chat.send.click()
         self.assertIn("workspace write access", confirm.call_args.args[2])
+        self.assertIn("New writable thread", confirm.call_args.args[2])
+        self.assertIn("Command output · Off", confirm.call_args.args[2])
         self.assertEqual(self.backend.calls, [])
         with patch("ui_main.confirm_text", return_value=True):
             self.chat.send_read_only.click()
@@ -302,13 +305,48 @@ class NativeForkTests(unittest.TestCase):
         self.assertEqual(self.chat.send.text(), "Send")
         self.assertFalse(self.chat.send_read_only.isVisible())
 
+    def test_separate_history_review_binds_writable_thread_and_output_choice(self):
+        self.provider["capabilities"].extend(("read_only", "terminal_output"))
+        self.backend.edit(self.cid, native_fork_provider="fake", native_fork_mode="read_only")
+        history = ReviewHistory(self.cid, "fake", "writable-thread", "latest")
+        self.backend.review_history = Mock(return_value=history)
+        self.chat.refresh()
+        self.chat.composer.setPlainText("Only on the writable thread")
+        self.chat.capture_action.trigger()
+
+        def change_capture(*args):
+            self.chat.capture_action.trigger()
+            return True
+
+        with patch("ui_main.confirm_text", side_effect=change_capture) as confirm:
+            self.chat.send.click()
+        self.assertEqual(self.backend.calls, [])
+        self.assertEqual(self.chat.composer.draft_text(), "Only on the writable thread")
+        self.assertEqual(self.backend.state["conversations"][0]["draft"], "Only on the writable thread")
+        self.backend.review_history.assert_called_once_with(self.cid, "fake", read_only=False)
+        description = confirm.call_args.args[2]
+        self.assertIn("Fake provider (fake)", description)
+        self.assertIn("/workspaces/sample", description)
+        self.assertIn("Resume writable thread · writable-thread", description)
+        self.assertIn("Command output · Collect for this send", description)
+
+        with patch("ui_main.confirm_text", return_value=True), patch.object(self.backend, "send") as send:
+            self.chat.send.click()
+        send.assert_called_once()
+        self.assertEqual(send.call_args.kwargs["expected_writable_history"], history)
+        self.assertNotIn("capture_output_from", send.call_args.kwargs)
+
     def test_skill_and_image_follow_derived_fork_mode_without_a_busy_writer(self):
+        fork = ReviewHistory(self.cid, "fake", "derived-thread", "fork-run")
+        self.backend.review_history = Mock(return_value=fork)
         self.provider["capabilities"].extend(("read_only", "image", "images", "skill_input"))
         self.backend.edit(self.cid, native_fork_provider="fake", native_fork_mode="read_only", draft="Review this")
         self.chat.refresh()
 
         image, _ = self.chat._image_target(self.backend.snapshot(), require_multiple=True)
         self.assertTrue(image.read_only)
+        self.assertEqual(image.history, fork)
+        self.backend.review_history.assert_called_once_with(self.cid, "fake", read_only=True)
         self.assertTrue(self.chat._skill_send_target().read_only)
 
         self.provider["capabilities"].remove("read_only")
@@ -319,9 +357,12 @@ class NativeForkTests(unittest.TestCase):
         self.assertFalse(self.chat.send_skill.isEnabled())
 
         self.backend.edit(self.cid, native_fork_provider="other")
+        self.backend.review_history.return_value = ReviewHistory(self.cid, "fake", "", "")
         self.chat.refresh()
         image, _ = self.chat._image_target(self.backend.snapshot())
         self.assertFalse(image.read_only)
+        self.assertFalse(image.history.thread)
+        self.backend.review_history.assert_called_with(self.cid, "fake", read_only=False)
         self.assertFalse(self.chat._skill_send_target().read_only)
 
     def arm_recovery(self):

@@ -15,7 +15,7 @@ from unittest.mock import patch
 ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
 sys.path.insert(0, str(ASSETS))
 
-from backend import Backend, SKILL_CHOICE_SECONDS
+from backend import Backend, SKILL_CHOICE_SECONDS, SkillReview
 from providers import Provider
 
 
@@ -91,8 +91,13 @@ if request["op"] == "inspect":
     print(json.dumps(fixture["done"]), flush=True)
 else:
     (root / "request.json").write_text(json.dumps(request), encoding="utf-8")
+    if "thread" in request:
+        print(json.dumps({"type": "thread", "thread": request["thread"]}), flush=True)
     print(json.dumps({"type": "delta", "text": "Skill fixture reply."}), flush=True)
-    print(json.dumps({"type": "done", "status": "success"}), flush=True)
+    done = {"type": "done", "status": "success"}
+    if "thread" in request:
+        done["thread"] = request["thread"]
+    print(json.dumps(done), flush=True)
 ''', encoding="utf-8")
         self.provider = Provider(
             "first", "First", ("skill_input", "read_only", "model", "reasoning", "image", "terminal_output"), self.adapter
@@ -351,6 +356,36 @@ else:
                     self.send()
         self.assertFalse(self.backend.snapshot()["runs"])
 
+    def test_multiple_skills_require_full_review_and_live_distinct_choices(self):
+        other = ("skill-" + "b" * 64, "Other")
+        self.load_choices([choice(), choice(*other)])
+        history = self.backend.review_history(self.cid, "first", read_only=False)
+        review = SkillReview(
+            history, False, "selected", "high", "Explain the change", SKILL_ID, SKILL_NAME, (other,),
+            workspace=self.workspace, state_dir=self.root / "history" / "provider-first",
+        )
+        with self.assertRaisesRegex(ValueError, "cannot receive"):
+            self.send(expected_skill_route=review)
+        self.providers["first"] = replace(self.provider, capabilities=self.provider.capabilities + ("multi_skill_input",))
+        for invalid in (
+            ((SKILL_ID, SKILL_NAME),), (other, other), (other,) * 4, ((other[0], "Changed"),), (("path", "Other"),),
+        ):
+            with self.subTest(extra=invalid), self.assertRaises(ValueError):
+                self.send(expected_skill_route=replace(review, additional=invalid))
+        self.assertEqual(self.backend.snapshot()["runs"], [])
+        self.send(expected_skill_route=review)
+        run = self.wait_success()
+        request = json.loads((self.root / "request.json").read_text(encoding="utf-8"))
+        self.assertEqual(request["skill_ids"], [SKILL_ID, other[0]])
+        self.assertNotIn("skill_id", request)
+        self.assertNotIn("skill_name", request)
+        self.assertEqual(request["prompt"], "Explain the change")
+        stored = "\n".join(self.backend.db.iterdump())
+        for identifier, name in ((SKILL_ID, SKILL_NAME), other):
+            self.assertNotIn(identifier, stored)
+            self.assertIn(f"Selected skill: {name}.", stored)
+        self.assertNotIn("skill_ids", run)
+
     def test_one_skill_wire_marker_and_restore_do_not_reuse_selection(self):
         rows = self.load_choices()
         rows[0]["text"] = "Caller mutation"
@@ -376,6 +411,32 @@ else:
         request = json.loads((self.root / "request.json").read_text(encoding="utf-8"))
         self.assertNotIn("skill_id", request)
 
+    def test_reviewed_read_only_skill_uses_only_the_read_only_history_in_writable_chat(self):
+        self.providers["first"] = replace(self.provider, capabilities=self.provider.capabilities + ("resume",))
+        with self.backend.db as db:
+            db.executemany(
+                "INSERT INTO threads(conversation, provider, read_only, thread) VALUES (?, 'first', ?, ?)",
+                [(self.cid, 0, "writable-thread"), (self.cid, 1, "read-thread")],
+            )
+        self.load_choices()
+        history = self.backend.review_history(self.cid, "first", read_only=True)
+        writable = self.backend.review_history(self.cid, "first", read_only=False)
+        review = SkillReview(
+            history, True, "selected", "high", "Explain the change", SKILL_ID, SKILL_NAME,
+            workspace=self.workspace, state_dir=self.backend.provider_state_dir("first"),
+        )
+        with self.assertRaises(ValueError):
+            self.send(read_only=True, expected_skill_route=replace(review, history=writable))
+        self.assertFalse((self.root / "request.json").exists())
+        self.send(read_only=True, expected_skill_route=review)
+        self.wait_success()
+        request = json.loads((self.root / "request.json").read_text(encoding="utf-8"))
+        self.assertTrue(request["read_only"])
+        self.assertEqual(request["thread"], "read-thread")
+        self.assertEqual(request["skill_id"], SKILL_ID)
+        self.assertEqual(self.backend.review_history(self.cid, "first", read_only=False), writable)
+        self.assertFalse(self.backend.snapshot()["active_writer"])
+
     def test_writable_skill_send_omits_optional_delegation_suffix(self):
         self.load_choices()
         self.send()
@@ -399,6 +460,67 @@ else:
         while time.monotonic() < deadline and not self.backend.proposals:
             time.sleep(0.005)
         self.assertTrue(self.backend.proposals, "ordinary reply did not prove the proposed worker is eligible")
+
+    def test_review_binds_skill_access_and_exact_history_before_dispatch(self):
+        other_id = "skill-" + "b" * 64
+        self.load_choices([choice(), choice(identifier=other_id, name="Other")])
+        history = self.backend.review_history(self.cid, "first", read_only=False)
+        review = SkillReview(
+            history, False, "selected", "high", "Explain the change", SKILL_ID, SKILL_NAME,
+            workspace=self.workspace, state_dir=self.root / "history" / "provider-first",
+        )
+        with patch.object(self.backend, "_start") as start:
+            for change in ({"skill_id": other_id, "skill_name": "Other"}, {"read_only": True}):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "history changed"):
+                    self.send(expected_skill_route=review, **change)
+            with (
+                patch.object(self.backend, "_request", return_value={"thread": "other"}),
+                self.assertRaisesRegex(ValueError, "thread changed"),
+            ):
+                self.send(expected_skill_route=review)
+            with self.backend.db:
+                self.backend.db.execute(
+                    "INSERT INTO threads(conversation,provider,read_only,thread) VALUES (?, 'first', 0, 'new-thread')",
+                    (self.cid,),
+                )
+            with self.assertRaisesRegex(ValueError, "history changed"):
+                self.send(expected_skill_route=review)
+            start.assert_not_called()
+        self.assertFalse(self.backend.snapshot()["runs"])
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "Explain the change")
+
+    def test_skill_review_rejects_location_and_request_changes(self):
+        self.load_choices()
+        review = SkillReview(
+            self.backend.review_history(self.cid, "first", read_only=False),
+            False, "selected", "high", "Explain the change", SKILL_ID, SKILL_NAME,
+            workspace=self.workspace, state_dir=self.root / "history" / "provider-first",
+        )
+        for field in ("workspace", "state_dir"):
+            changed = replace(review, **{field: self.root / "other"})
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "history changed"):
+                self.send(expected_skill_route=changed)
+
+        prepare = self.backend._request
+        for key, value in (
+            ("prompt", "Different"), ("state_dir", str(self.root / "other")), ("read_only", True),
+            ("skill_ids", [SKILL_ID]), ("file_reference", "extra.txt"), ("terminal_output", True),
+            ("model", "another"), ("reasoning", "low"),
+        ):
+            def change_request(*args, **kwargs):
+                request = prepare(*args, **kwargs)
+                request[key] = value
+                return request
+
+            with (
+                self.subTest(key=key),
+                patch.object(self.backend, "_request", side_effect=change_request),
+                self.assertRaisesRegex(ValueError, "skill request changed"),
+            ):
+                self.send(expected_skill_route=review)
+        self.assertFalse((self.root / "request.json").exists())
+        self.assertFalse(self.backend.snapshot()["runs"])
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "Explain the change")
 
     def test_saved_route_draft_capability_and_exact_cached_name_are_rechecked(self):
         self.load_choices()

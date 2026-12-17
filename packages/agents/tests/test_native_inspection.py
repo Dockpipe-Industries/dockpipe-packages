@@ -1,6 +1,7 @@
 """Browse native provider threads without adopting or persisting their content."""
 
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -11,11 +12,104 @@ from unittest.mock import patch
 ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
 sys.path.insert(0, str(ASSETS))
 
-from backend import Backend, ThreadPage
+from backend import Backend, CombinedThreadPage, ThreadPage
 from providers import Provider, load_provider
 
 
 SECTIONS = ("models", "account", "threads", "archived_threads", "thread_messages")
+
+
+class CombinedThreadTests(unittest.TestCase):
+    @staticmethod
+    def row(name, day):
+        return {"id": name, "text": f"Private title\n2026-12-{day:02d}T12:00:00Z\nPrivate excerpt"}
+
+    def test_codex_thread_order_across_both_indexes_and_sparse_pages(self):
+        for messages in (True, False):
+            with self.subTest(messages=messages):
+                active = "search_threads" if messages else "threads"
+                archived = "search_archived_threads" if messages else "archived_threads"
+                pages = {
+                    (active, None): ([self.row("a", 9), self.row("b", 3)], "older"),
+                    (active, "older"): ([self.row("c", 1)], None),
+                    (archived, None): ([], "matches"),
+                    (archived, "matches"): ([self.row("d", 10), self.row("e", 9)], "last"),
+                    (archived, "last"): ([self.row("f", 6), self.row("g", 2)], None),
+                }
+                cursor = None
+                results = []
+                for _ in range(6):
+                    page = CombinedThreadPage(cursor, messages=messages, chronological=True)
+                    while page.requests:
+                        position = page.requests[0]
+                        page.accept(*pages[position.section, position.cursor])
+                    results.append([(row["id"], row["scope"]) for row in page.rows])
+                    if not page.continuations:
+                        break
+                    cursor = tuple(page.continuations)
+                    self.assertNotIn("Private", str([vars(item) for item in cursor]))
+                self.assertFalse(page.continuations)
+                self.assertEqual(results, [
+                    [],
+                    [("d", "Archived"), ("a", "Active"), ("e", "Archived")],
+                    [("f", "Archived"), ("b", "Active")],
+                    [("g", "Archived"), ("c", "Active")],
+                ])
+
+    def test_sparse_codex_search_defers_rechecking_other_list_until_it_can_show_matches(self):
+        for deferred in ("search_threads", "search_archived_threads"):
+            with self.subTest(deferred=deferred):
+                cursor = None
+                checks = []
+                for number in range(5):
+                    page = CombinedThreadPage(cursor, messages=True, chronological=True)
+                    while page.requests:
+                        position = page.requests[0]
+                        if position.section == deferred:
+                            checks.append(number)
+                            page.accept([self.row("early", 9), self.row("late", 1)], None)
+                        elif number == 0:
+                            page.accept([self.row("first", 8)], "1")
+                        elif number < 4:
+                            page.accept([], str(number + 1))
+                        else:
+                            page.accept([self.row("last", 2)], None)
+                    cursor = tuple(page.continuations)
+                    if number == 0:
+                        self.assertEqual([row["id"] for row in page.rows], ["early", "first"])
+                    elif number < 4:
+                        self.assertFalse(page.rows)
+                    else:
+                        self.assertEqual([row["id"] for row in page.rows], ["last", "late"])
+                self.assertFalse(cursor)
+                self.assertEqual(checks, [0, 4])
+
+    def test_combined_codex_page_rejects_moved_rows_or_changed_deferred_content(self):
+        first = CombinedThreadPage(None, messages=True, chronological=True)
+        active = [self.row("a", 10), self.row("b", 3)]
+        first.accept(active, None)
+        first.accept([self.row("c", 5)], "older")
+        for replacement in ([self.row("a", 10)], [active[0], self.row("changed", 3)]):
+            page = CombinedThreadPage(first.continuations, messages=True, chronological=True)
+            with self.assertRaises(ValueError):
+                while page.requests:
+                    rows = replacement if page.requests[0].section == "search_threads" else []
+                    page.accept(rows, None)
+        for row in (self.row("b", 3), self.row("new", 6), {"id": "bad", "text": "No date"}):
+            page = CombinedThreadPage(first.continuations, messages=True, chronological=True)
+            with self.assertRaises(ValueError):
+                while page.requests:
+                    rows = active if page.requests[0].section == "search_threads" else [row]
+                    page.accept(rows, None)
+            self.assertFalse(page.rows)
+
+    def test_undated_provider_keeps_active_first_and_independent_cursors(self):
+        first = CombinedThreadPage(None, messages=False, chronological=False)
+        first.accept([{"id": "a", "text": "First"}], None)
+        first.accept([{"id": "b", "text": "Second"}], "more")
+        self.assertEqual([row["scope"] for row in first.rows], ["Active", "Archived"])
+        remaining, = first.continuations
+        self.assertEqual((remaining.section, remaining.cursor), ("archived_threads", "more"))
 
 
 class NativeInspectionTests(unittest.TestCase):
@@ -57,6 +151,171 @@ else:
         self.backend.providers["fixture"] = Provider(
             "fixture", "Fixture", ("thread_pages",), self.adapter, inspection=SECTIONS,
         )
+
+    def test_mcp_status_requires_the_reviewed_provider_and_stays_transient(self):
+        with self.assertRaisesRegex(ValueError, "MCP status"):
+            self.backend.mcp_status_target("fixture")
+        self.backend.providers["fixture"] = Provider("fixture", "Fixture", ("mcp_status",), self.adapter)
+        target = self.backend.mcp_status_target("fixture")
+        with self.assertRaisesRegex(ValueError, "Review"):
+            self.backend.inspect("fixture", "mcp_status")
+        self.backend.providers["fixture"] = Provider("fixture", "Fixture", ("mcp_status",), self.adapter.parent)
+        with self.assertRaisesRegex(ValueError, "Review"):
+            self.backend.inspect("fixture", "mcp_status", reviewed_provider=target)
+        self.backend.providers["fixture"] = target
+        before = list(self.backend.db.iterdump())
+        text = "example · OAuth · Tools: 1"
+        self.prepare("mcp_status", [{"type": "option", "id": "example", "text": text}])
+        future = self.backend.inspect("fixture", "mcp_status", reviewed_provider=target)
+        self.assertEqual([row["text"] for row in future.result(timeout=4)], [text])
+        self.assertEqual(list(self.backend.db.iterdump()), before)
+
+    def test_mcp_resources_requires_its_own_review_for_the_current_provider(self):
+        with self.assertRaisesRegex(ValueError, "MCP resources"):
+            self.backend.mcp_resources_target("fixture")
+        capabilities = ("mcp_status", "mcp_resources")
+        provider = Provider("fixture", "Fixture", capabilities, self.adapter)
+        self.backend.providers["fixture"] = provider
+        target = self.backend.mcp_resources_target("fixture")
+        for invalid in (None, self.backend.mcp_status_target("fixture")):
+            with self.assertRaisesRegex(ValueError, "Review"):
+                self.backend.inspect("fixture", "mcp_resources", reviewed_provider=invalid)
+        with self.assertRaisesRegex(ValueError, "Review"):
+            self.backend.inspect("fixture", "mcp_status", reviewed_provider=target)
+        self.backend.providers["fixture"] = Provider("fixture", "Fixture", capabilities, self.adapter.parent)
+        with self.assertRaisesRegex(ValueError, "Review"):
+            self.backend.inspect("fixture", "mcp_resources", reviewed_provider=target)
+        self.backend.providers["fixture"] = provider
+        before = list(self.backend.db.iterdump())
+        text = "example · Resource · Handbook"
+        self.prepare("mcp_resources", [{"type": "option", "id": "resource-1", "text": text}])
+        future = self.backend.inspect("fixture", "mcp_resources", reviewed_provider=target)
+        self.assertEqual([row["text"] for row in future.result(timeout=4)], [text])
+        self.assertEqual(list(self.backend.db.iterdump()), before)
+
+    def test_hook_inspection_is_workspace_only_and_ephemeral(self):
+        with self.assertRaisesRegex(ValueError, "hooks"):
+            self.backend.inspect("fixture", "hooks")
+        self.backend.providers["fixture"] = Provider("fixture", "Fixture", ("hooks",), self.adapter)
+        with self.assertRaisesRegex(ValueError, "thread browsing"):
+            self.backend.inspect("fixture", "hooks", thread="private")
+        before = list(self.backend.db.iterdump())
+        summary = "Hooks: 0 · Warnings: 0 · Errors: 0"
+        self.prepare("hooks", [{"type": "option", "id": "hook-summary", "text": summary}])
+        result = self.backend.inspect("fixture", "hooks").result(timeout=4)
+        self.assertEqual([row["text"] for row in result], [summary])
+        self.assertEqual(list(self.backend.db.iterdump()), before)
+
+    def test_feature_flags_require_opt_in_and_stay_out_of_history(self):
+        with self.assertRaisesRegex(ValueError, "feature flags"):
+            self.backend.inspect("fixture", "feature_flags")
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("feature_flags",), self.adapter,
+        )
+        with self.assertRaisesRegex(ValueError, "thread browsing"):
+            self.backend.inspect("fixture", "feature_flags", thread="private")
+        before = list(self.backend.db.iterdump())
+        label = "example · Stable · On (default Off)"
+        self.prepare("feature_flags", [{"type": "option", "id": "flags-1", "text": label}])
+        result = self.backend.inspect("fixture", "feature_flags").result(timeout=4)
+        self.assertEqual([row["text"] for row in result], [label])
+        self.assertEqual(before, list(self.backend.db.iterdump()))
+
+    def test_permission_profile_names_are_transient_and_require_a_separate_capability(self):
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("config_requirements",), self.adapter,
+        )
+        with self.assertRaisesRegex(ValueError, "permission profiles"):
+            self.backend.inspect("fixture", "permission_profiles")
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("permission_profiles",), self.adapter,
+        )
+        before = list(self.backend.db.iterdump())
+        self.prepare("permission_profiles", [
+            {"type": "option", "id": "profile-1", "text": "build · Restricted"},
+        ])
+        result = self.backend.inspect("fixture", "permission_profiles").result(timeout=4)
+        self.assertEqual([row["text"] for row in result], ["build · Restricted"])
+        self.assertEqual(before, list(self.backend.db.iterdump()))
+
+    def test_windows_readiness_is_an_explicit_transient_inspection(self):
+        with self.assertRaisesRegex(ValueError, "Windows sandbox"):
+            self.backend.inspect("fixture", "windows_readiness")
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("windows_readiness",), self.adapter,
+        )
+        before = list(self.backend.db.iterdump())
+        label = "Windows sandbox · Ready"
+        self.prepare("windows_readiness", [{"type": "option", "id": "windows-readiness", "text": label}])
+        result = self.backend.inspect("fixture", "windows_readiness").result(timeout=4)
+        self.assertEqual([row["text"] for row in result], [label])
+        self.assertEqual(before, list(self.backend.db.iterdump()))
+
+    def test_managed_requirements_are_optional_and_transient(self):
+        with self.assertRaisesRegex(ValueError, "managed requirements"):
+            self.backend.inspect("fixture", "config_requirements")
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("config_requirements",), self.adapter,
+        )
+        before = "\n".join(self.backend.db.iterdump())
+        self.prepare("config_requirements", [
+            {"type": "option", "id": "allowRemoteControl", "text": "Remote control allowed · No"},
+        ])
+        result = self.backend.inspect("fixture", "config_requirements").result(timeout=4)
+        self.assertEqual([row["text"] for row in result], ["Remote control allowed · No"])
+        self.assertEqual(before, "\n".join(self.backend.db.iterdump()))
+
+    def test_model_provider_capabilities_are_separate_from_the_model_catalog(self):
+        with self.assertRaisesRegex(ValueError, "model provider capabilities"):
+            self.backend.inspect("fixture", "model_provider_capabilities")
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("model_provider_capabilities",), self.adapter,
+        )
+        before = "\n".join(self.backend.db.iterdump())
+        self.prepare("model_provider_capabilities", [
+            {"type": "option", "id": "webSearch", "text": "Web search · Supported"},
+        ])
+        result = self.backend.inspect("fixture", "model_provider_capabilities").result(timeout=4)
+        self.assertEqual([row["text"] for row in result], ["Web search · Supported"])
+        self.assertEqual(before, "\n".join(self.backend.db.iterdump()))
+
+    def test_account_token_history_requires_its_own_capability_and_stays_transient(self):
+        before = "\n".join(self.backend.db.iterdump())
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", (), self.adapter, inspection=("usage",),
+        )
+        with self.assertRaisesRegex(ValueError, "account token history"):
+            self.backend.inspect("fixture", "account_tokens")
+
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("account_tokens",), self.adapter,
+        )
+        self.prepare("account_tokens", [{"type": "option", "id": "summary", "text": "Lifetime tokens · 91"}])
+        rows = self.backend.inspect("fixture", "account_tokens").result(timeout=4)
+        self.assertEqual([row["text"] for row in rows], ["Lifetime tokens · 91"])
+        self.assertEqual("\n".join(self.backend.db.iterdump()), before)
+        self.assertFalse(self.backend.inspections)
+        self.assertFalse(self.backend.turns)
+
+    def test_thread_goal_checks_identity_bounds_and_no_local_adoption(self):
+        with self.assertRaisesRegex(ValueError, "preview thread goals"):
+            self.backend.inspect("fixture", "thread_goal", thread="t1")
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("thread_goal", "thread_pages"), self.adapter, inspection=SECTIONS,
+        )
+        before = "\n".join(self.backend.db.iterdump())
+        for arguments in ({}, {"thread": "../x"}, {"thread": "t1", "cursor": "x"}, {"thread": "t1", "search": "q"}):
+            with self.assertRaises(ValueError):
+                self.backend.inspect("fixture", "thread_goal", **arguments)
+        row = {"type": "option", "id": "t1", "text": "Paused goal"}
+        for events in ([row, row], [dict(row, id="t2")], [dict(row, text="é" * 2049)]):
+            self.prepare("thread_goal", events, thread="t1")
+            with self.assertRaises(ValueError):
+                self.backend.inspect("fixture", "thread_goal", thread="t1").result(timeout=4)
+        self.prepare("thread_goal", [row], thread="t1")
+        result = self.backend.inspect("fixture", "thread_goal", thread="t1").result(timeout=4)
+        self.assertEqual(result, [{"id": "t1", "text": "Paused goal"}])
+        self.assertEqual(before, "\n".join(self.backend.db.iterdump()))
 
     def test_browsing_queries_are_transient_and_results_have_only_id_and_text(self):
         before = "\n".join(self.backend.db.iterdump())
@@ -330,6 +589,64 @@ print(json.dumps({"type": "done", "status": "success", "next_cursor": "next-" + 
             with self.assertRaises(ValueError):
                 self.backend.inspect("fixture", "search_threads", search="valid", thread="wrong")
             launch.assert_not_called()
+
+    def test_combined_browser_search_keeps_both_indexes_out_of_local_history(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ModuleNotFoundError:
+            self.skipTest("PySide6 unavailable")
+        from ui_provider_threads import ProviderThreadsDialog
+
+        with patch.dict(os.environ, QT_QPA_PLATFORM="offscreen"):
+            app = QApplication.instance() or QApplication([])
+        capabilities = ("thread_pages", "thread_search")
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", capabilities, self.adapter, inspection=SECTIONS,
+        )
+        provider = {"id": "fixture", "name": "Fixture", "inspect": SECTIONS, "capabilities": capabilities}
+        before = list(self.backend.db.iterdump())
+        self.prepare("threads", [])
+        browser = ProviderThreadsDialog(provider, self.backend.inspect, None)
+        self.addCleanup(browser.reject)
+        browser.show()
+        browser.future.result(timeout=4)
+        browser.poll_result()
+        browser.search_mode.setCurrentIndex(browser.search_mode.findData("all_messages"))
+        browser.query.setText("query")
+        active = {"type": "option", "id": "a", "text": "active query"}
+        archived = {"type": "option", "id": "b", "text": "archived query"}
+        self.prepare("search_threads", [active], search="query")
+        browser.search_button.click()
+        browser.future.result(timeout=4)
+        self.prepare("search_archived_threads", [archived], search="query")
+        browser.poll_result()
+        browser.future.result(timeout=4)
+        browser.poll_result()
+        self.assertEqual(browser.threads.count(), 2)
+        browser.threads.setCurrentRow(1)
+        match = {"type": "option", "id": "assistant-1", "text": "private query result"}
+        self.prepare("search_messages", [match], search="query", thread="b")
+        browser.match_button.click()
+        browser.future.result(timeout=4)
+        browser.poll_result()
+        self.assertIn("private query result", browser.preview.toPlainText())
+        browser.search_mode.setCurrentIndex(browser.search_mode.findData("all_titles"))
+        self.assertFalse(browser.preview.toPlainText())
+        self.prepare("threads", [active], search="query")
+        browser.search_button.click()
+        browser.future.result(timeout=4)
+        self.prepare("archived_threads", [archived], search="query")
+        browser.poll_result()
+        browser.future.result(timeout=4)
+        browser.poll_result()
+        self.assertEqual(browser.threads.item(0).text(), "Active · active query")
+        self.assertEqual(browser.threads.item(1).text(), "Archived · archived query")
+        browser.reject()
+        app.processEvents()
+        self.assertEqual(browser.threads.count(), 0)
+        self.assertFalse(browser.preview.toPlainText())
+        self.assertFalse(self.backend.inspections)
+        self.assertEqual(list(self.backend.db.iterdump()), before)
 
     def test_search_limits_threads_and_validates_message_ids(self):
         self.backend.providers["fixture"] = Provider(

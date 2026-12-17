@@ -9,5 +9,6 @@ if [[ "$GO_BIN" != /* || ! -x "$GO_BIN" ]]; then
 fi
 
 cd "$package_root/resolvers/codex-app-server/assets"
-env GOWORK=off GOTOOLCHAIN=local "$GO_BIN" test ./...
+env GOWORK=off GOTOOLCHAIN=local GOPROXY=off GONOPROXY=none "$GO_BIN" test -mod=readonly ./...
 python3 -IB "$package_root/workflows/test/test_launcher.py"
+GO_BIN="$GO_BIN" python3 -IB "$package_root/workflows/test/test_installed.py"

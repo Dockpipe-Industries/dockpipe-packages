@@ -13,7 +13,7 @@ from unittest.mock import patch
 ASSETS = Path(__file__).resolve().parents[1] / "resolvers/dockpipe.agents/assets"
 sys.path.insert(0, str(ASSETS))
 
-from backend import Backend, MAX_IMAGE_BYTES, MAX_IMAGE_REQUEST_BYTES
+from backend import Backend, ImageSendTarget, MAX_IMAGE_BYTES, MAX_IMAGE_REQUEST_BYTES
 from providers import Provider
 
 
@@ -113,6 +113,93 @@ class ImageSendTests(unittest.TestCase):
         self.backend.send(self.cid, "Ordinary fallback")
         self.assertNotIn("image", self.requests[-1])
 
+    def test_image_review_binds_only_selected_history_and_access(self):
+        self.backend.edit(self.cid, draft="Describe")
+        history = self.backend.review_history(self.cid, "first", read_only=False)
+        target = ImageSendTarget(
+            self.cid, "first", "Describe", "", "", False, history, False,
+            self.workspace, self.state / "provider-first",
+        )
+        arguments = {"image": image_url(), "expected_image_route": target}
+        for change in ({"read_only": True}, {"capture_output_from": "first"}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "access"):
+                self.backend.send(self.cid, "Describe", **arguments, **change)
+        self.backend.edit(self.cid, draft="Other draft")
+        with self.assertRaisesRegex(ValueError, "draft"):
+            self.backend.send(self.cid, "Describe", **arguments)
+        self.backend.edit(self.cid, draft="Describe")
+        with self.backend.db:
+            self.backend.db.execute(
+                "INSERT INTO threads(conversation, provider, read_only, thread) VALUES (?, 'first', 1, 'private')",
+                (self.cid,),
+            )
+        self.dispatch.assert_not_called()
+        self.backend.send(self.cid, "Describe", **arguments)
+        self.assertNotIn("thread", self.requests[0])
+        self.assertEqual(self.backend.review_history(self.cid, "first").thread, "private")
+        with self.assertRaisesRegex(ValueError, "history changed"):
+            self.backend.send(self.cid, "Describe", **arguments)
+        self.dispatch.assert_called_once()
+
+    def test_image_review_detects_thread_change_during_request_creation(self):
+        self.backend.edit(self.cid, draft="Describe")
+        history = self.backend.review_history(self.cid, "first")
+        target = ImageSendTarget(
+            self.cid, "first", "Describe", "", "", True, history, False,
+            self.workspace, self.state / "provider-first",
+        )
+        with (
+            patch.object(self.backend, "_request", return_value={"thread": "another-thread"}),
+            self.assertRaisesRegex(ValueError, "thread changed"),
+        ):
+            self.backend.send(self.cid, "Describe", read_only=True, image=image_url(), expected_image_route=target)
+        self.dispatch.assert_not_called()
+        self.assertFalse(self.backend.snapshot()["runs"])
+
+    def test_image_review_rejects_another_workspace_or_history_location(self):
+        self.backend.edit(self.cid, draft="Describe")
+        target = ImageSendTarget(
+            self.cid, "first", "Describe", "", "", False,
+            self.backend.review_history(self.cid, "first", read_only=False), False,
+            self.workspace, self.state / "provider-first",
+        )
+        for field in ("workspace", "state_dir"):
+            changed = replace(target, **{field: self.root / "another"})
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "workspace or provider history"):
+                self.backend.send(self.cid, "Describe", image=image_url(), expected_image_route=changed)
+        self.dispatch.assert_not_called()
+        self.assertFalse(self.backend.snapshot()["runs"])
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "Describe")
+
+    def test_image_review_rejects_changes_to_the_prepared_request(self):
+        self.backend.edit(self.cid, draft="Describe")
+        target = ImageSendTarget(
+            self.cid, "first", "Describe", "", "", True,
+            self.backend.review_history(self.cid, "first"), False,
+            self.workspace, self.state / "provider-first",
+        )
+        prepare = self.backend._request
+        for key, value in (
+            ("state_dir", str(self.root / "other")), ("prompt", "different"),
+            ("read_only", False), ("read_only", 1), ("terminal_output", True),
+            ("model", "other"), ("reasoning", "high"), ("file_reference", "extra.txt"),
+            ("images", [image_url(), image_url()]),
+        ):
+            def changed_request(*args, **kwargs):
+                request = prepare(*args, **kwargs)
+                request[key] = value
+                return request
+
+            with (
+                self.subTest(key=key, value_type=type(value)),
+                patch.object(self.backend, "_request", side_effect=changed_request),
+                self.assertRaisesRegex(ValueError, "image request changed"),
+            ):
+                self.backend.send(self.cid, "Describe", image=image_url(), read_only=True, expected_image_route=target)
+        self.dispatch.assert_not_called()
+        self.assertFalse(self.backend.snapshot()["runs"])
+        self.assertEqual(self.backend.conversation(self.cid)["draft"], "Describe")
+
     def test_reviewed_route_is_rechecked_for_lead_model_and_reasoning(self):
         self.backend.edit(self.cid, models={"first": "selected"}, reasoning={"first": "high"})
         for route in (("second", "selected", "high"), ("first", "old", "high"), ("first", "selected", "low")):
@@ -132,6 +219,59 @@ class ImageSendTests(unittest.TestCase):
     def enable_multiple_images(self):
         provider = self.providers["first"]
         self.providers["first"] = replace(provider, capabilities=provider.capabilities + ("images",))
+
+    def test_read_only_batch_preserves_order_and_leaves_writable_history_untouched(self):
+        self.enable_multiple_images()
+        provider = self.providers["first"]
+        self.providers["first"] = replace(provider, capabilities=provider.capabilities + ("resume",))
+        self.backend.edit(self.cid, draft="Compare")
+        with self.backend.db as db:
+            db.executemany(
+                "INSERT INTO threads(conversation, provider, read_only, thread) VALUES (?, 'first', ?, ?)",
+                [(self.cid, 0, "write-history"), (self.cid, 1, "read-history")],
+            )
+        writable = self.backend.review_history(self.cid, "first", read_only=False)
+        target = ImageSendTarget(
+            self.cid, "first", "Compare", "", "", True,
+            self.backend.review_history(self.cid, "first", read_only=True), False,
+            self.workspace, self.state / "provider-first",
+        )
+        images = [image_url(b"second"), image_url(b"first")]
+        with self.assertRaises(ValueError):
+            self.backend.send(
+                self.cid, "Compare", images=images, read_only=True, expected_image_route=replace(target, history=writable),
+            )
+        self.dispatch.assert_not_called()
+        self.backend.send(self.cid, "Compare", images=images, read_only=True, expected_image_route=target)
+        request, = self.requests
+        self.assertTrue(request["read_only"])
+        self.assertEqual(request["thread"], "read-history")
+        self.assertEqual(request["images"], images)
+        self.assertEqual(self.backend.review_history(self.cid, "first", read_only=False), writable)
+        self.assertFalse(self.backend.snapshot()["active_writer"])
+
+    def test_reviewed_images_preserve_writable_controls_and_order(self):
+        self.enable_multiple_images()
+        provider = self.providers["first"]
+        self.providers["first"] = replace(
+            provider, capabilities=provider.capabilities + ("question", "question_forms", "rate_limit_alert"),
+        )
+        self.backend.edit(self.cid, draft="Compare")
+        target = ImageSendTarget(
+            self.cid, "first", "Compare", "", "", False,
+            self.backend.review_history(self.cid, "first", read_only=False), True,
+            self.workspace, self.state / "provider-first",
+        )
+        images = [image_url(b"second"), image_url(b"first")]
+        self.backend.send(
+            self.cid, "Compare", images=images, capture_output_from="first", expected_image_route=target,
+        )
+        request, = self.requests
+        self.assertEqual(request, {
+            "v": 1, "op": "start", "prompt": "Compare", "read_only": False,
+            "state_dir": str(target.state_dir), "images": images, "terminal_output": True,
+            "question_forms": True, "rate_limit_alert": True,
+        })
 
     def test_multiple_images_are_copied_transient_and_never_restored(self):
         self.enable_multiple_images()

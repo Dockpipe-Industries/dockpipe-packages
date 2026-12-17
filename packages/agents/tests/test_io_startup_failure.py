@@ -91,7 +91,7 @@ if line:
             self.backend.send(self.cid, "plain unsent prompt")
             self.assert_undispatched_recovery(self.wait_outcome())
 
-    def test_deadline_timer_start_failure_recovers_prompt_after_process_launch(self):
+    def test_deadline_timer_start_failure_recovers_prompt_without_launch(self):
         real_timer = threading.Timer
 
         def timer(*args, **kwargs):
@@ -102,7 +102,7 @@ if line:
         with patch("backend.Turn", side_effect=self.create_turn("timer")), patch("turn.threading.Timer", side_effect=timer):
             self.backend.send(self.cid, "plain unsent prompt")
             self.assert_undispatched_recovery(self.wait_outcome())
-        self.assertIsNotNone(self.turn.process)
+        self.assertIsNone(self.turn.process)
 
     def test_started_writer_that_has_not_claimed_start_is_stopped_atomically(self):
         claim_waiting = threading.Event()

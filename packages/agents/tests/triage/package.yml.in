@@ -1,0 +1,7 @@
+schema: 1
+kind: workflow
+name: fixture.triage
+version: 0.1.0
+namespace: dockpipeproject
+license: Apache-2.0
+requires_resolvers: [@resolver@]

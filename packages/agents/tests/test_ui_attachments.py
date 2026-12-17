@@ -32,6 +32,75 @@ class ComposerAttachmentTests(unittest.TestCase):
         self.path = Path(directory.name) / "notes.txt"
         self.path.write_text("Reviewed context", encoding="utf-8")
 
+    def test_pasted_context_stays_with_the_original_chat(self):
+        from PySide6.QtWidgets import QPlainTextEdit
+
+        other = self.backend.create()
+        switched = []
+
+        def change_target():
+            dialog = self.app.activeModalWidget()
+            dialog.findChild(QPlainTextEdit).setPlainText("Private context")
+            switched.append(self.chat._open_thread(other))
+            dialog.accept()
+
+        QTimer.singleShot(0, change_target)
+        self.composer.add_context()
+        self.assertEqual(switched, [True])
+        self.assertEqual(self.chat.conversation_id, other)
+        self.assertEqual(self.composer.draft_text(), "")
+        self.assertTrue(self.chat._open_thread(self.conversation))
+        self.assertEqual(self.composer.draft_text(), "Original draft")
+
+    def test_hidden_character_view_preserves_the_original_review_and_selection(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QPlainTextEdit, QPushButton
+        from ui_composer import _text_dialog, editor_text
+
+        content = "Résumé\u00a0A\n\t📌\u200b\\u200B\U000E0001"
+        dialog, editor = _text_dialog(self.composer, "Review", "Text", content, "Send", read_only=True)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        editor.selectAll()
+        before = editor.textCursor().selectedText()
+        inspect = dialog.findChild(QPushButton, "inspectCharacters")
+        self.assertTrue(inspect.isVisible())
+        editor.setFocus()
+        QTest.keyClick(editor, Qt.Key.Key_Tab)
+        self.assertIs(dialog.focusWidget(), inspect)
+        observed = []
+
+        def close_preview():
+            viewer = self.app.activeModalWidget()
+            try:
+                text = viewer.findChild(QPlainTextEdit)
+                observed.append((text.toPlainText(), text.isReadOnly(), viewer.findChild(QPushButton, "confirmText")))
+            finally:
+                viewer.reject()
+
+        QTimer.singleShot(0, close_preview)
+        QTest.keyClick(inspect, Qt.Key.Key_Space)
+        self.assertEqual(observed, [("Résumé\\u00A0A\n\\u0009📌\\u200B\\\\u200B\\U000E0001", True, None)])
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(editor_text(editor), content)
+        self.assertEqual(editor.textCursor().selectedText(), before)
+        dialog.reject()
+        self.assertEqual(self.composer.draft_text(), "Original draft")
+
+    def test_plain_text_and_editable_dialogs_have_no_character_preview(self):
+        from PySide6.QtWidgets import QPushButton
+        from ui_composer import _text_dialog
+
+        for content, read_only in (("Plain text\nRésumé 📌", True), ("Draft\ttext", False)):
+            dialog, _ = _text_dialog(self.composer, "Review", "Text", content, "Next", read_only=read_only)
+            self.addCleanup(dialog.close)
+            self.assertIsNone(dialog.findChild(QPushButton, "inspectCharacters"))
+
+    def test_pasted_context_can_be_added_to_the_current_draft(self):
+        with patch("ui_composer.request_context", return_value="Reviewed context"):
+            self.composer.add_context()
+        self.assertEqual(self.composer.draft_text(), "Original draft\n\nContext\nReviewed context")
+
     def _start_busy_reader(self):
         entered = Event()
         released = Event()

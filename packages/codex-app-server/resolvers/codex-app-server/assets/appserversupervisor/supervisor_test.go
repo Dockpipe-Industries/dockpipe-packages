@@ -116,12 +116,26 @@ func startInitialized(t *testing.T, s *Supervisor, child *fakeChild, result stri
 	if err := json.Unmarshal(scanner.Bytes(), &request); err != nil || request.ID == 0 || request.Method != "initialize" {
 		t.Fatalf("initialize request = %s, err=%v", scanner.Text(), err)
 	}
-	expected := []string{remoteControlStatusNotification, threadStartedNotification}
-	if !s.initialization.Review {
+	var expected []string
+	if !s.initialization.StableWire || !s.initialization.ToolProgress || s.initialization.inspectionOnly {
+		expected = append(expected, remoteControlStatusNotification)
+	}
+	expected = append(expected, threadStartedNotification)
+	if !s.initialization.Review && !s.initialization.ManualCompaction {
 		expected = append(expected, turnStartedNotification)
 	}
-	expected = append(expected, threadSettingsNotification, mcpStartupNotification, mcpOAuthNotification, globalWarningNotification, accountRateLimitsNotification)
-	expected = append(expected, skillsChangedNotification)
+	expected = append(expected, threadSettingsNotification)
+	if !s.initialization.ToolProgress {
+		expected = append(expected, mcpStartupNotification)
+	}
+	expected = append(expected, mcpOAuthNotification)
+	if !s.initialization.ToolProgress {
+		expected = append(expected, globalWarningNotification)
+	}
+	expected = append(expected, accountRateLimitsNotification)
+	if !s.initialization.StableWire || !s.initialization.ToolProgress || s.initialization.inspectionOnly {
+		expected = append(expected, skillsChangedNotification)
+	}
 	if s.initialization.inspectionOnly {
 		expected = append(expected, "account/updated")
 	}

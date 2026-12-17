@@ -10,6 +10,7 @@ import sys
 from providers import package_state
 
 
+LAUNCH_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 VIEWS = {
     "chat": "Agents",
     "active": "Active agents",
@@ -52,9 +53,28 @@ def register(state, view, platform):
     temporary.write_text(json.dumps(data), encoding="utf-8")
     temporary.replace(record)
     try:
+        launch = data["launch"]
+        if view == "chat" and LAUNCH_ID.fullmatch(launch):
+            try:
+                print(f"::dockpipe-display-ready::{launch}", flush=True)
+            except (OSError, ValueError):
+                # The launcher's normal inventory poll can still find the window.
+                pass
         yield
     finally:
         record.unlink(missing_ok=True)
+
+
+def notify_chat_closed():
+    """Release a pending GUI launch even when the platform could not register a display."""
+    launch = os.environ.get("DOCKPIPE_SURFACE_LAUNCH_ID", "")
+    if not LAUNCH_ID.fullmatch(launch):
+        return
+    try:
+        print(f"::dockpipe-display-closed::{launch}", flush=True)
+    except (OSError, ValueError):
+        # A detached launcher cannot receive the optional notification.
+        pass
 
 
 def snapshot(state):
@@ -81,11 +101,22 @@ def snapshot(state):
                     "process_start_token": token,
                 },
             }
-            if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", data.get("launch", "")):
+            if view in {"active", "attention", "recent"}:
+                item["dashboard_widget"] = True
+            if LAUNCH_ID.fullmatch(data.get("launch", "")):
                 item["launch_id"] = data["launch"]
             resources.append(item)
         except (OSError, TypeError, ValueError, KeyError, RecursionError):
             continue
+    if not resources:
+        # Discovery also reads this snapshot. Only the surface action opens chat.
+        resources.append({
+            "id": "chat-guide",
+            "title": "Choose Actions → Open chat",
+            "state": "Available",
+            "details": {},
+            "actions": [],
+        })
     return {"schema": 1, "kind": "snapshot", "resources": resources}
 
 

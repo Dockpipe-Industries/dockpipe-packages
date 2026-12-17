@@ -86,6 +86,20 @@ class LauncherTests(unittest.TestCase):
                     self.assertEqual(adapter.installed_tool("go"), str(installed / name))
 
 class SafeEnvironmentTests(unittest.TestCase):
+    def test_bridge_build_forbids_module_downloads_without_changing_provider_environment(self):
+        inherited = {"GOPROXY": "direct", "GOPRIVATE": "*", "GONOPROXY": "*", "GOTOOLCHAIN": "auto"}
+        with patch.dict(os.environ, inherited):
+            with patch.object(adapter, "installed_tool", return_value=sys.executable):
+                with patch.object(adapter, "bridge_binary", return_value=Path("bridge")) as build:
+                    with patch.object(os, "execve") as launch:
+                        adapter.main()
+        environment = build.call_args.args[2]
+        self.assertEqual(environment["GOPROXY"], "off")
+        self.assertEqual(environment["GONOPROXY"], "none")
+        self.assertEqual(environment["GOTOOLCHAIN"], "local")
+        self.assertEqual(launch.call_args.args[2]["GOPROXY"], "direct")
+        self.assertEqual(launch.call_args.args[2]["GONOPROXY"], "*")
+
     def test_filtered_path_is_canonical_and_preserves_external_node_directory(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch).resolve()

@@ -1,6 +1,6 @@
 """Verify explicit recovery when a provider drops capabilities."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -211,13 +211,14 @@ class SavedSettingsTests(unittest.TestCase):
         chat = self.window()
         self.assertIn("peer", self.backend.worker_options(self.cid))
 
-        def lose_support(*_):
+        def lose_support(*_, **kwargs):
             self.drop_peer_model_capability()
             return True
 
+        objective = nullcontext(lambda: ("Worker objective", False, None))
         with (
             patch.object(chat, "_pick_provider", return_value="peer"),
-            patch.object(chat, "_worker_objective", return_value="Worker objective"),
+            patch.object(chat, "_worker_objective", return_value=objective),
             patch("ui_main.confirm_text", side_effect=lose_support) as confirm,
             patch.object(self.backend, "delegate") as delegate,
         ):

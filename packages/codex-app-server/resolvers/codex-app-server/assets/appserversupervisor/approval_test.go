@@ -146,12 +146,15 @@ func TestApprovalRelayIgnoresCurrentUnchangedThreadStatusWhilePending(t *testing
 	}
 }
 
-func TestApprovalRelayAcceptsZeroServerRequestID(t *testing.T) {
-	s, child, scanner, _, _ := startApprovalTurn(t)
+func decideZeroIDFileRequest(t *testing.T, s *Supervisor, child *fakeChild, scanner *bufio.Scanner, decision, expected string) providersession.Event {
+	t.Helper()
 	event := approvalRequest(t, s, child, 0, "item/fileChange/requestApproval", `{"threadId":"thread-1","turnId":"turn-1","itemId":"item-1","startedAtMs":1710000000000}`)
 	done := make(chan error, 1)
 	go func() {
-		done <- s.Decide(context.Background(), providersession.ApprovalDecision{Correlation: event.Approval.Correlation, Decision: providersession.DecisionApprove})
+		done <- s.Decide(context.Background(), providersession.ApprovalDecision{
+			Correlation: event.Approval.Correlation,
+			Decision:    decision,
+		})
 	}()
 	if !scanner.Scan() {
 		t.Fatal("expected zero-ID decision response")
@@ -161,15 +164,41 @@ func TestApprovalRelayAcceptsZeroServerRequestID(t *testing.T) {
 		Result map[string]any `json:"result"`
 	}
 	if err := json.Unmarshal(scanner.Bytes(), &response); err != nil || response.ID == nil ||
-		*response.ID != 0 || !sameResult(response.Result, map[string]any{"decision": "accept"}) {
+		*response.ID != 0 || !sameResult(response.Result, map[string]any{"decision": expected}) {
 		t.Fatalf("zero-ID decision response = %s, err=%v", scanner.Text(), err)
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	return event
+}
+
+func TestApprovalRelayAcceptsZeroServerRequestID(t *testing.T) {
+	s, child, scanner, _, _ := startApprovalTurn(t)
+	event := decideZeroIDFileRequest(t, s, child, scanner, providersession.DecisionApprove, "accept")
 	sendNotification(t, child, "serverRequest/resolved", `{"threadId":"thread-1","requestId":0}`)
-	if resolved := nextEvent(t, s); resolved.State != providersession.StateRunning || resolved.Summary != "approval_resolved" {
+	resolved := nextEvent(t, s)
+	if resolved.State != providersession.StateRunning || resolved.Summary != "approval_resolved" ||
+		resolved.Correlation != event.Approval.Correlation {
 		t.Fatalf("zero-ID resolution event = %+v", resolved)
+	}
+}
+
+func TestZeroIDFileDenialEndsTurnAndRejectsReuse(t *testing.T) {
+	s, child, scanner, _, _ := startApprovalTurn(t)
+	event := decideZeroIDFileRequest(t, s, child, scanner, providersession.DecisionDeny, "decline")
+	denied := nextEvent(t, s)
+	if denied.State != providersession.StateDisconnected || denied.Summary != string(DisconnectApprovalDenied) {
+		t.Fatalf("zero-ID denial event = %+v", denied)
+	}
+	for _, decision := range []string{providersession.DecisionDeny, providersession.DecisionApprove} {
+		repeated := providersession.ApprovalDecision{
+			Correlation: event.Approval.Correlation,
+			Decision:    decision,
+		}
+		if err := s.Decide(context.Background(), repeated); !errors.Is(err, ErrDecisionRejected) {
+			t.Fatalf("reused %s decision returned %v", decision, err)
+		}
 	}
 }
 
@@ -717,6 +746,65 @@ func promptOptionRef(t *testing.T, prompt providersession.UserInputPrompt, label
 	}
 	t.Fatalf("prompt option %q not found in %+v", label, prompt)
 	return ""
+}
+
+func TestStableNativeChoiceLabelsPreserveExactAnswers(t *testing.T) {
+	parse := func(values ...string) (providerUserInputQuestion, bool) {
+		var options []map[string]string
+		for _, value := range values {
+			options = append(options, map[string]string{"label": value, "description": ""})
+		}
+		raw, err := json.Marshal(map[string]any{
+			"id": "question", "header": "Header", "question": "Choose", "options": options,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parseProviderUserInputQuestion(raw, true)
+	}
+	for _, test := range []struct{ value, label string }{
+		{"Plan A", "Plan A"},
+		{"Plan  A", "Quoted: \"Plan\\u0020\\u0020A\""},
+		{" a\tb\n", "Quoted: \"\\u0020a\\tb\\n\""},
+		{"a\u00a0b\u200b", "Quoted: \"a\\u00a0b\\u200b\""},
+		{"Quoted: \"a\"", "Quoted: \"Quoted:\\u0020\\\"a\\\"\""},
+		{"\\u0020 ", "Quoted: \"\\\\u0020\\u0020\""},
+		{" " + strings.Repeat("x", 112), "Quoted: \"\\u0020" + strings.Repeat("x", 112) + "\""},
+	} {
+		question, ok := parse(test.value)
+		if !ok || len(question.options) != 1 {
+			t.Fatalf("rejected %q", test.value)
+		}
+		option := question.options[0]
+		if option.label != test.label || option.answer != test.value {
+			t.Errorf("projection of %q = %+v", test.value, option)
+		}
+	}
+	if _, ok := parse(" " + strings.Repeat("x", 113)); ok {
+		t.Error("accepted a quoted label exceeding the display limit")
+	}
+	if _, ok := parse(" a", " A"); ok {
+		t.Error("accepted a case collision between quoted labels")
+	}
+	if _, ok := parse("Plan  A", "Plan  A"); ok {
+		t.Error("accepted duplicate native answers")
+	}
+	for _, values := range [][]string{
+		{"Plan A", "Plan  A", "Plan\tA"},
+		{"Plan\tA", "Plan  A", "Plan A"},
+	} {
+		question, ok := parse(values...)
+		if !ok || len(question.options) != len(values) {
+			t.Fatalf("rejected distinguishable choices %q", values)
+		}
+		seen := make(map[string]bool)
+		for index, option := range question.options {
+			if seen[option.label] || option.answer != values[index] {
+				t.Fatalf("ambiguous or reordered choice %+v", option)
+			}
+			seen[option.label] = true
+		}
+	}
 }
 
 func TestCAS14ProviderUserInputPromptIsNormalizedExactDefensiveAndLookupOnly(t *testing.T) {

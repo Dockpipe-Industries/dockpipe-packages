@@ -8,19 +8,23 @@ import stat
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt
 from PySide6.QtGui import QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QDialog,
     QDialogButtonBox,
+    QHBoxLayout,
     QLabel,
     QPlainTextEdit,
+    QPushButton,
     QScrollArea,
     QTabWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from backend import ImageSteerTarget, MAX_IMAGE_BYTES, MAX_IMAGES
-from ui_common import plain_label
+from ui_common import plain_label, workspace_review_label
 
 
 MAX_IMAGE_DIMENSION = 4096
@@ -40,18 +44,39 @@ class ReviewedImage:
         return f"data:image/{self.media_subtype};base64,{contents}"
 
 
-@dataclass(frozen=True)
-class ImageSendTarget:
-    conversation: str
-    lead: str
-    draft: str
-    model: str
-    reasoning: str
-    read_only: bool
+def load_clipboard_image():
+    """Prefer encoded PNG or JPEG, then accept a native Qt pixel snapshot."""
+    try:
+        mime = QApplication.clipboard().mimeData()
+        if mime is not None:
+            for media_type in ("image/png", "image/jpeg"):
+                if not mime.hasFormat(media_type):
+                    continue
+                encoded = mime.data(media_type)
+                if encoded.size() > MAX_IMAGE_BYTES:
+                    raise ValueError("Clipboard images must be 512 KiB or less.")
+                if encoded.isEmpty():
+                    raise ValueError("The clipboard image could not be read. Copy the image again.")
+                return _sanitize(bytes(encoded), MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS)
 
-    @property
-    def expected_route(self):
-        return self.lead, self.model, self.reasoning
+            # Ask for native pixels only when there is no encoded image.
+            # A rejected or unsupported file format must not trigger a second decoder.
+            if mime.hasFormat("application/x-qt-image") and not any(
+                kind.startswith("image/") for kind in mime.formats()
+            ):
+                snapshot = mime.imageData()
+                if not isinstance(snapshot, (QImage, QPixmap)) or snapshot.isNull():
+                    raise ValueError("The clipboard image could not be read. Copy the image again.")
+                if not _supported_size(snapshot.width(), snapshot.height()):
+                    raise ValueError("Choose an image with dimensions no larger than 4096 × 4096.")
+                if isinstance(snapshot, QPixmap):
+                    snapshot = snapshot.toImage()
+                    if snapshot.isNull():
+                        raise ValueError("The clipboard image could not be read. Copy the image again.")
+                return _prepare_pixels(snapshot, b"png", MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS)
+    except RuntimeError as error:
+        raise ValueError("The clipboard changed. Copy the image again.") from error
+    raise ValueError("Copy a PNG or JPEG image, or choose an image file instead.")
 
 
 def load_image(path):
@@ -154,6 +179,10 @@ def _sanitize(encoded, bytes_available, pixels_available):
     decoded = reader.read()
     if decoded.isNull() or not _supported_size(decoded.width(), decoded.height()):
         raise ValueError("The selected image could not be decoded.")
+    return _prepare_pixels(decoded, image_format, bytes_available, pixels_available)
+
+
+def _prepare_pixels(decoded, image_format, bytes_available, pixels_available):
     pixel_count = _check_pixels(decoded.width(), decoded.height(), pixels_available)
 
     # Create a view of only the pixel buffer so the encoder sees no source metadata.
@@ -181,14 +210,81 @@ def _check_pixels(width, height, available):
 
 def confirm_image(parent, attachment, target, provider):
     """Preview the exact transmitted image and message. Cancel is the default."""
-    return confirm_images(parent, (attachment,), target, provider)
+    return bool(confirm_images(parent, (attachment,), target, provider))
+
+
+def _bind_image_action(button, tabs, action):
+    """A press belongs to the reviewed selection and order, even after a round trip."""
+    pending = False
+
+    def remember():
+        nonlocal pending
+        pending = True
+
+    def invalidate():
+        nonlocal pending
+        pending = False
+        button.setDown(False)
+
+    def finish():
+        if pending:
+            invalidate()
+            action()
+
+    button.pressed.connect(remember)
+    tabs.currentChanged.connect(invalidate)
+    tabs.tabBar().tabMoved.connect(invalidate)
+    button.clicked.connect(finish)
+
+
+def _image_order_controls(tabs, update_count):
+    controls = QHBoxLayout()
+    earlier = QPushButton("Move earlier")
+    later = QPushButton("Move later")
+    remove = QPushButton("Remove image")
+    for button in (earlier, later, remove):
+        button.setAutoDefault(False)
+        controls.addWidget(button)
+
+    def update_buttons():
+        earlier.setEnabled(tabs.currentIndex() > 0)
+        later.setEnabled(tabs.currentIndex() < tabs.count() - 1)
+        remove.setEnabled(tabs.count() > 1)
+        remove.setAccessibleName("Remove " + tabs.tabText(tabs.currentIndex()))
+
+    def move(offset):
+        index = tabs.currentIndex()
+        destination = index + offset
+        if 0 <= destination < tabs.count():
+            tabs.tabBar().moveTab(index, destination)
+            if not earlier.isEnabled() or not later.isEnabled():
+                tabs.tabBar().setFocus()
+
+    def remove_current():
+        if tabs.count() <= 1:
+            return
+        page = tabs.currentWidget()
+        tabs.removeTab(tabs.currentIndex())
+        page.deleteLater()
+        update_buttons()
+        update_count(tabs.count())
+        tabs.tabBar().setFocus()
+
+    _bind_image_action(earlier, tabs, lambda: move(-1))
+    _bind_image_action(later, tabs, lambda: move(1))
+    _bind_image_action(remove, tabs, remove_current)
+    tabs.currentChanged.connect(update_buttons)
+    update_buttons()
+    return controls
 
 
 def confirm_images(parent, attachments, target, provider):
-    """Review the exact images in delivery order and confirm a single provider call."""
+    """Return the reviewed attachments in send order, or an empty tuple on cancel."""
     dialog = QDialog(parent)
     multiple = len(attachments) > 1
     steering = isinstance(target, ImageSteerTarget)
+    provider_id = target.provider if steering else target.lead
+    recipient = provider if provider == provider_id else f"{provider} ({provider_id})"
     if steering:
         dialog.setWindowTitle("Review image steering")
     else:
@@ -197,28 +293,56 @@ def confirm_images(parent, attachments, target, provider):
     try:
         layout = QVBoxLayout(dialog)
         mode = "in read-only mode" if target.read_only else "with workspace write access"
-        media = f"these {len(attachments)} images and message" if multiple else "this image and message"
-        if steering:
-            kind = "worker" if target.worker else "turn"
-            description = plain_label(
-                f"Steer {provider} · {kind} {target.run_id} {mode}. "
-                f"Only this active run receives {media}. The provider may retain the images."
-            )
-        else:
-            description = plain_label(f"{provider} will receive {media} {mode}. This starts a provider call.")
+        description = plain_label("")
         description.setWordWrap(True)
         layout.addWidget(description)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        send = buttons.addButton("Send", QDialogButtonBox.ButtonRole.AcceptRole)
+
+        def update_count(count):
+            media = f"these {count} images and message" if count > 1 else "this image and message"
+            if steering:
+                kind = "worker" if target.worker else "turn"
+                description.setText(
+                    f"Steer {recipient} · {kind} {target.run_id} {mode}. "
+                    f"Only this active run receives {media}. The provider may retain the images."
+                )
+                send.setText("Steer selected run")
+            else:
+                description.setText(f"{recipient} will receive {media} {mode}. This starts a provider call.")
+                send.setText("Send images and message" if count > 1 else "Send image and message")
+
+        update_count(len(attachments))
+        if not steering:
+            workspace = QTextEdit()
+            workspace.setAccessibleName("Image send workspace")
+            workspace.setReadOnly(True)
+            workspace.setTabChangesFocus(True)
+            workspace.setMaximumHeight(workspace.fontMetrics().lineSpacing() * 3 + 12)
+            workspace.setPlainText(workspace_review_label(target.workspace))
+            layout.addWidget(workspace)
+            history = "New thread"
+            if target.history.thread:
+                history = f"Resume thread {target.history.thread}"
+            capture = "Collect command output" if target.capture else "No command output collection"
+            route = plain_label(f"{history} · {capture}", "muted")
+            route.setWordWrap(True)
+            layout.addWidget(route)
 
         if multiple:
-            layout.addWidget(plain_label("Images are sent in the order shown.", "muted"))
             tabs = QTabWidget()
+            tabs.setMovable(True)
             tabs.setAccessibleName("Images in send order")
             for index, attachment in enumerate(attachments, start=1):
                 label = f"Image {index}"
-                tabs.addTab(_image_preview(attachment, f"{label} to send"), label)
+                position = tabs.addTab(_image_preview(attachment, f"{label} to send"), label)
+                tabs.tabBar().setTabData(position, index - 1)
+            layout.addLayout(_image_order_controls(tabs, update_count))
             layout.addWidget(tabs, 1)
+            _bind_image_action(send, tabs, dialog.accept)
         else:
             layout.addWidget(_image_preview(attachments[0], "Image to send"), 1)
+            send.clicked.connect(dialog.accept)
 
         model = target.model or "Provider default model"
         if target.reasoning:
@@ -233,19 +357,17 @@ def confirm_images(parent, attachments, target, provider):
         prompt.setMaximumHeight(110)
         layout.addWidget(prompt)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        action = "Send images and message" if multiple else "Send image and message"
-        if steering:
-            action = "Steer selected run"
-        send = buttons.addButton(action, QDialogButtonBox.ButtonRole.AcceptRole)
         cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
         send.setAutoDefault(False)
         cancel.setDefault(True)
         cancel.setFocus()
-        send.clicked.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        return dialog.exec() == QDialog.DialogCode.Accepted
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return ()
+        if not multiple:
+            return tuple(attachments)
+        return tuple(attachments[tabs.tabBar().tabData(index)] for index in range(tabs.count()))
     finally:
         dialog.deleteLater()
 

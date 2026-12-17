@@ -18,11 +18,23 @@ func decodeInitialFrame(line []byte) (inputMessage, appserversupervisor.ThreadAc
 		Operation string `json:"op"`
 	}
 	var action appserversupervisor.ThreadActionRequest
-	if json.Unmarshal(line, &header) == nil && header.Operation == "recover_fork" {
+	if err := json.Unmarshal(line, &header); err != nil {
+		return inputMessage{}, action, errRequestFields
+	}
+	switch header.Operation {
+	case "goal_change":
+		request, err := decodeGoalChange(line)
+		return request, action, err
+	case "compact":
+		request, err := decodeCompaction(line)
+		return request, action, err
+	case "skill_setting":
+		request, err := decodeSkillSetting(line)
+		return request, action, err
+	case "recover_fork":
 		request, err := decodeForkRecovery(line)
 		return request, action, err
-	}
-	if len(line) <= maxThreadActionBytes && json.Unmarshal(line, &header) == nil && header.Operation == "thread_action" {
+	case "thread_action":
 		validated, ok := decodeThreadAction(line)
 		if !ok {
 			return inputMessage{}, action, errors.New("invalid thread action")
@@ -31,7 +43,11 @@ func decodeInitialFrame(line []byte) (inputMessage, appserversupervisor.ThreadAc
 	}
 
 	request, err := decodeMessage(line)
-	if err != nil || request.Version != 1 || request.Operation == "thread_action" {
+	if err != nil || request.Version != 1 {
+		return inputMessage{}, action, errors.New("invalid initial frame")
+	}
+	switch request.Operation {
+	case "compact", "goal_change", "thread_action", "skill_setting":
 		return inputMessage{}, action, errors.New("invalid initial frame")
 	}
 	return request, action, nil
@@ -112,10 +128,14 @@ func applyThreadAction(parent context.Context, input *bufio.Scanner, workspace, 
 }
 
 func threadActionResult(request appserversupervisor.ThreadActionRequest, err, cancellation error) outputMessage {
+	return metadataChangeResult(request.Thread, request.Action, err, cancellation)
+}
+
+func metadataChangeResult(thread, action string, err, cancellation error) outputMessage {
 	var result outputMessage
 	switch {
 	case err == nil || errors.Is(err, appserversupervisor.ErrThreadActionConfirmed):
-		result = outputMessage{Type: "done", Status: "success", Thread: request.Thread, ID: request.Action}
+		result = outputMessage{Type: "done", Status: "success", Thread: thread, ID: action}
 	case errors.Is(err, appserversupervisor.ErrThreadActionUnconfirmed):
 		result = terminal("unknown", "The provider change could not be confirmed. Refresh provider threads before continuing.")
 	case cancellation != nil:

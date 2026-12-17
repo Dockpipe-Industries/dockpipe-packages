@@ -54,6 +54,10 @@ const (
 	DisconnectModelRerouted          DisconnectReason = "model_rerouted"
 	DisconnectPolicyMismatch         DisconnectReason = "policy_mismatch"
 	DisconnectLifecycleRejected      DisconnectReason = "lifecycle_rejected"
+	DisconnectAccountNotice          DisconnectReason = "account_notice"
+	DisconnectNativeDelegation       DisconnectReason = "native_delegation"
+	DisconnectThreadClosed           DisconnectReason = "thread_closed"
+	DisconnectThreadDeleted          DisconnectReason = "thread_deleted"
 	DisconnectUnsupportedLifecycle   DisconnectReason = "unsupported_lifecycle_state"
 	DisconnectUnsupportedEvent       DisconnectReason = "unsupported_event"
 	DisconnectEventOrdering          DisconnectReason = "event_ordering"
@@ -113,9 +117,15 @@ type HostLauncher struct {
 	ReadOnly       bool
 	StableWire     bool
 	inspectionOnly bool
+	inspectSection InspectionSection
+	detachedReview *LifecyclePolicy
 }
 
 func (l HostLauncher) validateLaunch() error {
+	if l.detachedReview != nil && (!l.StableWire || !l.ReadOnly || l.inspectionOnly || l.detachedReview.validate() != nil ||
+		l.detachedReview.Sandbox != providerSandboxReadOnly) {
+		return errors.New("detached review requires a read-only launch")
+	}
 	if strings.TrimSpace(l.Executable) != l.Executable || l.Executable == "" || len(l.Executable) > maxLocalPathBytes {
 		return errors.New("direct codex executable is required")
 	}
@@ -137,23 +147,37 @@ func (l HostLauncher) Start(ctx context.Context) (Child, error) {
 		return nil, err
 	}
 	args := append([]string(nil), l.Args...)
+	var disabledFeatures []string
 	if l.StableWire {
+		disabledFeatures = delegationFeatures
 		args = append(args, "--strict-config", "-c", `sandbox_workspace_write.exclude_slash_tmp=true`, "-c", `sandbox_workspace_write.exclude_tmpdir_env_var=true`)
 	}
 	if l.ReadOnly || l.inspectionOnly {
+		disabledFeatures = readOnlyDisabledFeatures
 		args = append(args, readOnlyLaunchOptions...)
 		if l.ReadOnly && !l.inspectionOnly {
 			args = append(args, "-c", `mcp_servers={}`, "-c", `plugins={}`)
 		}
-		for _, feature := range readOnlyDisabledFeatures {
-			args = append(args, "-c", "features."+feature+"=false")
+	}
+	for _, feature := range disabledFeatures {
+		// Inherit the matching metadata setting without enabling it.
+		// A read-only worker always gets every restriction.
+		if l.inspectionOnly && !l.ReadOnly && l.inspectSection.inheritsFeature(feature) {
+			continue
 		}
+		args = append(args, "-c", "features."+feature+"=false")
+	}
+	if l.detachedReview != nil {
+		args = append(args, detachedReviewOptions(*l.detachedReview)...)
 	}
 	executable, environment, err := checkedHostLaunch(l.Executable)
 	if err != nil {
 		return nil, err
 	}
 	cmd := exec.Command(executable, args...)
+	if l.detachedReview != nil {
+		cmd.Dir = l.detachedReview.Workspace
+	}
 	cmd.Env = environment
 	// Bound Wait when a command shim exits but leaves a descendant holding the
 	// private stdio handles. This affects only post-exit pipe drainage.
@@ -253,6 +277,17 @@ type Supervisor struct {
 	recoveryEvidence       string
 	lifecycle              lifecycleState
 	lastNotification       string
+	configurationWarning   noticeState
+	skillsChanged          noticeState
+	remoteStatus           remoteStatusNotice
+	sessionWarning         noticeState
+	threadWarningShown     bool
+	guardianWarningShown   bool
+	windowsWarning         noticeState
+	windowsSetupSuccess    noticeState
+	windowsSetupFailure    noticeState
+	mcpStartup             mcpStartupProgress
+	deprecationNotice      noticeState
 	activitySink           func(TransientActivity)
 	turnWrittenSink        func(string)
 	terminalSink           func(string)
@@ -268,6 +303,7 @@ type Supervisor struct {
 	auditFailed         bool
 	operationAudits     sync.WaitGroup
 	disconnectOnce      sync.Once
+	modelRerouted       bool
 	disconnectPublished chan struct{}
 	shutdownOnce        sync.Once
 	shutdownDone        chan struct{}
@@ -623,6 +659,14 @@ func (s *Supervisor) State() providersession.State {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.state
+}
+
+// ModelRerouted reports the first disconnect cause even if the caller's
+// turn request finished before the disconnect event reached its consumer.
+func (s *Supervisor) ModelRerouted() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.modelRerouted
 }
 
 func (s *Supervisor) ShutdownRecord() ShutdownRecord {
@@ -1030,6 +1074,7 @@ func (s *Supervisor) disconnect(reason DisconnectReason) {
 		stdin, stdout := s.stdin, s.stdout
 		s.stdin, s.stdout = nil, nil
 		s.client = nil
+		s.modelRerouted = reason == DisconnectModelRerouted
 		s.clearPrivateStateLocked()
 		s.state = providersession.StateDisconnected
 		s.sequence++
@@ -1060,6 +1105,7 @@ func (s *Supervisor) clearPrivateStateLocked() {
 	}
 	s.lifecycle.clearReview()
 	s.lifecycle = lifecycleState{}
+	s.mcpStartup = mcpStartupProgress{}
 	if s.completedTurnTextRef == (providersession.Correlation{}) {
 		s.completedTurnText = ""
 	}

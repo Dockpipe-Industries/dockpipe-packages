@@ -23,11 +23,23 @@ type InspectionSection string
 
 const (
 	InspectModels                InspectionSection = "models"
+	InspectPermissionProfiles    InspectionSection = "permission_profiles"
+	InspectWindowsReadiness      InspectionSection = "windows_readiness"
+	InspectHooks                 InspectionSection = "hooks"
+	InspectFeatureFlags          InspectionSection = "feature_flags"
+	InspectConfigRequirements    InspectionSection = "config_requirements"
+	InspectModelProvider         InspectionSection = "model_provider_capabilities"
 	InspectAccount               InspectionSection = "account"
 	InspectUsage                 InspectionSection = "usage"
+	InspectAccountTokens         InspectionSection = "account_tokens"
+	InspectWorkspaceMessages     InspectionSection = "workspace_messages"
+	InspectThreadGoal            InspectionSection = "thread_goal"
 	InspectSkills                InspectionSection = "skills"
 	InspectSkillChoices          InspectionSection = "skill_choices"
+	InspectSkillSettings         InspectionSection = "skill_settings"
 	InspectMCP                   InspectionSection = "mcp"
+	InspectMCPStatus             InspectionSection = "mcp_status"
+	InspectMCPResources          InspectionSection = "mcp_resources"
 	InspectPlugins               InspectionSection = "plugins"
 	InspectThreads               InspectionSection = "threads"
 	InspectArchivedThreads       InspectionSection = "archived_threads"
@@ -42,20 +54,28 @@ const (
 var (
 	errInspectionResponse            = errors.New("codex inspection returned unsupported metadata")
 	ErrInspectionCursor              = errors.New("codex inspection cursor is invalid or stale")
-	ErrInspectionNeedsAccount        = errors.New("codex usage inspection needs an existing ChatGPT account")
+	ErrInspectionNeedsAccount        = errors.New("codex inspection needs an existing ChatGPT account")
 	ErrInspectionShutdownUnconfirmed = errors.New("codex inspection child termination could not be confirmed")
 )
 
 // Supported reports whether a section has a bounded native read projection.
 func (s InspectionSection) Supported() bool {
 	switch s {
-	case InspectModels, InspectAccount, InspectUsage, InspectSkills, InspectSkillChoices, InspectMCP, InspectPlugins,
+	case InspectModels, InspectModelProvider, InspectConfigRequirements, InspectPermissionProfiles,
+		InspectWindowsReadiness, InspectFeatureFlags, InspectHooks,
+		InspectAccount, InspectUsage, InspectAccountTokens, InspectWorkspaceMessages, InspectThreadGoal,
+		InspectSkills, InspectSkillChoices, InspectSkillSettings, InspectMCP, InspectMCPStatus, InspectMCPResources, InspectPlugins,
 		InspectThreads, InspectArchivedThreads, InspectThreadMessages, InspectForkPoints,
 		InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages, InspectWorkspaceFiles:
 		return true
 	default:
 		return false
 	}
+}
+
+func (s InspectionSection) inheritsFeature(feature string) bool {
+	return (s == InspectThreadGoal && feature == "goals") ||
+		(s == InspectHooks && feature == "hooks")
 }
 
 func (s InspectionSection) supportsPages() bool {
@@ -101,7 +121,7 @@ func (request InspectionRequest) Validate() error {
 		if request.Thread != "" || strings.TrimSpace(request.Search) == "" {
 			return errInspectionResponse
 		}
-	case InspectThreadMessages, InspectForkPoints:
+	case InspectThreadMessages, InspectForkPoints, InspectThreadGoal:
 		if !validID(request.Thread) || request.Search != "" {
 			return errInspectionResponse
 		}
@@ -174,7 +194,9 @@ func InspectPageWithRequest(parent context.Context,
 	ctx, cancel := context.WithTimeout(parent, inspectionDeadline)
 	defer cancel()
 
-	supervisor, err := newInspectionSupervisor(inspectionLauncher(executable), nil)
+	launcher := inspectionLauncher(executable)
+	launcher.inspectSection = request.Section
+	supervisor, err := newInspectionSupervisor(launcher, nil)
 	if err != nil {
 		return InspectionPage{}, err
 	}
@@ -196,7 +218,11 @@ func inspectionLauncher(executable string) HostLauncher {
 	return HostLauncher{Executable: executable, Args: []string{"app-server", "--stdio"}, StableWire: true, inspectionOnly: true}
 }
 
-func newInspectionSupervisor(launcher Launcher, action *threadActionObservation) (*Supervisor, error) {
+type inspectionObserver interface {
+	handleNotification(string, json.RawMessage) DisconnectReason
+}
+
+func newInspectionSupervisor(launcher Launcher, action inspectionObserver) (*Supervisor, error) {
 	deadlines := Deadlines{Startup: 3 * time.Second, Request: 4 * time.Second, Liveness: inspectionDeadline, Shutdown: time.Second, Kill: time.Second}
 	initialization := InitializationConfig{
 		SchemaVersion: "v2", RequiredCapabilities: []string{"stableV2"}, ClientName: "dockpipe-agents", ClientVersion: "0.1.0",
@@ -243,7 +269,9 @@ func inspectionNotifications() func(string, json.RawMessage) DisconnectReason {
 
 func inspectionPassiveNotice(method string, raw json.RawMessage) DisconnectReason {
 	switch method {
-	case "configWarning", "account/updated", "account/rateLimits/updated", skillsChangedNotification:
+	case "configWarning", "deprecationNotice", skillsChangedNotification:
+		return validateConfigurationNotice(method, raw)
+	case "account/updated", "account/rateLimits/updated":
 		if json.Valid(raw) {
 			return ""
 		}
@@ -266,6 +294,9 @@ func (s *Supervisor) inspect(ctx context.Context,
 	switch request.Section {
 	case InspectThreads, InspectArchivedThreads, InspectSearchThreads, InspectSearchArchivedThreads:
 		return s.inspectThreadList(ctx, client, workspace, request, cursor)
+	case InspectThreadGoal:
+		options, err := s.inspectThreadGoal(ctx, client, workspace, request.Thread)
+		return InspectionPage{Options: options}, err
 	case InspectForkPoints:
 		raw, err := s.readInspectionThreadHistory(ctx, client, workspace, request.Thread)
 		if err != nil {
@@ -288,13 +319,54 @@ func (s *Supervisor) inspect(ctx context.Context,
 
 func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient, workspace string, section InspectionSection) ([]InspectionOption, error) {
 	switch section {
+	case InspectHooks:
+		result, err := s.lifecycleRequest(ctx, client, "hooks/list", map[string]any{"cwds": []string{workspace}})
+		if err != nil {
+			return nil, err
+		}
+		return projectHooks(result, workspace)
+	case InspectFeatureFlags:
+		result, err := s.lifecycleRequest(ctx, client, "experimentalFeature/list", map[string]any{
+			"limit": maxFeatureFlags,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return projectFeatureFlags(result)
+	case InspectWindowsReadiness:
+		result, err := s.lifecycleRequest(ctx, client, "windowsSandbox/readiness", nil)
+		if err != nil {
+			return nil, err
+		}
+		return projectWindowsReadiness(result)
+	case InspectPermissionProfiles:
+		result, err := s.lifecycleRequest(ctx, client, "permissionProfile/list", map[string]any{
+			"cwd":   workspace,
+			"limit": maxInspectionRows,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return projectPermissionProfiles(result)
+	case InspectConfigRequirements:
+		result, err := s.lifecycleRequest(ctx, client, "configRequirements/read", nil)
+		if err != nil {
+			return nil, err
+		}
+		return projectConfigRequirements(result)
+	case InspectModelProvider:
+		result, err := s.lifecycleRequest(ctx, client, "modelProvider/capabilities/read", map[string]any{})
+		if err != nil {
+			return nil, err
+		}
+		return projectModelProviderCapabilities(result)
 	case InspectModels:
 		result, err := s.lifecycleRequest(ctx, client, "model/list", map[string]any{"limit": maxInspectionRows, "includeHidden": false})
 		if err != nil {
 			return nil, err
 		}
 		return projectInspectionModels(result)
-	case InspectAccount, InspectUsage:
+	case InspectAccount, InspectUsage, InspectAccountTokens, InspectWorkspaceMessages:
 		account, err := s.inspectAccount(ctx, client)
 		if err != nil {
 			return nil, err
@@ -304,6 +376,20 @@ func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient
 		}
 		if account.Type != "chatgpt" {
 			return nil, ErrInspectionNeedsAccount
+		}
+		if section == InspectWorkspaceMessages {
+			result, err := s.lifecycleRequest(ctx, client, "account/workspaceMessages/read", nil)
+			if err != nil {
+				return nil, err
+			}
+			return projectWorkspaceMessages(result)
+		}
+		if section == InspectAccountTokens {
+			result, err := s.lifecycleRequest(ctx, client, "account/usage/read", nil)
+			if err != nil {
+				return nil, err
+			}
+			return projectAccountTokens(result)
 		}
 		result, err := s.lifecycleRequest(ctx, client, "account/rateLimits/read", map[string]any{})
 		if err != nil {
@@ -316,6 +402,16 @@ func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient
 			return nil, err
 		}
 		return projectInspectionSkills(result, workspace)
+	case InspectSkillSettings:
+		settings, err := s.currentSkillSettings(ctx, client, workspace)
+		if err != nil {
+			return nil, err
+		}
+		options := make([]InspectionOption, 0, len(settings))
+		for _, setting := range settings {
+			options = append(options, setting.option())
+		}
+		return options, nil
 	case InspectSkillChoices:
 		skills, err := s.currentSkillChoices(ctx, client, workspace)
 		if err != nil {
@@ -326,6 +422,22 @@ func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient
 			options = append(options, InspectionOption{ID: skill.id, Text: skill.input.Name})
 		}
 		return options, nil
+	case InspectMCPStatus, InspectMCPResources:
+		detail := "toolsAndAuthOnly"
+		if section == InspectMCPResources {
+			detail = "full"
+		}
+		result, err := s.lifecycleRequest(ctx, client, "mcpServerStatus/list", map[string]any{
+			"limit":  maxInspectionRows,
+			"detail": detail,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if section == InspectMCPResources {
+			return projectMCPInventory(result, true)
+		}
+		return projectMCPStatus(result)
 	case InspectMCP, InspectPlugins:
 		result, err := s.lifecycleRequest(ctx, client, "config/read", map[string]any{"cwd": workspace, "includeLayers": false})
 		if err != nil {
