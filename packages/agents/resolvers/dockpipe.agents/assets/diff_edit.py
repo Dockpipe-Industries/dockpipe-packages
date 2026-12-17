@@ -221,7 +221,7 @@ def _matches_block(source, position, block):
     return end <= len(source) and source[position:end] == block
 
 
-def _single_hunk(lines, source, number):
+def _single_hunk(lines, source, number, reverse):
     """Validate the whole section and locate one change without fuzzy matching."""
     selected = None
     old_end = 0
@@ -235,6 +235,9 @@ def _single_hunk(lines, source, number):
         new_end = destination + len(after)
         position = start + offset
         if index == number:
+            expected = after if reverse else before
+            if offset and _matches_block(source, start, expected) and _matches_block(source, position, expected):
+                raise ValueError("The hunk matches both positions. Review the complete file.")
             selected = position, before, position, after, display
         elif index < number and len(before) != len(after):
             # An earlier edit may already be applied. Only shift the target
@@ -285,7 +288,7 @@ def plan_edit(section, content, reverse, *, hunk=None):
         "+++ /dev/null" if action == "delete" else f"+++ b/{destination_path or path}",
     ]
     cursor = 0
-    changes = _hunks(lines) if hunk is None else [_single_hunk(lines, source, hunk)]
+    changes = _hunks(lines) if hunk is None else [_single_hunk(lines, source, hunk, reverse)]
     for start, before, destination, after, display in changes:
         if reverse:
             start, destination = destination, start

@@ -239,6 +239,24 @@ class ActivityPreviewTests(unittest.TestCase):
         self.assertTrue(dialog.apply_file.isHidden())
         self.assertTrue(dialog.revert_file.isHidden())
 
+    def test_move_hunk_is_quote_only(self):
+        from test_diff_edit import MOVE_EDIT
+
+        messages = [{
+            "role": "tool", "provider": "codex", "text": "Diff update\n" + MOVE_EDIT,
+            "read_only": False, "run": "fixture",
+        }]
+        dialog = ActivityPreviewDialog(activity_previews(messages, {}), None, edit_file=self.fail)
+        self.addCleanup(dialog.close)
+        dialog.passages.setCurrentIndex(1)
+        dialog.passages.activated.emit(1)
+        self.assertTrue(dialog.quote_button.isEnabled())
+        self.assertTrue(dialog.apply_file.isHidden())
+        self.assertTrue(dialog.revert_file.isHidden())
+        dialog.files.setCurrentIndex(1)
+        dialog.files.activated.emit(1)
+        self.assertFalse(dialog.apply_file.isHidden())
+
     def test_hunk_edit_tracks_file_and_resets_on_manual_selection(self):
         body = (
             "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+b\n"
