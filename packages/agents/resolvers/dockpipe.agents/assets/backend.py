@@ -1,5 +1,6 @@
 """Conversation routing, supervised turns and explicit delegation."""
 
+from collections import deque
 from concurrent.futures import Future
 from copy import deepcopy
 from dataclasses import dataclass
@@ -420,6 +421,7 @@ class Backend(History):
         self.providers = providers
         self._setup_check = threading.Lock()
         self.turns = {}
+        self._limited_runs = deque(maxlen=100)
         self._reaping_turns = {}
         # Stop must reach processes while history I/O holds self.lock. This
         # registry never performs database work or invokes a Turn under its lock.
@@ -981,6 +983,8 @@ class Backend(History):
             conversations, runs = self.snapshot_rows()
             for run in runs:
                 self._include_request(run)
+                if self.owner and run["id"] in self._limited_runs:
+                    run["rate_limit_reached"] = True
             pinned = {row[0] for row in self.db.execute(
                 "SELECT DISTINCT conversation FROM threads WHERE provider='codex'"
             )}
@@ -1023,13 +1027,14 @@ class Backend(History):
                 "runs": runs,
             }
 
-    def create(self):
+    def create(self, *, draft=""):
+        validate_text(draft)
         with self.lock, self.db:
             cid = uuid.uuid4().hex
             self.db.execute("""
-                INSERT INTO conversations (id,title,updated,lead)
-                VALUES (?,?,?,?)
-            """, (cid, "New conversation", time.time(), self._default()))
+                INSERT INTO conversations (id,title,updated,lead,draft)
+                VALUES (?,?,?,?,?)
+            """, (cid, "New conversation", time.time(), self._default(), draft))
             return cid
 
     def _pending_fork_provider(self, cid):
@@ -1416,6 +1421,8 @@ class Backend(History):
                 if provider.id == chat["lead"] and model:
                     chosen = model
                 request = self._request(chat, provider, prompt, chosen, read_only=broadcast or read_only)
+                if not has_skill and "rate_limit_alert" in provider.capabilities:
+                    request["rate_limit_alert"] = True
                 if provider.id == capture_output_from:
                     request["terminal_output"] = True
                 if not has_images and not has_skill and not request["read_only"] and not preserve_draft:
@@ -1991,6 +1998,12 @@ class Backend(History):
                 return
 
             run = self.run(rid)
+            if kind == "rate_limit_reached":
+                if not self.turns[rid].request.get("rate_limit_alert"):
+                    raise ValueError("Unexpected rate limit alert.")
+                if self.owner and rid not in self._limited_runs:
+                    self._limited_runs.append(rid)
+                return
             if kind == "done":
                 status = event["status"]
                 turn = self.turns[rid]
@@ -2086,10 +2099,11 @@ class Backend(History):
                 # details become unknown instead of retaining an earlier value.
                 self.db.execute("""
                     UPDATE runs SET input=?, output=?, cached_input=?,
-                        reasoning_output=?, cost_usd_micros=?, run_tokens=? WHERE id=?
+                        reasoning_output=?, cost_usd_micros=?, run_tokens=?, context_window=? WHERE id=?
                 """, (
                     event["input"], event["output"], event.get("cached_input"),
-                    event.get("reasoning_output"), event.get("cost_usd_micros"), event.get("run_tokens"), rid,
+                    event.get("reasoning_output"), event.get("cost_usd_micros"), event.get("run_tokens"),
+                    event.get("context_window"), rid,
                 ))
             elif kind in ("approval", "question"):
                 seen = self.seen_decisions.setdefault(rid, {})
@@ -2366,6 +2380,7 @@ class Backend(History):
             self._closing = True
             self.owner = False
             self._terminal = TerminalOutput()
+            self._limited_runs.clear()
             inspections = list(self.inspections.items())
             for future, turn in inspections:
                 future.cancel()

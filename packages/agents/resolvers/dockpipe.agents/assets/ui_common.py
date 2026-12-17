@@ -104,12 +104,29 @@ def usage_subset_label(run):
     return " · ".join(parts)
 
 
+def context_window_label(run):
+    """Compare the latest reported input with its model window."""
+    window = run.get("context_window")
+    count = run.get("input")
+    if type(window) is not int or window <= 0 or type(count) is not int or count < 0:
+        return ""
+    if count > window:
+        return f"Last input exceeded the reported {window:,}-token context window"
+    percent = count * 100 // window
+    share = "<1%" if count and not percent else f"{percent}%"
+    return f"Last input · {share} of {window:,}-token context window"
+
+
 def usage_tooltip(run):
     """Explain the scope of the latest reported usage without estimating cost."""
     parts = [usage_label(run)]
     subsets = usage_subset_label(run)
     if subsets:
         parts.append(subsets)
+    window = context_window_label(run)
+    if window:
+        parts.append(window)
+        parts.append("Compaction and subsequent updates can change the space available for the next call.")
     parts.append("Latest provider-reported counters. Included subsets are not additional tokens.")
     return "\n".join(parts)
 

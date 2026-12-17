@@ -124,7 +124,7 @@ class FakeBackend:
                 return copy.deepcopy(run)
         raise ValueError("Run was deleted.")
 
-    def create(self):
+    def create(self, *, draft=""):
         conversation_id = "chat-" + str(len(self.state["conversations"]) + 1)
         self.state["conversations"].append({
             "id": conversation_id,
@@ -134,7 +134,7 @@ class FakeBackend:
             "reasoning": {},
             "archived": False,
             "both": False,
-            "draft": "",
+            "draft": draft,
             "updated": 0,
         })
         return conversation_id
@@ -499,6 +499,135 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("Peer provider did not start", chat.flash.text())
         self.assertTrue(chat._save_draft())
         self.assertEqual(self.backend.state["conversations"][0]["draft"], "")
+
+    def test_setup_text_does_not_push_the_composer_out_of_a_compact_chat(self):
+        identity = self.backend.create()
+        chat = self.show_view("chat", identity)
+        chat.resize(966, 489)
+        chat.setup.setText("This conversation keeps the selected model and effort.")
+        chat.setup.show()
+        self.app.processEvents()
+        self.assertEqual(chat.chat_scroll.verticalScrollBar().maximum(), 0)
+        composer_bottom = chat.composer.mapTo(chat, chat.composer.rect().bottomRight()).y()
+        self.assertLess(composer_bottom, chat.send.mapTo(chat, chat.send.rect().topLeft()).y())
+
+    def test_embedded_approval_keeps_actions_separate_and_stop_visible(self):
+        identity = self.backend.create()
+        self.backend.add_run(identity, status="approval", approval_id="request")
+        chat = self.show_view("chat", identity)
+        panel = chat.run_panel
+        for height in (489, 380):
+            chat.resize(966, height)
+            self.app.processEvents()
+            self.assertEqual(chat.height(), height)
+            self.assertTrue(panel.review.isVisible())
+            self.assertLess(panel.runs.geometry().bottom(), panel.details.geometry().top())
+            self.assertLess(panel.details.geometry().bottom(), panel.review.geometry().top())
+            self.assertTrue(chat.stop.isVisible())
+            self.assertLess(chat.stop.mapTo(chat, chat.stop.rect().bottomRight()).y(), height)
+
+        scroll = chat.chat_scroll.verticalScrollBar()
+        self.assertGreater(scroll.maximum(), 0)
+        stop_position = chat.stop.mapTo(chat, chat.stop.rect().topLeft())
+        scroll.setValue(scroll.maximum())
+        self.app.processEvents()
+        self.assertEqual(chat.stop.mapTo(chat, chat.stop.rect().topLeft()), stop_position)
+        self.assertLess(chat.composer.mapTo(chat, chat.composer.rect().bottomRight()).y(), stop_position.y())
+
+    def test_compact_transcript_follows_replies_across_composer_resizes(self):
+        from ui_transcript import Transcript
+
+        transcript = Transcript()
+        self.addCleanup(transcript.close)
+        transcript.resize(600, 400)
+        transcript.show()
+        history = [
+            {"role": "user", "text": "Question"},
+            {"role": "assistant", "text": "First answer"},
+        ]
+        transcript.update_messages("chat", history, {}, set())
+        self.app.processEvents()
+        scroll = transcript.verticalScrollBar()
+        self.assertEqual(scroll.maximum(), 0)
+
+        transcript.resize(600, 65)
+        self.app.processEvents()
+        self.assertGreater(scroll.maximum(), 12)
+        self.assertEqual(scroll.value(), scroll.maximum())
+
+        history.append({"role": "user", "text": "Follow up"})
+        transcript.update_messages("chat", history, {}, set())
+        self.app.processEvents()
+        self.assertEqual(scroll.value(), scroll.maximum())
+
+        scroll.setValue(5)
+        transcript.resize(600, 55)
+        self.app.processEvents()
+        history.append({"role": "assistant", "text": "New reply"})
+        transcript.update_messages("chat", history, {}, set())
+        self.app.processEvents()
+        self.assertEqual(scroll.value(), 5)
+
+    def test_stream_pauses_for_selection_until_jump_to_latest(self):
+        conversation_id = self.backend.create()
+        message = {"role": "assistant", "text": "First line\n" * 40 + "Keep reading"}
+        self.backend.history[conversation_id] = [message]
+        chat = self.show_view("chat", conversation_id)
+        transcript = chat.transcript
+        chat.transcript_search.open_search()
+        chat.transcript_search.query.setText("Keep reading")
+        self.app.processEvents()
+        scroll = transcript.verticalScrollBar()
+        scroll.setValue(scroll.maximum())
+        start = scroll.value()
+
+        message["text"] += "\nNew line" * 40
+        chat.refresh()
+        self.app.processEvents()
+        self.assertGreater(scroll.maximum(), start)
+        self.assertEqual(scroll.value(), start)
+        self.assertEqual(transcript.textCursor().selectedText(), "Keep reading")
+
+        modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
+        QTest.keyClick(chat.transcript_search.query, Qt.Key.Key_End, modifiers)
+        self.app.processEvents()
+        self.assertFalse(transcript.textCursor().hasSelection())
+        self.assertEqual(scroll.value(), scroll.maximum())
+        self.assertEqual(chat.transcript_search.query.text(), "Keep reading")
+
+        message["text"] += "\nMore" * 40
+        chat.refresh()
+        self.app.processEvents()
+        self.assertEqual(scroll.value(), scroll.maximum())
+        chat.transcript_search.find_next()
+        self.assertEqual(transcript.textCursor().selectedText(), "Keep reading")
+        self.assertLess(scroll.value(), scroll.maximum())
+
+    def test_jump_to_latest_from_composer_preserves_draft(self):
+        conversation_id = self.backend.create()
+        message = {"role": "assistant", "text": "Read this"}
+        self.backend.history[conversation_id] = [message]
+        chat = self.show_view("chat", conversation_id)
+        transcript = chat.transcript
+        transcript.selectAll()
+        selected = transcript.textCursor().selectedText()
+        message["text"] += "\nMore" * 100
+        chat.refresh()
+        self.app.processEvents()
+        scroll = transcript.verticalScrollBar()
+        self.assertEqual(scroll.value(), 0)
+        self.assertGreater(scroll.maximum(), 0)
+        self.assertEqual(transcript.textCursor().selectedText(), selected)
+
+        chat.composer.setPlainText("Unsent reply")
+        chat.composer.setFocus()
+        modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
+        QTest.keyClick(chat.composer, Qt.Key.Key_End, modifiers)
+        self.app.processEvents()
+        self.assertEqual(scroll.value(), scroll.maximum())
+        self.assertTrue(transcript.hasFocus())
+        self.assertEqual(chat.composer.toPlainText(), "Unsent reply")
+        self.assertEqual(self.backend.calls, [])
 
     def test_stream_updates_preserve_scrolled_position(self):
         conversation_id = self.backend.create()
@@ -1923,6 +2052,146 @@ class AgentsSurfaceTests(unittest.TestCase):
             self.assertTrue(chat._confirm("Title", "Confirm?", "Confirm"))
         dialog.clickedButton.assert_called_once()
         dialog.deleteLater.assert_called_once()
+
+    def test_recover_prompt_copies_only_reviewed_text_into_a_fresh_chat(self):
+        source = self.backend.create()
+        self.backend.edit(source, lead="peer", both=True, draft="Unsent changes")
+        self.backend.history[source] = [
+            {"role": "user", "source": "prompt", "text": "Review\u00a0these notes"},
+            {"role": "user", "source": "worker", "text": "Worker only"},
+        ]
+        chat = self.show_view("chat", source)
+        with patch("ui_main.confirm_text", return_value=False):
+            chat.copy_prompt.trigger()
+        self.assertEqual(chat.conversation_id, source)
+        with patch("ui_main.confirm_text", return_value=True) as reviewed:
+            chat.copy_prompt.trigger()
+        self.assertEqual(reviewed.call_args.args[3], "Review\u00a0these notes")
+        self.assertIn("default lead", reviewed.call_args.args[2])
+        self.assertNotEqual(chat.conversation_id, source)
+        original, copied = self.backend.state["conversations"]
+        self.assertEqual(original["draft"], "Unsent changes")
+        self.assertEqual(copied["lead"], "fake")
+        self.assertFalse(copied["both"])
+        self.assertEqual(chat.composer.draft_text(), "Review\u00a0these notes")
+        self.assertFalse(self.backend.messages(chat.conversation_id))
+        self.assertFalse(self.backend.calls)
+
+    def test_recover_prompt_rechecks_the_source_after_review(self):
+        source = self.backend.create()
+        self.backend.history[source] = [{"role": "user", "text": "First"}]
+        chat = self.show_view("chat", source)
+
+        def change_prompt(*args):
+            self.backend.history[source].append({"role": "user", "text": "Changed"})
+            return True
+
+        with patch("ui_main.confirm_text", side_effect=change_prompt):
+            chat.copy_prompt.trigger()
+        self.assertEqual(chat.conversation_id, source)
+        self.assertEqual(len(self.backend.state["conversations"]), 1)
+        self.assertIn("changed", chat.flash.text())
+        self.assertFalse(self.backend.calls)
+
+    def test_new_draft_validates_before_creating_any_chat(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            backend = Backend(workspace, root / "state", {})
+            try:
+                with self.assertRaises(ValueError):
+                    backend.create(draft="é" * 50001)
+                self.assertFalse(backend.snapshot()["conversations"])
+                identity = backend.create(draft="Saved with chat")
+                self.assertEqual(backend.conversation(identity)["draft"], "Saved with chat")
+                self.assertFalse(backend.snapshot()["runs"])
+            finally:
+                backend.close()
+
+    def test_prompt_recovery_stops_when_snapshot_cannot_be_verified(self):
+        source = self.backend.create()
+        self.backend.history[source] = [{"role": "user", "text": "Earlier request"}]
+        chat = self.show_view("chat", source)
+        with patch.object(self.backend, "snapshot", side_effect=ValueError("History busy")):
+            with patch("ui_main.confirm_text", return_value=True):
+                chat.copy_prompt.trigger()
+            self.assertEqual(len(self.backend.state["conversations"]), 1)
+            chat.retry.trigger()
+            self.assertEqual(chat.composer.draft_text(), "")
+            self.assertIn("History busy", chat.flash.text())
+        self.assertFalse(self.backend.calls)
+
+    def test_restore_checks_for_changed_draft_after_replace_confirmation(self):
+        source = self.backend.create()
+        self.backend.edit(source, draft="Before review")
+        self.backend.history[source] = [{"role": "user", "text": "Earlier request"}]
+        chat = self.show_view("chat", source)
+
+        def replace_draft(*args):
+            chat.composer.setPlainText("Keep these edits")
+            return True
+
+        with patch.object(chat, "_confirm", side_effect=replace_draft):
+            chat.retry.trigger()
+        self.assertEqual(chat.composer.draft_text(), "Keep these edits")
+        self.assertIn("changed", chat.flash.text())
+        self.assertFalse(self.backend.calls)
+
+    def test_restore_rechecks_chat_before_replacing_even_an_empty_draft(self):
+        source = self.backend.create()
+        other = self.backend.create()
+        self.backend.edit(other, draft="Other chat draft")
+        self.backend.history[source] = [{"role": "user", "text": "Earlier request"}]
+        self.backend.history[other] = [{"role": "user", "text": "Earlier request"}]
+        chat = self.show_view("chat", source)
+        self.backend.focus(other)
+        chat.retry.trigger()
+        self.assertEqual(chat.conversation_id, other)
+        self.assertEqual(chat.composer.draft_text(), "Other chat draft")
+        self.assertFalse(self.backend.calls)
+
+    def test_restore_rechecks_latest_prompt_and_active_runs(self):
+        source = self.backend.create()
+        self.backend.edit(source, draft="Keep me")
+        self.backend.history[source] = [{"role": "user", "text": "First"}]
+        chat = self.show_view("chat", source)
+
+        def change_prompt(*args):
+            self.backend.history[source].append({"role": "user", "text": "Second"})
+            return True
+
+        with patch.object(chat, "_confirm", side_effect=change_prompt):
+            chat.retry.trigger()
+        self.assertEqual(chat.composer.draft_text(), "Keep me")
+        with patch.object(chat, "_confirm", return_value=True):
+            self.backend.add_run(source)
+            chat.retry.trigger()
+        self.assertEqual(chat.composer.draft_text(), "Keep me")
+        self.assertFalse(chat.retry.isEnabled())
+        self.assertFalse(self.backend.calls)
+
+    def test_restore_requires_current_routing_and_preserves_whitespace_until_confirmed(self):
+        source = self.backend.create()
+        self.backend.edit(source, draft="   ")
+        self.backend.history[source] = [{"role": "user", "text": "Earlier request"}]
+        chat = self.show_view("chat", source)
+        with patch.object(chat, "_confirm", return_value=False) as confirm:
+            chat.retry.trigger()
+        confirm.assert_called_once()
+        self.assertEqual(chat.composer.draft_text(), "   ")
+
+        def change_lead(*args):
+            self.backend.edit(source, lead="peer")
+            return True
+
+        with patch.object(chat, "_confirm", side_effect=change_lead):
+            chat.retry.trigger()
+        self.assertEqual(chat.composer.draft_text(), "   ")
+        with patch.object(chat, "_confirm", return_value=True):
+            chat.retry.trigger()
+        self.assertEqual(chat.composer.draft_text(), "Earlier request")
+        self.assertFalse(self.backend.calls)
 
     def test_retry_restores_user_prompt_after_worker_objective(self):
         conversation_id = self.backend.create()

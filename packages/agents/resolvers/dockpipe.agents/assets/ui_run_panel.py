@@ -19,6 +19,7 @@ from ui_common import (
     provider_name,
     reported_cost_label,
     status_label,
+    context_window_label,
     usage_label,
     usage_subset_label,
     usage_tooltip,
@@ -72,7 +73,7 @@ class RunPanel(QWidget):
         layout.addWidget(self.details)
         self.token_details = plain_label("", "muted")
         self.token_details.setWordWrap(True)
-        self.token_details.setAccessibleName("Included token usage")
+        self.token_details.setAccessibleName("Token details and context window")
         layout.addWidget(self.token_details)
 
         actions = QHBoxLayout()
@@ -186,12 +187,14 @@ class RunPanel(QWidget):
             details = self.details.fontMetrics().elidedText(objective, Qt.TextElideMode.ElideRight, self.width())
         else:
             details = ""
+        if run.get("rate_limit_reached"):
+            details = (details + " Provider reported an account limit.").strip()
         self.details.setText(details)
         self.details.setVisible(bool(details))
-        subsets = usage_subset_label(run)
-        self.token_details.setText(subsets)
+        token_details = "\n".join(filter(None, (usage_subset_label(run), context_window_label(run))))
+        self.token_details.setText(token_details)
         self.token_details.setToolTip(usage_tooltip(run))
-        self.token_details.setVisible(bool(subsets))
+        self.token_details.setVisible(bool(token_details))
 
     def suspend_requests(self):
         """Prevent decisions when a live snapshot cannot be verified."""

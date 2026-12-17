@@ -41,6 +41,8 @@ func TestInspectProjectsOnlyAllowedMetadata(t *testing.T) {
 			"Rate limit reached",
 			"Primary window (300 min) · 0% remaining · Reset 2030-01-01 00:00:00 UTC",
 			"Secondary window · 9% remaining",
+			"Additional quota 1 · Rate limit reached",
+			"Additional quota 1 · Primary window · 2% remaining",
 		}},
 		{section: "skills", labels: []string{"Fixture Skill · Enabled", qualifiedSkillName + " · Enabled"}},
 		{section: "mcp", labels: []string{"-fixture-server · Enabled", "_fixture-unavailable · Disabled"}},
@@ -364,12 +366,24 @@ func fakeInspectionReply(request fakeRequest, mode, privateMarker string) (any, 
 			},
 		}, nil
 	case "account/rateLimits/read":
-		return map[string]any{"rateLimits": map[string]any{
+		standard := map[string]any{
 			"limitName":            privateMarker,
 			"rateLimitReachedType": "rate_limit_reached",
 			"primary":              map[string]int{"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1893456000},
 			"secondary":            map[string]int{"usedPercent": 91},
-		}}, nil
+		}
+		return map[string]any{
+			"rateLimits": standard,
+			"rateLimitsByLimitId": map[string]any{
+				"codex": standard,
+				privateMarker: map[string]any{
+					"limitId":              privateMarker,
+					"limitName":            privateMarker,
+					"rateLimitReachedType": "rate_limit_reached",
+					"primary":              map[string]int{"usedPercent": 98},
+				},
+			},
+		}, nil
 	case "skills/list":
 		if mode == "skill_choices" {
 			return fixtureSkillReply(request)

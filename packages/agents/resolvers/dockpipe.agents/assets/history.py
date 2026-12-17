@@ -92,7 +92,8 @@ class History:
                 cached_input INTEGER,
                 reasoning_output INTEGER,
                 cost_usd_micros INTEGER,
-                run_tokens INTEGER
+                run_tokens INTEGER,
+                context_window INTEGER
             );
             CREATE TABLE IF NOT EXISTS pending_forks (
                 run TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
@@ -123,7 +124,7 @@ class History:
                 self.db.execute("UPDATE runs SET source='worker' WHERE parent!=''")
             if "read_only" not in columns:
                 self.db.execute("ALTER TABLE runs ADD COLUMN read_only INTEGER DEFAULT 1")
-            for field in ("cached_input", "reasoning_output", "cost_usd_micros", "run_tokens"):
+            for field in ("cached_input", "reasoning_output", "cost_usd_micros", "run_tokens", "context_window"):
                 if field not in columns:
                     # NULL preserves unknown usage in history created before
                     # providers supplied these optional details.
@@ -320,11 +321,11 @@ class History:
             (rid, role, text, rid),
         )
 
-    def search_messages(self, query, cancelled=None):
+    def search_messages(self, query, cancelled=None, *, conversation=None):
         """Find literal text in local messages, newest first, using a bounded read-only connection.
 
         The optional event lets a caller abandon the query. Results cover archived and
-        open chats. Assistant fragments are joined for matching only when they would
+        open chats unless scoped to one conversation. Assistant fragments are joined for matching only when they would
         be contiguous in that conversation's transcript.
         """
         validate_search_query(query)
@@ -344,13 +345,24 @@ class History:
             with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as search:
                 search.set_progress_handler(cancelled_or_expired, 1000)
                 search.row_factory = sqlite3.Row
-                rows = search.execute("""
-                    SELECT sequence, run, role, text, conversation, title, archived
-                    FROM messages
-                    JOIN runs ON runs.id=messages.run
-                    JOIN conversations ON conversations.id=runs.conversation
-                    ORDER BY sequence DESC LIMIT ?
-                """, (SEARCH_ROWS + 1,))
+                if conversation is None:
+                    rows = search.execute("""
+                        SELECT sequence, run, role, text, conversation, title, archived
+                        FROM messages
+                        JOIN runs ON runs.id=messages.run
+                        JOIN conversations ON conversations.id=runs.conversation
+                        ORDER BY sequence DESC LIMIT ?
+                    """, (SEARCH_ROWS + 1,))
+                else:
+                    # Apply the budget to this transcript, even if other chats are busy.
+                    rows = search.execute("""
+                        SELECT sequence, run, role, text, conversation, title, archived
+                        FROM messages INDEXED BY transcript_page
+                        CROSS JOIN runs ON runs.id=messages.run
+                        CROSS JOIN conversations ON conversations.id=runs.conversation
+                        WHERE transcript=? AND runs.conversation=messages.transcript
+                        ORDER BY sequence DESC LIMIT ?
+                    """, (conversation, SEARCH_ROWS + 1))
                 for index, row in enumerate(rows):
                     scanned += len(row["text"])
                     if index == SEARCH_ROWS or scanned > SEARCH_CHARACTERS or cancelled_or_expired():

@@ -145,14 +145,89 @@ func usageLimitNotice(reason string) string {
 
 func projectInspectionUsage(raw json.RawMessage) ([]InspectionOption, error) {
 	var response struct {
-		RateLimits json.RawMessage `json:"rateLimits"`
+		RateLimits json.RawMessage  `json:"rateLimits"`
+		Buckets    *json.RawMessage `json:"rateLimitsByLimitId"`
 	}
-	if !uniqueJSONObjectKeys(raw, "rateLimits") || json.Unmarshal(raw, &response) != nil {
+	if !uniqueJSONObjectKeys(raw, "rateLimits", "rateLimitsByLimitId") || json.Unmarshal(raw, &response) != nil {
 		return nil, errInspectionResponse
 	}
+	var primary struct {
+		ID string `json:"limitId"`
+	}
+	if json.Unmarshal(response.RateLimits, &primary) != nil {
+		return nil, errInspectionResponse
+	}
+	options, err := projectQuotaWindows(response.RateLimits)
+	if err != nil || response.Buckets == nil {
+		return options, err
+	}
+
+	// App Server keys snapshots without an explicit limit ID as "codex".
+	if primary.ID == "" {
+		primary.ID = "codex"
+	}
+	var buckets map[string]json.RawMessage
+	if !uniqueJSONObjectKeys(*response.Buckets) || json.Unmarshal(*response.Buckets, &buckets) != nil || len(buckets) > maxInspectionRows {
+		return nil, errInspectionResponse
+	}
+	keys := make([]string, 0, len(buckets))
+	for key := range buckets {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	defaultRows := options
+	number := 0
+	for _, key := range keys {
+		var bucket struct {
+			ID *string `json:"limitId"`
+		}
+		if strings.TrimSpace(key) == "" || json.Unmarshal(buckets[key], &bucket) != nil || (bucket.ID != nil && *bucket.ID != key) {
+			return nil, errInspectionResponse
+		}
+		rows, err := projectQuotaWindows(buckets[key])
+		if err != nil {
+			return nil, err
+		}
+		if key == primary.ID {
+			if !sameQuotaWindows(defaultRows, rows) {
+				return nil, errInspectionResponse
+			}
+			continue
+		}
+		if len(options)+len(rows) > maxInspectionRows {
+			return nil, errInspectionResponse
+		}
+		if len(rows) == 0 {
+			continue
+		}
+
+		// Neither provider-controlled names nor account-specific keys are display text.
+		number++
+		for _, row := range rows {
+			row.ID = fmt.Sprintf("quota-%d-%s", number, row.ID)
+			row.Text = fmt.Sprintf("Additional quota %d · %s", number, row.Text)
+			options = append(options, row)
+		}
+	}
+	return options, nil
+}
+
+func sameQuotaWindows(left, right []InspectionOption) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index, row := range left {
+		if row.ID != right[index].ID || row.Text != right[index].Text {
+			return false
+		}
+	}
+	return true
+}
+
+func projectQuotaWindows(raw json.RawMessage) ([]InspectionOption, error) {
 	var limits accountRateLimits
-	if !uniqueJSONObjectKeys(response.RateLimits, "rateLimitReachedType", "primary", "secondary") ||
-		json.Unmarshal(response.RateLimits, &limits) != nil {
+	if !uniqueJSONObjectKeys(raw, "limitId", "rateLimitReachedType", "primary", "secondary") ||
+		json.Unmarshal(raw, &limits) != nil {
 		return nil, errInspectionResponse
 	}
 	windows := []struct {

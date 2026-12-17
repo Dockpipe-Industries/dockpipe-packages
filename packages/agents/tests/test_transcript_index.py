@@ -44,6 +44,62 @@ class TranscriptIndexTests(unittest.TestCase):
         self.assertEqual(page[0]["first_sequence"], 17)
         self.assertEqual(history.messages("other"), [])
 
+    def test_upgrade_reconciles_interrupted_worker_and_preserves_legacy_writer_history(self):
+        database = self.state / "history.sqlite3"
+        # The first Agents schema had neither source and access columns on
+        # runs nor a conversation index on messages.
+        with closing(sqlite3.connect(database)) as legacy:
+            legacy.executescript("""
+                CREATE TABLE runs (
+                    id TEXT PRIMARY KEY, conversation TEXT, provider TEXT, status TEXT,
+                    parent TEXT, objective TEXT, approval_id TEXT DEFAULT '',
+                    approval_text TEXT DEFAULT '', input INTEGER, output INTEGER
+                );
+                CREATE TABLE messages (
+                    sequence INTEGER PRIMARY KEY, run TEXT, role TEXT, text TEXT
+                );
+                CREATE TABLE preferences (key TEXT PRIMARY KEY, value TEXT);
+                INSERT INTO runs VALUES ('lead','chat','codex','success','','request','','',20,7);
+                INSERT INTO runs VALUES (
+                    'child','chat','claude','approval','lead','review','old-request','pending',NULL,NULL
+                );
+                INSERT INTO messages VALUES (1,'lead','assistant','Original ca');
+                INSERT INTO messages VALUES (2,'lead','assistant','fé');
+                INSERT INTO preferences VALUES ('focus','chat:child');
+            """)
+
+        observer = History(self.state, owner=False)
+        with closing(observer.db):
+            self.assertEqual(observer.run("child")["status"], "approval")
+            self.assertEqual(observer.preference("focus"), "chat:child")
+
+        owner = History(self.state, owner=True)
+        with closing(owner.db):
+            lead = owner.run("lead")
+            self.assertEqual((lead["source"], lead["read_only"]), ("legacy", 1))
+            self.assertEqual((lead["input"], lead["output"]), (20, 7))
+            self.assertIsNone(lead["run_tokens"])
+            child = owner.run("child")
+            self.assertEqual((child["parent"], child["source"]), ("lead", "worker"))
+            self.assertEqual(child["status"], "unknown")
+            self.assertEqual((child["approval_id"], child["approval_text"]), ("", ""))
+            self.assertEqual(owner.take_focus(), ("chat", "child"))
+            with owner.db:
+                owner.append("lead", "tool", "Newer entry")
+
+        with closing(sqlite3.connect(database)) as legacy, legacy:
+            legacy.execute("INSERT INTO messages (run,role,text) VALUES ('lead','tool','Older writer')")
+
+        reopened = History(self.state, owner=True)
+        with closing(reopened.db):
+            self.assertEqual(reopened.take_focus(), "")
+            self.assertEqual(reopened.run("child")["status"], "unknown")
+            self.assertEqual(
+                [row["text"] for row in reopened.messages("chat")],
+                ["Original café", "Newer entry", "Older writer"],
+            )
+            self.assertEqual(reopened.db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
     def test_refresh_and_deep_cursor_seek_without_sorting_the_conversation(self):
         history = History(self.state, owner=False)
         self.addCleanup(history.db.close)

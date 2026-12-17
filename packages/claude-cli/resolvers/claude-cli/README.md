@@ -38,7 +38,13 @@ Signals also cancel. No approval or arbitrary command operation is accepted.
 
 Output consists of `thread`, `delta`, `tool`, `usage` and exactly one final `done`
 event with `success`, `failure`, `cancelled` or `unknown` status. Tool events carry
-the tool name, excluding inputs and outputs. The final Claude result reports
+a short tool name and exclude inputs and outputs. For up to 512 distinct
+calls per turn, Agents pairs a request and its first result by parent and
+call ID. Explicit error flags give Failed or Completed. A result without a
+boolean flag gives Result received. Untracked requests show only the name.
+Tool failures are separate from the final turn status.
+
+The final Claude result reports
 [three input categories](https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
 The adapter adds `cache_read_input_tokens` and `cache_creation_input_tokens`
 when present to `input_tokens`. It exposes cache reads as a `cached_input`

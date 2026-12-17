@@ -92,6 +92,7 @@ class CatalogTests(unittest.TestCase):
                 self.assertIn("model_provider_capabilities", provider.capabilities)
                 self.assertIn("config_requirements", provider.capabilities)
                 self.assertIn("permission_profiles", provider.capabilities)
+                self.assertIn("rate_limit_alert", provider.capabilities)
                 self.assertIn("feature_flags", provider.capabilities)
                 self.assertTrue({"image", "images"}.issubset(provider.capabilities))
             elif name == "claude-cli":
@@ -103,6 +104,7 @@ class CatalogTests(unittest.TestCase):
                 self.assertNotIn("model_provider_capabilities", provider.capabilities)
                 self.assertNotIn("config_requirements", provider.capabilities)
                 self.assertNotIn("permission_profiles", provider.capabilities)
+                self.assertNotIn("rate_limit_alert", provider.capabilities)
                 self.assertNotIn("feature_flags", provider.capabilities)
                 self.assertNotIn("images", provider.capabilities)
 

@@ -234,7 +234,7 @@ func TestBridgeRecoversStagedSuccessorAndRechecksNativeIdle(t *testing.T) {
 	initial.Prompt = "terminal preview"
 	noControl := func(outputMessage) (*inputMessage, bool) { return nil, false }
 	first := scriptedTurn(t, initial, noControl)
-	checkEvents(t, first, "success", "thread", "tool", "tool", "done")
+	checkEvents(t, first, "success", "thread", "tool", "tool", "tool", "tool", "done")
 	start.Thread = first[0].Thread
 	path := claimPath(state, workspace, start.Thread)
 	prior, err := readIdle(path)

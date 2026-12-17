@@ -159,8 +159,10 @@ class Composer(QPlainTextEdit):
 
     def add_context(self):
         """Let the user review pasted context before adding it to the draft."""
+        self.cancel_attachment()
+        revision = self._attachment_revision
         contents = request_context(self)
-        if contents and contents.strip():
+        if self._attachment_current(revision) and contents and contents.strip():
             self._insert_context("Context", contents)
 
     def draft_text(self):

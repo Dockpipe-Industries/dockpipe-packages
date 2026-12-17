@@ -113,6 +113,9 @@ func (g *lifecycleSlot) Unlock() {
 type lifecycleState struct {
 	threadID               string
 	lastFinishedTurn       string
+	goalProgressTurn       string
+	goalProgressStatus     string
+	compactionNoticeTurn   string
 	copiedUsageTurns       map[string]bool
 	turnID                 string
 	itemID                 string

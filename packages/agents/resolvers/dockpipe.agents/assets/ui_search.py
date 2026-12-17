@@ -21,9 +21,17 @@ from ui_common import BACKEND_ERRORS, plain_label
 class WorkspaceSearch(QDialog):
     """Show one bounded local result set and open an explicitly chosen match."""
 
-    def __init__(self, parent, search, open_hit):
+    def __init__(self, parent, search, open_hit, *, conversation=None):
         super().__init__(parent)
-        self.setWindowTitle("Search workspace messages")
+        self._conversation = conversation
+        if conversation is None:
+            self.setWindowTitle("Search workspace messages")
+            description = "Search stored messages in open and archived chats."
+            query_label = "Text to find in workspace messages"
+        else:
+            self.setWindowTitle("Search this chat")
+            description = "Search saved messages in this chat, including earlier pages."
+            query_label = "Text to find in this chat"
         self.resize(710, 460)
         self._search = search
         self._open_hit = open_hit
@@ -33,11 +41,11 @@ class WorkspaceSearch(QDialog):
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agents-history")
 
         layout = QVBoxLayout(self)
-        layout.addWidget(plain_label("Search stored messages in open and archived chats.", "muted"))
+        layout.addWidget(plain_label(description, "muted"))
 
         search_controls = QHBoxLayout()
         self.query = QLineEdit()
-        self.query.setAccessibleName("Text to find in workspace messages")
+        self.query.setAccessibleName(query_label)
         self.query.setPlaceholderText("Text to find")
         self.query.setClearButtonEnabled(True)
         self.query.textChanged.connect(self._clear_results)
@@ -109,7 +117,12 @@ class WorkspaceSearch(QDialog):
         self.status.setText("Searching local messages…")
         self.search_button.setEnabled(False)
         self._cancelled = Event()
-        self._pending = self._executor.submit(self._search, query, self._cancelled)
+        if self._conversation is None:
+            self._pending = self._executor.submit(self._search, query, self._cancelled)
+        else:
+            self._pending = self._executor.submit(
+                self._search, query, self._cancelled, conversation=self._conversation,
+            )
         self._timer.start()
 
     def _collect_results(self):

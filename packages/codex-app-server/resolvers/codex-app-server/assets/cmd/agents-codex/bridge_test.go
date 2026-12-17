@@ -158,6 +158,113 @@ func checkEvents(t *testing.T, messages []outputMessage, status string, types ..
 	}
 }
 
+// The protocol reader can publish completion before the control loop
+// delivers its local receipt. Verify both, without imposing a race on them.
+func checkApprovedTool(t *testing.T, messages []outputMessage, label string) []outputMessage {
+	t.Helper()
+	if len(messages) < 6 || messages[len(messages)-1].Type != "done" {
+		t.Fatalf("missing tool activity: %+v", messages)
+	}
+	index := len(messages) - 2
+	if messages[index].Type == "decision_received" {
+		index--
+	}
+	if messages[index].Type != "tool" || messages[index].Text != label+" · Completed" {
+		t.Fatalf("missing tool completion: %+v", messages)
+	}
+	return slices.Delete(slices.Clone(messages), index, index+1)
+}
+
+func TestToolProgressDoesNotAttachToAnotherTool(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "misdirected progress", StateDir: state}
+	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) {
+		return nil, false
+	})
+	checkEvents(t, messages, "unknown", "thread", "tool", "done")
+	if messages[1].Text != "Command execution · Requested" {
+		t.Fatal("unrelated progress entered the transcript")
+	}
+}
+
+func TestContextCompactionKeepsTheReplyAndSuppressesLegacyDuplicates(t *testing.T) {
+	for _, prompt := range []string{"compaction", "legacy compaction", "unrelated compaction"} {
+		t.Run(prompt, func(t *testing.T) {
+			_, state := fakeEnvironment(t)
+			start := inputMessage{Version: 1, Operation: "start", Prompt: prompt, StateDir: state}
+			messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) {
+				return nil, false
+			})
+			switch prompt {
+			case "unrelated compaction":
+				checkEvents(t, messages, "unknown", "thread", "done")
+				return
+			case "legacy compaction":
+				checkEvents(t, messages, "success", "thread", "tool", "delta", "done")
+			default:
+				checkEvents(t, messages, "success", "thread", "tool", "tool", "delta", "done")
+				if messages[1].Text != "Compacting context" {
+					t.Fatal("missing compaction start")
+				}
+			}
+			if messages[len(messages)-3].Text != "Context compacted" || messages[len(messages)-2].Text != "Reply after compaction" {
+				t.Fatal("expected one completion followed by the assistant reply")
+			}
+		})
+	}
+}
+
+func TestGoalProgressShowsStatusOnlyAndCoalescesUpdates(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "goal progress", StateDir: state}
+	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) {
+		return nil, false
+	})
+	checkEvents(t, messages, "success", "thread", "tool", "tool", "tool", "done")
+	for i, want := range []string{"Provider goal · Active", "Provider goal · Paused", "Provider goal · Cleared"} {
+		if messages[i+1].Text != want {
+			t.Fatalf("goal label %d did not match %q", i, want)
+		}
+	}
+}
+
+func TestToolProgressIsBoundedAndIndependentOfTurnOutcome(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{Version: 1, Operation: "start", Prompt: "tool progress", StateDir: state}
+	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) {
+		return nil, false
+	})
+	checkEvents(t, messages, "success", "thread", "tool", "tool", "tool", "tool", "tool", "done")
+	expected := []string{
+		"MCP tool call · Requested",
+		"MCP tool call · Progress reported",
+		"MCP tool call · Failed",
+		"File change · Requested",
+		"File change · Completed",
+	}
+	for index, label := range expected {
+		if messages[index+1].Text != label {
+			t.Fatalf("tool event %d: got %q, want %q", index, messages[index+1].Text, label)
+		}
+	}
+}
+
+func TestRateLimitAlertIsCoalesced(t *testing.T) {
+	_, state := fakeEnvironment(t)
+	start := inputMessage{
+		Version: 1, Operation: "start", Prompt: "total only update",
+		StateDir: state, ReadOnly: true, RateLimitAlert: true,
+	}
+	messages := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) {
+		return nil, false
+	})
+	checkEvents(t, messages, "success", "thread", "delta", "usage", "rate_limit_reached", "usage", "done")
+	encoded, err := json.Marshal(messages[3])
+	if err != nil || string(encoded) != `{"type":"rate_limit_reached"}` {
+		t.Fatalf("unexpected alert payload %s", encoded)
+	}
+}
+
 func TestTotalOnlyUpdateInvalidatesWorkerUsage(t *testing.T) {
 	_, state := fakeEnvironment(t)
 	start := inputMessage{Version: 1, Operation: "start", Prompt: "total only update", StateDir: state, ReadOnly: true}
@@ -169,6 +276,9 @@ func TestTotalOnlyUpdateInvalidatesWorkerUsage(t *testing.T) {
 		t.Fatal("missing initial worker count")
 	}
 	last := messages[3]
+	if messages[2].ContextWindow == nil || *messages[2].ContextWindow != 128000 || last.ContextWindow != nil {
+		t.Fatal("expected a context window only on the complete breakdown")
+	}
 	if last.RunTokens != nil || last.Input == nil || *last.Input != 11 || last.Output == nil || *last.Output != 2 {
 		t.Fatal("expected last call counters without a confirmed worker count")
 	}
@@ -210,6 +320,9 @@ func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
 	start.Reasoning = "high"
 	mismatch := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
 	checkEvents(t, mismatch, "failure", "done")
+	if !strings.Contains(mismatch[0].Text, "did not send this request") || !strings.Contains(mismatch[0].Text, "new chat") {
+		t.Fatalf("missing pre-dispatch recovery guidance: %q", mismatch[0].Text)
+	}
 	start.Reasoning = "low"
 	t.Setenv("AGENTS_CODEX_FIXTURE_FAIL_RESUME", "on")
 	failed := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
@@ -217,6 +330,9 @@ func TestBridgeStreamsAndResumesReadOnlyThread(t *testing.T) {
 	t.Setenv("AGENTS_CODEX_FIXTURE_FAIL_RESUME", "")
 	second := scriptedTurn(t, start, func(outputMessage) (*inputMessage, bool) { return nil, false })
 	checkEvents(t, second, "success", "thread", "delta", "usage", "done")
+	if second[2].ContextWindow == nil || *second[2].ContextWindow != 128000 {
+		t.Fatal("missing model context window on resumed call")
+	}
 	if second[2].RunTokens != nil {
 		t.Fatal("resumed thread usage includes older turns")
 	}
@@ -243,6 +359,7 @@ func TestBridgeRestoresClaimAfterCancelledCommitWithNoWrite(t *testing.T) {
 		}
 		return nil, false
 	})
+	first = checkApprovedTool(t, first, "Command execution")
 	checkEvents(t, first, "success", "thread", "tool", "approval", "decision_received", "done")
 
 	workspace, err := filepath.EvalSymlinks(workspace)
@@ -319,6 +436,7 @@ func TestBridgeClassifiesWorkspaceApprovalAndPreservesPatch(t *testing.T) {
 		}
 		return nil, false
 	})
+	messages = checkApprovedTool(t, messages, "File change")
 	checkEvents(t, messages, "success", "thread", "tool", "approval", "decision_received", "done")
 	request := messages[2]
 	if request.ApprovalKind != "workspace_change" || !request.DenialEndsTurn ||
@@ -337,6 +455,7 @@ func TestBridgeForwardsApprovalAndCancelsOnEOF(t *testing.T) {
 		}
 		return nil, false
 	})
+	approval = checkApprovedTool(t, approval, "Command execution")
 	checkEvents(t, approval, "success", "thread", "tool", "approval", "decision_received", "done")
 	if approval[3].ID != approval[2].ID || approval[4].Text != "" {
 		t.Fatalf("approval receipt or idle continuation was lost: %+v", approval)
@@ -370,6 +489,7 @@ func TestBridgeAnswersApprovalBeforeSteerReply(t *testing.T) {
 			return nil, false
 		}
 	})
+	messages = checkApprovedTool(t, messages, "Command execution")
 	checkEvents(t, messages, "success", "thread", "delta", "tool", "approval", "decision_received", "done")
 	if messages[4].ID != messages[3].ID {
 		t.Fatalf("decision receipt addressed the wrong request: %+v", messages[4])
@@ -763,6 +883,7 @@ func runFakeCodex() error {
 	response := func(result any) { _ = encoder.Encode(fakeEnvelope{ID: &request.ID, Result: result}) }
 	notice := func(method string, params any) { _ = encoder.Encode(fakeEnvelope{Method: method, Params: params}) }
 	const turnID, itemID = "turn-fixture", "item-fixture"
+	var quotaEnabled bool
 	threadID := "thread-fixture"
 	terminalNotice := func(status string) {
 		notice("turn/completed", map[string]any{"threadId": threadID, "turn": map[string]string{"id": turnID, "status": status}})
@@ -801,6 +922,15 @@ func runFakeCodex() error {
 		}
 		switch request.Method {
 		case "initialize":
+			var settings struct {
+				Capabilities struct {
+					OptOut []string `json:"optOutNotificationMethods"`
+				} `json:"capabilities"`
+			}
+			if err := json.Unmarshal(request.Params, &settings); err != nil {
+				return err
+			}
+			quotaEnabled = !slices.Contains(settings.Capabilities.OptOut, "account/rateLimits/updated")
 			response(map[string]string{"userAgent": "codex/0.144.1", "codexHome": "/fixture", "platformFamily": "unix", "platformOs": "linux"})
 		case "initialized":
 		case "config/read":
@@ -976,6 +1106,21 @@ func runFakeCodex() error {
 			if prompt == "disconnect" {
 				return nil
 			}
+			if prompt == "goal progress" {
+				notice("thread/goal/updated", map[string]any{
+					"threadId": threadID, "turnId": turnID,
+					"goal": map[string]any{
+						"threadId": threadID, "objective": "early private objective", "status": "active",
+						"tokensUsed": 99, "timeUsedSeconds": 0, "createdAt": 1, "updatedAt": 1,
+					},
+				})
+			}
+			if prompt == "tool progress" {
+				itemNotice("item/started", "mcpToolCall", "inProgress", "")
+				notice("item/mcpToolCall/progress", map[string]string{
+					"threadId": threadID, "turnId": turnID, "itemId": itemID, "message": "private early progress",
+				})
+			}
 			if prompt == "stream and steer" {
 				itemNotice("item/started", "agentMessage", "", "")
 			}
@@ -998,6 +1143,62 @@ func runFakeCodex() error {
 			case fixtureImagePrompt:
 				itemNotice("item/started", "agentMessage", "", "")
 				itemNotice("item/completed", "agentMessage", "", "image received")
+				terminalNotice("completed")
+				continue
+			case "misdirected progress":
+				itemNotice("item/started", "commandExecution", "inProgress", "")
+				notice("item/mcpToolCall/progress", map[string]string{
+					"threadId": threadID, "turnId": turnID, "itemId": itemID, "message": "wrong type",
+				})
+				continue
+			case "compaction", "legacy compaction", "unrelated compaction":
+				legacy := map[string]string{"threadId": threadID, "turnId": turnID}
+				if prompt == "unrelated compaction" {
+					legacy["turnId"] = "different-turn"
+					notice("thread/compacted", legacy)
+					continue
+				}
+				if prompt == "compaction" {
+					params := map[string]any{
+						"threadId": threadID, "turnId": turnID,
+						"item": map[string]string{"id": "compact-1", "type": "contextCompaction"},
+					}
+					notice("item/started", params)
+					notice("thread/compacted", legacy)
+					notice("item/completed", params)
+				}
+				notice("thread/compacted", legacy)
+				notice("thread/compacted", legacy)
+				itemNotice("item/started", "agentMessage", "", "")
+				itemNotice("item/completed", "agentMessage", "", "Reply after compaction")
+				terminalNotice("completed")
+				continue
+			case "goal progress":
+				itemNotice("item/started", "agentMessage", "", "")
+				clearGoal := func() {
+					notice("thread/goal/cleared", map[string]string{"threadId": threadID})
+				}
+				for i, status := range []string{"active", "active", "paused"} {
+					goal := map[string]any{
+						"threadId": threadID, "objective": "private objective", "status": status,
+						"tokensUsed": 100 + i, "timeUsedSeconds": i, "createdAt": 1, "updatedAt": i + 1,
+					}
+					notice("thread/goal/updated", map[string]any{"threadId": threadID, "turnId": turnID, "goal": goal})
+				}
+				clearGoal()
+				clearGoal()
+				itemNotice("item/completed", "agentMessage", "", "")
+				terminalNotice("completed")
+				continue
+			case "tool progress":
+				for range 3 {
+					notice("item/mcpToolCall/progress", map[string]string{
+						"threadId": threadID, "turnId": turnID, "itemId": itemID, "message": "private result",
+					})
+				}
+				itemNotice("item/completed", "mcpToolCall", "failed", "")
+				itemNotice("item/started", "fileChange", "inProgress", "")
+				itemNotice("item/completed", "fileChange", "completed", "")
 				terminalNotice("completed")
 				continue
 			case "terminal preview":
@@ -1097,6 +1298,13 @@ func runFakeCodex() error {
 			if prompt == "total only update" {
 				itemNotice("item/completed", "agentMessage", "", "final answer")
 				noticeUsage(notice, threadID, turnID)
+				if quotaEnabled {
+					for range 2 {
+						notice("account/rateLimits/updated", map[string]any{
+							"rateLimits": map[string]string{"rateLimitReachedType": "rate_limit_reached", "limitName": "private"},
+						})
+					}
+				}
 				notice("thread/tokenUsage/updated", map[string]any{
 					"threadId": threadID, "turnId": turnID, "tokenUsage": map[string]int{"totalTokens": 240},
 				})

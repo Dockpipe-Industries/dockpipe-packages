@@ -25,6 +25,7 @@ type eventParams struct {
 	TurnID    string          `json:"turnId"`
 	ItemID    string          `json:"itemId"`
 	Delta     string          `json:"delta"`
+	Message   *string         `json:"message"`
 	RequestID json.RawMessage `json:"requestId"`
 	Status    json.RawMessage `json:"status"`
 	Thread    struct {
@@ -97,29 +98,36 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 	if len(raw) == 0 || !json.Valid(raw) {
 		return DisconnectMalformedEnvelope
 	}
+	if s.initialization.RateLimitAlert && method == accountRateLimitsNotification {
+		// Account notices have no turn identity. Never use them as lifecycle
+		// evidence, usage counts or input to a worker budget.
+		if !reportsRateLimit(raw) {
+			return ""
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.started && s.initialized && s.state != providersession.StateDisconnected &&
+			(s.lifecycle.active || s.lifecycle.startPending) && s.activitySink != nil {
+			s.mu.Unlock()
+			s.activitySink(TransientActivity{RateLimitReached: true})
+			s.mu.Lock()
+		}
+		return ""
+	}
 	if s.initialization.StableWire && method == "configWarning" {
 		if _, valid := objectFields(raw, "summary", "details", "path", "range"); !valid {
 			return DisconnectMalformedEnvelope
 		}
 		return ""
 	}
-	if s.initialization.StableWire && method == "thread/goal/cleared" {
-		// Codex 0.144.1 may send this after thread/resume even with goals
-		// disabled. It carries no lifecycle transition or turn evidence.
-		fields, ok := objectFields(raw, "threadId")
-		var threadID string
-		if !ok || json.Unmarshal(fields["threadId"], &threadID) != nil || !validID(threadID) {
-			return DisconnectMalformedEnvelope
+	if s.initialization.StableWire && (method == "thread/goal/cleared" ||
+		method == "thread/goal/updated" && s.initialization.GoalProgress) {
+		if s.initialization.GoalProgress {
+			if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
+				return reason
+			}
 		}
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		if !s.started || !s.initialized || s.state == providersession.StateDisconnected || s.lifecycle.threadID == "" {
-			return DisconnectLifecycleRejected
-		}
-		if threadID != s.lifecycle.threadID {
-			return DisconnectCorrelationMismatch
-		}
-		return ""
+		return s.handleGoalNotification(method, raw)
 	}
 	if !notificationShapeAllowed(method, raw) {
 		return DisconnectUnsupportedEvent
@@ -166,7 +174,9 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			return DisconnectMalformedEnvelope
 		}
 	}
-	if isEarlyTurnNotification(method) || s.initialization.StableWire && method == "turn/completed" {
+	earlyToolProgress := s.initialization.ToolProgress &&
+		(method == "item/mcpToolCall/progress" || method == "thread/compacted")
+	if earlyToolProgress || isEarlyTurnNotification(method) || s.initialization.StableWire && method == "turn/completed" {
 		if buffered, reason := s.receiveEarlyNotification(method, raw); buffered || reason != "" {
 			return reason
 		}
@@ -318,6 +328,13 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		}
 		s.lifecycle.itemStreamed = false
 		activity.Tool = transientToolLabel(params.Item.Type)
+		if s.initialization.ToolProgress {
+			if params.Item.Type == "contextCompaction" {
+				activity.Tool = "Compacting context"
+			} else if activity.Tool != "" {
+				activity.Tool += " · Requested"
+			}
+		}
 		if s.terminalSink != nil && params.Item.Type == "commandExecution" {
 			terminalText = "\n[Command started]\n"
 		}
@@ -346,7 +363,20 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		if s.terminalSink != nil && params.Item.Type == "commandExecution" {
 			terminalText = terminalCompletion(params, s.lifecycle.itemStreamed)
 		}
+		if label := transientToolLabel(params.Item.Type); s.initialization.ToolProgress && label != "" {
+			switch params.Item.Status {
+			case "completed":
+				activity.Tool = label + " · Completed"
+			case "failed":
+				activity.Tool = label + " · Failed"
+			}
+		}
 		switch params.Item.Type {
+		case "contextCompaction":
+			if s.initialization.ToolProgress {
+				s.lifecycle.compactionNoticeTurn = params.TurnID
+				activity.Tool = "Context compacted"
+			}
 		case reviewEnterItem:
 			s.lifecycle.review = reviewEntered
 		case reviewExitItem:
@@ -371,6 +401,17 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 	case "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress", "item/plan/delta":
 		if !s.validDelta(params) {
 			return eventMismatch(params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID || params.ItemID != s.lifecycle.itemID)
+		}
+		if method == "item/mcpToolCall/progress" && s.initialization.ToolProgress {
+			if s.lifecycle.itemType != "mcpToolCall" || params.Message == nil {
+				return DisconnectUnsupportedEvent
+			}
+			// Never copy server-supplied progress into the transcript. One
+			// marker per call also bounds output for chatty tools.
+			if !s.lifecycle.itemStreamed && *params.Message != "" {
+				activity.Tool = "MCP tool call · Progress reported"
+				s.lifecycle.itemStreamed = true
+			}
 		}
 		if method == "item/commandExecution/outputDelta" && s.terminalSink != nil {
 			if s.lifecycle.itemType != "commandExecution" {
@@ -398,6 +439,20 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			s.lifecycle.itemChanges = projectFileChanges(params.Changes)
 		}
 		return ""
+	case "thread/compacted":
+		if !s.initialization.ToolProgress || !s.initialization.StableWire {
+			return DisconnectUnsupportedEvent
+		}
+		if !s.validActiveTurn(params) {
+			return DisconnectCorrelationMismatch
+		}
+		// The deprecated notice has no item ID. An active compaction must
+		// still finish through its own correlated item/completed event.
+		if s.lifecycle.itemType == "contextCompaction" || s.lifecycle.compactionNoticeTurn == params.TurnID {
+			return ""
+		}
+		s.lifecycle.compactionNoticeTurn = params.TurnID
+		return s.publishTransientUpdateLocked(TransientActivity{Tool: "Context compacted"})
 	case "turn/plan/updated", "turn/diff/updated":
 		if !s.initialization.StableWire || !s.validActiveTurn(params) {
 			return DisconnectUnsupportedEvent
@@ -425,6 +480,9 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		activity.OutputTokens = params.TokenUsage.Last.OutputTokens
 		activity.CachedInputTokens = params.TokenUsage.Last.CachedInputTokens
 		activity.ReasoningOutputTokens = params.TokenUsage.Last.ReasoningOutputTokens
+		if window := params.TokenUsage.ModelContextWindow; window != nil && *window > 0 {
+			activity.ModelContextWindow = window
+		}
 		// Keep the last-call display counters separate from the cumulative
 		// thread snapshot. Each component is bounded by maxSafeEventCounter.
 		counts := params.TokenUsage.Total
@@ -803,6 +861,8 @@ func notificationFields(method string) []string {
 		return []string{"threadId", "turnId", "itemId", "changes"}
 	case "item/reasoning/summaryPartAdded":
 		return []string{"threadId", "turnId", "itemId", "summaryIndex"}
+	case "thread/compacted":
+		return []string{"threadId", "turnId"}
 	case "turn/plan/updated":
 		return []string{"threadId", "turnId", "explanation", "plan"}
 	case "turn/diff/updated":
