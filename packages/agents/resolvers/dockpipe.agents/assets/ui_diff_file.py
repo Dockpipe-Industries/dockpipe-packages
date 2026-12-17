@@ -26,10 +26,6 @@ def comparison_path(section):
         if index + 1 >= len(lines) or not lines[index + 1].startswith("+++ b/"):
             return None
         path = lines[index + 1][6:]
-        if " " in path:
-            path = path.removesuffix("\t")
-            if line.startswith("--- a/"):
-                line = line.removesuffix("\t")
         if lines[0] != f"diff --git a/{path} b/{path}":
             return None
         if line not in ("--- /dev/null", f"--- a/{path}"):
