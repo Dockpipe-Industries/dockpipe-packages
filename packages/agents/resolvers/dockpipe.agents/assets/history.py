@@ -528,7 +528,10 @@ class History:
         return row
 
     def run(self, rid):
-        row = self.db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
+        # Pollers share this connection with provider event transactions.
+        # Hold the writer's lock through fetch so a rolled-back status is never visible.
+        with self.lock:
+            row = self.db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
         if row is None:
             raise ValueError("Run no longer exists.")
         return row

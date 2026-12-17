@@ -1,5 +1,6 @@
 """Exercise the orchestration contract with independent subprocesses and durable history."""
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager
 from dataclasses import replace
 import json
@@ -41,6 +42,28 @@ class ConversationTests(unittest.TestCase):
         self.backend = Backend(self.workspace, self.state, self.providers)
         self.addCleanup(lambda: self.backend.close())
         self.cid = self.backend.create()
+
+    def test_run_poll_waits_for_worker_transaction_to_finish(self):
+        with self.backend.db:
+            rid = self.backend.add_run(self.cid, "first", "inspect")
+        original = self.backend.run(rid)["status"]
+        polling = threading.Event()
+
+        def read_status():
+            polling.set()
+            return self.backend.run(rid)["status"]
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with self.backend.lock:
+                try:
+                    self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (rid,))
+                    result = executor.submit(read_status)
+                    self.assertTrue(polling.wait(2))
+                    with self.assertRaises(FutureTimeout):
+                        result.result(timeout=0.1)
+                finally:
+                    self.backend.db.rollback()
+            self.assertEqual(result.result(timeout=2), original)
 
     def test_sidebar_draft_flags_do_not_include_other_draft_contents(self):
         other = self.backend.create(draft="Private notes 🌱")
