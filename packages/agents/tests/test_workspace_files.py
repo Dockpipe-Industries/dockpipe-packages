@@ -89,6 +89,18 @@ print(json.dumps({"type": "done", "status": "success"}))
                         self.backend.workspace_file_text("src/text")
         self.assertEqual(list(self.backend.db.iterdump()), before)
 
+    def test_line_start_follows_split_first_character_to_next_page(self):
+        from workspace_files import MAX_FILE_BYTES
+
+        for character in ("🌱", "中", "é", "\r\n"):
+            for split in range(1, len(character.encode())):
+                with self.subTest(character=character, split=split):
+                    prefix = b"x" * (MAX_FILE_BYTES - split - 1) + b"\n"
+                    (self.folder / "text").write_bytes(prefix + character.encode() + b"next")
+                    first = self.backend.workspace_file_page("src/text", index=0, version=None)
+                    page = self.backend.workspace_file_page("src/text", index=None, version=first.version, line=2)
+                    self.assertEqual((page.index, page.line_offset, page.text), (1, 0, character + "next"))
+
     def test_line_search_uses_git_lines_and_the_original_snapshot(self):
         path = self.folder / "text"
         path.write_bytes(b"x" * 32767 + b"\r\n" + "🌲\r\nlast\n".encode())

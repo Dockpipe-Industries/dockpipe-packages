@@ -577,7 +577,7 @@ class SummaryReview:
                 raise ValueError("Review the selected worker fields again.")
         for report in self.reports:
             if report.worker in self.omitted_objectives and (
-                report.worker in self.omitted_answers or not report.answer.strip()
+                report.worker in self.omitted_answers or not report.has_response_text
             ):
                 raise ValueError("Choose a worker response with text or include the objective.")
 

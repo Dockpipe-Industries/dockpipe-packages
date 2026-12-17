@@ -57,7 +57,7 @@ class WorkspaceFileSearchDialog(QDialog):
         self._multiple = multiple
         if multiple:
             self.results.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-            self.results.itemSelectionChanged.connect(self._selection_changed)
+        self.results.itemSelectionChanged.connect(self._selection_changed)
         self.results.currentItemChanged.connect(self._selection_changed)
         layout.addWidget(self.results, 1)
 

@@ -31,6 +31,7 @@ class ReplyHighlighter(QSyntaxHighlighter):
     def highlightBlock(self, line):
         # Every sender label starts a fresh block without the reply property.
         # Positive states carry the opening fence length across streamed lines.
+        self.setCurrentBlockState(-1)
         block = self.currentBlock()
         if not block.blockFormat().boolProperty(self.REPLY):
             return

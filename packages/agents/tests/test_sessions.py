@@ -974,6 +974,9 @@ class ConversationTests(unittest.TestCase):
         records = json.loads(review.prompt.splitlines()[-1])
         self.assertEqual(records[3]["answer"], "[truncated]")
         self.assertEqual(records[4]["answer"], "Found two files.")
+        with self.assertRaisesRegex(ValueError, "worker response with text"):
+            replace(review, omitted_objectives=frozenset({3}))
+        self.assertIn("[truncated]", replace(review, omitted_objectives=frozenset({4})).prompt)
 
         limited = replace(review, status_only=frozenset({1}), omitted_answers=frozenset({2}))
         self.assertEqual([report.worker for report in limited.empty_response_reports], [3])

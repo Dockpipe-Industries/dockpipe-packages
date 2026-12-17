@@ -238,11 +238,46 @@ func validMCPLabel(value string) bool {
 // directly so a fractional constraint cannot round to an integer.
 func mcpIntegerBound(raw json.RawMessage) (int64, bool) {
 	const largestExact = 1<<53 - 1
-	whole, fraction, _ := strings.Cut(string(raw), ".")
-	if strings.Trim(fraction, "0") != "" {
+	number := strings.TrimSpace(string(raw))
+	if !json.Valid(raw) || number == "" {
 		return 0, false
 	}
-	value, err := strconv.ParseInt(whole, 10, 64)
+	unsigned, negative := strings.CutPrefix(number, "-")
+	if unsigned[0] < '0' || unsigned[0] > '9' {
+		return 0, false
+	}
+	mantissa, power, scientific := strings.Cut(strings.ToLower(unsigned), "e")
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	if digits == "" {
+		return 0, true
+	}
+
+	// Adjust the decimal point without allocating an exponent-sized integer.
+	var exponent int64
+	if scientific {
+		var err error
+		exponent, err = strconv.ParseInt(power, 10, 32)
+		if err != nil {
+			return 0, false
+		}
+	}
+	point := int64(len(digits)) - int64(len(fraction)) + exponent
+	if point < 1 || point > 16 {
+		return 0, false
+	}
+	if point < int64(len(digits)) {
+		if strings.TrimRight(digits[point:], "0") != "" {
+			return 0, false
+		}
+		digits = digits[:point]
+	} else {
+		digits += strings.Repeat("0", int(point)-len(digits))
+	}
+	value, err := strconv.ParseInt(digits, 10, 64)
+	if negative {
+		value = -value
+	}
 	return value, err == nil && value >= -largestExact && value <= largestExact
 }
 

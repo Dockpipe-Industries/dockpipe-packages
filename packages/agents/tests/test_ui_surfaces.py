@@ -2087,6 +2087,27 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertEqual(chat.stop.mapTo(chat, chat.stop.rect().topLeft()), stop_position)
         self.assertLess(chat.composer.mapTo(chat, chat.composer.rect().bottomRight()).y(), stop_position.y())
 
+    def test_question_preserves_long_internal_spaces_and_reveals_line_edges(self):
+        from ui_question import _inspectable_text
+
+        answer = "left" + " " * 50000 + "right"
+        self.assertEqual(_inspectable_text(answer), "")
+        self.assertEqual(_inspectable_text(" " + answer + " "), r"\u0020" + answer + r"\u0020")
+
+    def test_streamed_inline_delimiter_clears_previous_fence_state(self):
+        cid = self.backend.create()
+        marker = "`" * 3
+        self.backend.history[cid] = [{"role": "assistant", "provider": "fake", "text": marker + "example"}]
+        transcript = self.show_view("chat", cid).transcript
+        document = transcript.document()
+        cursor = document.find("example")
+        transcript._replies.rehighlight()
+        self.assertEqual(cursor.block().userState(), 3)
+        cursor.insertText("example" + marker + "\nProse")
+        transcript._replies.rehighlight()
+        self.assertEqual(document.find("example").block().userState(), -1)
+        self.assertEqual(document.find("Prose").block().userState(), -1)
+
     def test_reply_code_follows_streaming_without_changing_text_or_selection(self):
         cid = self.backend.create()
         sample = "    print('🌊')\n\n```\n<b>literal</b>\n    return 42"
@@ -7106,6 +7127,23 @@ class AgentsSurfaceTests(unittest.TestCase):
         self.assertIn("Worker 2 (claude)", dialog.notice.text())
         self.assertEqual(dialog.response_label.text(), "Response")
         self.assertNotIn("Verify claims", dialog.answer.accessibleName())
+
+    def test_only_literal_truncation_marker_can_be_shared_as_a_response(self):
+        from ui_summary import SummaryDialog
+
+        chat, parent = self._chat_with_worker_reports()
+        cid = chat.conversation_id
+        with self.backend.db:
+            for answer in (" " * 6000 + "private middle" + " " * 6000, "[truncated]"):
+                worker = self.backend.add_run(cid, "fake", "Review", parent=parent, source="worker")
+                self.backend.append(worker, "assistant", answer)
+                self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (worker,))
+        dialog = SummaryDialog(chat, "Review", self.backend.preview_summary(cid))
+        self.addCleanup(dialog.close)
+        dialog.selector.setCurrentIndex(1)
+        self.assertTrue(dialog.fields.isHidden())
+        dialog.selector.setCurrentIndex(2)
+        self.assertFalse(dialog.fields.isHidden())
 
     def test_summary_review_matches_exact_prompt_and_keeps_empty_failures_distinct(self):
         from ui_summary import SummaryDialog

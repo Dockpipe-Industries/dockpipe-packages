@@ -137,6 +137,11 @@ func TestMCPChoiceBoundedIntegers(t *testing.T) {
 		}
 	}
 	const bounds = `"minimum":-1.0,"maximum":1`
+	scientific := strings.Replace(request, bounds, `"minimum":1e1,"maximum":1.2E+1,"default":110e-1`, 1)
+	question, _, ok = parseMCPChoice([]byte(scientific))
+	if !ok || len(question.options) != 5 || question.options[3].answer != `{"rows":11}` {
+		t.Fatal("expected exact exponential bounds and default")
+	}
 	for _, invalid := range []string{
 		`"minimum":0`, `"maximum":1`, `"minimum":null,"maximum":2`,
 		`"minimum":0,"maximum":null`, `"minimum":0,"maximum":"2"`,
@@ -146,6 +151,9 @@ func TestMCPChoiceBoundedIntegers(t *testing.T) {
 		`"minimum":0,"maximum":1,"default":0.00000000000000001`, `"minimum":0,"maximum":1,"default":false`,
 		`"minimum":0,"maximum":1,"enum":["0","1"]`,
 		`"minimum":9007199254740991,"maximum":9007199254740992`,
+		`"minimum":0,"maximum":1e99999999999`, `"minimum":1e-99999999999,"maximum":1`,
+		`"minimum":0,"maximum":1,"default":100000000000000001e-17`,
+		`"minimum":0,"maximum":1,"default":11e-1`,
 		`"minimum":-9223372036854775808,"maximum":9223372036854775807`,
 	} {
 		input := strings.Replace(request, bounds, invalid, 1)

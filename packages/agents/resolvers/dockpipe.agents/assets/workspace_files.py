@@ -211,7 +211,17 @@ def read_workspace_page(workspace, relative_path, index=0, version=None, *, line
                     raise ValueError("Choose a line in an open workspace snapshot.")
                 with os.fdopen(descriptor, "rb", buffering=0, closefd=False) as stream:
                     offset = _line_start(stream, size, line)
-                index = offset // MAX_FILE_BYTES
+                    # A split first character (or CRLF on an empty line)
+                    # moves the line start into the following page.
+                    index = offset // MAX_FILE_BYTES
+                    boundary = (index + 1) * MAX_FILE_BYTES
+                    if boundary < size and boundary - offset <= 3:
+                        stream.seek(offset)
+                        prefix = stream.read(boundary - offset + 1)
+                        if len(prefix) != boundary - offset + 1:
+                            raise ValueError(changed)
+                        if _page_boundary(prefix, boundary - offset) == 0:
+                            index += 1
             count = max(1, (size + MAX_FILE_BYTES - 1) // MAX_FILE_BYTES)
             if type(index) is not int or not 0 <= index < count:
                 raise ValueError("Invalid workspace file page.")

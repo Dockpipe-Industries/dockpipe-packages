@@ -22,7 +22,8 @@ FILE_EDIT_SOURCE = f"""(
     SELECT substr(value, instr(value, ':') + 1) FROM preferences
     WHERE key='file_edit_source' AND instr(value, {WORKSPACE_WRITER} || ':') = 1
 )"""
-UNSENT_FLAG = "r.source IN ('unsent_prompt','unsent_summary','unsent_worker') AS unsent"
+UNSENT_SOURCES = ("unsent_prompt", "unsent_summary", "unsent_worker", "unsent_compact")
+UNSENT_FLAG = f"r.source IN {UNSENT_SOURCES} AS unsent"
 
 # A workspace can remain paused longer than the latest 100 alerts. IN
 # deduplicates a writer that is already in the recent set.
@@ -47,7 +48,6 @@ SEARCH_KINDS = (
     "plan", "diff", "worker_diff",
 )
 PLAN_HEADING = "Plan update v1"
-UNSENT_SOURCES = ("unsent_prompt", "unsent_summary", "unsent_worker", "unsent_compact")
 
 # Share the exact predicate with the partial index so older patches remain
 # reachable without scanning every later tool event during a UI refresh.

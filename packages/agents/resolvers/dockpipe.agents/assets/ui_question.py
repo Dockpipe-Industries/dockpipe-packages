@@ -15,7 +15,7 @@ from ui_question_field import QuestionField
 def _inspectable_text(text):
     """Reveal nonprinting characters and spaces at line boundaries."""
     escapes = review_escapes(text)
-    edges = re.compile(r"^ +| +$", re.MULTILINE)
+    edges = re.compile(r"^ +|(?<! ) +$", re.MULTILINE)
     if not escapes and not edges.search(text):
         return ""
     if not escapes:

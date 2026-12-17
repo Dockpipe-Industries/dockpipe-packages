@@ -169,6 +169,7 @@ class ActivityPreviewDialog(QDialog):
         available = self.screen().availableGeometry()
         self.resize(min(820, available.width() - 40), min(700, available.height() - 40))
         self.previews = previews
+        self._section_cache = None
         self.add_quote = add_quote
         self.add_revision = add_revision
         self.steering = steering
@@ -559,10 +560,16 @@ class ActivityPreviewDialog(QDialog):
         if number <= 0:
             return None
         preview = self.previews[self.selector.currentIndex()]
+        if self._section_cache is not None:
+            previous, file_number, section = self._section_cache
+            if previous is preview and file_number == number:
+                return section
         try:
-            return review_section(preview.body, number)
+            section = review_section(preview.body, number)
         except ValueError:
-            return None
+            section = None
+        self._section_cache = preview, number, section
+        return section
 
     def select_reported_file(self, number):
         """Follow a worker report only when the rendered and recorded Git sections agree."""

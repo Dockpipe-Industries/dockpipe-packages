@@ -383,7 +383,11 @@ class DashboardProjectionTests(unittest.TestCase):
         db = self.backend.db
         db.set_authorizer(restrict)
         self.addCleanup(db.set_authorizer, None)
-        for source in ("unsent_worker", "unsent_summary", "unsent_prompt", "worker", "summary", "prompt", "legacy"):
+        sources = (
+            "unsent_worker", "unsent_summary", "unsent_prompt", "unsent_compact",
+            "worker", "summary", "prompt", "legacy",
+        )
+        for source in sources:
             with self.subTest(source=source):
                 with db:
                     db.execute("UPDATE runs SET status='failure', source=? WHERE id='r'", (source,))

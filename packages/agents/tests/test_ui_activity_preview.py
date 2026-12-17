@@ -751,6 +751,19 @@ class ActivityPreviewTests(unittest.TestCase):
         self.assertEqual(backend.calls, [])
         self.assertEqual(backend.inspections, [])
 
+    def test_section_reuses_success_and_failure_only_for_the_same_file(self):
+        body = "Diff update\ndiff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new"
+        previews = activity_previews([{"role": "tool", "provider": "codex", "text": body}], {})
+        dialog = ActivityPreviewDialog(previews, None)
+        self.addCleanup(dialog.close)
+        with patch("ui_activity_preview.review_section", side_effect=[ValueError(), "section", "again"]) as parse:
+            self.assertIsNone(dialog._edit_section(2))
+            self.assertIsNone(dialog._edit_section(2))
+            self.assertEqual(dialog._edit_section(1), "section")
+            self.assertEqual(dialog._edit_section(1), "section")
+            self.assertEqual(dialog._edit_section(2), "again")
+            self.assertEqual(parse.call_count, 3)
+
     def test_hunk_selection_uses_document_positions_and_stops_at_file_boundaries(self):
         patch = (
             "diff --git a/a b/a\n@@ -1 +1 @@\n-🌱\n+🌲\n"

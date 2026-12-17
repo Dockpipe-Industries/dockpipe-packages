@@ -610,7 +610,7 @@ class SummaryDialog(QDialog):
         self.share_text.setText(f"Share Worker {report.worker}’s report")
         self.share_text.setChecked(report.worker not in self.status_only)
         self.fields.setAccessibleName(f"Worker {report.worker} fields to share with the lead")
-        self.fields.setVisible(not self.local_only and bool(report.answer.strip()))
+        self.fields.setVisible(not self.local_only and report.has_response_text)
         self.fields.setEnabled(report.worker not in self.status_only)
         selection = 0
         if report.worker in self.omitted_objectives:

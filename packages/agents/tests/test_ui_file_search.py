@@ -119,6 +119,19 @@ class WorkspaceFileSearchTests(unittest.TestCase):
         self.assertIsNone(self.chat._file_search)
         self.backend.inspect.assert_not_called()
 
+    def test_single_reference_requires_a_selection_even_when_current_row_remains(self):
+        self.provider["capabilities"].append("file_reference")
+        self.chat.composer.setPlainText("Review")
+        self.chat.refresh()
+        dialog = self.open_dialog()
+        self.load_paths(dialog, ["one.md"])
+        self.assertTrue(dialog.reference_button.isEnabled())
+        dialog.results.clearSelection()
+        self.assertEqual(dialog.results.currentRow(), 0)
+        self.assertFalse(dialog.reference_button.isEnabled())
+        dialog.results.currentItem().setSelected(True)
+        self.assertTrue(dialog.reference_button.isEnabled())
+
     def test_reference_send_is_explicit_and_cannot_follow_a_changed_selection(self):
         self.provider["capabilities"].append("file_reference")
         self.chat.composer.setPlainText("Review café")
