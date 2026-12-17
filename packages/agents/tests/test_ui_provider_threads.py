@@ -144,7 +144,7 @@ class ProviderThreadsTests(unittest.TestCase):
         self.pending[-1].set_result([])
         browser.poll_result()
         self.assertTrue(create.isVisible())
-        self.assertTrue(browser.goal_buttons["clear"].isHidden())
+        self.assertNotIn("clear", browser.goal_buttons)
         options = {"objective": "Review", "budget_action": "set", "token_budget": 800}
         with (
             patch("ui_provider_threads.edit_goal", return_value=options),

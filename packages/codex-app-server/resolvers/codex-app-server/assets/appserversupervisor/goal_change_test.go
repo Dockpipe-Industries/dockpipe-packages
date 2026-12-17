@@ -18,7 +18,7 @@ const (
 
 func TestGoalChangeRequiresExplicitScope(t *testing.T) {
 	for _, request := range []ThreadGoalChange{
-		{Action: "clear", Thread: "native-thread"},
+		{Action: "clear", Thread: "native-thread", Expected: "reviewed"},
 		{Action: "active", Thread: "native-thread", Expected: "reviewed"},
 		{Action: "complete", Thread: "native-thread", Expected: "reviewed", Objective: "unexpected"},
 		{Action: "pause", Thread: "native-thread", Expected: "reviewed", BudgetAction: "remove"},
@@ -31,6 +31,14 @@ func TestGoalChangeRequiresExplicitScope(t *testing.T) {
 		if request.Validate() == nil {
 			t.Errorf("accepted invalid %s request", request.Action)
 		}
+	}
+}
+
+func TestClearRejectedBeforeProviderStartup(t *testing.T) {
+	request := ThreadGoalChange{Action: "clear", Thread: "native-thread", Expected: reviewedGoalFixture(t)}
+	err := applyThreadGoalChange(context.Background(), nil, t.TempDir(), request)
+	if !errors.Is(err, errInvalidThreadAction) {
+		t.Fatalf("clear reached provider setup: %v", err)
 	}
 }
 
@@ -65,7 +73,7 @@ func reviewedGoalFixture(t *testing.T) string {
 }
 
 func TestGoalChangeVerifiesNativeWriteAndReadback(t *testing.T) {
-	for _, action := range []string{"create", "edit", "remove budget", "complete", "clear", "stale", "mismatched notice", "changed after write", "active thread"} {
+	for _, action := range []string{"create", "edit", "remove budget", "complete", "stale", "mismatched notice", "changed after write", "active thread"} {
 		t.Run(action, func(t *testing.T) {
 			workspace := t.TempDir()
 			request := ThreadGoalChange{Thread: "native-thread", Expected: reviewedGoalFixture(t), Action: "save_paused", Objective: "Citrus notes"}
@@ -90,12 +98,6 @@ func TestGoalChangeVerifiesNativeWriteAndReadback(t *testing.T) {
 				delete(params, "objective")
 				params["status"] = "complete"
 				after = strings.Replace(pausedReply, "paused", "complete", 1)
-			case "clear":
-				request.Action = "clear"
-				request.Objective = ""
-				method = "thread/goal/clear"
-				params = map[string]any{"threadId": request.Thread}
-				after = noGoalReply
 			case "stale":
 				before = strings.Replace(before, "800", "900", 1)
 			}
@@ -117,17 +119,12 @@ func TestGoalChangeVerifiesNativeWriteAndReadback(t *testing.T) {
 			if got := threadActionFixtureParams(t, scanner, method, 4); !reflect.DeepEqual(got, params) {
 				t.Fatalf("write = %+v, want %+v", got, params)
 			}
-			if action == "clear" {
-				writeThreadActionResponse(t, child, 4, `{"cleared":true}`)
-				sendNotification(t, child, "thread/goal/cleared", `{"threadId":"native-thread"}`)
-			} else {
-				notice := after
-				if action == "mismatched notice" {
-					notice = pausedReply
-				}
-				sendNotification(t, child, "thread/goal/updated", `{"threadId":"native-thread","turnId":null,`+notice[1:])
-				writeThreadActionResponse(t, child, 4, after)
+			notice := after
+			if action == "mismatched notice" {
+				notice = pausedReply
 			}
+			sendNotification(t, child, "thread/goal/updated", `{"threadId":"native-thread","turnId":null,`+notice[1:])
+			writeThreadActionResponse(t, child, 4, after)
 			if action != "mismatched notice" {
 				if action == "changed after write" {
 					after = pausedReply

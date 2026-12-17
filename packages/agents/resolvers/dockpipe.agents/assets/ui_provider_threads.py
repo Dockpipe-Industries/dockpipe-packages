@@ -175,7 +175,7 @@ class ProviderThreadsDialog(QDialog):
         controls = QHBoxLayout()
         self.goal_buttons = {}
         for operation, label in (
-            ("save_paused", "Edit…"), ("pause", "Pause…"), ("complete", "Complete…"), ("clear", "Clear…"),
+            ("save_paused", "Edit…"), ("pause", "Pause…"), ("complete", "Complete…"),
         ):
             button = QPushButton(label)
             button.setAutoDefault(False)
@@ -309,7 +309,7 @@ class ProviderThreadsDialog(QDialog):
             f"Workspace · {self._workspace}\nProvider · {self.provider_name} ({self.provider_id})\n"
             f"Thread · {thread}\n\nCurrent goal\n{expected or 'No goal'}"
         )
-        labels = {"pause": "Pause goal", "complete": "Complete goal", "clear": "Clear goal", "save_paused": "Save paused"}
+        labels = {"pause": "Pause goal", "complete": "Complete goal", "save_paused": "Save paused"}
         if action == "save_paused":
             options = edit_goal(self, expected)
             if options is None:
@@ -328,8 +328,6 @@ class ProviderThreadsDialog(QDialog):
             "This changes the native provider goal without starting a turn. Close other clients first. "
             "Concurrent changes could be overwritten."
         )
-        if action == "clear":
-            description += " Clearing removes the goal and its usage record."
         if not confirm_text(self, labels[action], description, details, labels[action]):
             return
         if self._current_goal() is not snapshot:
@@ -660,7 +658,6 @@ class ProviderThreadsDialog(QDialog):
                 "save_paused": "Goal saved as paused.",
                 "pause": "Goal paused.",
                 "complete": "Goal marked complete.",
-                "clear": "Goal cleared.",
             }
             notice = messages[action]
             if warning:
