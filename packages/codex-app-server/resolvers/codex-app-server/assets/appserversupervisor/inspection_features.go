@@ -47,7 +47,11 @@ func projectFeatureFlags(raw json.RawMessage) ([]InspectionOption, error) {
 			return nil, errInspectionResponse
 		}
 		seen[flag.Name] = true
-		label := flag.Name + " · " + stages[flag.Stage] + " · " + featureState(*flag.Enabled)
+		state := featureState(*flag.Enabled)
+		if !*flag.Enabled && slices.Contains(readOnlyDisabledFeatures, flag.Name) {
+			state = "Forced off for inspection"
+		}
+		label := flag.Name + " · " + stages[flag.Stage] + " · " + state
 		lines = append(lines, label+" (default "+featureState(*flag.DefaultEnabled)+")")
 	}
 

@@ -54,3 +54,17 @@ func TestFeatureFlagsRejectIncompleteOrAmbiguousSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestFeatureFlagsDistinguishInspectionOverrides(t *testing.T) {
+	options, err := projectFeatureFlags(json.RawMessage(`{"data":[
+		{"name":"hooks","stage":"stable","enabled":false,"defaultEnabled":true},
+		{"name":"other","stage":"stable","enabled":false,"defaultEnabled":true}
+	]}`))
+	if err != nil || len(options) != 1 {
+		t.Fatalf("project features: %v, %v", options, err)
+	}
+	want := "hooks · Stable · Forced off for inspection (default On)\nother · Stable · Off (default On)"
+	if options[0].Text != want {
+		t.Fatalf("got %q, want %q", options[0].Text, want)
+	}
+}

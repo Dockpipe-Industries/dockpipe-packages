@@ -146,6 +146,11 @@ else:
         arguments = dict(request, reviewed_provider=target)
         del arguments["v"], arguments["op"]
 
+        with self.assertRaisesRegex(ValueError, "cannot safely clear"):
+            self.backend.change_goal(
+                "fixture", "native", "Reviewed goal", "clear", reviewed_provider=target, confirm_goal=True,
+            )
+
         for override in (
             {"reviewed_provider": self.provider}, {"confirm_goal": 1}, {"action": "active"},
             {"objective": " "}, {"objective": "é" * 1537}, {"objective": "a\u202eb"},

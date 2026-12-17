@@ -957,7 +957,8 @@ class ConversationWindow(AgentsSurface):
             not self.refresh() or self.conversation_id != identity or self._conversation().get("lead") != lead
             or self._snapshot.get("workspace", "") != workspace
         ):
-            raise ValueError("The selected workspace or provider changed.")
+            self._show_error("The selected workspace or provider changed.")
+            return None
         return self.backend.inspect(lead, section, reviewed_provider=target)
 
     def _open_catalog(self, section):
