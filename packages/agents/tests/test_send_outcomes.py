@@ -123,6 +123,9 @@ print("invalid provider output", flush=True)
     def test_explicit_summary_failure_preserves_reports_but_requires_each_fresh_review(self):
         original = self.prepare_report_batch()
         self.summary_adapter("failure")
+        with self.assertRaisesRegex(ValueError, "lead settings"):
+            self.backend.summarize(self.cid, original)
+        original = self.backend.preview_summary(self.cid)
         self.backend.summarize(self.cid, original)
         self.wait_settled()
         failed = [run for run in self.backend.snapshot()["runs"] if run["status"] == "failure"]
@@ -130,8 +133,8 @@ print("invalid provider output", flush=True)
         self.assertEqual(failed[0]["source"], "summary")
         self.assertTrue(self.backend.can_summarize(self.cid))
         reviewed = self.backend.preview_summary(self.cid)
-        self.assertIn("Previous failed summary attempts for these reports: 1.", reviewed)
-        self.assertNotIn(failed[0]["id"], reviewed)
+        self.assertIn("Previous failed summary attempts for these reports: 1.", reviewed.prompt)
+        self.assertNotIn(failed[0]["id"], reviewed.prompt)
         count = len(self.backend.snapshot()["runs"])
         with self.assertRaisesRegex(ValueError, "Review them again"):
             self.backend.summarize(self.cid, original)
@@ -140,14 +143,15 @@ print("invalid provider output", flush=True)
         self.backend.summarize(self.cid, reviewed)
         self.wait_settled()
         second_review = self.backend.preview_summary(self.cid)
-        self.assertIn("Previous failed summary attempts for these reports: 2.", second_review)
+        self.assertIn("Previous failed summary attempts for these reports: 2.", second_review.prompt)
         with self.assertRaises(ValueError):
             self.backend.summarize(self.cid, reviewed)
         self.assertEqual(len(self.backend.snapshot()["runs"]), count + 1)
 
     def test_unknown_summary_outcome_blocks_report_replay(self):
-        reviewed = self.prepare_report_batch()
+        self.prepare_report_batch()
         self.summary_adapter("unknown")
+        reviewed = self.backend.preview_summary(self.cid)
         self.backend.summarize(self.cid, reviewed)
         self.wait_settled()
         self.assertTrue(any(run["status"] == "unknown" for run in self.backend.snapshot()["runs"]))
@@ -161,7 +165,7 @@ print("invalid provider output", flush=True)
         self.assertFalse(self.backend.turns)
 
     def test_confirmed_summary_cancellations_preserve_reports_with_fresh_review(self):
-        reviewed = self.prepare_report_batch()
+        self.prepare_report_batch()
         path = self.root / "cancel_summary.py"
         path.write_text('''import json
 import sys
@@ -174,6 +178,7 @@ status = "cancelled" if command["op"] == "cancel" else "failure"
 print(json.dumps({"type": "done", "status": status}), flush=True)
 ''', encoding="utf-8")
         self.providers["codex"] = Provider("codex", "Codex", ("model", "resume", "read_only"), path)
+        reviewed = self.backend.preview_summary(self.cid)
         ready = threading.Event()
         original_record = self.backend._record
 
@@ -194,8 +199,8 @@ print(json.dumps({"type": "done", "status": status}), flush=True)
                 self.assertEqual((saved["status"], saved["source"]), ("cancelled", "summary"))
                 self.assertTrue(self.backend.can_summarize(self.cid))
                 next_review = self.backend.preview_summary(self.cid)
-                self.assertIn(f"Previous cancelled summary attempts for these reports: {attempt}.", next_review)
-                self.assertNotIn(run["id"], next_review)
+                self.assertIn(f"Previous cancelled summary attempts for these reports: {attempt}.", next_review.prompt)
+                self.assertNotIn(run["id"], next_review.prompt)
                 count = len(self.backend.snapshot()["runs"])
                 with self.assertRaisesRegex(ValueError, "Review them again"):
                     self.backend.summarize(self.cid, reviewed)

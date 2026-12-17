@@ -58,6 +58,104 @@ else:
             "fixture", "Fixture", ("thread_pages",), self.adapter, inspection=SECTIONS,
         )
 
+    def test_feature_flags_require_opt_in_and_stay_out_of_history(self):
+        with self.assertRaisesRegex(ValueError, "feature flags"):
+            self.backend.inspect("fixture", "feature_flags")
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("feature_flags",), self.adapter,
+        )
+        with self.assertRaisesRegex(ValueError, "thread browsing"):
+            self.backend.inspect("fixture", "feature_flags", thread="private")
+        before = list(self.backend.db.iterdump())
+        label = "example · Stable · On (default Off)"
+        self.prepare("feature_flags", [{"type": "option", "id": "flags-1", "text": label}])
+        result = self.backend.inspect("fixture", "feature_flags").result(timeout=4)
+        self.assertEqual([row["text"] for row in result], [label])
+        self.assertEqual(before, list(self.backend.db.iterdump()))
+
+    def test_permission_profile_names_are_transient_and_require_a_separate_capability(self):
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("config_requirements",), self.adapter,
+        )
+        with self.assertRaisesRegex(ValueError, "permission profiles"):
+            self.backend.inspect("fixture", "permission_profiles")
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("permission_profiles",), self.adapter,
+        )
+        before = list(self.backend.db.iterdump())
+        self.prepare("permission_profiles", [
+            {"type": "option", "id": "profile-1", "text": "build · Restricted"},
+        ])
+        result = self.backend.inspect("fixture", "permission_profiles").result(timeout=4)
+        self.assertEqual([row["text"] for row in result], ["build · Restricted"])
+        self.assertEqual(before, list(self.backend.db.iterdump()))
+
+    def test_managed_requirements_are_optional_and_transient(self):
+        with self.assertRaisesRegex(ValueError, "managed requirements"):
+            self.backend.inspect("fixture", "config_requirements")
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("config_requirements",), self.adapter,
+        )
+        before = "\n".join(self.backend.db.iterdump())
+        self.prepare("config_requirements", [
+            {"type": "option", "id": "allowRemoteControl", "text": "Remote control allowed · No"},
+        ])
+        result = self.backend.inspect("fixture", "config_requirements").result(timeout=4)
+        self.assertEqual([row["text"] for row in result], ["Remote control allowed · No"])
+        self.assertEqual(before, "\n".join(self.backend.db.iterdump()))
+
+    def test_model_provider_capabilities_are_separate_from_the_model_catalog(self):
+        with self.assertRaisesRegex(ValueError, "model provider capabilities"):
+            self.backend.inspect("fixture", "model_provider_capabilities")
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("model_provider_capabilities",), self.adapter,
+        )
+        before = "\n".join(self.backend.db.iterdump())
+        self.prepare("model_provider_capabilities", [
+            {"type": "option", "id": "webSearch", "text": "Web search · Supported"},
+        ])
+        result = self.backend.inspect("fixture", "model_provider_capabilities").result(timeout=4)
+        self.assertEqual([row["text"] for row in result], ["Web search · Supported"])
+        self.assertEqual(before, "\n".join(self.backend.db.iterdump()))
+
+    def test_account_token_history_requires_its_own_capability_and_stays_transient(self):
+        before = "\n".join(self.backend.db.iterdump())
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", (), self.adapter, inspection=("usage",),
+        )
+        with self.assertRaisesRegex(ValueError, "account token history"):
+            self.backend.inspect("fixture", "account_tokens")
+
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("account_tokens",), self.adapter,
+        )
+        self.prepare("account_tokens", [{"type": "option", "id": "summary", "text": "Lifetime tokens · 91"}])
+        rows = self.backend.inspect("fixture", "account_tokens").result(timeout=4)
+        self.assertEqual([row["text"] for row in rows], ["Lifetime tokens · 91"])
+        self.assertEqual("\n".join(self.backend.db.iterdump()), before)
+        self.assertFalse(self.backend.inspections)
+        self.assertFalse(self.backend.turns)
+
+    def test_thread_goal_checks_identity_bounds_and_no_local_adoption(self):
+        with self.assertRaisesRegex(ValueError, "preview thread goals"):
+            self.backend.inspect("fixture", "thread_goal", thread="t1")
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("thread_goal", "thread_pages"), self.adapter, inspection=SECTIONS,
+        )
+        before = "\n".join(self.backend.db.iterdump())
+        for arguments in ({}, {"thread": "../x"}, {"thread": "t1", "cursor": "x"}, {"thread": "t1", "search": "q"}):
+            with self.assertRaises(ValueError):
+                self.backend.inspect("fixture", "thread_goal", **arguments)
+        row = {"type": "option", "id": "t1", "text": "Paused goal"}
+        for events in ([row, row], [dict(row, id="t2")], [dict(row, text="é" * 2049)]):
+            self.prepare("thread_goal", events, thread="t1")
+            with self.assertRaises(ValueError):
+                self.backend.inspect("fixture", "thread_goal", thread="t1").result(timeout=4)
+        self.prepare("thread_goal", [row], thread="t1")
+        result = self.backend.inspect("fixture", "thread_goal", thread="t1").result(timeout=4)
+        self.assertEqual(result, [{"id": "t1", "text": "Paused goal"}])
+        self.assertEqual(before, "\n".join(self.backend.db.iterdump()))
+
     def test_browsing_queries_are_transient_and_results_have_only_id_and_text(self):
         before = "\n".join(self.backend.db.iterdump())
         rows = [{"type": "option", "id": "native:thread-1", "text": "Private native title", "efforts": ["high"]}]

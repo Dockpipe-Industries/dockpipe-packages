@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +16,7 @@ from unittest.mock import patch
 PACKAGES = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PACKAGES / "agents/resolvers/dockpipe.agents/assets"))
 import providers
+from turn import Turn
 CLI = os.environ.get("DOCKPIPE_BIN")
 RESOLVERS = ("codex-app-server", "claude-cli")
 VIEWS = {"agents.chat", "agents.active", "agents.attention", "agents.recent"}
@@ -85,11 +87,23 @@ class CatalogTests(unittest.TestCase):
                 self.assertEqual(provider.read_only_tools, "workspace_read")
                 self.assertTrue(browsing.issubset(provider.inspection))
                 self.assertIn("thread_pages", provider.capabilities)
+                self.assertIn("account_tokens", provider.capabilities)
+                self.assertIn("thread_goal", provider.capabilities)
+                self.assertIn("model_provider_capabilities", provider.capabilities)
+                self.assertIn("config_requirements", provider.capabilities)
+                self.assertIn("permission_profiles", provider.capabilities)
+                self.assertIn("feature_flags", provider.capabilities)
                 self.assertTrue({"image", "images"}.issubset(provider.capabilities))
             elif name == "claude-cli":
                 self.assertEqual(provider.read_only_tools, "disabled")
                 self.assertTrue(browsing.isdisjoint(provider.inspection))
                 self.assertNotIn("thread_pages", provider.capabilities)
+                self.assertNotIn("account_tokens", provider.capabilities)
+                self.assertNotIn("thread_goal", provider.capabilities)
+                self.assertNotIn("model_provider_capabilities", provider.capabilities)
+                self.assertNotIn("config_requirements", provider.capabilities)
+                self.assertNotIn("permission_profiles", provider.capabilities)
+                self.assertNotIn("feature_flags", provider.capabilities)
                 self.assertNotIn("images", provider.capabilities)
 
     def test_independent_archives(self):
@@ -150,6 +164,32 @@ class CatalogTests(unittest.TestCase):
             self.uninstall(archive)
         self.verify_catalog(set(), enabled=False)
         self.assertEqual(marker.read_text(encoding="utf-8"), "preserved")
+
+    def test_open_chat_rejects_cached_adapter_after_user_uninstall(self):
+        self.store = Path(self.environment["DOCKPIPE_GLOBAL_ROOT"]) / "packages"
+        self.store.mkdir(parents=True)
+        self.environment["DOCKPIPE_PACKAGES_ROOT"] = str(self.store)
+        self.environment["CLAUDE_CLI_BIN"] = sys.executable
+        self.compile("claude-cli")
+        archive = next((self.store / "resolvers").glob("*-claude-cli-*.tar.gz"))
+
+        with patch.dict(os.environ, self.environment, clear=True):
+            provider = providers.discover()["claude"]
+            events = []
+            request = {"v": 1, "op": "start", "prompt": "Do not dispatch"}
+            turn = Turn(self.workspace, provider, request, events.append)
+            self.uninstall(archive)
+            self.assertNotIn("claude", providers.discover())
+            with patch.object(turn, "_spawn", side_effect=OSError("Unexpected launch")) as spawn:
+                turn.worker.start()
+                turn.worker.join(timeout=10)
+                self.assertFalse(turn.worker.is_alive())
+                spawn.assert_not_called()
+
+        self.assertEqual([event["status"] for event in events], ["failure"])
+        self.assertTrue(turn.launch_failed)
+        self.assertFalse(turn.dispatch_started)
+        self.assertIn("Reopen Agents", events[0]["text"])
 
     def uninstall(self, archive):
         subprocess.run(
@@ -235,6 +275,77 @@ class ProviderDescriptorTests(unittest.TestCase):
                 raise FileNotFoundError("offline missing resolver")
             return str(locations[name])
         return invoke
+
+    def test_installed_route_rejects_adapter_replaced_in_place(self):
+        assets = self.provider_assets()
+        with patch.object(providers.shutil, "which", return_value="/installed/claude"):
+            provider = providers.load_provider(assets, "claude-cli")
+            with patch.object(providers, "dockpipe", return_value=str(assets)):
+                self.assertTrue(provider.installation_current())
+                adapter = assets / "adapter.py"
+                adapter.write_bytes(adapter.read_bytes().replace(b"Offline", b"Changed"))
+                self.assertFalse(provider.installation_current())
+
+    def test_installed_route_rejects_replacement_and_changed_descriptor(self):
+        assets = self.provider_assets()
+        replacement = self.provider_assets(directory="replacement")
+        with patch.object(providers.shutil, "which", return_value="/installed/claude"):
+            provider = providers.load_provider(assets, "claude-cli")
+            with patch.object(providers, "dockpipe", return_value=str(assets)) as scope:
+                self.assertTrue(provider.installation_current())
+                scope.assert_called_once_with("scope", "resolver", "claude-cli", "assets-dir", timeout=3)
+                scope.return_value = str(replacement)
+                self.assertFalse(provider.installation_current())
+
+                scope.return_value = str(assets)
+                path = assets / "agents-provider.json"
+                descriptor = json.loads(path.read_text(encoding="utf-8"))
+                descriptor["capabilities"] = ["resume"]
+                path.write_text(json.dumps(descriptor), encoding="utf-8")
+                self.assertFalse(provider.installation_current())
+
+    def test_scope_timeout_prevents_inspection_launch(self):
+        assets = self.provider_assets(requires=["python3"])
+        provider = providers.load_provider(assets, "claude-cli")
+        events = []
+        turn = Turn(self.root, provider, {"op": "inspect"}, events.append)
+        timeout = subprocess.TimeoutExpired("dockpipe", 3)
+        with patch.object(providers, "dockpipe", side_effect=timeout):
+            with patch.object(turn, "_spawn") as spawn:
+                turn.worker.start()
+                turn.worker.join(timeout=5)
+                self.assertFalse(turn.worker.is_alive())
+                spawn.assert_not_called()
+        self.assertEqual([event["status"] for event in events], ["failure"])
+
+    def test_cancellation_during_scope_check_prevents_launch(self):
+        assets = self.provider_assets(requires=["python3"])
+        provider = providers.load_provider(assets, "claude-cli")
+        started = threading.Event()
+        release = threading.Event()
+
+        def wait_for_scope(*arguments, timeout):
+            started.set()
+            if not release.wait(timeout):
+                raise subprocess.TimeoutExpired("dockpipe", timeout)
+            return str(assets)
+
+        request = {"op": "start", "prompt": "Do not dispatch"}
+        events = []
+        turn = Turn(self.root, provider, request, events.append)
+        with patch.object(providers, "dockpipe", side_effect=wait_for_scope):
+            with patch.object(turn, "_spawn") as spawn:
+                turn.worker.start()
+                try:
+                    self.assertTrue(started.wait(2))
+                    turn.cancel()
+                finally:
+                    release.set()
+                    turn.worker.join(timeout=5)
+                self.assertFalse(turn.worker.is_alive())
+                spawn.assert_not_called()
+        self.assertEqual([event["status"] for event in events], ["cancelled"])
+        self.assertFalse(turn.dispatch_started)
 
     def test_invalid_resolver_diagnostic_cannot_collide_with_valid_provider_identity(self):
         assets = self.provider_assets()
