@@ -141,5 +141,5 @@ elif prompt == "split":
 else:
     emit("delta", text="answer from " + root.name)
     emit("tool", text="Inspection complete")
-emit("usage", input=42, output=10)
+emit("usage", input=42, output=10, run_tokens=52)
 emit("done", status="success")

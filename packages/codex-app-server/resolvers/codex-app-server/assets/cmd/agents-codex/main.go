@@ -314,7 +314,7 @@ func newAdapter(request inputMessage, workspace, codex string, output *outputStr
 		audit.prior = appserversupervisor.FileAuditStore{Root: filepath.Join(prior, "audit")}
 	}
 	supervisor, err := appserversupervisor.NewWithStoresAndIdentity(session, launcher, deadlines, initialization, snapshots, audit, identity)
-	if err != nil || supervisor.SetActivitySink(output.activity) != nil {
+	if err != nil || supervisor.SetActivitySink(output.activitySink(priorReservation == nil)) != nil {
 		return nil, errors.Join(errors.New("Could not construct the Codex supervisor."), finishReservations(reservation, forkReservation))
 	}
 	if err := supervisor.SetTurnWrittenSink(func(threadID string) {

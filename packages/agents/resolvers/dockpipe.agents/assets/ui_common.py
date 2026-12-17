@@ -53,6 +53,12 @@ def worker_scope(route):
         access = "Tools are disabled. Include the relevant text in the objective. File paths alone are insufficient."
     elif tools == "workspace_read":
         access = "The worker can use read-only tools to inspect workspace files."
+    budget = ""
+    if route.get("token_threshold"):
+        budget = (
+            f'Worker tokens this lead turn: {route["reported_tokens"]:,} reported. '
+            f'Threshold: {route["token_threshold"]:,}. This call can exceed it.\n'
+        )
     return (
         f'Worker: {route["provider_name"]} ({route["provider"]})\n'
         f'Model: {model} · Reasoning: {reasoning}\n'
@@ -60,6 +66,7 @@ def worker_scope(route):
         "Access: Read-only · Result: Text reply in this chat\n"
         "Context: Only the objective below is sent as the prompt. Agents attaches no files.\n"
         f"{access}\n"
+        f"{budget}"
         "A new provider call may be billed."
     )
 

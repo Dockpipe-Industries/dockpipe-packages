@@ -38,13 +38,17 @@ Signals also cancel. No approval or arbitrary command operation is accepted.
 
 Output consists of `thread`, `delta`, `tool`, `usage` and exactly one final `done`
 event with `success`, `failure`, `cancelled` or `unknown` status. Tool events carry
-the tool name, excluding inputs and outputs. Token counts use the final Claude
-`usage.input_tokens` and `usage.output_tokens` fields. When both counts are
+the tool name, excluding inputs and outputs. The final Claude result reports
+[three input categories](https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
+The adapter adds `cache_read_input_tokens` and `cache_creation_input_tokens`
+when present to `input_tokens`. It exposes cache reads as a `cached_input`
+subset. The combined input plus `output_tokens` becomes `run_tokens`
+when it fits a signed 64-bit integer. When both counts are
 available, the adapter includes a valid numeric `total_cost_usd` estimate as
 `cost_usd_micros`, rounded to the nearest millionth of a dollar with ties rounded
 up. Missing, negative, nonfinite or out-of-range estimates are omitted. A zero
 amount is distinct from missing data. The estimate may differ from actual
-charges. Cache accounting remains separate. An exit without a provider result is
+charges. An exit without a provider result is
 `unknown`, never successful. A provider error or permission denial fails clearly.
 Malformed frames and frames larger than one MiB fail without forwarding their
 contents. Pipe reads use a whole-turn buffer bounded to 8 MiB and 50,000 frames;

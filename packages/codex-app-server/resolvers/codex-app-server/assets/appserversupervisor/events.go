@@ -420,10 +420,18 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 			return DisconnectEventOrdering
 		}
 		s.lifecycle.tokenTotal = total
+		activity.UsageTotalOnly = params.TokenUsage.TotalTokens != nil
 		activity.InputTokens = params.TokenUsage.Last.InputTokens
 		activity.OutputTokens = params.TokenUsage.Last.OutputTokens
 		activity.CachedInputTokens = params.TokenUsage.Last.CachedInputTokens
 		activity.ReasoningOutputTokens = params.TokenUsage.Last.ReasoningOutputTokens
+		// Keep the last-call display counters separate from the cumulative
+		// thread snapshot. Each component is bounded by maxSafeEventCounter.
+		counts := params.TokenUsage.Total
+		if counts.InputTokens != nil && counts.OutputTokens != nil {
+			tokens := *counts.InputTokens + *counts.OutputTokens
+			activity.ThreadTokens = &tokens
+		}
 		summary, correlation = safeTokenSummary(total), s.eventCorrelation(s.lifecycle.turnID, "")
 	case "warning":
 		if !s.validActiveTurn(params) {

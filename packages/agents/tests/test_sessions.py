@@ -201,6 +201,112 @@ class ConversationTests(unittest.TestCase):
         self.backend = Backend(self.workspace, self.state, self.providers)
         self.assertEqual(self.backend.run(lead["id"])["status"], "success")
 
+    def test_worker_threshold_sums_across_providers_and_survives_restart(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.set_worker_token_threshold(104)
+        self.backend.send(self.cid, "lead", read_only=True)
+        self.wait("success")
+        self.backend.delegate(self.cid, "second", "one")
+        self.wait("success", 2)
+        route = self.backend.worker_route(self.cid, "first")
+        self.assertEqual(route["reported_tokens"], 52)
+        self.assertEqual(route["token_threshold"], 104)
+        self.backend.delegate(self.cid, "first", "two", reviewed_route=route)
+        self.wait("success", 3)
+        self.backend.close()
+        self.backend.wait_closed()
+        self.backend = Backend(self.workspace, self.state, self.providers)
+        self.assertFalse(self.backend.can_delegate(self.cid))
+        self.assertTrue(self.backend.can_summarize(self.cid))
+        with self.assertRaisesRegex(ValueError, "104 of 104"):
+            self.backend.delegate(self.cid, "second", "blocked")
+        self.assertEqual(len(self.requests("second")), 1)
+        self.backend.send(self.cid, "next lead", read_only=True)
+        self.wait("success", 4)
+        self.assertEqual(self.backend.worker_route(self.cid, "second")["reported_tokens"], 0)
+
+    def test_worker_threshold_waits_for_terminal_usage_and_blocks_missing_reports(self):
+        self.backend.set_worker_token_threshold(500)
+        self.backend.send(self.cid, "lead", read_only=True)
+        self.wait("success")
+        self.backend.delegate(self.cid, "first", "hold")
+        worker = self.wait("running")[0]
+        with self.assertRaisesRegex(ValueError, "Wait for the current worker"):
+            self.backend.delegate(self.cid, "first", "too early")
+        self.backend.cancel(worker["id"])
+        self.wait("cancelled")
+        with self.assertRaisesRegex(ValueError, "usage is unconfirmed"):
+            self.backend.delegate(self.cid, "first", "unknown usage")
+        self.backend.set_worker_token_threshold(0)
+        self.assertTrue(self.backend.can_delegate(self.cid))
+
+    def test_approval_cannot_use_a_replaced_worker_threshold(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.set_worker_token_threshold(100)
+        self.backend.send(self.cid, "split")
+        lead = self.wait("approval")[0]
+        self.assertEqual(lead["worker_route"]["token_threshold"], 100)
+        self.backend.set_worker_token_threshold(0)
+        with self.assertRaisesRegex(ValueError, "Worker settings changed"):
+            self.backend.decide(lead["id"], lead["approval_id"], True)
+        self.assertFalse(self.requests("second"))
+        self.backend.decide(lead["id"], lead["approval_id"], False)
+
+    def test_worker_threshold_uses_latest_run_total_even_with_duplicate_snapshots(self):
+        self.backend.set_worker_token_threshold(100)
+        with self.backend.db:
+            parent = self.backend.add_run(self.cid, "first", "lead")
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (parent,))
+            child = self.backend.add_run(self.cid, "first", "worker", parent=parent)
+        for counts in ((60, 10, 70), (50, 10, 130), (50, 10, 130)):
+            self.backend._event(child, {
+                "type": "usage", "input": counts[0], "output": counts[1], "run_tokens": counts[2],
+            })
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET status='success' WHERE id=?", (child,))
+        self.assertEqual(self.backend.run(child)["input"], 50)
+        with self.assertRaisesRegex(ValueError, "130 of 100"):
+            self.backend.delegate(self.cid, "first", "blocked")
+        self.backend.set_worker_token_threshold(131)
+        self.assertTrue(self.backend.can_delegate(self.cid))
+
+    def test_worker_threshold_requires_explicit_run_totals_even_after_success(self):
+        with self.backend.db:
+            parent = self.backend.add_run(self.cid, "first", "lead")
+            child = self.backend.add_run(self.cid, "first", "worker", parent=parent)
+            self.backend.db.execute(
+                "UPDATE runs SET status='success', input=5, output=7, cached_input=4, reasoning_output=6"
+            )
+        self.backend.set_worker_token_threshold(13)
+        self.assertFalse(self.backend.can_delegate(self.cid))
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET run_tokens=12 WHERE id=?", (child,))
+        self.assertEqual(self.backend.worker_route(self.cid, "first")["reported_tokens"], 12)
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET run_tokens=? WHERE id=?", (2**63 - 1, child))
+        self.assertTrue(self.backend.worker_budget_reached(self.cid))
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET input=0, output=0, run_tokens=0 WHERE id=?", (child,))
+        self.assertTrue(self.backend.can_delegate(self.cid))
+        with self.backend.db:
+            self.backend.db.execute("UPDATE runs SET status='unknown' WHERE id=?", (child,))
+        self.assertFalse(self.backend.can_delegate(self.cid))
+
+    def test_worker_threshold_rejects_invalid_settings_and_observers(self):
+        for invalid in (-1, True, "17", 1_000_000_001):
+            with self.assertRaises(ValueError):
+                self.backend.set_worker_token_threshold(invalid)
+        observer = Backend(self.workspace, self.state, self.providers, owner=False)
+        self.addCleanup(observer.close)
+        with self.assertRaisesRegex(ValueError, "Open chat"):
+            observer.set_worker_token_threshold(1)
+        self.backend.send(self.cid, "lead")
+        self.wait("success")
+        with self.backend.db:
+            self.backend.set_preference("worker_token_threshold", "invalid")
+        with self.assertRaisesRegex(ValueError, "Invalid worker token threshold"):
+            self.backend.delegate(self.cid, "first", "blocked")
+
     def test_history_cap_preserves_pending_requests_and_stored_worker_eligibility(self):
         other = self.backend.create()
         with self.backend.db:

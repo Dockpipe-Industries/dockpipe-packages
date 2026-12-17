@@ -21,6 +21,7 @@ from history import History, LIVE
 from terminal_output import TerminalOutput
 from turn import EFFORTS, MAX_INSPECTION_SECONDS, Turn
 from unsent import UnsentJournal
+from worker_budget import MAX_CHILDREN, MAX_TOKEN_THRESHOLD, WorkerBudget
 from workspace_files import file_option, read_workspace_text
 
 
@@ -43,7 +44,6 @@ MAX_PROMPT = 100_000
 MAX_IMAGE_BYTES = 512 * 1024
 MAX_IMAGES = 4
 MAX_IMAGE_REQUEST_BYTES = 1024 * 1024
-MAX_CHILDREN = 8
 SKILL_CHOICE_SECONDS = 300
 SKILL_ID = re.compile(r"skill-[0-9a-f]{64}")
 # Includes JSON escaping of an 8 KiB objective and its envelope.
@@ -1562,16 +1562,40 @@ class Backend(History):
                 and not unsupported_saved_settings(settings, provider.id, provider.capabilities)
             ]
 
-    def _child_count(self, cid):
-        parent = self._parent(self.conversation(cid))
-        return self.db.execute("SELECT COUNT(*) FROM runs WHERE parent=?", (parent,)).fetchone()[0]
+    def worker_token_threshold(self):
+        with self.lock:
+            value = self.preference("worker_token_threshold")
+            if value == "":
+                return 0
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,10}", value):
+                return None
+            threshold = int(value)
+            return threshold if threshold <= MAX_TOKEN_THRESHOLD else None
 
-    def worker_budget_reached(self, cid):
+    def set_worker_token_threshold(self, threshold):
+        if type(threshold) is not int or not 0 <= threshold <= MAX_TOKEN_THRESHOLD:
+            raise ValueError("Invalid worker token threshold.")
+        with self.lock, self.db:
+            if not self.owner or self._closing:
+                raise ValueError("Open chat to change the worker token threshold.")
+            self.set_preference("worker_token_threshold", str(threshold))
+
+    def _worker_budget(self, parent):
+        workers = self.db.execute(
+            "SELECT status, run_tokens FROM runs WHERE parent=? LIMIT ?", (parent, MAX_CHILDREN)
+        ).fetchall()
+        return WorkerBudget.evaluate(self.worker_token_threshold(), workers)
+
+    def worker_budget_message(self, cid):
         with self.lock:
             try:
-                return self._child_count(cid) >= MAX_CHILDREN
+                parent = self._parent(self.conversation(cid))
             except ValueError:
-                return False
+                return ""
+            return self._worker_budget(parent).blocked_reason
+
+    def worker_budget_reached(self, cid):
+        return bool(self.worker_budget_message(cid))
 
     def summary_availability(self, cid):
         """Return the stored report batch's access mode and any workspace-write block."""
@@ -1605,9 +1629,10 @@ class Backend(History):
             if self._live_review(cid):
                 return False
             try:
-                return self._child_count(cid) < MAX_CHILDREN and bool(self.worker_options(cid))
+                parent = self._parent(self.conversation(cid))
             except ValueError:
                 return False
+            return not self._worker_budget(parent).blocked_reason and bool(self.worker_options(cid))
 
     def worker_route(self, cid, provider):
         with self.lock:
@@ -1615,11 +1640,17 @@ class Backend(History):
 
     def _worker_route(self, chat, provider):
         worker = self._provider(provider)
+        parent = self._parent(chat)
+        budget = self._worker_budget(parent)
+        if budget.blocked_reason:
+            raise ValueError(budget.blocked_reason)
         return {
             "workspace": str(self.workspace),
             "provider_name": worker.name,
             "read_only_tools": worker.read_only_tools,
-            "parent": self._parent(chat),
+            "parent": parent,
+            "token_threshold": budget.threshold,
+            "reported_tokens": budget.reported,
             "lead": chat["lead"],
             "both": bool(chat["both"]),
             "provider": provider,
@@ -1639,8 +1670,6 @@ class Backend(History):
             worker = self._provider(provider)
             if worker.id not in self.worker_options(cid):
                 raise ValueError("Enable this provider before delegating.")
-            if self.worker_budget_reached(cid):
-                raise ValueError("Worker budget reached. Start a new lead turn.")
             self._reserve(1)
             request = self._request(chat, worker, objective, route["model"], child=True, read_only=True)
             self._start([self._schedule(cid, worker, objective, request, parent, "worker")])
@@ -1747,7 +1776,7 @@ class Backend(History):
             if not isinstance(proposal, dict) or set(proposal) != {"delegate", "objective"}:
                 return
             provider = self._provider(proposal["delegate"])
-            if provider.id not in self.worker_options(chat["id"]) or self.worker_budget_reached(chat["id"]):
+            if provider.id not in self.worker_options(chat["id"]):
                 return
             objective = proposal["objective"]
             validate_text(objective, 8000)
@@ -1981,10 +2010,10 @@ class Backend(History):
                 # details become unknown instead of retaining an earlier value.
                 self.db.execute("""
                     UPDATE runs SET input=?, output=?, cached_input=?,
-                        reasoning_output=?, cost_usd_micros=? WHERE id=?
+                        reasoning_output=?, cost_usd_micros=?, run_tokens=? WHERE id=?
                 """, (
                     event["input"], event["output"], event.get("cached_input"),
-                    event.get("reasoning_output"), event.get("cost_usd_micros"), rid,
+                    event.get("reasoning_output"), event.get("cost_usd_micros"), event.get("run_tokens"), rid,
                 ))
             elif kind in ("approval", "question"):
                 seen = self.seen_decisions.setdefault(rid, {})

@@ -77,10 +77,12 @@ type TransientActivity struct {
 	OutputTokens          *uint64
 	CachedInputTokens     *uint64
 	ReasoningOutputTokens *uint64
+	ThreadTokens          *uint64
+	UsageTotalOnly        bool
 }
 
 func (a TransientActivity) hasValue() bool {
-	return a.Delta != "" || a.Tool != "" || (a.InputTokens != nil && a.OutputTokens != nil)
+	return a.Delta != "" || a.Tool != "" || a.UsageTotalOnly || (a.InputTokens != nil && a.OutputTokens != nil)
 }
 
 func transientToolLabel(itemType string) string {

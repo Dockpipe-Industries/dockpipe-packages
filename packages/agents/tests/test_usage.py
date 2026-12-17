@@ -34,6 +34,12 @@ def usage_event(**counts):
 
 
 class UsageDecodeTests(unittest.TestCase):
+    def test_run_totals_must_cover_the_reported_call(self):
+        self.assertEqual(usage_event(input=50, output=10, run_tokens=130)["run_tokens"], 130)
+        for invalid in (None, True, 59, 2**63, 120.0):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                usage_event(input=50, output=10, run_tokens=invalid)
+
     def test_existing_and_optional_counters_are_compatible(self):
         self.assertEqual(usage_event(input=12, output=3), {"type": "usage", "input": 12, "output": 3})
         counters = {"input": 12, "output": 3, "cached_input": 0, "reasoning_output": 2}
@@ -77,6 +83,14 @@ class UsageHistoryTests(unittest.TestCase):
                 self.backend._event(rid, usage_event(input=5, output=2))
                 run = self.backend.run(rid)
                 self.assertEqual((run["input"], run["output"], run["cached_input"], run["reasoning_output"]), (5, 2, None, None))
+
+    def test_last_call_only_update_invalidates_previous_run_total(self):
+        with self.backend.db:
+            rid = self.backend.add_run(self.cid, "first", "usage fixture")
+        self.backend._event(rid, usage_event(input=12, output=3, run_tokens=15))
+        self.assertEqual(self.backend.run(rid)["run_tokens"], 15)
+        self.backend._event(rid, usage_event(input=7, output=2))
+        self.assertIsNone(self.backend.run(rid)["run_tokens"])
 
     def test_cost_is_per_run_after_reopening_history(self):
         with self.backend.db:

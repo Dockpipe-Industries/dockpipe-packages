@@ -332,7 +332,21 @@ so include the necessary text in the objective. Provider configuration and
 ambient context still apply. A changed
 route blocks dispatch. Deny the stale proposal and review a new task.
 A child cannot delegate again or inherit an approval. There are four
-concurrent slots and at most eight children per lead turn. Stop a worker, its
+concurrent slots and at most eight children per lead turn.
+
+**Workspace settings → Worker token threshold** optionally checks reported
+input plus output across all workers of each lead turn before starting another.
+Zero keeps parallel delegation enabled. A positive threshold allows one worker
+at a time per lead turn. Only successful workers with explicit cumulative
+usage count as confirmed. A failed, cancelled or unknown worker, missing totals
+from an older resolver or reaching the threshold blocks the next worker.
+The review shows usage so far. Changing the
+threshold applies to existing chats and invalidates pending reviews with a
+different threshold. It leaves running work alone. A single call can exceed
+the threshold. Lead calls, summaries and other lead turns have separate usage.
+This setting cannot cap provider charges.
+
+Stop a worker, its
 running parent tree or all tasks in the conversation. **Summarize worker results**
 sends the reviewed reports to the lead only after checking that the preview is
 current. After a confirmed cancellation or an explicit summary failure,
@@ -533,6 +547,13 @@ Agents does not add these to the totals. An optional `cost_usd_micros` field
 gives the provider's estimate for this run in millionths of a US dollar, with
 the same nonnegative integer range. Each usage event replaces the previous
 snapshot for its run. Omitted fields revert to unknown.
+
+An optional `run_tokens` is the cumulative input plus output for this run
+across all model calls, in the same integer range. It must cover the displayed
+call. Do not include past turns or add cached and reasoning subsets again.
+Only report it when the provider can distinguish the run total. The worker
+threshold uses the final reported aggregate after success. Activity retains
+the provider's display counters separately.
 
 A writable provider advertising `question` can ask a non-secret question. Codex CLI 0.144.1 lists `default_mode_request_user_input` as under
 development and disabled by default. Agents respects the native configuration.

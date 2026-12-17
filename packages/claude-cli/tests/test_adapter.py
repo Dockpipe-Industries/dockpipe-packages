@@ -99,7 +99,7 @@ class AdapterTests(unittest.TestCase):
         })
         self.assertEqual(events[-1]["status"], "success")
         self.assertEqual([event["text"] for event in events if event["type"] == "delta"], ["Hello"])
-        self.assertIn({"type": "usage", "input": 12, "output": 3}, events)
+        self.assertIn({"type": "usage", "input": 12, "output": 3, "run_tokens": 15}, events)
         self.assertIn({"type": "thread", "thread": "native-session-123"}, events)
         self.assertIn({"type": "tool", "text": "Read"}, events)
         arguments = captured["arguments"]
@@ -116,7 +116,7 @@ class AdapterTests(unittest.TestCase):
         events, _ = self.run_adapter("cost")
         self.assertEqual(events[-1]["status"], "success")
         usage = [event for event in events if event["type"] == "usage"]
-        self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3, "cost_usd_micros": 12346}])
+        self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3, "run_tokens": 15, "cost_usd_micros": 12346}])
 
     def test_unrepresentable_cost_preserves_valid_result_and_usage(self):
         for scenario in ("extreme_exponent", "extreme_integer"):
@@ -124,7 +124,52 @@ class AdapterTests(unittest.TestCase):
                 events, _ = self.run_adapter(scenario)
                 self.assertEqual(events[-1]["status"], "success")
                 usage = [event for event in events if event["type"] == "usage"]
-                self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3}])
+                self.assertEqual(usage, [{"type": "usage", "input": 12, "output": 3, "run_tokens": 15}])
+
+    def test_usage_counts_cache_reads_and_writes_once(self):
+        emit = mock.Mock()
+        events = adapter.ClaudeEvents(emit)
+        events.accept({
+            "type": "result",
+            "usage": {
+                "input_tokens": 2,
+                "output_tokens": 4,
+                "cache_read_input_tokens": 16016,
+                "cache_creation_input_tokens": 9952,
+                "cache_creation": {"ephemeral_5m_input_tokens": 9952},
+            },
+        })
+        emit.assert_called_once_with("usage", input=25970, output=4, cached_input=16016, run_tokens=25974)
+
+    def test_cache_counts_preserve_zero_and_storage_limits(self):
+        emit = mock.Mock()
+        events = adapter.ClaudeEvents(emit)
+        usage = {
+            "input_tokens": 1,
+            "output_tokens": 1,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 2**63 - 2,
+        }
+        events.accept({"type": "result", "usage": usage})
+        emit.assert_called_once_with("usage", input=2**63 - 1, output=1, cached_input=0)
+
+        emit.reset_mock()
+        events = adapter.ClaudeEvents(emit)
+        usage["cache_creation_input_tokens"] += 1
+        with self.assertRaises(adapter.AdapterError):
+            events.accept({"type": "result", "usage": usage})
+        emit.assert_not_called()
+
+    def test_rejects_invalid_cache_counts(self):
+        for field in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            for invalid in (False, -1, None, "1", 1.5, 2**63):
+                with self.subTest(field=field, invalid=invalid):
+                    emit = mock.Mock()
+                    events = adapter.ClaudeEvents(emit)
+                    usage = {"input_tokens": 1, "output_tokens": 2, field: invalid}
+                    with self.assertRaises(adapter.AdapterError):
+                        events.accept({"type": "result", "usage": usage})
+                    emit.assert_not_called()
 
     def test_cost_handles_zero_precision_and_signed_storage_limit(self):
         for amount, expected in (
@@ -148,7 +193,7 @@ class AdapterTests(unittest.TestCase):
                     "usage": {"input_tokens": 3, "output_tokens": 1},
                     "total_cost_usd": amount,
                 })
-                emit.assert_called_once_with("usage", input=3, output=1)
+                emit.assert_called_once_with("usage", input=3, output=1, run_tokens=4)
 
     def test_refuses_a_different_session_and_preserves_unknown_usage(self):
         emit = mock.Mock()
