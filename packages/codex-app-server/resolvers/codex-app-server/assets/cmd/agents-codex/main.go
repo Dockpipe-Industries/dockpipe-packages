@@ -549,6 +549,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			return
 		}
 		cancelRequested = true
+		currentQuestion = nil
 		// One absolute deadline covers setup, decisions, steering, interrupt
 		// delivery and terminal confirmation. A second Stop cannot extend it.
 		shutdownDeadline = time.Now().Add(hostStopDeadline)
@@ -695,11 +696,6 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 
 	for completed.Type == "" || setup != nil || pendingDecision != "" || answer != nil || (!knownIdle && idleExpiry != nil) {
 		waitingForAnswerHandoff := answerHandoffPending()
-		if cancelRequested && completed.Type == "" && !waitingForAnswerHandoff && setup == nil &&
-			a.supervisor.State() == providersession.StateWaitingForUserInput {
-			completed = terminal("unknown", "Cancellation closed the Codex session while it was waiting for an answer.")
-			break
-		}
 		if automaticDenial != nil && decision == nil && completed.Type == "" {
 			correlation := automaticDenial.Correlation
 			automaticDenialReason = automaticDenial.Reason
@@ -748,6 +744,8 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			}
 			if result.err != nil && completed.Type == "" {
 				switch {
+				case result.attempted && a.supervisor.ModelRerouted():
+					completed = disconnectedTurn(string(appserversupervisor.DisconnectModelRerouted), cancelRequested, automaticDenialReason)
 				case result.attempted:
 					completed = terminal("unknown", "The turn outcome could not be confirmed.")
 				case cancelRequested:
@@ -896,6 +894,16 @@ func drainStopHandoff(events <-chan providersession.Event,
 }
 
 func disconnectedTurn(reason string, cancelRequested bool, automaticDenialReason string) outputMessage {
+	switch appserversupervisor.DisconnectReason(reason) {
+	case appserversupervisor.DisconnectModelRerouted:
+		return terminal("unknown", "Codex reported a model routing change. The turn outcome is unknown. Check the original thread and workspace before retrying.")
+	case appserversupervisor.DisconnectAccountNotice:
+		return terminal("unknown", "Codex sent an account notice. The turn outcome is unknown. Check Provider catalog → Account and the original thread before retrying.")
+	case appserversupervisor.DisconnectThreadClosed:
+		return terminal("unknown", "Codex reported that this thread closed. The turn outcome is unknown. Check the original thread before retrying.")
+	case appserversupervisor.DisconnectThreadDeleted:
+		return terminal("unknown", "Codex reported that this thread was deleted. The turn outcome is unknown. Check workspace changes before starting a new chat.")
+	}
 	if reason == string(appserversupervisor.DisconnectApprovalDenied) && !cancelRequested {
 		switch automaticDenialReason {
 		case providersession.ApprovalReasonPermission:

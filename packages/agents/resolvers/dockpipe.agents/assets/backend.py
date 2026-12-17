@@ -235,12 +235,13 @@ class PartialStartError(ValueError):
     """At least one worker started and the draft is already consumed."""
 
 
-def unsupported_saved_settings(settings, provider_id, capabilities):
+def unsupported_saved_settings(settings, provider_id, capabilities, reasoning_efforts=()):
     """Return only non-default saved options the selected provider no longer supports."""
     unsupported = {}
     for field, capability in (("models", "model"), ("reasoning", "reasoning")):
         saved = settings.get(field, {}).get(provider_id)
-        if saved and capability not in capabilities:
+        unavailable_effort = field == "reasoning" and reasoning_efforts and saved not in reasoning_efforts
+        if saved and (capability not in capabilities or unavailable_effort):
             unsupported[field] = saved
     return unsupported
 
@@ -615,6 +616,14 @@ class Backend(History):
                 raise ValueError("This provider cannot check MCP status.")
             return provider
 
+    def mcp_resources_target(self, provider_id):
+        """Keep resource enumeration separate from status-only consent."""
+        with self.lock:
+            provider = self._provider(provider_id)
+            if "mcp_resources" not in provider.capabilities:
+                raise ValueError("This provider cannot list MCP resources.")
+            return provider, "mcp_resources"
+
     def skill_settings_target(self, provider_id):
         with self.lock:
             provider = self._provider(provider_id)
@@ -696,6 +705,9 @@ class Backend(History):
                             raise ValueError("Invalid provider goal preview.")
                         validate_text(event["text"], 4096)
                         event = {"id": thread, "text": event["text"]}
+                    elif section == "models" and provider.reasoning_efforts:
+                        if any(value not in provider.reasoning_efforts for value in event["efforts"]):
+                            raise ValueError("Model offered an unsupported reasoning effort.")
                     elif section == "workspace_files":
                         event = file_option(event, identifiers)
                     elif section == "skill_choices":
@@ -742,12 +754,15 @@ class Backend(History):
 
         with self.lock:
             provider = self._provider(provider_id)
-            if reviewed_provider is not None and section not in ("mcp_status", "skill_settings", "thread_goal"):
+            if reviewed_provider is not None and section not in ("mcp_status", "mcp_resources", "skill_settings", "thread_goal"):
                 raise ValueError("Unexpected MCP status confirmation.")
             base_section = THREAD_SEARCH_SECTIONS.get(section, section)
             if section == "workspace_files":
                 if section not in provider.capabilities:
                     raise ValueError("This provider does not support workspace file search.")
+            elif section == "mcp_resources":
+                if section not in provider.capabilities or reviewed_provider != (provider, section):
+                    raise ValueError("Review the current provider before listing MCP resources.")
             elif section == "mcp_status":
                 if "mcp_status" not in provider.capabilities or reviewed_provider != provider:
                     raise ValueError("Review the current provider before checking MCP status.")
@@ -757,6 +772,9 @@ class Backend(History):
             elif section == "feature_flags":
                 if section not in provider.capabilities:
                     raise ValueError("This provider cannot report feature flags.")
+            elif section == "windows_readiness":
+                if section not in provider.capabilities:
+                    raise ValueError("This provider cannot report Windows sandbox readiness.")
             elif section == "permission_profiles":
                 if section not in provider.capabilities:
                     raise ValueError("This provider cannot list permission profiles.")
@@ -1303,6 +1321,10 @@ class Backend(History):
                             validate_text(model, 256)
                         if field == "reasoning" and model and model not in EFFORTS:
                             raise ValueError("Invalid reasoning effort.")
+                        if field == "reasoning" and model and previous.get(provider) != model:
+                            selected = self.providers.get(provider)
+                            if selected and selected.reasoning_efforts and model not in selected.reasoning_efforts:
+                                raise ValueError("This provider does not support the selected reasoning effort.")
                     value = json.dumps(value)
                 elif field == "lead":
                     self._provider(value)
@@ -1337,7 +1359,9 @@ class Backend(History):
             ).fetchone():
                 raise ValueError("Start a new chat to change the bound Codex model or reasoning.")
             settings = {field: json.loads(chat[field]) for field in ("models", "reasoning")}
-            unsupported = unsupported_saved_settings(settings, provider_id, provider.capabilities)
+            unsupported = unsupported_saved_settings(
+                settings, provider_id, provider.capabilities, provider.reasoning_efforts,
+            )
             if not unsupported or unsupported != reviewed:
                 raise ValueError("The saved settings or provider capabilities changed. Review the reset again.")
 
@@ -1445,6 +1469,8 @@ class Backend(History):
         if reasoning:
             if "reasoning" not in provider.capabilities:
                 raise ValueError("This provider cannot select a reasoning effort.")
+            if provider.reasoning_efforts and reasoning not in provider.reasoning_efforts:
+                raise ValueError("This provider does not support the saved reasoning effort.")
             request["reasoning"] = reasoning
         if not child:
             thread = self.db.execute(
@@ -1808,7 +1834,7 @@ class Backend(History):
             if not binding or not THREAD_ID.fullmatch(binding["thread"]):
                 return None
             settings = {field: json.loads(chat[field]) for field in ("models", "reasoning")}
-            if unsupported_saved_settings(settings, provider.id, provider.capabilities):
+            if unsupported_saved_settings(settings, provider.id, provider.capabilities, provider.reasoning_efforts):
                 return None
             return NativeForkTarget(
                 conversation=conversation_id,
@@ -2042,7 +2068,7 @@ class Backend(History):
             return [
                 provider.id for provider in targets
                 if "read_only" in provider.capabilities
-                and not unsupported_saved_settings(settings, provider.id, provider.capabilities)
+                and not unsupported_saved_settings(settings, provider.id, provider.capabilities, provider.reasoning_efforts)
             ]
 
     def worker_token_threshold(self):
@@ -2693,9 +2719,19 @@ class Backend(History):
         if (
             run["source"] in ("review", "compact") or run["detached_review"] or run["status"] != "running"
             or "steer" not in provider.capabilities or not turn or self.storage_failure
+            or turn.provider != provider or turn.stopping or turn.completion_received
         ):
             raise ValueError("Cannot steer this run.")
         return turn, provider
+
+    def _check_steering_installation(self, run_id):
+        with self.lock:
+            turn, _ = self._steering_turn(self.run(run_id))
+        # Resolver discovery may block. Let cancellation and completion proceed
+        # while checking the installation, then revalidate before saving text.
+        if turn.installation_current is not None and not turn.installation_current():
+            raise ValueError("The selected resolver changed. Check its installation before steering.")
+        return turn
 
     def image_steer_target(self, run_id, text):
         """Review the live run's actual settings, including an explicitly selected worker."""
@@ -2705,7 +2741,7 @@ class Backend(History):
         with self.lock:
             run = self.run(run_id)
             turn, provider = self._steering_turn(run)
-            if "image_steer" not in provider.capabilities or turn.stopping or turn.completion_received:
+            if "image_steer" not in provider.capabilities:
                 raise ValueError("This run cannot receive images.")
             return ImageSteerTarget(
                 run_id, run["conversation"], provider.id, provider.name, bool(run["parent"]),
@@ -2721,15 +2757,21 @@ class Backend(History):
         else:
             selected = validated_images(images)
         command = {"op": "steer_images", "text": target.draft, "images": selected}
+        checked = self._check_steering_installation(target.run_id)
         with self.lock, self.db:
-            if self.image_steer_target(target.run_id, target.draft) != target:
+            if self.turns.get(target.run_id) is not checked or self.image_steer_target(target.run_id, target.draft) != target:
                 raise ValueError("The selected run changed. Review the images again.")
             self._queue_steer(self.turns[target.run_id], target.run_id, command)
 
     def steer(self, run_id, text):
         validate_text(text, 4096)
+        if not text.strip():
+            raise ValueError("Enter instructions for the selected run.")
+        checked = self._check_steering_installation(run_id)
         with self.lock, self.db:
             turn, _ = self._steering_turn(self.run(run_id))
+            if turn is not checked:
+                raise ValueError("The selected run changed. Review your instructions again.")
             self._queue_steer(turn, run_id, {"op": "steer", "text": text})
 
     def _queue_steer(self, turn, run_id, command):

@@ -24,6 +24,7 @@ type InspectionSection string
 const (
 	InspectModels                InspectionSection = "models"
 	InspectPermissionProfiles    InspectionSection = "permission_profiles"
+	InspectWindowsReadiness      InspectionSection = "windows_readiness"
 	InspectHooks                 InspectionSection = "hooks"
 	InspectFeatureFlags          InspectionSection = "feature_flags"
 	InspectConfigRequirements    InspectionSection = "config_requirements"
@@ -37,6 +38,7 @@ const (
 	InspectSkillSettings         InspectionSection = "skill_settings"
 	InspectMCP                   InspectionSection = "mcp"
 	InspectMCPStatus             InspectionSection = "mcp_status"
+	InspectMCPResources          InspectionSection = "mcp_resources"
 	InspectPlugins               InspectionSection = "plugins"
 	InspectThreads               InspectionSection = "threads"
 	InspectArchivedThreads       InspectionSection = "archived_threads"
@@ -58,9 +60,10 @@ var (
 // Supported reports whether a section has a bounded native read projection.
 func (s InspectionSection) Supported() bool {
 	switch s {
-	case InspectModels, InspectModelProvider, InspectConfigRequirements, InspectPermissionProfiles, InspectFeatureFlags, InspectHooks,
+	case InspectModels, InspectModelProvider, InspectConfigRequirements, InspectPermissionProfiles,
+		InspectWindowsReadiness, InspectFeatureFlags, InspectHooks,
 		InspectAccount, InspectUsage, InspectAccountTokens, InspectThreadGoal,
-		InspectSkills, InspectSkillChoices, InspectSkillSettings, InspectMCP, InspectMCPStatus, InspectPlugins,
+		InspectSkills, InspectSkillChoices, InspectSkillSettings, InspectMCP, InspectMCPStatus, InspectMCPResources, InspectPlugins,
 		InspectThreads, InspectArchivedThreads, InspectThreadMessages, InspectForkPoints,
 		InspectSearchThreads, InspectSearchArchivedThreads, InspectSearchMessages, InspectWorkspaceFiles:
 		return true
@@ -329,6 +332,12 @@ func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient
 			return nil, err
 		}
 		return projectFeatureFlags(result)
+	case InspectWindowsReadiness:
+		result, err := s.lifecycleRequest(ctx, client, "windowsSandbox/readiness", nil)
+		if err != nil {
+			return nil, err
+		}
+		return projectWindowsReadiness(result)
 	case InspectPermissionProfiles:
 		result, err := s.lifecycleRequest(ctx, client, "permissionProfile/list", map[string]any{
 			"cwd":   workspace,
@@ -405,13 +414,20 @@ func (s *Supervisor) inspectMetadata(ctx context.Context, client *protocolClient
 			options = append(options, InspectionOption{ID: skill.id, Text: skill.input.Name})
 		}
 		return options, nil
-	case InspectMCPStatus:
+	case InspectMCPStatus, InspectMCPResources:
+		detail := "toolsAndAuthOnly"
+		if section == InspectMCPResources {
+			detail = "full"
+		}
 		result, err := s.lifecycleRequest(ctx, client, "mcpServerStatus/list", map[string]any{
 			"limit":  maxInspectionRows,
-			"detail": "toolsAndAuthOnly",
+			"detail": detail,
 		})
 		if err != nil {
 			return nil, err
+		}
+		if section == InspectMCPResources {
+			return projectMCPInventory(result, true)
 		}
 		return projectMCPStatus(result)
 	case InspectMCP, InspectPlugins:

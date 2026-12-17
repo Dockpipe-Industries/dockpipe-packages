@@ -21,6 +21,12 @@ if arguments == ["--help"]:
     else:
         print("--print --input-format --output-format --include-partial-messages "
               "--verbose --resume --model --permission-mode --tools --safe-mode --strict-mcp-config --disallowedTools")
+        if scenario == "limited_effort":
+            print("  --effort <level>   Effort (low, medium, high)")
+            print("  --other <option>   Another flag (max, xhigh)")
+        elif scenario != "no_effort":
+            print("  --effort <level>   Effort level for the current session")
+            print("                    (low, medium, high, xhigh, max)")
     sys.exit(0)
 if arguments == ["auth", "status"]:
     print(json.dumps({"loggedIn": scenario != "signed_out"}))

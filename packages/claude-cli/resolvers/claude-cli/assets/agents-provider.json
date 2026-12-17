@@ -5,5 +5,6 @@
   "command": ["python3", "adapter.py"],
   "requires": ["claude", "python3"],
   "read_only_tools": "disabled",
-  "capabilities": ["resume", "cancel", "model", "read_only"]
+  "capabilities": ["resume", "cancel", "model", "read_only", "reasoning"],
+  "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"]
 }

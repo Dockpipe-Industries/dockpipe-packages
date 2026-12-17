@@ -213,6 +213,39 @@ class QuestionFormTests(unittest.TestCase):
         self.assertTrue(results["send_disabled"])
         self.backend.answer.assert_not_called()
 
+    def test_expiry_clears_visible_questions_and_options_without_changing_the_run(self):
+        def withdraw(dialog, results):
+            choice = dialog.fields[0]
+            choice.choices.setCurrentIndex(0)
+            dialog.fields[1].editor.setPlainText("Pending answer")
+            dialog.suspend()
+            results["preserved"] = (
+                choice.choices.currentIndex() == 0
+                and editor_text(dialog.fields[1].editor) == "Pending answer"
+            )
+            self.run["status"] = "cancelled"
+            self.chat.refresh()
+            results["hidden"] = dialog.question_body.isHidden()
+            results["remaining"] = [label.text() for label in dialog.entry.findChildren(QLabel)]
+            results["choices"] = choice.choices.count()
+            results["prompt"] = choice.prompt
+            results["answer"] = editor_text(dialog.fields[1].editor)
+            results["dismiss"] = dialog.dismiss_button.text()
+            results["attributes"] = (choice.choices.accessibleName(), dialog.fields[1].editor.accessibleName())
+
+        results = self.open_form(withdraw)
+        self.assertTrue(results["preserved"])
+        self.assertTrue(results["hidden"])
+        self.assertNotIn("Workspace", results["remaining"])
+        self.assertNotIn("Which workspace should I use?", results["remaining"])
+        self.assertEqual(results["choices"], 0)
+        self.assertEqual(results["prompt"], "")
+        self.assertEqual(results["answer"], "")
+        self.assertEqual(results["dismiss"], "Close")
+        self.assertEqual(results["attributes"], ("", ""))
+        self.assertEqual(self.fields[0]["options"][0]["label"], "Current workspace")
+        self.backend.answer.assert_not_called()
+
     def test_enter_on_choice_keeps_the_unsubmitted_form_open(self):
         def enter_on_choice(dialog, results):
             choice, text = dialog.fields

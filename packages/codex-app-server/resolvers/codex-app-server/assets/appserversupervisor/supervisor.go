@@ -54,6 +54,9 @@ const (
 	DisconnectModelRerouted          DisconnectReason = "model_rerouted"
 	DisconnectPolicyMismatch         DisconnectReason = "policy_mismatch"
 	DisconnectLifecycleRejected      DisconnectReason = "lifecycle_rejected"
+	DisconnectAccountNotice          DisconnectReason = "account_notice"
+	DisconnectThreadClosed           DisconnectReason = "thread_closed"
+	DisconnectThreadDeleted          DisconnectReason = "thread_deleted"
 	DisconnectUnsupportedLifecycle   DisconnectReason = "unsupported_lifecycle_state"
 	DisconnectUnsupportedEvent       DisconnectReason = "unsupported_event"
 	DisconnectEventOrdering          DisconnectReason = "event_ordering"
@@ -274,6 +277,8 @@ type Supervisor struct {
 	skillsChanged          noticeState
 	sessionWarning         noticeState
 	threadWarningShown     bool
+	guardianWarningShown   bool
+	windowsWarning         noticeState
 	mcpStartup             mcpStartupProgress
 	deprecationNotice      noticeState
 	activitySink           func(TransientActivity)
@@ -291,6 +296,7 @@ type Supervisor struct {
 	auditFailed         bool
 	operationAudits     sync.WaitGroup
 	disconnectOnce      sync.Once
+	modelRerouted       bool
 	disconnectPublished chan struct{}
 	shutdownOnce        sync.Once
 	shutdownDone        chan struct{}
@@ -646,6 +652,14 @@ func (s *Supervisor) State() providersession.State {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.state
+}
+
+// ModelRerouted reports the first disconnect cause even if the caller's
+// turn request finished before the disconnect event reached its consumer.
+func (s *Supervisor) ModelRerouted() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.modelRerouted
 }
 
 func (s *Supervisor) ShutdownRecord() ShutdownRecord {
@@ -1053,6 +1067,7 @@ func (s *Supervisor) disconnect(reason DisconnectReason) {
 		stdin, stdout := s.stdin, s.stdout
 		s.stdin, s.stdout = nil, nil
 		s.client = nil
+		s.modelRerouted = reason == DisconnectModelRerouted
 		s.clearPrivateStateLocked()
 		s.state = providersession.StateDisconnected
 		s.sequence++

@@ -92,6 +92,37 @@ class AdapterTests(unittest.TestCase):
                     if not stream.closed:
                         stream.close()
 
+    def test_explicit_effort_is_checked_and_forwarded_once_on_resume(self):
+        descriptor = json.loads(ADAPTER.with_name("agents-provider.json").read_text())
+        self.assertIn("reasoning", descriptor["capabilities"])
+        self.assertEqual(tuple(descriptor["reasoning_efforts"]), adapter.REASONING_EFFORTS)
+        for level in descriptor["reasoning_efforts"]:
+            with self.subTest(level=level):
+                events, captured = self.run_adapter(request={
+                    "v": 1, "op": "start", "prompt": "Review", "model": "opus",
+                    "reasoning": level, "thread": "native-session-123", "read_only": True,
+                })
+                self.assertEqual(events[-1]["status"], "success")
+                args = captured["arguments"]
+                self.assertEqual(args.count("--effort"), 1)
+                self.assertEqual(args[args.index("--effort") + 1], level)
+                self.assertEqual(args[args.index("--resume") + 1], "native-session-123")
+                self.assertIn("--safe-mode", args)
+
+    def test_effort_requires_exact_cli_support_only_when_selected(self):
+        request = {"v": 1, "op": "start", "prompt": "Hello"}
+        events, captured = self.run_adapter("no_effort", request=request)
+        self.assertEqual(events[-1]["status"], "success")
+        self.assertNotIn("--effort", captured["arguments"])
+        for scenario in ("no_effort", "limited_effort"):
+            events, captured = self.run_adapter(scenario, request={**request, "reasoning": "max"})
+            self.assertIsNone(captured)
+            self.assertEqual(events[-1]["status"], "failure")
+            self.assertIn("Provider default", events[-1]["text"])
+        for invalid in ("none", "ultra", "HIGH", "--model", "", None, 1, ["low"]):
+            with self.assertRaisesRegex(adapter.AdapterError, "Invalid Claude reasoning"):
+                adapter.StartRequest.parse(json.dumps({**request, "reasoning": invalid}))
+
     def test_stream_resume_usage_and_safe_arguments(self):
         events, captured = self.run_adapter(request={
             "v": 1, "op": "start", "prompt": "--dangerously-skip-permissions $(touch /tmp/no)",

@@ -7,6 +7,28 @@ import (
 	"testing"
 )
 
+func TestWindowsReadinessAllowsOnlyKnownStatuses(t *testing.T) {
+	for status, label := range map[string]string{
+		"ready":          "Ready",
+		"notConfigured":  "Not configured",
+		"updateRequired": "Update required",
+	} {
+		raw := fmt.Sprintf(`{"status":%q,"detail":"private"}`, status)
+		rows, err := projectWindowsReadiness(json.RawMessage(raw))
+		if err != nil || len(rows) != 1 || rows[0].Text != "Windows sandbox · "+label {
+			t.Fatalf("unexpected readiness %v (%v)", rows, err)
+		}
+	}
+	for _, raw := range []string{
+		`{}`, `{"status":null}`, `{"status":false}`, `{"status":"unknown"}`,
+		`{"status":"ready","status":"notConfigured"}`, `{"Status":"ready"}`,
+	} {
+		if rows, err := projectWindowsReadiness(json.RawMessage(raw)); err == nil || len(rows) != 0 {
+			t.Fatalf("accepted invalid readiness %s", raw)
+		}
+	}
+}
+
 func TestPermissionProfilesKeepDistinctNativeAndCustomIDs(t *testing.T) {
 	raw := json.RawMessage(`{"data":[
         {"id":":workspace","allowed":true,"description":"private"},

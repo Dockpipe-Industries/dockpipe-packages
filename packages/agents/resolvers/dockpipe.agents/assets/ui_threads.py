@@ -1,6 +1,6 @@
 """Searchable navigation for current and archived workspace conversations."""
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem
 from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
 
@@ -22,6 +22,7 @@ class ThreadSidebar(QWidget):
         self._providers = {}
         self._active = None
         self._rows = None
+        self._search_target = None
 
         layout = QVBoxLayout(self)
         header = QHBoxLayout()
@@ -36,6 +37,9 @@ class ThreadSidebar(QWidget):
         self.search.setPlaceholderText("Search chats")
         self.search.setAccessibleName("Search conversations")
         self.search.setClearButtonEnabled(True)
+        self.search.setToolTip("Use Up or Down to choose a match, then Enter to open it.")
+        self.search.installEventFilter(self)
+        self.search.textChanged.connect(self._clear_target)
         self.search.textChanged.connect(self._refresh)
         layout.addWidget(self.search)
 
@@ -58,6 +62,8 @@ class ThreadSidebar(QWidget):
         switched = active is not None and active != self._active
         self._conversations = conversations
         self._providers = providers
+        if active != self._active:
+            self._clear_target()
         self._active = active
         self._refresh()
         if switched:
@@ -67,10 +73,52 @@ class ThreadSidebar(QWidget):
             if selected is not None:
                 self.list.scrollToItem(selected)
 
-    def first_match(self):
-        if self.search.text().strip() and self.list.count():
-            return self.list.item(0).data(ITEM_DATA)
-        return None
+    def eventFilter(self, watched, event):
+        if watched is self.search and event.type() == QEvent.Type.FocusOut:
+            self._clear_target()
+        return super().eventFilter(watched, event)
+
+    def _clear_target(self):
+        if self._search_target is not None:
+            self._search_target = None
+            self._show_target()
+
+    def _show_target(self):
+        # Leave the current item on the open chat until the user presses Enter.
+        found = False
+        for index, (identity, title, name) in enumerate(self._rows or ()):
+            item = self.list.item(index)
+            chosen = identity == self._search_target
+            prefix = "→ " if chosen else ""
+            item.setText(f"{prefix}{title}\n{name}")
+            if chosen:
+                found = True
+                self.list.scrollToItem(item)
+        if self._rows:
+            self.empty.setText("Match no longer visible. Choose again.")
+            self.empty.setVisible(self._search_target is not None and not found)
+
+    def move_match(self, step):
+        if not self._rows:
+            return
+        identities = [row[0] for row in self._rows]
+        anchor = self._search_target
+        if anchor is None and not self.search.text().strip():
+            anchor = self._active
+        if anchor in identities:
+            index = (identities.index(anchor) + step) % len(identities)
+        else:
+            index = 0 if step > 0 else -1
+        self._search_target = identities[index]
+        self._show_target()
+
+    def search_match(self):
+        if not self._rows:
+            return None
+        if self._search_target is None:
+            return self._rows[0][0] if self.search.text().strip() else None
+        # A refresh may have removed the chosen chat. Never substitute another.
+        return next((row[0] for row in self._rows if row[0] == self._search_target), None)
 
     def _refresh(self, *_):
         query = self.search.text().strip().casefold()
@@ -88,12 +136,19 @@ class ThreadSidebar(QWidget):
             row = (item["id"], f"{title}{suffix}", name)
             rows.append(row)
 
+        if not rows:
+            if query:
+                self.empty.setText("No matching chats.")
+            elif self._conversations:
+                self.empty.setText("All chats are archived.")
+            else:
+                self.empty.setText("No chats in this workspace.")
         if rows != self._rows:
             self._replace_rows(rows)
+            self.empty.setVisible(not rows)
+            if self._search_target is not None:
+                self._show_target()
         self._select_active()
-
-        self.empty.setText("No matching chats." if query else "No chats in this workspace.")
-        self.empty.setVisible(not rows)
 
     def _replace_rows(self, rows):
         offset = self.list.verticalScrollBar().value()

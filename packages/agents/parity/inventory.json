@@ -502,7 +502,7 @@
       "schema_file": "ClientRequest.json",
       "operation": "fuzzyFileSearch",
       "status": "implemented",
-      "ui": "Context > Find workspace file",
+      "ui": "Composer > Ctrl+P or Context > Find workspace file",
       "test": "tests/test_workspace_files.py and README.md native matrix: search",
       "anchors": [
         {
@@ -522,7 +522,7 @@
           "literal": "\"fuzzyFileSearch\""
         }
       ],
-      "limitation": "Explicit single-workspace query returning up to 64 relative paths. Text preview requires user selection and is limited to regular UTF-8 files up to 32 KiB."
+      "limitation": "Explicit single-workspace query returning up to 64 relative paths from the ranked response after excluding the workspace root's bin/.dockpipe/ runtime directory. Text preview requires user selection and is limited to regular UTF-8 files up to 32 KiB."
     },
     {
       "id": "ClientRequest:hooks/list",
@@ -604,7 +604,7 @@
           "symbol": "_check_mcp_status"
         }
       ],
-      "limitation": "Explicit toolsAndAuthOnly snapshot of up to 64 servers. No connection health guarantee or resource inventory."
+      "limitation": "Separate confirmation for toolsAndAuthOnly status and full resource metadata. Up to 64 servers and 64 combined resource and template names. No connection health guarantee."
     },
     {
       "id": "ClientRequest:model/list",
@@ -1133,7 +1133,25 @@
     {
       "id": "ClientRequest:windowsSandbox/readiness",
       "schema_file": "ClientRequest.json",
-      "operation": "windowsSandbox/readiness"
+      "operation": "windowsSandbox/readiness",
+      "status": "implemented",
+      "ui": "Windows > Chat options > Provider catalog > Windows sandbox readiness",
+      "test": "packages/agents/tests/test_ui_surfaces.py and packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/inspection_test.go",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_catalog.py",
+          "literal": "Windows sandbox readiness"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/inspection.go",
+          "literal": "\"windowsSandbox/readiness\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/agents-provider.json",
+          "literal": "\"windows_readiness\""
+        }
+      ],
+      "limitation": "Read-only provider status. No setup, effective thread policy check or native Windows validation."
     },
     {
       "id": "ClientRequest:windowsSandbox/setupStart",
@@ -1251,7 +1269,25 @@
     {
       "id": "ServerRequest:mcpServer/elicitation/request",
       "schema_file": "ServerRequest.json",
-      "operation": "mcpServer/elicitation/request"
+      "operation": "mcpServer/elicitation/request",
+      "status": "implemented",
+      "ui": "Activity > Answer question > Review answer > Send answer",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/mcp_choice_test.go",
+      "anchors": [
+        {
+          "path": "packages/agents/resolvers/dockpipe.agents/assets/ui_question.py",
+          "symbol": "QuestionDialog"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/mcp_choice.go",
+          "literal": "mcpServer/elicitation/request"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/mcp_choice_test.go",
+          "literal": "TestMCPChoiceBindsExplicitAnswerToServerAndTool"
+        }
+      ],
+      "limitation": "Active writable tool with one required enum only. No URL mode, metadata, other form types or standalone requests."
     },
     {
       "id": "ClientNotification:initialized",
@@ -1270,7 +1306,21 @@
     {
       "id": "ServerNotification:account/login/completed",
       "schema_file": "ServerNotification.json",
-      "operation": "account/login/completed"
+      "operation": "account/login/completed",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex sent an account notice",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestBridgeReportsAccountNoticesWithoutResume",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/configuration_notices.go",
+          "literal": "case \"account/login/completed\":"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/main.go",
+          "literal": "Codex sent an account notice."
+        }
+      ],
+      "limitation": "Active-turn disconnect guidance only. No inference about identity, sign-in success or current permissions. No automatic inspection, retry or sign-in."
     },
     {
       "id": "ServerNotification:account/rateLimits/updated",
@@ -1294,7 +1344,21 @@
     {
       "id": "ServerNotification:account/updated",
       "schema_file": "ServerNotification.json",
-      "operation": "account/updated"
+      "operation": "account/updated",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex sent an account notice",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestBridgeReportsAccountNoticesWithoutResume",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/configuration_notices.go",
+          "literal": "case \"account/updated\":"
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/main.go",
+          "literal": "Codex sent an account notice."
+        }
+      ],
+      "limitation": "Active-turn disconnect guidance only. No inference about identity, sign-in success or current permissions. No automatic inspection, retry or sign-in."
     },
     {
       "id": "ServerNotification:app/list/updated",
@@ -1381,17 +1445,37 @@
     {
       "id": "ServerNotification:fuzzyFileSearch/sessionCompleted",
       "schema_file": "ServerNotification.json",
-      "operation": "fuzzyFileSearch/sessionCompleted"
+      "operation": "fuzzyFileSearch/sessionCompleted",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs lines 1179–1196 and app-server/src/fuzzy_file_search.rs lines 173–224",
+      "ui": "Composer > Ctrl+P uses one-shot search only",
+      "test": "packages/agents/tests/test_parity.py test_one_shot_file_search_does_not_qualify_session_notifications",
+      "limitation": "Session notifications require experimental search session requests absent from the stable 0.144.1 client schema."
     },
     {
       "id": "ServerNotification:fuzzyFileSearch/sessionUpdated",
       "schema_file": "ServerNotification.json",
-      "operation": "fuzzyFileSearch/sessionUpdated"
+      "operation": "fuzzyFileSearch/sessionUpdated",
+      "status": "version-gated",
+      "source": "rust-v0.144.1 app-server-protocol/src/protocol/common.rs lines 1179–1196 and app-server/src/fuzzy_file_search.rs lines 173–224",
+      "ui": "Composer > Ctrl+P uses one-shot search only",
+      "test": "packages/agents/tests/test_parity.py test_one_shot_file_search_does_not_qualify_session_notifications",
+      "limitation": "Session notifications require experimental search session requests absent from the stable 0.144.1 client schema."
     },
     {
       "id": "ServerNotification:guardianWarning",
       "schema_file": "ServerNotification.json",
-      "operation": "guardianWarning"
+      "operation": "guardianWarning",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Codex Guardian warning",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestProviderWarningsAndErrorsKeepTheirScope",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/provider_notices.go",
+          "literal": "Codex Guardian warning"
+        }
+      ],
+      "limitation": "Only the active thread receives the fixed label. Raw messages stay private. No approval or override. Native provider validation pending."
     },
     {
       "id": "ServerNotification:hook/completed",
@@ -1448,12 +1532,32 @@
     {
       "id": "ServerNotification:item/autoApprovalReview/completed",
       "schema_file": "ServerNotification.json",
-      "operation": "item/autoApprovalReview/completed"
+      "operation": "item/autoApprovalReview/completed",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Codex auto-review",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestAutoReviewsRemainObservations",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/auto_review.go",
+          "literal": "item/autoApprovalReview/completed"
+        }
+      ],
+      "limitation": "Unstable 0.144.1 notification. Only numbered action categories and statuses appear. No user decision, override or execution receipt. Native provider qualification pending."
     },
     {
       "id": "ServerNotification:item/autoApprovalReview/started",
       "schema_file": "ServerNotification.json",
-      "operation": "item/autoApprovalReview/started"
+      "operation": "item/autoApprovalReview/started",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Codex auto-review",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestAutoReviewsRemainObservations",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/auto_review.go",
+          "literal": "item/autoApprovalReview/started"
+        }
+      ],
+      "limitation": "Unstable 0.144.1 notification. Only numbered action categories and statuses appear. No user decision, override or execution receipt. Native provider qualification pending."
     },
     {
       "id": "ServerNotification:item/commandExecution/outputDelta",
@@ -1656,17 +1760,47 @@
     {
       "id": "ServerNotification:model/rerouted",
       "schema_file": "ServerNotification.json",
-      "operation": "model/rerouted"
+      "operation": "model/rerouted",
+      "status": "implemented",
+      "ui": "Chat transcript > Model routing change",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestModelNoticesKeepTheTurnBoundToItsOriginalModel",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/main.go",
+          "literal": "Codex reported a model routing change"
+        }
+      ],
+      "limitation": "An attempted turn disconnects with an unknown outcome. No fallback, automatic replay or continuation. Native delivery pending."
     },
     {
       "id": "ServerNotification:model/safetyBuffering/updated",
       "schema_file": "ServerNotification.json",
-      "operation": "model/safetyBuffering/updated"
+      "operation": "model/safetyBuffering/updated",
+      "status": "implemented",
+      "ui": "Chat transcript > Buffering indicator",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestModelNoticesKeepTheTurnBoundToItsOriginalModel",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/provider_notices.go",
+          "literal": "Codex is buffering the response"
+        }
+      ],
+      "limitation": "Indicator transitions only. Model names, alternatives, reasons and use cases stay private. Native delivery pending."
     },
     {
       "id": "ServerNotification:model/verification",
       "schema_file": "ServerNotification.json",
-      "operation": "model/verification"
+      "operation": "model/verification",
+      "status": "implemented",
+      "ui": "Chat transcript > Model verification notice",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestModelNoticesKeepTheTurnBoundToItsOriginalModel",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/provider_notices.go",
+          "literal": "Codex model verification notice"
+        }
+      ],
+      "limitation": "One nonempty notice per turn. No permissions or account changes. Native delivery pending."
     },
     {
       "id": "ServerNotification:process/exited",
@@ -1750,7 +1884,21 @@
     {
       "id": "ServerNotification:thread/closed",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/closed"
+      "operation": "thread/closed",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex reported that this thread closed",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestBridgeReportsActiveThreadLossWithoutResume",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "method == \"thread/closed\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/main.go",
+          "literal": "Codex reported that this thread closed."
+        }
+      ],
+      "limitation": "Only attributed during an active turn on the matching thread. The outcome remains unknown. No background synchronization or automatic retry."
     },
     {
       "id": "ServerNotification:thread/compacted",
@@ -1774,7 +1922,21 @@
     {
       "id": "ServerNotification:thread/deleted",
       "schema_file": "ServerNotification.json",
-      "operation": "thread/deleted"
+      "operation": "thread/deleted",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex reported that this thread was deleted",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestBridgeReportsActiveThreadLossWithoutResume",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/events.go",
+          "literal": "method == \"thread/deleted\""
+        },
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/main.go",
+          "literal": "Codex reported that this thread was deleted."
+        }
+      ],
+      "limitation": "Only attributed during an active turn on the matching thread. The outcome remains unknown. No background synchronization or automatic retry."
     },
     {
       "id": "ServerNotification:thread/goal/cleared",
@@ -2066,7 +2228,17 @@
     {
       "id": "ServerNotification:windows/worldWritableWarning",
       "schema_file": "ServerNotification.json",
-      "operation": "windows/worldWritableWarning"
+      "operation": "windows/worldWritableWarning",
+      "status": "implemented",
+      "ui": "Chat transcript > Codex tool > Codex Windows warning",
+      "test": "packages/codex-app-server/resolvers/codex-app-server/assets/cmd/agents-codex/bridge_test.go TestProviderWarningsAndErrorsKeepTheirScope",
+      "anchors": [
+        {
+          "path": "packages/codex-app-server/resolvers/codex-app-server/assets/appserversupervisor/configuration_notices.go",
+          "literal": "Codex Windows warning"
+        }
+      ],
+      "limitation": "The process-level warning requests a permissions check without displaying paths or inferring scan success. Native Windows validation pending."
     },
     {
       "id": "ServerNotification:windowsSandbox/setupCompleted",
@@ -2095,7 +2267,7 @@
       "operation": "account/read + account/login/start + account/logout",
       "ui": "Account status (read only)",
       "test": "README.md native matrix: accounts",
-      "supported_route": "account/read",
+      "supported_route": "account/read and recovery guidance for account/updated and account/login/completed during a turn",
       "limitation": "Provider-owned terminal login required; no account switcher or UI auth refresh."
     },
     {
@@ -2278,7 +2450,7 @@
         }
       ],
       "supported_route": "item/commandExecution/requestApproval + item/fileChange/requestApproval",
-      "limitation": "One-time command and workspace scopes, origin, denial warning and expiry are shown. Profile eligibility is visible. Profile switching, MCP elicitation and secret questions remain gaps."
+      "limitation": "One-time command and workspace scopes, origin, denial warning and expiry are shown. Profile eligibility is visible. Profile switching, complex MCP forms and secret questions remain gaps."
     },
     {
       "id": "desktop:skills",
@@ -2299,10 +2471,10 @@
     {
       "id": "desktop:mcp",
       "operation": "mcpServerStatus/list + mcpServer/oauth/login",
-      "ui": "Provider catalog > MCP servers or Check MCP server status",
+      "ui": "Provider catalog > MCP servers, Check MCP server status or List MCP resources",
       "test": "README.md native matrix: mcp",
-      "supported_route": "Configured names and enabled state, a separately confirmed snapshot of authentication and tool counts, and startup counts for the active thread.",
-      "limitation": "No OAuth login, resource browsing, tool invocation or elicitation controls."
+      "supported_route": "Configured names and enabled state, separately confirmed snapshots of authentication and tool counts or resource and template names, startup counts for the active thread and a reviewed single-choice form during an active tool call.",
+      "limitation": "No OAuth login, reading resource contents, direct tool invocation, URL mode or complex forms."
     },
     {
       "id": "desktop:automations",
@@ -2376,7 +2548,7 @@
           "symbol": "_set_default_lead"
         }
       ],
-      "limitation": "Local preferences, retention review, managed policy, hook metadata and feature flag snapshots are available. Full provider configuration and editing remain open."
+      "limitation": "Local preferences, retention review, managed policy, Windows sandbox readiness, hook metadata and feature flag snapshots are available. Full provider configuration and editing remain open."
     },
     {
       "id": "cli:resume",

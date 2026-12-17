@@ -37,10 +37,24 @@ The protocol is one JSON object per line. Start with:
 {"v":1,"op":"start","prompt":"Explain this project","model":"sonnet","read_only":false}
 ```
 
+The optional `reasoning` field accepts `low`, `medium`, `high`, `xhigh` or
+`max`. For an explicit choice the adapter checks the installed CLI's help
+and passes `--effort` only if the CLI advertises that level. Otherwise the
+turn fails before dispatch. Omit the field to keep the CLI default.
+The selected model determines how the request is handled.
+
 The optional `thread` resumes a native conversation. `state_dir` is accepted for
 Agents protocol compatibility and unused because Claude owns its session store.
 Keep stdin open while a turn runs. Send `{"op":"cancel"}` or close stdin to cancel.
 Signals also cancel. No approval or arbitrary command operation is accepted.
+
+The resolver does not advertise `steer`. Claude Code's
+[structured input mode](https://code.claude.com/docs/en/cli-reference)
+accepts multiple user messages. With Claude Code 2.1.195 and a local
+synthetic endpoint, a second message supplied while the first reply was
+pending produced a second request and a second terminal result. That
+follow-up requires its own turn and can incur additional usage. Cancel or
+finish the current turn before explicitly requesting another.
 
 Output consists of `thread`, `delta`, `tool`, `usage` and exactly one final `done`
 event with `success`, `failure`, `cancelled` or `unknown` status. Tool events carry

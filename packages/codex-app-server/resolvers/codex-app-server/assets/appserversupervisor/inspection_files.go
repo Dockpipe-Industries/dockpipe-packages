@@ -95,6 +95,12 @@ func projectWorkspaceFileMatch(raw json.RawMessage, workspace string) (string, b
 	if match.Type != "file" && match.Type != "directory" {
 		return "", false, errInspectionResponse
 	}
+	// The runtime materializes packages, logs and other sessions under this
+	// workspace-relative directory. Check scope first, then skip these rows
+	// before filesystem inspection or assigning a visible result number.
+	if strings.HasPrefix(relativePath, "bin/.dockpipe/") {
+		return "", false, nil
+	}
 	if match.Type == "directory" || strings.TrimSpace(relativePath) == "" ||
 		!validToolText(relativePath, maxInspectionFilePathBytes) ||
 		strings.ContainsAny(relativePath, "\\:\r\n\t\u2028\u2029") {

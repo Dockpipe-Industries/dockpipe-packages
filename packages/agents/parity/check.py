@@ -2,12 +2,14 @@
 
 import argparse
 import ast
+from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
 import re
 import sys
+import tarfile
 
 RESPONSE_FILES = (
     "v2/ModelListResponse.json",
@@ -29,6 +31,12 @@ REPOSITORY_ROOT = PARITY_ROOT.parents[2]
 # The default schema also lists experimental server notifications. See the
 # pinned protocol declarations linked from README.md before updating this set.
 EXPERIMENTAL_NOTIFICATION_VERSION = "0.144.1"
+# These notifications have stable declarations but need an experimental
+# session start request. The one-shot search never creates a session.
+SESSION_SEARCH_NOTIFICATIONS = {
+    "fuzzyFileSearch/sessionUpdated",
+    "fuzzyFileSearch/sessionCompleted",
+}
 EXPERIMENTAL_NOTIFICATIONS = {
     "process/exited",
     "process/outputDelta",
@@ -146,16 +154,22 @@ def check_notification_gates(inventory):
         for row in inventory["protocol"]
         if row["schema_file"] == "ServerNotification.json"
     }
-    return [
+    errors = [
         f"ServerNotification:{method}: experimental notification requires version-gated status"
         for method in sorted(EXPERIMENTAL_NOTIFICATIONS)
         if notifications.get(method) != "version-gated"
     ]
+    for method in sorted(SESSION_SEARCH_NOTIFICATIONS):
+        if notifications.get(method) != "version-gated":
+            errors.append(f"ServerNotification:{method}: experimental session requires version-gated status")
+    return errors
 
 
 def check_evidence(inventory, repository_root=REPOSITORY_ROOT):
     """Verify source anchors still exist; presence never proves runtime behavior."""
     errors = check_notification_gates(inventory)
+    if inventory["reference"].get("native_ui_parity") != "unqualified":
+        errors.append("Native parity requires a reviewed qualification artifact")
     statuses = {"implemented", "missing", "version-gated", "unavailable-upstream"}
     keys = set()
     for row in inventory["protocol"] + inventory["workflows"]:
@@ -163,6 +177,13 @@ def check_evidence(inventory, repository_root=REPOSITORY_ROOT):
         if key in keys:
             errors.append(f"Duplicate inventory identity: {key}")
         keys.add(key)
+        surface = row.get("surface")
+        if surface not in ("protocol", "desktop", "cli"):
+            errors.append(f"{key}: invalid inventory surface")
+        elif surface == "protocol" and "schema_file" not in row:
+            errors.append(f"{key}: expected a protocol schema")
+        elif surface != "protocol" and not key.startswith(f"{surface}:"):
+            errors.append(f"{key}: mismatched workflow surface")
         for field in ("owner", "operation", "ui", "test", "source", "version", "limitation"):
             if not row.get(field):
                 errors.append(f"{key}: missing {field}")
@@ -172,6 +193,8 @@ def check_evidence(inventory, repository_root=REPOSITORY_ROOT):
             errors.append(f"{key}: native evidence requires a reviewed artifact")
         if row["status"] != "implemented" and not row.get("follow_up"):
             errors.append(f"{key}: missing follow-up")
+        if row["status"] == "implemented" and not row.get("anchors"):
+            errors.append(f"{key}: implemented route has no source anchor")
         for evidence in row.get("anchors", []):
             path = (repository_root / evidence["path"]).resolve()
             if not path.is_relative_to(repository_root.resolve()) or not path.is_file():
@@ -199,12 +222,98 @@ def check_evidence(inventory, repository_root=REPOSITORY_ROOT):
     return errors
 
 
+def check_packaged_descriptor(directory, package, contents):
+    """Read the declared resolver member without extracting files or invoking an adapter."""
+    archives = list(directory.glob(f"dockpipe-resolver-{package}-*.tar.gz"))
+    if len(archives) != 1:
+        raise ValueError(f"Expected one {package} resolver archive, found {len(archives)}")
+    archive = archives[0]
+    expected = f"resolvers/{package}/assets/agents-provider.json"
+    found = False
+    with archive.open("rb") as stream:
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(65536), b""):
+            digest.update(block)
+        stream.seek(0)
+        with tarfile.open(fileobj=stream, mode="r|gz") as bundle:
+            for member in bundle:
+                if Path(member.name).name != "agents-provider.json":
+                    continue
+                if found or member.name != expected or not member.isfile():
+                    raise ValueError(f"Ambiguous or invalid provider metadata in {archive.name}")
+                if member.size != len(contents) or bundle.extractfile(member).read() != contents:
+                    raise ValueError(f"Provider metadata differs in {archive.name}")
+                found = True
+    if not found:
+        raise ValueError(f"Missing provider metadata in {archive.name}")
+    return {"name": archive.name, "sha256": digest.hexdigest()}
+
+
+def qualification_report(inventory, *, schema_checked, repository_root=REPOSITORY_ROOT, resolver_dir=None):
+    """Collect the checked source routes and declarations without running a provider."""
+    descriptors = {}
+    for provider, package in (("codex", "codex-app-server"), ("claude", "claude-cli")):
+        path = Path("packages") / package / "resolvers" / package / "assets" / "agents-provider.json"
+        contents = (repository_root / path).read_bytes()
+        descriptor = json.loads(contents)
+        if (
+            not isinstance(descriptor, dict)
+            or descriptor.get("id") != provider
+            or type(descriptor.get("v")) is not int
+            or descriptor["v"] != 1
+        ):
+            raise ValueError(f"Unexpected resolver identity or protocol in {path}")
+        declaration = {"path": path.as_posix(), "sha256": hashlib.sha256(contents).hexdigest()}
+        for field in ("capabilities", "inspect", "requires", "fork_recovery_requires", "reasoning_efforts"):
+            if field not in descriptor and field in ("fork_recovery_requires", "reasoning_efforts"):
+                continue
+            values = descriptor.get(field, [])
+            if (
+                not isinstance(values, list)
+                or any(not isinstance(value, str) or not value.strip() for value in values)
+                or len(values) != len(set(values))
+            ):
+                raise ValueError(f"Invalid {field} declaration in {path}")
+            declaration[field] = values if field == "reasoning_efforts" else sorted(values)
+        for field in ("default_effort", "read_only_tools"):
+            if field in descriptor:
+                value = descriptor[field]
+                if not isinstance(value, str):
+                    raise ValueError(f"Invalid {field} declaration in {path}")
+                declaration[field] = value
+        if resolver_dir is not None:
+            declaration["archive"] = check_packaged_descriptor(resolver_dir, package, contents)
+        descriptors[provider] = declaration
+
+    rows = inventory["protocol"] + inventory["workflows"]
+    counts = {}
+    for surface in ("protocol", "desktop", "cli"):
+        counts[surface] = dict(Counter(row["status"] for row in rows if row["surface"] == surface))
+    return {
+        "v": 1,
+        "reference": inventory["reference"],
+        "schema_checked": schema_checked,
+        "schema_sha256": {name: pin["sha256"] for name, pin in inventory["schema"].items()},
+        "declared_providers": descriptors,
+        "source_status_counts": counts,
+        "native_evidence_counts": dict(Counter(row["native_evidence"] for row in rows)),
+        "protocol": inventory["protocol"],
+        "workflows": inventory["workflows"],
+    }
+
+
 def main():
     """Check local evidence and optionally compare an explicit generated schema pin."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--schema-dir", type=Path)
     parser.add_argument("--codex-version")
+    parser.add_argument("--report-json", action="store_true", help="Write the checked source inventory as JSON")
+    parser.add_argument(
+        "--resolver-dir", type=Path, help="Compare both packaged provider descriptors with source for --report-json"
+    )
     arguments = parser.parse_args()
+    if arguments.resolver_dir is not None and not arguments.report_json:
+        parser.error("--resolver-dir requires --report-json")
     if bool(arguments.schema_dir) != bool(arguments.codex_version):
         parser.error("--schema-dir and --codex-version must be supplied together")
     inventory = load_inventory()
@@ -219,6 +328,16 @@ def main():
         print(error, file=sys.stderr)
     if errors:
         return 1
+    if arguments.report_json:
+        try:
+            report = qualification_report(
+                inventory, schema_checked=arguments.schema_dir is not None, resolver_dir=arguments.resolver_dir
+            )
+        except (OSError, ValueError, tarfile.TarError, EOFError) as error:
+            print(f"Cannot build parity report: {error}", file=sys.stderr)
+            return 1
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
     print("Inventory references passed; native UI parity remains unqualified.")
     if not arguments.schema_dir:
         print("Schema drift check not requested; provide an explicit schema directory and version.")

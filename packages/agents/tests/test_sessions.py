@@ -778,6 +778,26 @@ class ConversationTests(unittest.TestCase):
         self.wait("success", 3)
         self.assertEqual(self.backend.snapshot()["conversations"][0]["draft"], "retain")
 
+    def test_stop_tree_after_lead_success_keeps_other_chat_running(self):
+        self.backend.edit(self.cid, both=True)
+        self.backend.send(self.cid, "Finished lead")
+        lead = self.wait("success")[0]
+        self.backend.delegate(self.cid, "first", "hold")
+        self.backend.delegate(self.cid, "second", "hold")
+        self.wait("running", 2)
+        other = self.backend.create()
+        self.backend.send(other, "hold", read_only=True)
+        self.wait("running", 3)
+        self.backend.cancel(lead["id"])
+        stopped = self.wait("cancelled", 2)
+        self.assertEqual({item["parent"] for item in stopped}, {lead["id"]})
+        self.assertEqual({item["provider"] for item in stopped}, {"first", "second"})
+        self.assertEqual(self.backend.run(lead["id"])["status"], "success")
+        survivor = self.wait("running")[0]
+        self.assertEqual(survivor["conversation"], other)
+        self.backend.cancel(survivor["id"])
+        self.wait("cancelled", 3)
+
     def test_parallel_cancellation_and_routing_guard(self):
         self.backend.edit(self.cid, both=True)
         self.backend.send(self.cid, "hold")
@@ -1007,6 +1027,21 @@ class ConversationTests(unittest.TestCase):
             self.backend.send(self.cid, " ", model="new")
         self.assertEqual(self.backend.snapshot()["conversations"][0]["models"], {"codex": "old"})
 
+    def test_removed_effort_blocks_dispatch_until_reviewed_reset(self):
+        provider = self.backend.providers["first"]
+        self.backend.providers["first"] = replace(
+            provider, capabilities=provider.capabilities + ("reasoning",), reasoning_efforts=("low", "max"),
+        )
+        with self.assertRaisesRegex(ValueError, "selected reasoning effort"):
+            self.backend.edit(self.cid, reasoning={"first": "ultra"})
+        self.backend.edit(self.cid, reasoning={"first": "max"})
+        self.backend.providers["first"] = replace(self.backend.providers["first"], reasoning_efforts=("low",))
+        with self.assertRaisesRegex(ValueError, "saved reasoning effort"):
+            self.backend.send(self.cid, "Do not dispatch")
+        self.assertFalse(self.backend.snapshot()["runs"])
+        self.backend.reset_unsupported_settings(self.cid, "first", {"reasoning": "max"})
+        self.assertEqual(self.backend.snapshot()["conversations"][0]["reasoning"], {})
+
     def test_claude_model_validation_matches_local_adapter(self):
         validate_model("claude", "provider/model:1.0")
         for model in ("not a model", "--option", "x" * 257):
@@ -1076,6 +1111,36 @@ class ConversationTests(unittest.TestCase):
         self.backend.turns[rid] = turn
         self.addCleanup(self.backend.turns.pop, rid, None)
         return rid, turn
+
+    def test_steering_rechecks_installation_and_completion_before_saving_instructions(self):
+        rid, turn = self.image_steer_run()
+        text = "New worker instructions"
+        target = self.backend.image_steer_target(rid, text)
+        image = "data:image/png;base64,YQ=="
+
+        def finish_during_check():
+            turn.completion_received = True
+            return True
+
+        with patch.object(turn, "control") as dispatch:
+            for check in (lambda: False, finish_during_check):
+                with patch.object(turn, "installation_current", side_effect=check):
+                    turn.completion_received = False
+                    with self.assertRaises(ValueError):
+                        self.backend.steer(rid, text)
+                    turn.completion_received = False
+                    with self.assertRaises(ValueError):
+                        self.backend.steer_images(target, [image])
+            turn.completion_received = False
+            turn.stopping = True
+            with self.assertRaises(ValueError):
+                self.backend.steer(rid, text)
+            turn.stopping = False
+            self.providers["first"] = replace(self.providers["first"], name="Replacement")
+            with self.assertRaises(ValueError):
+                self.backend.steer(rid, text)
+            dispatch.assert_not_called()
+        self.assertNotIn(text, str(self.backend.messages(self.cid)))
 
     def test_image_steer_binds_reviewed_run_and_keeps_data_out_of_history(self):
         rid, turn = self.image_steer_run()

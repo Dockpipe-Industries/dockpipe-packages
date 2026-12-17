@@ -66,6 +66,40 @@ func TestWorkspaceFileSearchKeepsOnlyRankedUniqueFiles(t *testing.T) {
 	}
 }
 
+func TestWorkspaceFileSearchSkipsRuntimeStateBeforeRanking(t *testing.T) {
+	workspace := t.TempDir()
+	paths := []string{
+		"bin/.dockpipe/internal/cache/tarball/package/notes.md",
+		"bin/.dockpipe/sessions/other/workspace/notes.md",
+		"bin/.dockpipe/runs/output.txt",
+		"docs/notes.md",
+		"bin/.dockpipe-example/notes.md",
+		"examples/bin/.dockpipe/template.md",
+	}
+	var rows []workspaceFileFixture
+	for _, name := range paths {
+		local := filepath.Join(workspace, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(local), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(local, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, workspaceFileFixture{
+			Root: workspace, Path: filepath.FromSlash(name), FileName: filepath.Base(local), Type: "file",
+		})
+	}
+	options, err := projectWorkspaceFiles(context.Background(), encodeWorkspaceFileFixture(t, rows), workspace)
+	if err != nil || len(options) != 3 {
+		t.Fatalf("unexpected workspace matches: %+v, %v", options, err)
+	}
+	for index, expected := range paths[3:] {
+		if options[index].ID != fmt.Sprintf("file-%d", index+1) || options[index].Text != expected {
+			t.Fatalf("unexpected visible result at %d: %+v", index, options[index])
+		}
+	}
+}
+
 func TestWorkspaceFileSearchSkipsLinksAndNonregularFiles(t *testing.T) {
 	workspace := t.TempDir()
 	outside := t.TempDir()
@@ -114,6 +148,7 @@ func TestWorkspaceFileSearchRejectsMalformedAndUnscopedPaths(t *testing.T) {
 		{relativePath: "folder/../outside:note", fileName: "outside:note"},
 		{relativePath: "../outside", fileName: "outside"},
 		{relativePath: "folder/../traversal", fileName: "traversal"},
+		{relativePath: "bin/.dockpipe/../../outside", fileName: "outside"},
 		{relativePath: "folder/./alias", fileName: "alias"},
 		{relativePath: "folder//empty", fileName: "empty"},
 		{relativePath: "folder/", fileName: "folder"},

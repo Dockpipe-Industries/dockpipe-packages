@@ -47,18 +47,24 @@ class QuestionDialog(QDialog):
         origin = plain_label(source, "muted")
         origin.setWordWrap(True)
         layout.addWidget(origin)
+        self.question_body = QWidget()
+        body = QVBoxLayout(self.question_body)
+        body.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.question_body, 1)
         self.pages = QStackedWidget()
+        self._prompt_widgets = []
 
         if self._form_response:
-            layout.addWidget(plain_label("Provider questions" if self._multiple else "Provider question"))
+            body.addWidget(plain_label("Provider questions" if self._multiple else "Provider question"))
             self.entry = self._form(questions)
         else:
-            layout.addWidget(plain_label("Question"))
+            body.addWidget(plain_label("Question"))
             prompt = QPlainTextEdit(run["question_text"])
             prompt.setReadOnly(True)
             prompt.setAccessibleName("Agent question")
-            layout.addWidget(prompt, 1)
-            layout.addWidget(plain_label("Your answer"))
+            self._prompt_widgets.append(prompt)
+            body.addWidget(prompt, 1)
+            body.addWidget(plain_label("Your answer"))
             question = {"id": "", "text": run["question_text"], "options": run["question_options"]}
             self.entry = self._input(question, "Answer")
 
@@ -72,7 +78,7 @@ class QuestionDialog(QDialog):
         preview_label = "Review the answers before sending" if self._multiple else "Review the answer before sending"
         self.preview.setAccessibleName(preview_label)
         self.pages.addWidget(self.preview)
-        layout.addWidget(self.pages, 1)
+        body.addWidget(self.pages, 1)
 
         self.status = plain_label("", "muted")
         self.status.setWordWrap(True)
@@ -94,8 +100,8 @@ class QuestionDialog(QDialog):
         send_label = "Send answers" if self._multiple else "Send answer"
         self.send_button = buttons.addButton(send_label, QDialogButtonBox.ButtonRole.AcceptRole)
         self.send_button.clicked.connect(self._submit)
-        later = buttons.addButton("Review later", QDialogButtonBox.ButtonRole.RejectRole)
-        later.clicked.connect(self.reject)
+        self.dismiss_button = buttons.addButton("Review later", QDialogButtonBox.ButtonRole.RejectRole)
+        self.dismiss_button.clicked.connect(self.reject)
         # Return in a choice field must never submit or discard the form.
         for button in buttons.buttons():
             button.setAutoDefault(False)
@@ -126,6 +132,7 @@ class QuestionDialog(QDialog):
             prompt = plain_label(question["text"])
             prompt.setWordWrap(True)
             layout.addWidget(prompt)
+            self._prompt_widgets.extend((title, prompt))
             layout.addWidget(self._input(question, label))
         layout.addStretch()
         scroll.setWidget(widget)
@@ -163,12 +170,20 @@ class QuestionDialog(QDialog):
             return
 
         self._expired = True
+        self._identity = None
         self._reviewed = None
+        self.question_body.hide()
         self.preview.clear()
+        for widget in self._prompt_widgets:
+            widget.clear()
         for field in self.fields:
-            field.clear_answer()
+            field.expire()
         self.entry.setEnabled(False)
+        self.dismiss_button.setText("Close")
         self._update_controls()
+        if self.isVisible():
+            self.dismiss_button.setFocus()
+            self.resize(self.width(), self.sizeHint().height())
 
     def submission_failed(self):
         """Restore confirmation for the same pending question after a failed send."""
@@ -200,11 +215,11 @@ class QuestionDialog(QDialog):
         valid = not self._expired and answered == len(self.fields)
         self.defer_notice.setVisible(not self._expired and not self._submitting)
         self.incomplete_button.setVisible(self._multiple and not reviewing and not self._expired and not valid)
-        self.review_button.setVisible(not reviewing)
+        self.review_button.setVisible(not reviewing and not self._expired)
         self.review_button.setEnabled(valid)
-        self.back_button.setVisible(reviewing)
+        self.back_button.setVisible(reviewing and not self._expired)
         self.back_button.setEnabled(not self._expired and not self._submitting)
-        self.send_button.setVisible(reviewing)
+        self.send_button.setVisible(reviewing and not self._expired)
         self.send_button.setEnabled(reviewing and valid and self._verified and not self._submitting)
 
         message = ""

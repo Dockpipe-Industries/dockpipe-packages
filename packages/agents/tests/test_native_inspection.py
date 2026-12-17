@@ -76,6 +76,29 @@ else:
         self.assertEqual([row["text"] for row in future.result(timeout=4)], [text])
         self.assertEqual(list(self.backend.db.iterdump()), before)
 
+    def test_mcp_resources_requires_its_own_review_for_the_current_provider(self):
+        with self.assertRaisesRegex(ValueError, "MCP resources"):
+            self.backend.mcp_resources_target("fixture")
+        capabilities = ("mcp_status", "mcp_resources")
+        provider = Provider("fixture", "Fixture", capabilities, self.adapter)
+        self.backend.providers["fixture"] = provider
+        target = self.backend.mcp_resources_target("fixture")
+        for invalid in (None, self.backend.mcp_status_target("fixture")):
+            with self.assertRaisesRegex(ValueError, "Review"):
+                self.backend.inspect("fixture", "mcp_resources", reviewed_provider=invalid)
+        with self.assertRaisesRegex(ValueError, "Review"):
+            self.backend.inspect("fixture", "mcp_status", reviewed_provider=target)
+        self.backend.providers["fixture"] = Provider("fixture", "Fixture", capabilities, self.adapter.parent)
+        with self.assertRaisesRegex(ValueError, "Review"):
+            self.backend.inspect("fixture", "mcp_resources", reviewed_provider=target)
+        self.backend.providers["fixture"] = provider
+        before = list(self.backend.db.iterdump())
+        text = "example · Resource · Handbook"
+        self.prepare("mcp_resources", [{"type": "option", "id": "resource-1", "text": text}])
+        future = self.backend.inspect("fixture", "mcp_resources", reviewed_provider=target)
+        self.assertEqual([row["text"] for row in future.result(timeout=4)], [text])
+        self.assertEqual(list(self.backend.db.iterdump()), before)
+
     def test_hook_inspection_is_workspace_only_and_ephemeral(self):
         with self.assertRaisesRegex(ValueError, "hooks"):
             self.backend.inspect("fixture", "hooks")
@@ -119,6 +142,19 @@ else:
         ])
         result = self.backend.inspect("fixture", "permission_profiles").result(timeout=4)
         self.assertEqual([row["text"] for row in result], ["build · Restricted"])
+        self.assertEqual(before, list(self.backend.db.iterdump()))
+
+    def test_windows_readiness_is_an_explicit_transient_inspection(self):
+        with self.assertRaisesRegex(ValueError, "Windows sandbox"):
+            self.backend.inspect("fixture", "windows_readiness")
+        self.backend.providers["fixture"] = Provider(
+            "fixture", "Fixture", ("windows_readiness",), self.adapter,
+        )
+        before = list(self.backend.db.iterdump())
+        label = "Windows sandbox · Ready"
+        self.prepare("windows_readiness", [{"type": "option", "id": "windows-readiness", "text": label}])
+        result = self.backend.inspect("fixture", "windows_readiness").result(timeout=4)
+        self.assertEqual([row["text"] for row in result], [label])
         self.assertEqual(before, list(self.backend.db.iterdump()))
 
     def test_managed_requirements_are_optional_and_transient(self):

@@ -6,9 +6,9 @@ import (
 	"dockpipe.packages/codex-app-server/providersession"
 )
 
-// Stable warnings have an optional thread target and no turn identity.
+// Only ordinary warnings can omit the thread target. Neither kind has a turn ID.
 // Never use them to advance the lifecycle or attest to a provider outcome.
-func (s *Supervisor) handleProviderWarning(raw json.RawMessage) DisconnectReason {
+func (s *Supervisor) handleProviderWarning(method string, raw json.RawMessage) DisconnectReason {
 	if _, ok := objectFields(raw, "threadId", "message"); !ok {
 		return DisconnectMalformedEnvelope
 	}
@@ -19,9 +19,15 @@ func (s *Supervisor) handleProviderWarning(raw json.RawMessage) DisconnectReason
 	if json.Unmarshal(raw, &warning) != nil || warning.Message == nil {
 		return DisconnectMalformedEnvelope
 	}
+	if method == guardianWarningNotification && warning.ThreadID == nil {
+		return DisconnectMalformedEnvelope
+	}
 	if warning.ThreadID != nil {
 		if !validID(*warning.ThreadID) {
 			return DisconnectMalformedEnvelope
+		}
+		if !s.initialization.ToolProgress {
+			return ""
 		}
 		// A detached review receives its child thread ID at acknowledgement.
 		// Hold only the routing information until the target is known.
@@ -30,7 +36,7 @@ func (s *Supervisor) handleProviderWarning(raw json.RawMessage) DisconnectReason
 		if err != nil {
 			return DisconnectMalformedEnvelope
 		}
-		if buffered, reason := s.receiveEarlyNotification(globalWarningNotification, target); buffered || reason != "" {
+		if buffered, reason := s.receiveEarlyNotification(method, target); buffered || reason != "" {
 			return reason
 		}
 	}
@@ -44,11 +50,89 @@ func (s *Supervisor) handleProviderWarning(raw json.RawMessage) DisconnectReason
 		return ""
 	}
 	if !s.lifecycle.active || s.state == providersession.StateDisconnected ||
-		*warning.ThreadID != s.lifecycle.threadID || s.threadWarningShown {
+		*warning.ThreadID != s.lifecycle.threadID {
+		return ""
+	}
+	if method == guardianWarningNotification {
+		if s.guardianWarningShown {
+			return ""
+		}
+		s.guardianWarningShown = true
+		return s.publishTransientUpdateLocked(TransientActivity{Tool: "Codex Guardian warning · Details kept private"})
+	}
+	if s.threadWarningShown {
 		return ""
 	}
 	s.threadWarningShown = true
 	return s.publishTransientUpdateLocked(TransientActivity{Tool: "Codex thread warning · Details kept private"})
+}
+
+// These notifications describe provider UI state only. Never use their model
+// names or verification labels to update the selected model or access policy.
+func (s *Supervisor) handleModelNotice(method string, raw json.RawMessage) DisconnectReason {
+	var notice struct {
+		ThreadID      string    `json:"threadId"`
+		TurnID        string    `json:"turnId"`
+		Model         string    `json:"model"`
+		FasterModel   *string   `json:"fasterModel"`
+		Reasons       []*string `json:"reasons"`
+		UseCases      []*string `json:"useCases"`
+		ShowBuffering *bool     `json:"showBufferingUi"`
+		Verifications []string  `json:"verifications"`
+	}
+	if json.Unmarshal(raw, &notice) != nil || !validID(notice.ThreadID) || !validID(notice.TurnID) {
+		return DisconnectMalformedEnvelope
+	}
+	switch method {
+	case "model/safetyBuffering/updated":
+		if _, ok := objectFields(raw, "threadId", "turnId", "model", "fasterModel", "reasons", "useCases", "showBufferingUi"); !ok ||
+			notice.ShowBuffering == nil || notice.Model == "" || notice.Reasons == nil || notice.UseCases == nil {
+			return DisconnectMalformedEnvelope
+		}
+		for _, values := range [][]*string{notice.Reasons, notice.UseCases} {
+			for _, value := range values {
+				if value == nil {
+					return DisconnectMalformedEnvelope
+				}
+			}
+		}
+	case "model/verification":
+		if _, ok := objectFields(raw, "threadId", "turnId", "verifications"); !ok || notice.Verifications == nil {
+			return DisconnectMalformedEnvelope
+		}
+		for _, value := range notice.Verifications {
+			if value != "trustedAccessForCyber" {
+				return DisconnectUnsupportedSchema
+			}
+		}
+	default:
+		return DisconnectUnsupportedEvent
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.started || !s.initialized || !s.lifecycle.active || s.state == providersession.StateDisconnected {
+		return DisconnectLifecycleRejected
+	}
+	if notice.ThreadID != s.lifecycle.threadID || notice.TurnID != s.lifecycle.turnID {
+		return DisconnectCorrelationMismatch
+	}
+	if method == "model/verification" {
+		if len(notice.Verifications) == 0 || s.lifecycle.modelVerificationShown {
+			return ""
+		}
+		s.lifecycle.modelVerificationShown = true
+		return s.publishTransientUpdateLocked(TransientActivity{Tool: "Codex model verification notice"})
+	}
+	if s.lifecycle.modelBuffering == *notice.ShowBuffering {
+		return ""
+	}
+	s.lifecycle.modelBuffering = *notice.ShowBuffering
+	label := "Codex buffering indicator cleared"
+	if s.lifecycle.modelBuffering {
+		label = "Codex is buffering the response"
+	}
+	return s.publishTransientUpdateLocked(TransientActivity{Tool: label})
 }
 
 // The stable stream can report a 401 under a transport error, then finish

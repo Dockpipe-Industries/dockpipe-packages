@@ -24,6 +24,10 @@ func TestInspectProjectsOnlyAllowedMetadata(t *testing.T) {
 		labels  []string
 	}{
 		{section: "models", labels: []string{"fixture-model · Provider default\nInputs · Text and images"}},
+		{section: "mcp_resources", labels: []string{
+			"local-example · Resource · Handbook",
+			"local-example · Template · Chapter",
+		}},
 		{section: "mcp_status", labels: []string{
 			"local-example · Authentication unsupported · Tools: 1",
 			"remote-example · Not signed in · Tools: 0",
@@ -33,6 +37,7 @@ func TestInspectProjectsOnlyAllowedMetadata(t *testing.T) {
 			"stop · command · user\nEnabled · Trust: untrusted · Timeout: 600 s",
 		}},
 		{section: "feature_flags", labels: []string{"fixture_feature · Beta · On (default Off)"}},
+		{section: "windows_readiness", labels: []string{"Windows sandbox · Update required"}},
 		{section: "permission_profiles", labels: []string{":read-only · Selectable", "team-build · Restricted"}},
 		{section: "config_requirements", labels: []string{"Sandbox modes · read-only", "Remote control allowed · No"}},
 		{section: "model_provider_capabilities", labels: []string{
@@ -204,9 +209,11 @@ func runFakeInspection() error {
 		return runFakeThreadAction(strings.TrimPrefix(mode, "thread-action-"))
 	}
 	wantMethods := map[string][]string{
+		"mcp_resources":               {"mcpServerStatus/list"},
 		"mcp_status":                  {"mcpServerStatus/list"},
 		"hooks":                       {"hooks/list"},
 		"feature_flags":               {"experimentalFeature/list"},
+		"windows_readiness":           {"windowsSandbox/readiness"},
 		"permission_profiles":         {"permissionProfile/list"},
 		"config_requirements":         {"configRequirements/read"},
 		"model_provider_capabilities": {"modelProvider/capabilities/read"},
@@ -286,16 +293,22 @@ func fakeInspectionReply(request fakeRequest, mode, privateMarker string) (any, 
 	}
 	switch request.Method {
 	case "mcpServerStatus/list":
+		detail := "toolsAndAuthOnly"
+		if mode == "mcp_resources" {
+			detail = "full"
+		}
 		var params map[string]any
 		if json.Unmarshal(request.Params, &params) != nil || len(params) != 2 ||
-			params["detail"] != "toolsAndAuthOnly" || params["limit"] != float64(64) {
+			params["detail"] != detail || params["limit"] != float64(64) {
 			return nil, errors.New("unexpected MCP status request")
 		}
 		return map[string]any{"data": []any{
 			map[string]any{
 				"name": "local-example", "authStatus": "unsupported",
-				"tools":     map[string]any{privateMarker: map[string]string{"description": privateMarker}},
-				"resources": []any{}, "resourceTemplates": []any{}, "serverInfo": map[string]string{"name": privateMarker},
+				"tools":             map[string]any{privateMarker: map[string]string{"description": privateMarker}},
+				"resources":         []any{map[string]string{"name": "Handbook", "uri": privateMarker, "description": privateMarker}},
+				"resourceTemplates": []any{map[string]string{"name": "Chapter", "uriTemplate": privateMarker}},
+				"serverInfo":        map[string]string{"name": privateMarker},
 			},
 			map[string]any{
 				"name": "remote-example", "authStatus": "notLoggedIn",
@@ -343,6 +356,11 @@ func fakeInspectionReply(request fakeRequest, mode, privateMarker string) (any, 
 			map[string]any{"id": ":read-only", "allowed": true, "description": privateMarker},
 			map[string]any{"id": "team-build", "allowed": false},
 		}}, nil
+	case "windowsSandbox/readiness":
+		if len(request.Params) != 0 && string(request.Params) != "null" {
+			return nil, errors.New("expected no Windows readiness parameters")
+		}
+		return map[string]any{"status": "updateRequired", "diagnostic": privateMarker}, nil
 	case "configRequirements/read":
 		if len(request.Params) != 0 && string(request.Params) != "null" {
 			return nil, errors.New("expected no config requirements parameters")

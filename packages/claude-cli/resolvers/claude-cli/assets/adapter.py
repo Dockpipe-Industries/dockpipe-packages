@@ -16,6 +16,7 @@ import threading
 import time
 
 MAX_LINE_BYTES = 1024 * 1024
+REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MAX_STREAM_BYTES = 8 * 1024 * 1024
 MAX_STREAM_FRAMES = 50000
 MAX_TOOL_CALLS = 512
@@ -40,6 +41,7 @@ class StartRequest:
     model: str | None = None
     thread: str | None = None
     read_only: bool = False
+    reasoning: str | None = None
     prompt_bytes: bytes = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -56,7 +58,7 @@ class StartRequest:
         value = json.loads(raw)
         if not isinstance(value, dict):
             raise AdapterError("Expected a start object")
-        if set(value) - {"v", "op", "prompt", "model", "thread", "read_only", "state_dir"}:
+        if set(value) - {"v", "op", "prompt", "model", "thread", "read_only", "state_dir", "reasoning"}:
             raise AdapterError("Unsupported request field")
         if type(value.get("v")) is not int or value.get("v") != 1 or value.get("op") != "start":
             raise AdapterError("Expected v1 start")
@@ -74,7 +76,12 @@ class StartRequest:
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}", option)
             ):
                 raise AdapterError(f"Invalid {field}")
-        return cls(prompt, value.get("model"), value.get("thread"), value.get("read_only", False))
+        if "reasoning" in value and value["reasoning"] not in REASONING_EFFORTS:
+            raise AdapterError("Invalid Claude reasoning effort")
+        return cls(
+            prompt, model=value.get("model"), thread=value.get("thread"),
+            read_only=value.get("read_only", False), reasoning=value.get("reasoning"),
+        )
 
 
 @dataclass
@@ -445,7 +452,17 @@ def probe(executable: list[str], arguments: list[str], cancelled):
             close_owned_stream(collector, process.stdout)
 
 
-def validate_cli(executable: list[str], cancelled, read_only):
+def supports_effort(help_text, effort):
+    """Read only the choices advertised for --effort, including wrapped lines."""
+    option = re.search(r"(?m)^[ \t]*--effort[ \t]+<level>[ \t]+", help_text)
+    if not option:
+        return False
+    description = re.split(r"\n[ \t]*-", help_text[option.end():], maxsplit=1)[0]
+    choices = re.search(r"\(([a-z,\s]+)\)", description)
+    return bool(choices and effort in [item.strip() for item in choices[1].split(",")])
+
+
+def validate_cli(executable: list[str], cancelled, read_only, reasoning=None):
     """Require a v2 CLI with structured streaming, resume, and provider-owned sign-in."""
     version = probe(executable, ["--version"], cancelled)
     if not re.match(r"2\.\d+\.\d+", version.strip()):
@@ -459,6 +476,8 @@ def validate_cli(executable: list[str], cancelled, read_only):
         required_flags += ("--strict-mcp-config", "--disallowedTools", "--safe-mode")
     if any(flag not in help_text for flag in required_flags):
         raise AdapterError("Claude CLI lacks required structured streaming capabilities")
+    if reasoning and not supports_effort(help_text, reasoning):
+        raise AdapterError("Claude CLI does not advertise this effort. Choose Provider default or a supported level.")
     auth = json.loads(probe(executable, ["auth", "status"], cancelled))
     if not isinstance(auth, dict) or auth.get("loggedIn") is not True:
         raise AdapterError("Claude CLI is signed out; use claude auth login in a terminal")
@@ -819,6 +838,8 @@ def run_turn(executable: list[str], request: StartRequest, cancelled, emit, dead
         arguments.extend(["--disallowedTools", "mcp__*"])
     if request.model:
         arguments.extend(["--model", request.model])
+    if request.reasoning:
+        arguments.extend(["--effort", request.reasoning])
     if request.thread:
         arguments.extend(["--resume", request.thread])
     events = StreamQueue()
@@ -938,7 +959,7 @@ def main(command=None):
         threading.Thread(target=watch_control, args=(cancelled,), daemon=True).start()
         if command is None:
             command = [installed_cli()]
-        validate_cli(command, cancelled, request.read_only)
+        validate_cli(command, cancelled, request.read_only, request.reasoning)
         if cancelled.is_set():
             status, text = "cancelled", "Turn cancelled"
         else:

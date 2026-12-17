@@ -16,7 +16,73 @@ const (
 	noticePublished
 )
 
+// Account notices have no turn ID. A plan update or a login result cannot
+// establish that the original account still owns this session. Preserve the
+// disconnect and only explain it for a validated notice during an active turn.
+func (s *Supervisor) accountNoticeReason(method string, raw json.RawMessage) DisconnectReason {
+	switch method {
+	case "account/login/completed":
+		fields, ok := objectFields(raw, "success", "loginId", "error")
+		var success *bool
+		var loginID, detail *string
+		if !ok || json.Unmarshal(fields["success"], &success) != nil || success == nil {
+			return DisconnectMalformedEnvelope
+		}
+		if value, present := fields["loginId"]; present && json.Unmarshal(value, &loginID) != nil {
+			return DisconnectMalformedEnvelope
+		}
+		if value, present := fields["error"]; present && json.Unmarshal(value, &detail) != nil {
+			return DisconnectMalformedEnvelope
+		}
+	case "account/updated":
+		var notice struct {
+			AuthMode *string `json:"authMode"`
+			PlanType *string `json:"planType"`
+		}
+		if _, ok := objectFields(raw, "authMode", "planType"); !ok || json.Unmarshal(raw, &notice) != nil {
+			return DisconnectMalformedEnvelope
+		}
+		if notice.AuthMode != nil {
+			switch *notice.AuthMode {
+			case "apikey", "chatgpt", "chatgptAuthTokens", "headers", "agentIdentity", "personalAccessToken", "bedrockApiKey":
+			default:
+				return DisconnectUnsupportedSchema
+			}
+		}
+		if notice.PlanType != nil && *notice.PlanType != "unknown" && inspectionPlanName(*notice.PlanType) == "" {
+			return DisconnectUnsupportedSchema
+		}
+	default:
+		return DisconnectUnsupportedEvent
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.started || !s.initialized || !s.lifecycle.active || s.state == providersession.StateDisconnected {
+		return DisconnectLifecycleRejected
+	}
+	return DisconnectAccountNotice
+}
+
 func validateConfigurationNotice(method string, raw json.RawMessage) DisconnectReason {
+	if method == windowsWarningNotification {
+		var warning struct {
+			ExtraCount  *uint64   `json:"extraCount"`
+			FailedScan  *bool     `json:"failedScan"`
+			SamplePaths []*string `json:"samplePaths"`
+		}
+		if _, ok := objectFields(raw, "extraCount", "failedScan", "samplePaths"); !ok ||
+			json.Unmarshal(raw, &warning) != nil || warning.ExtraCount == nil ||
+			warning.FailedScan == nil || warning.SamplePaths == nil {
+			return DisconnectMalformedEnvelope
+		}
+		for _, path := range warning.SamplePaths {
+			if path == nil {
+				return DisconnectMalformedEnvelope
+			}
+		}
+		return ""
+	}
 	if method == skillsChangedNotification {
 		if _, ok := objectFields(raw); !ok {
 			return DisconnectMalformedEnvelope
@@ -70,6 +136,8 @@ func (s *Supervisor) handleConfigurationNotice(method string, raw json.RawMessag
 	defer s.mu.Unlock()
 	state := &s.configurationWarning
 	switch method {
+	case windowsWarningNotification:
+		state = &s.windowsWarning
 	case "deprecationNotice":
 		state = &s.deprecationNotice
 	case skillsChangedNotification:
@@ -93,6 +161,10 @@ func (s *Supervisor) publishConfigurationNoticesLocked() {
 	if s.sessionWarning == noticePending {
 		s.sessionWarning = noticePublished
 		s.publishTransientUpdateLocked(TransientActivity{Tool: "Codex session warning · Details kept private"})
+	}
+	if s.windowsWarning == noticePending {
+		s.windowsWarning = noticePublished
+		s.publishTransientUpdateLocked(TransientActivity{Tool: "Codex Windows warning · Check write permissions"})
 	}
 	if s.configurationWarning == noticePending {
 		s.configurationWarning = noticePublished

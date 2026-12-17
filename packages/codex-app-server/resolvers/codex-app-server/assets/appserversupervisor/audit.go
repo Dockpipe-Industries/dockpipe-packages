@@ -679,6 +679,8 @@ func safeAuditClass(value string) bool {
 
 func validAuditDisconnectReason(value string) bool {
 	switch DisconnectReason(value) {
+	case DisconnectAccountNotice, DisconnectThreadClosed, DisconnectThreadDeleted:
+		return true
 	case DisconnectStartupFailure, DisconnectStartupDeadline, DisconnectChildExit, DisconnectTransportClosed, DisconnectMalformedInput, DisconnectLivenessDeadline, DisconnectShutdown, DisconnectRequestDeadline, DisconnectMalformedEnvelope, DisconnectCorrelationMismatch, DisconnectProviderError, DisconnectInitializationRejected, DisconnectUnsupportedSchema, DisconnectUnsupportedCapability, DisconnectModelRerouted, DisconnectPolicyMismatch, DisconnectLifecycleRejected, DisconnectUnsupportedLifecycle, DisconnectUnsupportedEvent, DisconnectEventOrdering, DisconnectDecisionRejected, DisconnectApprovalDenied, DisconnectCancellationRejected, DisconnectPersistenceFailure, DisconnectAuditFailure, DisconnectUnsafeConfiguration, DisconnectTransportOwnership:
 		return true
 	default:

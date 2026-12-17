@@ -28,6 +28,14 @@ events. On upgrades, compare the server notification declarations carrying an
 `check.py` and its version pin alongside the inventory, even if the JSON digests
 are unchanged. The stable client cannot rely on receiving these events.
 
+Two other notifications require a session created by experimental requests.
+The [session controls](https://github.com/openai/codex/blob/rust-v0.144.1/codex-rs/app-server-protocol/src/protocol/common.rs#L1179-L1196)
+are absent from the stable request union. Only the
+[session reporter](https://github.com/openai/codex/blob/rust-v0.144.1/codex-rs/app-server/src/fuzzy_file_search.rs#L173-L224)
+emits `fuzzyFileSearch/sessionUpdated` and `fuzzyFileSearch/sessionCompleted`.
+Keep these version-gated until the pinned server supports stable sessions.
+The file picker uses the separate one-shot `fuzzyFileSearch` response.
+
 With `--schema-dir`, the checker requires `version-gated` status when a method
 or its parameter type has a description starting with experimental or deprecated.
 It reads inline and directly referenced parameter definitions. A warning on an
@@ -47,9 +55,11 @@ product lacks the feature. This currently applies to automation CRUD.
 The supervisor negotiates initialize/initialized and validates provider-backed
 model, reasoning and native-policy catalogs. Optional capability planning is
 separate and does not grant authority by default. A schema-advertised method is
-not a negotiated runtime capability. The bridge descriptor currently advertises
-resume, cancel, model, reasoning, read_only, review, detached_review, steer, image_steer, approval, question, question_forms, image,
-images, skill_input, thread_fork, fork_points, fork_recovery, thread_pages, thread_actions, archive_descendants, thread_search, thread_goal, workspace_files, account_tokens, model_provider_capabilities, config_requirements, permission_profiles, feature_flags, hooks, mcp_status, rate_limit_alert and terminal_output. These capabilities cover part of the inventory.
+not a negotiated runtime capability. The [Codex descriptor](../../codex-app-server/resolvers/codex-app-server/assets/agents-provider.json)
+and [Claude descriptor](../../claude-cli/resolvers/claude-cli/assets/agents-provider.json)
+declare the current capability and inspection lists. The JSON report below
+includes their hashes and lists so reviewers can compare them with installed
+artifacts. A declaration alone cannot establish runtime support.
 
 The largest current differences are:
 
@@ -65,7 +75,9 @@ The largest current differences are:
   On a writable turn, verify active, repeated active, paused and cleared
   goal reports produce three transcript labels and no objective or usage.
   Check that a resume-time clear alone stays silent.
-  Goal editing and cross-workspace search remain open.
+  With `goal_changes`, review a paused objective and token budget, then
+  check the refreshed goal. Test a stale edit and verify that no turn starts.
+  Active goal creation and cross-workspace search remain open.
 - Model text input and capability-gated reasoning choices are validated by the
   adapter against the provider catalog. Filter by model ID and verify that
   a hidden selection cannot be applied. Check individual model inputs and
@@ -113,7 +125,9 @@ The largest current differences are:
   fixture and with a provider lacking `account_tokens`.
 - Approval review distinguishes one-time commands, workspace patches and
   worker proposals. Stale requests lose their details and decision buttons.
-  Richer permission requests and MCP elicitation need work. A writable turn
+  A writable MCP tool call supports a single required enum, explicit
+  decline and cancel. Other MCP forms, URLs and richer permission requests
+  remain open. A writable turn
   can present up to eight non-secret questions in one reviewed submission.
   Choice fields can explicitly allow custom answers. Secret prompts remain unsupported.
 - Package-owned readonly workers are separate provider calls; they do not establish
@@ -124,7 +138,10 @@ The largest current differences are:
 - In Managed requirements, compare an explicit null result with a policy
   containing only private profile names. Verify distinct messages, no names,
   no settings writes and no saved results. Repeat without the capability.
-- Account switching, skills configuration, plugin installation, MCP management, automation scheduling, remote work and
+- With `skill_settings`, compare a confirmed change to an eligible local
+  skill with a stale selection. Verify the refreshed state. Installation
+  and managed skill changes remain outside this workflow.
+- Account switching, plugin installation, MCP management, automation scheduling, remote work and
   full provider settings require dedicated capability-gated routes.
 
 ## Image steering
@@ -189,6 +206,27 @@ python3 -B packages/agents/parity/check.py \
   --schema-dir /tmp/reviewed-codex-schema \
   --codex-version 0.144.1
 ```
+
+To produce the source report for [#56](https://github.com/Dockpipe-Industries/dockpipe-packages/issues/56),
+add `--report-json` and capture stdout in the review artifact directory.
+The report separates protocol, CLI and desktop counts, includes the full
+rows with inherited evidence fields, and records each reviewed schema digest.
+Check `schema_checked` before relying on the comparison. Without schema
+arguments it is false. A failed check exits nonzero without a JSON report.
+All native evidence remains pending until reviewed separately.
+
+To check a local package build, include
+`--resolver-dir bin/.dockpipe/internal/packages/resolvers` with `--report-json`.
+Use a directory with one compiled resolver archive each for Codex and Claude.
+The checker compares the single regular provider descriptor in each archive
+with its source bytes and records the archive name and SHA-256. A missing,
+duplicate, linked or different descriptor fails the report. This comparison
+does not verify other payloads or establish runtime support.
+
+Each declaration lists required tools, read-only tool policy and any explicit
+recovery requirements, default effort and ordered effort choices. An absent
+effort list leaves choices to the provider and model. The report omits
+`archive` when no package comparison was requested.
 
 Both schema arguments are required together. The checker never starts a model,
 reads authentication, modifies configuration or updates pins. It fails on version
@@ -317,12 +355,21 @@ more fails the normal frame limit. Use the provider to inspect such threads.
 
 Create separate temporary workspaces with distinct UTF-8 fixtures. Use
 **Context → Find workspace file** to search for a non-contiguous substring.
+Repeat with Ctrl+P from the composer. Type a query, press Enter, then Down
+and Enter to preview. Confirm no text is attached and no turn starts.
+Use Ctrl+L to replace the query and confirm the old preview disappears.
+Escape should leave the draft untouched.
 Confirm the result is a relative path in the current workspace. Check the
 path-only action and explicit text preview separately. Change the file
 after preview and verify the draft contains the reviewed text. Try a binary
 file, a file over 32 KiB and a symbolic link. Confirm no text is attached.
 Check that switching conversations invalidates the open search and that
 a provider without `workspace_files` does not offer this command.
+
+For a lead with `file_reference`, enter a prompt and choose **Review send
+with @path** on a filename containing spaces and accented letters. Cancel
+first. Confirm on the next attempt and compare the visible path, UTF-8
+byte offsets and saved thread text. Check that no file contents were added.
 
 ### Multiple image acceptance
 

@@ -70,15 +70,18 @@ class ActivityList(QTreeWidget):
     def _format_row(self, item, values):
         title = values[0]
         if self._compact:
-            details = " · ".join(values[1:])
+            details = " · ".join(values[1:3])
+            if len(values) == 4:
+                details += f"\n{values[3]}"
             title = f"{title}\n{details}"
         item.setText(0, title)
         item.setToolTip(0, title)
+        item.setData(0, Qt.ItemDataRole.AccessibleDescriptionRole, None)
 
     def replace_rows(self, rows, *, select_first=True):
         """Replace changed rows and recover the selected identity when possible."""
         if rows == self._rows:
-            return
+            return False
 
         current = self.currentItem()
         selected = current.data(0, ITEM_DATA) if current and current.isSelected() else None
@@ -96,6 +99,7 @@ class ActivityList(QTreeWidget):
                 self.setCurrentItem(self.topLevelItem(0))
         self.verticalScrollBar().setValue(offset)
         self._rows = rows
+        return True
 
 
 class DashboardWidget(AgentsSurface):
@@ -119,9 +123,12 @@ class DashboardWidget(AgentsSurface):
         root.addWidget(self.status)
 
         headings = ("Conversation", "Provider", "Updated" if view == "recent" else "Status")
-        if view == "active":
+        if view != "recent":
             headings += ("Tokens",)
         self.activity = ActivityList(headings)
+        self._table_width = 400
+        if view != "recent":
+            self.activity.header().setStretchLastSection(False)
         self._initial_selection = True
         self.activity.setAccessibleName(title)
         self.activity.itemActivated.connect(self._open_item)
@@ -138,6 +145,7 @@ class DashboardWidget(AgentsSurface):
         footer.addWidget(self.open_button)
         root.addLayout(footer)
 
+        self._usage_details = {}
         self._link_error = ""
         self._timer = QTimer(self)
         self._timer.setInterval(400)
@@ -146,9 +154,30 @@ class DashboardWidget(AgentsSurface):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        compact = event.size().width() < 400
-        self.activity.set_compact(compact)
-        self.open_button.setText("Open" if compact else "Open conversation")
+        self._fit_activity()
+        self._update_usage_details()
+
+    def _fit_activity(self):
+        self.activity.set_compact(self.width() < self._table_width)
+        self.open_button.setText("Open" if self.width() < 400 else "Open conversation")
+
+    def _task_table_width(self, rows):
+        metrics = self.activity.fontMetrics()
+        header = self.activity.headerItem()
+        widths = [metrics.horizontalAdvance(header.text(i)) for i in range(4)]
+        maximum_title = metrics.horizontalAdvance("Chat 00000000 · Worker 9")
+        for _, values in rows:
+            for index, value in enumerate(values):
+                width = metrics.horizontalAdvance(value)
+                if index == 0:
+                    # Allow long custom titles to elide without hiding other columns.
+                    width = min(width, maximum_title)
+                widths[index] = max(widths[index], width)
+
+        margins = self.layout().contentsMargins()
+        frame = margins.left() + margins.right() + 2 * self.activity.frameWidth()
+        scrollbar = self.activity.verticalScrollBar().sizeHint().width()
+        return max(400, frame + scrollbar + sum(width + 8 for width in widths))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -169,6 +198,7 @@ class DashboardWidget(AgentsSurface):
         except BACKEND_ERRORS as error:
             self.status.setText(f"Activity unavailable · {error}")
             self.status.show()
+            self._usage_details.clear()
             self.activity.replace_rows([])
             self._update_open_button()
             return
@@ -176,7 +206,11 @@ class DashboardWidget(AgentsSurface):
         rows = self._dashboard_rows(snapshot)
         # Once a destination disappears, require a new choice even after
         # an empty result or a temporary database error.
-        self.activity.replace_rows(rows, select_first=self._initial_selection)
+        changed = self.activity.replace_rows(rows, select_first=self._initial_selection)
+        if changed and self.view != "recent":
+            self._table_width = self._task_table_width(rows)
+            self._fit_activity()
+        self._update_usage_details()
         if rows:
             self._initial_selection = False
         status = self._link_error
@@ -196,6 +230,23 @@ class DashboardWidget(AgentsSurface):
             return EMPTY_MESSAGES[self.view]
         return ""
 
+    def _update_usage_details(self):
+        if self.view == "recent":
+            return
+        columns = (0, 3) if self.activity.isHeaderHidden() else (3,)
+        for index in range(self.activity.topLevelItemCount()):
+            item = self.activity.topLevelItem(index)
+            details = self._usage_details.get(item.data(0, ITEM_DATA), "")
+            for column in columns:
+                description = details
+                if column == 0:
+                    description = item.text(0)
+                    if details:
+                        description += "\n" + details
+                if item.data(column, Qt.ItemDataRole.AccessibleDescriptionRole) != description:
+                    item.setData(column, Qt.ItemDataRole.AccessibleDescriptionRole, description)
+                    item.setToolTip(column, description)
+
     def _dashboard_rows(self, snapshot):
         providers = {provider["id"]: provider for provider in snapshot.get("providers", [])}
         conversations = {
@@ -206,6 +257,7 @@ class DashboardWidget(AgentsSurface):
         if self.view == "recent":
             return self._recent_rows(conversations, providers)
 
+        self._usage_details.clear()
         statuses = LIVE_STATUSES if self.view == "active" else REQUEST_STATUSES | {"failure", "unknown"}
         rows = []
         for run in snapshot.get("runs", []):
@@ -221,9 +273,14 @@ class DashboardWidget(AgentsSurface):
                 provider_name(providers, run.get("provider")),
                 status_label(run.get("status")),
             )
-            if self.view == "active":
-                values += (usage_label(run),)
-            rows.append(((run["conversation"], run["id"]), values))
+            identity = (run["conversation"], run["id"])
+            counters = usage_label(run)
+            total = run.get("run_tokens")
+            reported = f"{total:,}" if type(total) is int and total >= 0 else "—"
+            self._usage_details[identity] = (
+                f"Latest token counts · {counters}\nRun total · {reported}\n— means not reported"
+            )
+            rows.append((identity, values + (counters,)))
         return rows
 
     def _recent_rows(self, conversations, providers):

@@ -83,6 +83,54 @@ class CompactDashboardTests(unittest.TestCase):
         self.assertIsNone(backend.focused)
         self.assertFalse(widget.open_button.isEnabled())
 
+    def test_task_widgets_keep_run_totals_distinct_from_latest_counters(self):
+        for view in ("active", "attention"):
+            with self.subTest(view=view):
+                backend = FakeBackend()
+                conversation = backend.create()
+                worker = backend.add_run(
+                    conversation, parent="lead", status="question", input=2, output=0,
+                    run_tokens=1234, question_text="Private question",
+                )
+                widget = DashboardWidget(backend, view)
+                self.addCleanup(widget.close)
+                widget.show()
+                self.app.processEvents()
+                item = widget.activity.topLevelItem(0)
+                self.assertEqual(item.text(3), "2 in · 0 out")
+                self.assertIn("Run total · 1,234", item.toolTip(3))
+                self.assertNotIn("Private question", item.toolTip(3))
+                widget.resize(440, 240)
+                worker.update(input=132451, output=2061, run_tokens=167320)
+                widget.refresh()
+                self.app.processEvents()
+                self.assertTrue(widget.activity.isHeaderHidden())
+                self.assertFalse(widget.activity.horizontalScrollBar().isVisible())
+                self.assertIn("132,451 in · 2,061 out", widget.activity.currentItem().text(0))
+                worker.update(input=2, output=0, run_tokens=1234)
+                widget.refresh()
+                item = widget.activity.currentItem()
+                for width in (310, 620, 310):
+                    widget.resize(width, 240)
+                    self.app.processEvents()
+                    column = 0 if width == 310 else 3
+                    if column == 0:
+                        self.assertTrue(item.toolTip(0).startswith(item.text(0) + "\n"))
+                    self.assertIn("Run total · 1,234", item.toolTip(column))
+                    self.assertEqual(item.data(column, Qt.ItemDataRole.AccessibleDescriptionRole), item.toolTip(column))
+                worker.pop("run_tokens")
+                widget.refresh()
+                self.assertIn("Run total · —", item.toolTip(0))
+                self.assertNotIn("1,234", item.toolTip(0))
+                worker.update(input=0, run_tokens=0)
+                widget.refresh()
+                selected = widget.activity.currentItem()
+                self.assertIn("Run total · 0", selected.toolTip(0))
+                self.assertIn("0 in · 0 out", selected.text(0))
+                self.assertEqual(selected.data(0, ITEM_DATA), (conversation, worker["id"]))
+                self.assertEqual(backend.calls, [])
+                widget.close()
+
     def test_compact_rows_keep_selection_and_restore_table_on_resize(self):
         for view in ("active", "attention", "recent"):
             with self.subTest(view=view):
@@ -105,6 +153,9 @@ class CompactDashboardTests(unittest.TestCase):
                     if activity.topLevelItem(index).data(0, ITEM_DATA) == destination
                 )
                 activity.setCurrentItem(item)
+                widget.resize(620, 270)
+                self.app.processEvents()
+                self.assertFalse(activity.isHeaderHidden())
                 original = item.text(0)
                 widget.resize(widget.minimumSize())
                 self.app.processEvents()
@@ -115,8 +166,8 @@ class CompactDashboardTests(unittest.TestCase):
                 self.assertEqual(widget.open_button.accessibleName(), "Open conversation")
                 self.assertNotIn("Private conversation", item.text(0))
                 self.assertIn("\n", item.text(0))
-                if view == "active":
-                    self.assertIn("— in · 0 out", item.text(0))
+                if view != "recent":
+                    self.assertIn("\n— in · 0 out", item.text(0))
                 if view == "attention":
                     self.assertIn("Decision needed", item.text(0))
 
@@ -128,7 +179,7 @@ class CompactDashboardTests(unittest.TestCase):
                 self.assertEqual(backend.calls, [])
 
                 widget.show_titles.setChecked(False)
-                widget.resize(490, 270)
+                widget.resize(620, 270)
                 self.app.processEvents()
                 self.assertFalse(activity.isHeaderHidden())
                 self.assertEqual(activity.currentItem().text(0), original)
