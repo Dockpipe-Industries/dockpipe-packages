@@ -112,6 +112,8 @@ class RunPanel(QWidget):
             kind = worker_label(run) if run.get("parent") else "Turn"
             if run.get("detached_review"):
                 kind = "Detached review"
+            elif run.get("source") == "unsent_compact":
+                kind = "Unsent context compaction"
             elif run.get("source") == "compact":
                 kind = "Context compaction"
             elif run.get("source") == "review":

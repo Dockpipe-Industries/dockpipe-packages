@@ -38,7 +38,7 @@ CONVERSATION_EDITS = {
 }
 
 
-UNSENT_SOURCES = {"prompt": "unsent_prompt", "summary": "unsent_summary"}
+UNSENT_SOURCES = {"prompt": "unsent_prompt", "summary": "unsent_summary", "compact": "unsent_compact"}
 MAX_WORKERS = 4
 INSPECTION_CLOSE_SECONDS = 7
 CHAT_CLOSE_SECONDS = 7
@@ -1789,6 +1789,7 @@ class Backend(History):
             latest = self.db.execute("""
                 SELECT id,status,read_only,source FROM runs
                 WHERE conversation=? AND provider=? AND parent=''
+                AND NOT (source='unsent_compact' AND status IN ('failure','cancelled'))
                 ORDER BY rowid DESC LIMIT 1
             """, (conversation_id, provider.id)).fetchone()
             sources = {"prompt", "summary", "fork", "compact"}
@@ -2016,7 +2017,7 @@ class Backend(History):
     def _parent(self, chat):
         row = self.db.execute("""
             SELECT * FROM runs WHERE conversation=? AND provider=? AND parent=''
-            AND source NOT IN ('unsent_prompt', 'unsent_summary', 'review', 'compact') AND detached_review=0
+            AND source NOT IN ('unsent_prompt', 'unsent_summary', 'review', 'compact', 'unsent_compact') AND detached_review=0
             AND NOT (source='summary' AND status IN ('failure','cancelled'))
             ORDER BY rowid DESC LIMIT 1
         """, (chat["id"], chat["lead"])).fetchone()
