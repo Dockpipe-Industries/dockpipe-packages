@@ -14,28 +14,6 @@ const (
 	maxAutoReviewsPerTurn = 128
 )
 
-// Auto-reviews are provider reports, never requests for a local decision.
-// One item may have several reviews. Network reviews may have no target item.
-type autoReviewState struct {
-	number  int
-	started int64
-	target  string
-	action  [sha256.Size]byte
-	outcome string
-}
-
-type autoReviewNotice struct {
-	ThreadID       string          `json:"threadId"`
-	TurnID         string          `json:"turnId"`
-	ReviewID       string          `json:"reviewId"`
-	TargetItemID   *string         `json:"targetItemId"`
-	StartedAt      *int64          `json:"startedAtMs"`
-	CompletedAt    *int64          `json:"completedAtMs"`
-	DecisionSource string          `json:"decisionSource"`
-	Action         json.RawMessage `json:"action"`
-	Review         json.RawMessage `json:"review"`
-}
-
 // Only the discriminator is displayed. Hash the action with sorted top-level
 // keys so an interleaved completion cannot swap the reviewed action.
 func autoReviewAction(raw json.RawMessage) (string, [sha256.Size]byte) {

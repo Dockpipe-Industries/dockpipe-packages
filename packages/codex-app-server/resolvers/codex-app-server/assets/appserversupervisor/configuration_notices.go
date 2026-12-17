@@ -6,16 +6,6 @@ import (
 	"dockpipe.packages/codex-app-server/providersession"
 )
 
-// These notices belong to the server process. Keep only their presence until
-// the first accepted turn so a startup warning cannot precede the thread frame.
-type noticeState uint8
-
-const (
-	noticeUnseen noticeState = iota
-	noticePending
-	noticePublished
-)
-
 // Account notices have no turn ID. A plan update or a login result cannot
 // establish that the original account still owns this session. Preserve the
 // disconnect and only explain it for a validated notice during an active turn.
@@ -180,14 +170,6 @@ func (s *Supervisor) handleConfigurationNotice(method string, raw json.RawMessag
 		s.publishConfigurationNoticesLocked()
 	}
 	return ""
-}
-
-// Remote status belongs to the server process. Keep only fixed display labels,
-// never the native host, installation or environment identity.
-type remoteStatusNotice struct {
-	current string
-	shown   string
-	count   int
 }
 
 func (s *Supervisor) handleRemoteStatus(raw json.RawMessage) DisconnectReason {

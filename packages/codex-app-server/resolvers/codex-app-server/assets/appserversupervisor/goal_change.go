@@ -6,19 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
-	"sync/atomic"
 )
-
-// ThreadGoalChange binds a metadata change to the exact inspected goal.
-// An empty Expected requires the selected thread to have no goal.
-type ThreadGoalChange struct {
-	Thread       string
-	Expected     string
-	Action       string
-	Objective    string
-	BudgetAction string
-	TokenBudget  int64
-}
 
 // Validate admits only explicit changes that cannot start an active goal.
 func (request ThreadGoalChange) Validate() error {
@@ -211,14 +199,6 @@ func (request ThreadGoalChange) confirmReply(before *threadGoal, raw json.RawMes
 		budget = nil
 	}
 	return goal, goal.Status == status && goal.Objective == objective && reflect.DeepEqual(goal.TokenBudget, budget)
-}
-
-type goalChangeObserver struct {
-	request  ThreadGoalChange
-	started  atomic.Bool
-	receipt  chan *threadGoal
-	notices  int
-	received bool
 }
 
 func (o *goalChangeObserver) handleNotification(method string, raw json.RawMessage) DisconnectReason {
