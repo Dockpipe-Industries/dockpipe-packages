@@ -218,10 +218,6 @@ func inspectionLauncher(executable string) HostLauncher {
 	return HostLauncher{Executable: executable, Args: []string{"app-server", "--stdio"}, StableWire: true, inspectionOnly: true}
 }
 
-type inspectionObserver interface {
-	handleNotification(string, json.RawMessage) DisconnectReason
-}
-
 func newInspectionSupervisor(launcher Launcher, action inspectionObserver) (*Supervisor, error) {
 	deadlines := Deadlines{Startup: 3 * time.Second, Request: 4 * time.Second, Liveness: inspectionDeadline, Shutdown: time.Second, Kill: time.Second}
 	initialization := InitializationConfig{

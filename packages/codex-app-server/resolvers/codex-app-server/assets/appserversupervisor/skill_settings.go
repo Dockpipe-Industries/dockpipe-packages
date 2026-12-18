@@ -15,19 +15,6 @@ var (
 	ErrSkillSettingConfirmed   = errors.New("the skill setting was confirmed before shutdown failed")
 )
 
-// SkillSettingRequest binds an explicit profile change to a reviewed settings row.
-// The caller cannot supply a native path or a name-based rule.
-type SkillSettingRequest struct {
-	Expected InspectionOption
-	Enable   bool
-}
-
-type skillSetting struct {
-	metadata nativeSkillMetadata
-	identity [sha256.Size]byte
-	enabled  bool
-}
-
 func (setting skillSetting) option() InspectionOption {
 	state := "Disabled"
 	if setting.enabled {
