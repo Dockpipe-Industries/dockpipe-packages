@@ -3227,8 +3227,8 @@
           "symbol": "test_chat_reviews_workspace_references_from_separate_searches"
         }
       ],
-      "supported_route": "Review up to four distinct workspace paths across searches before sending annotated text to the lead.",
-      "limitation": "Path references are text annotations. Provider-native file objects and live context qualification remain open."
+      "supported_route": "Review up to four distinct workspace paths across searches before sending annotated text to the lead. Add a reviewed file or a selected excerpt with a line reference to an unsent draft.",
+      "limitation": "Path references and excerpts are text. Provider-native file objects and live context qualification remain open."
     },
     {
       "id": "desktop:plans",

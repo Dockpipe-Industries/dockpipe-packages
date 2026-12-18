@@ -347,6 +347,41 @@ class WorkspaceFileSearchTests(unittest.TestCase):
         self.assertIsNone(self.chat._file_search)
         self.assertEqual(dialog.preview.toPlainText(), "")
 
+    def test_excerpt_copies_only_reviewed_range_and_preserves_draft(self):
+        self.chat.composer.setPlainText("Please explain")
+        dialog = self.open_dialog()
+        self.load_paths(dialog, ["docs/a.txt", "docs/b.txt"])
+        self.backend.workspace_file_text.return_value = "omit 🐈\r\nfirst\r\nsecond\r\nnot shared"
+        dialog.preview_button.click()
+        self.assertFalse(dialog.selection_button.isEnabled())
+        cursor = dialog.preview.textCursor()
+        document = dialog.preview.document()
+        cursor.setPosition(document.findBlockByNumber(3).position())
+        cursor.setPosition(document.findBlockByNumber(1).position(), cursor.MoveMode.KeepAnchor)
+        dialog.preview.setTextCursor(cursor)
+        self.backend.workspace_file_text.return_value = "changed on disk"
+        dialog.selection_button.click()
+        self.assertEqual(self.chat.composer.draft_text(), "Please explain\n\ndocs/a.txt#L2-L3\nfirst\nsecond\n")
+        self.backend.workspace_file_text.assert_called_once_with("docs/a.txt")
+        self.assertEqual(self.backend.calls, [])
+
+    def test_excerpt_cannot_follow_a_new_path_or_replace_a_changed_draft(self):
+        dialog = self.open_dialog()
+        self.load_paths(dialog, ["a.txt", "b.txt"])
+        dialog.preview_button.click()
+        dialog.preview.selectAll()
+        self.assertTrue(dialog.selection_button.isEnabled())
+        dialog.results.setCurrentRow(1)
+        self.assertFalse(dialog.selection_button.isVisible())
+        dialog.preview_button.click()
+        self.assertFalse(dialog.selection_button.isEnabled())
+        dialog.preview.selectAll()
+        self.chat.composer.setPlainText("Changed")
+        dialog.selection_button.click()
+        self.assertIn("draft changed", dialog.status.text())
+        self.assertEqual(self.chat.composer.draft_text(), "Changed")
+        self.assertEqual(self.backend.calls, [])
+
     def test_preview_rejects_stale_draft_and_checks_total_utf8_budget(self):
         self.chat.composer.setPlainText("Original draft")
         dialog = self.open_dialog()
@@ -450,7 +485,7 @@ class WorkspaceFileSearchTests(unittest.TestCase):
             path.write_bytes(b"a" * 32)
             with (
                 patch("ui_composer.QFileDialog.getOpenFileName", return_value=(str(path), "")),
-                patch("ui_composer.confirm_text", return_value=True),
+                patch("ui_composer.review_file", return_value=("notes.txt", "a" * 32)),
                 patch("ui_composer.QMessageBox.warning") as warning,
             ):
                 composer.attach_file()

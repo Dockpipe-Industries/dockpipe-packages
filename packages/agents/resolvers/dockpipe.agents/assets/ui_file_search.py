@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from backend import validate_text, validate_title_search
 from ui_common import BACKEND_ERRORS, plain_label
-from ui_composer import MAX_ATTACHMENT_BYTES, editor_text
+from ui_composer import MAX_ATTACHMENT_BYTES, editor_text, file_selection, normalize_editor_text
 
 
 class WorkspaceFileSearchDialog(QDialog):
@@ -105,11 +105,20 @@ class WorkspaceFileSearchDialog(QDialog):
         self.preview.setReadOnly(True)
         self.preview.hide()
         layout.addWidget(self.preview, 1)
-        self.attach_button = QPushButton("Add reviewed text to draft")
+        attachments = QHBoxLayout()
+        self.selection_button = QPushButton("Add selection to draft")
+        self.selection_button.setAutoDefault(False)
+        self.selection_button.setEnabled(False)
+        self.preview.copyAvailable.connect(self.selection_button.setEnabled)
+        self.selection_button.clicked.connect(self.attach_selection)
+        self.selection_button.hide()
+        attachments.addWidget(self.selection_button)
+        self.attach_button = QPushButton("Add whole file to draft")
         self.attach_button.setAutoDefault(False)
         self.attach_button.clicked.connect(self.attach_text)
         self.attach_button.hide()
-        layout.addWidget(self.attach_button)
+        attachments.addWidget(self.attach_button)
+        layout.addLayout(attachments)
 
         self.status = plain_label("", "muted")
         self.status.setWordWrap(True)
@@ -202,6 +211,7 @@ class WorkspaceFileSearchDialog(QDialog):
         self._reviewed_path = None
         self.preview.clear()
         self.preview.hide()
+        self.selection_button.hide()
         self.attach_button.hide()
         selected = self.results.currentItem() is not None
         self.path_button.setEnabled(selected)
@@ -311,10 +321,18 @@ class WorkspaceFileSearchDialog(QDialog):
             self.status.setText("Could not preview this file. Choose a workspace UTF-8 text file up to 32 KiB.")
             return
         self._reviewed_path = path
-        self.preview.setPlainText(contents)
+        self.preview.setPlainText(normalize_editor_text(contents))
         self.preview.show()
+        self.selection_button.show()
         self.attach_button.show()
         self.status.setText("Review the file text before adding it to your unsent draft.")
+
+    def attach_selection(self):
+        path = self._selected_path()
+        if path is not None and path == self._reviewed_path:
+            selection = file_selection(self.preview, path)
+            if selection is not None:
+                self._insert(*selection)
 
     def attach_text(self):
         path = self._selected_path()
