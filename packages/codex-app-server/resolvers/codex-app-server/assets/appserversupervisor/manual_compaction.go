@@ -5,14 +5,6 @@ import (
 	"encoding/json"
 )
 
-type compactionStage uint8
-
-const (
-	noCompaction compactionStage = iota
-	compactionPending
-	compactionFinished
-)
-
 // StartCompactionWithClaim requests a native context summary on the selected
 // thread. It can contact the provider, so a current write claim is mandatory.
 func (s *Supervisor) StartCompactionWithClaim(ctx context.Context, reference LifecycleReference,
@@ -37,11 +29,6 @@ func compactionEstimate(usage tokenUsage) bool {
 		}
 	}
 	return true
-}
-
-type compactionWait struct {
-	ready   chan struct{}
-	applied chan struct{}
 }
 
 // The empty RPC acknowledgement and turn/started can arrive in either order.

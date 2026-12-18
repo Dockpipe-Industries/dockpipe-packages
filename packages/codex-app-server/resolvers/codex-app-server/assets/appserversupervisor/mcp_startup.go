@@ -13,20 +13,6 @@ const (
 	maxStartupLabels  = 16
 )
 
-type mcpStartupKey struct {
-	thread string
-	server [sha256.Size]byte
-}
-
-// Startup can precede the thread/start response. Wait for the accepted turn
-// before projecting any counts and never retain server names or diagnostics.
-type mcpStartupProgress struct {
-	status    map[mcpStartupKey]string
-	lastLabel string
-	labels    int
-	overflow  bool
-}
-
 func (s *Supervisor) handleMCPStartup(raw json.RawMessage) DisconnectReason {
 	if _, ok := objectFields(raw, "threadId", "name", "status", "error", "failureReason"); !ok {
 		return DisconnectMalformedEnvelope

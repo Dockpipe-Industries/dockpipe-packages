@@ -10,22 +10,6 @@ import (
 // could not be verified before writing the turn.
 var ErrFileReferenceUnavailable = errors.New("the selected file reference is unavailable")
 
-type nativeTextRange struct {
-	Start int `json:"start"`
-	End   int `json:"end"`
-}
-
-type nativeFileSpan struct {
-	ByteRange   nativeTextRange `json:"byteRange"`
-	Placeholder string          `json:"placeholder"`
-}
-
-type nativeFileText struct {
-	Type     string           `json:"type"`
-	Text     string           `json:"text"`
-	Elements []nativeFileSpan `json:"text_elements"`
-}
-
 // StartFileReferenceTurnWithClaim annotates an already visible relative path.
 // A text element has no file contents and grants no filesystem permissions.
 func (s *Supervisor) StartFileReferenceTurnWithClaim(ctx context.Context,
