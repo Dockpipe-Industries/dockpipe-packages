@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.R2;
+
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeServe.Client;
+import PipeLang.Storage.S3;
+
+public json(snake_case) Record VersionPointer {
+    public string Version;
+}
+
+/// <summary>Adapt publisher plans to the provider's immutable payload contract.</summary>
+public Class Bulk {
+    private static Result<List<ObjectSpec>,string> Payloads(PublicationPlan plan,
+        TransferBudget limits,
+        CancellationToken token) {
+        var objects = List<ObjectSpec>.Empty();
+        var payloads = List<ObjectSpec>.Empty();
+        foreach (PlannedArtifact entry in plan.Objects) {
+            var item = ObjectSpec(entry.Key, entry.Source, entry.Size, entry.Sha256,
+                entry.ContentType, entry.CacheControl, false);
+            objects.Add(item);
+            if (entry.Phase == 0)
+                payloads.Add(item);
+        }
+        try ObjectPlan.Validate(plan.Endpoint, plan.Bucket, limits, objects, token);
+        return Result<List<ObjectSpec>,string>.Success(payloads);
+    }
+
+    /// <summary>Leave ordered metadata to its owning publisher. A dry run cannot reach storage.</summary>
+    public static Result<void,string> Execute(PublicationPlan plan,
+        TransferBudget limits,
+        IObjectSession session,
+        List<VerifiedObject> verified,
+        bool verifyOnly,
+        CancellationToken token) {
+        var payloads = try Payloads(plan, limits, token);
+        var upload = new BulkUpload(plan.Endpoint, plan.Bucket, limits, session);
+        return upload.Run(payloads, verified, plan.DryRun, verifyOnly, token);
+    }
+
+    private static Result<string,string> Version(ByteBuffer bytes, CancellationToken token) {
+        var limits = new JsonReadLimits { inputBytes = 65536 };
+        var record = try VersionPointerJsonCodec.DecodeOwned(bytes, limits, false, token);
+        return Result<string,string>.Success(record.Version);
+    }
+
+    private static Result<void,string> Advance(string version, string previous) {
+        var next = Format.Fields(version, ".");
+        var current = Format.Fields(previous, ".");
+        if (next.Count != 3 || current.Count != 3)
+            return Result<void,string>.Failure("bulk.invalid_version");
+        int order = 0;
+        for (int index = 0; index < 3; index = index + 1) {
+            int newer = try Storage.Number(next.At(index));
+            int older = try Storage.Number(current.At(index));
+            if (order == 0)
+                order = newer - older;
+        }
+        if (order <= 0)
+            return Result<void,string>.Failure("bulk.version_must_advance");
+        return Result<void,string>.Success();
+    }
+
+    /// <summary>Check immutable catalogs and bind the pointer generation before the first write.</summary>
+    private static Result<string,string> Guard(PublicationPlan plan, ObjectCommit target, CancellationToken token) {
+        string generation = "";
+        foreach (PlannedArtifact item in plan.Objects) {
+            if (item.Phase == 5) {
+                var catalog = try target.Current(item.Key, false, token);
+                if (catalog.status != 404)
+                    return Result<string,string>.Failure("bulk.catalog_already_published");
+            }
+            if (item.Phase == 10) {
+                var prior = try target.Current(item.Key, true, token);
+                generation = try ObjectCommit.Generation(prior);
+                if (prior.status == 200) {
+                    var bytes = try File.ReadBytes(item.Source, 65536, token);
+                    string next = try Version(bytes, token);
+                    string current = try Version(prior.body, token);
+                    try Advance(next, current);
+                }
+            }
+        }
+        return Result<string,string>.Success(generation);
+    }
+
+    private static Result<void,string> Publish(PublicationPlan plan,
+        ObjectCommit target,
+        string generation,
+        CancellationToken token) {
+        foreach (PlannedArtifact item in plan.Objects) {
+            if (item.Phase == 0)
+                continue;
+            string expected = "";
+            if (item.Phase == 10) {
+                expected = generation;
+            } else if (item.Phase != 5) {
+                var head = try target.Current(item.Key, false, token);
+                expected = try ObjectCommit.Generation(head);
+            }
+            var metadata = ObjectSpec(item.Key, item.Source, item.Size, item.Sha256,
+                item.ContentType, item.CacheControl, true);
+            try target.Commit(metadata, expected, token);
+        }
+        return Result<void,string>.Success();
+    }
+
+    private static Result<void,string> Apply(PublicationPlan plan,
+        TransferBudget limits,
+        TransferLedger ledger,
+        string operation,
+        string profile,
+        CancellationToken token) {
+        if (operation == "commit" && ledger.Phase() != "verified-head")
+            return Result<void,string>.Failure("bulk.unverified_payloads");
+        var session = try S3Connection.Open(profile, plan.Endpoint, plan.Bucket, ledger, token);
+        var target = new ObjectCommit(session, plan.Endpoint, plan.Bucket);
+        string generation = try Guard(plan, target, token);
+        if (operation == "transfer")
+            try ledger.Advance("transferring", token);
+        var payloads = try Payloads(plan, limits, token);
+        var uploader = new ParallelUpload(profile, plan.Endpoint, plan.Bucket, limits, session);
+        try uploader.Run(payloads, ledger.Objects(), operation != "transfer", token);
+        if (operation == "transfer")
+            return ledger.Advance("transferred", token);
+        if (operation == "verify")
+            return ledger.Advance("verified-head", token);
+        try Publish(plan, target, generation, token);
+        return ledger.Advance("committed", token);
+    }
+
+    /// <summary>Require a pinned plan, exclusive ledger and matching provider profile.</summary>
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count == 1 && args.At(0) == "workflow")
+            return BulkWorkflow.Run(token);
+        if (args.Count == 2 && args.At(0) == "self-test")
+            return ReceiptContract.Run([args.At(1)], token);
+        if (args.Count == 3 && args.At(0) == "s3-worker")
+            return TransferWorker.Run(args.At(1), args.At(2), token);
+        if (args.Count > 0 && args.At(0) == "manifest")
+            return Standalone.Run(args, token);
+        if (args.Count != 8 && args.Count != 10)
+            return Result<void,string>.Failure("bulk.invalid_request");
+        string operation = args.At(0);
+        if (operation != "preflight" && operation != "transfer" && operation != "verify" && operation != "commit")
+            return Result<void,string>.Failure("bulk.invalid_stage");
+        var planner = new PublicationPlanner(args.At(1));
+        var plan = try planner.Load(args.At(2), args.At(3), token);
+        int workers = try Storage.Number(args.At(4));
+        int parts = try Storage.Number(args.At(5));
+        int requests = try Storage.Number(args.At(6));
+        int size = try Storage.Number(args.At(7));
+        var limits = TransferBudget(workers, parts, requests, size);
+        var payloads = try Payloads(plan, limits, token);
+        if (operation == "preflight" || plan.DryRun)
+            return Result<void,string>.Success();
+        if (args.Count != 10 || !PublicationDriver.Absolute(args.At(8)) || !PublicationDriver.Absolute(args.At(9)) ||
+            args.At(8) == args.At(9) || args.At(8) == args.At(2))
+            return Result<void,string>.Failure("bulk.invalid_state_path");
+        foreach (PlannedArtifact item in plan.Objects) {
+            if (item.Source == args.At(8) || item.Source == args.At(8) + ".lock")
+                return Result<void,string>.Failure("bulk.state_is_source");
+        }
+        var ledger = new TransferLedger(args.At(8), args.At(3), plan.Endpoint, plan.Bucket);
+        try ledger.Open(token);
+        var result = Apply(plan, limits, ledger, operation, args.At(9), token);
+        var closed = ledger.Close();
+        if (result.IsSuccess)
+            return closed;
+        return result;
+    }
+}

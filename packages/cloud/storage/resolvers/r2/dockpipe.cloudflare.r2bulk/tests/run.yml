@@ -1,0 +1,15 @@
+name: r2bulk-contract
+platforms: [deb, macos, windows]
+vault: none
+docker_preflight: false
+steps:
+  - id: verify-installed
+    kind: host
+    cwd: repo
+    host_builtin: trusted_executable
+    executable:
+      path_env: R2_BULK_TEST_BIN
+      sha256_env: R2_BULK_TEST_SHA256
+      args: [installed]
+    vars:
+      PIPELANG_APPLICATION_STEPS: "33554432"

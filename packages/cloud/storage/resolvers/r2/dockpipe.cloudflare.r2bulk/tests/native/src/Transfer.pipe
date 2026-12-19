@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.BulkTests;
+
+import PipeLang.Packages;
+import PipeLang.Storage.S3;
+import PipeLang.Native;
+import PipeLang.Processes;
+import PipeLang.Networking;
+import PipeLang.Tls;
+import PipeServe.Client.Native;
+
+
+public Class Transfer {
+    public static void Run(Harness test) {
+        Unsafe(test);
+        Binding(test);
+        Parallel(test);
+        Multipart(test);
+    }
+
+    private static void Unsafe(Harness test) {
+        test.Start("duplicate_keys_traversal_symlinks_and_state_collision");
+        string item = Harness.Item("duplicate", "");
+        test.Plan(item + "," + item);
+        test.Reject("transfer", "s3.duplicate_key");
+        test.Plan(Harness.Item("../escape", ""));
+        test.Reject("transfer", "s3.invalid_path");
+        string suffix = "\",\"size\":3,\"sha256\":\"" + Harness.Hash + "\"}";
+        string start = "{\"key\":\"unsafe\",\"source\":\"";
+        test.Plan(start + "../item" + suffix);
+        test.Reject("transfer", "bulk.invalid_source");
+        test.Plan(start + "linked/fixture" + suffix);
+        test.Reject("transfer", "bulk.invalid_input_path");
+        test.Plan(item);
+        test.state = test.root + "/item";
+        test.Reject("transfer", "bulk.unsafe_source");
+        test.Check(test.Events() == "", "unsafe plan reached provider");
+        test.Pass();
+    }
+
+    private static void Binding(Harness test) {
+        test.Start("state_destination_binding_and_exclusive_lock");
+        test.Plan(Harness.Item("binding", ""));
+        string planned = test.Stage("preflight", "");
+        var lease = new ReceiptFile(test.state);
+        test.Check(lease.Open(CancellationToken.None).IsSuccess, "cannot take lock");
+        test.Reject("status", "s3.state_locked");
+        test.Check(lease.Close().IsSuccess, "unlock failed");
+        test.bucket = "other";
+        test.Reject("preflight", "bulk.state_mismatch");
+        test.Pass();
+    }
+
+    private static void Parallel(Harness test) {
+        test.Start("concurrency_and_combined_request_bounds");
+        string plan = Harness.Item("tenth", Harness.Last);
+        int index = 0;
+        while (index < 9) {
+            plan = plan + "," + Harness.Item("wave" + string.FromInt(index), "");
+            index = index + 1;
+        }
+        test.Plan(plan);
+        test.workers = "3";
+        test.parts = "2";
+        test.Reject("transfer", "s3.invalid_request_budget");
+        test.Check(test.Events() == "", "unsafe request budget");
+        test.parts = "1";
+        test.Complete();
+        string writes = test.Writes();
+        test.Check(string.Utf8IndexOf(writes, "tenth ", 0) == string.Utf8Length(writes) - 6, "early marker");
+        index = 0;
+        while (index < 9) {
+            test.Check(Wire.Has(writes, "wave" + string.FromInt(index) + " "), "worker lost object");
+            index = index + 1;
+        }
+        test.Pass();
+    }
+
+    private static void Multipart(Harness test) {
+        test.Start("real_sdk_single_and_multipart_request_contracts");
+        string large = "\",\"source\":\"large\",\"size\":8388625,\"sha256\":\"" +
+            "50a7e84f67381aefa3b6a5e0a2e7e0960707f26fb25708234a0088b27df46f41\"";
+        test.Plan(Harness.Item("single", "") + "," + Harness.Item("single-headers", Harness.Headers) +
+            ",{\"key\":\"multi" + large + "},{\"key\":\"multi-headers" + large + Harness.Headers + "}");
+        test.Complete();
+        Array<string> keys = ["multi", "multi-headers"];
+        foreach (string key in keys) {
+            test.Check(Wire.Has(test.Events(), "POST " + key + "?uploads=\n") &&
+                Wire.Has(test.Events(), "POST " + key + "?uploadId=ab%2F%2B\n"), "incomplete multipart");
+        }
+        test.Pass();
+    }
+}

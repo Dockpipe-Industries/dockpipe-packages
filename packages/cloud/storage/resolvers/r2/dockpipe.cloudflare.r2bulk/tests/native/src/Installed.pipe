@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.BulkTests;
+
+import PipeLang.Native;
+import PipeLang.Packages;
+import PipeLang.Processes;
+import PipeLang.Storage.S3;
+
+/// <summary>Exercise only the pinned installation with a private loopback peer.</summary>
+public Class Installed {
+    private static Result<string,string> Read(string name, CancellationToken token) {
+        var value = Native.Call("environment_value", NativePacket(1, ByteBuffer.FromUtf8(name)), 4096, token);
+        if (value.IsCancelled)
+            return Result<string,string>.Cancelled("test.cancelled");
+        if (!value.IsSuccess || value.Value.bytes.Length == 0)
+            return Result<string,string>.Failure("test.missing " + name);
+        return Result<string,string>.Success(value.Value.bytes.DecodeUtf8());
+    }
+
+    public static Result<void,string> Run(bool smoke, CancellationToken token) {
+        string root = try Read("R2_BULK_INSTALLED_ROOT", token);
+        var host = Native.Call("host_target", NativePacket(0, ByteBuffer.Empty()), 64, token);
+        if (!host.IsSuccess || !PublicationDriver.Absolute(root))
+            return Result<void,string>.Failure("test.invalid_host");
+        bool windows = host.Value.bytes.DecodeUtf8() == "windows-x64";
+        string suffix = "";
+        if (windows)
+            suffix = ".exe";
+        string bin = root + "/bin/";
+        string bulk = bin + "bulk" + suffix;
+        string data = bin + "pipelang-data" + suffix;
+        string runtime = bin + "runtime" + suffix;
+        string store = bin + "store" + suffix;
+        try PublicationDriver.Verify(bulk, try Read("R2_BULK_SHA256", token), token);
+        try PublicationDriver.Verify(data, try Read("PIPELANG_DATA_SHA256", token), token);
+        try PublicationDriver.Verify(root + "/sdk-manifest.json", try Read("PIPELANG_SDK_MANIFEST_SHA256", token), token);
+        if (!smoke) {
+            try PublicationDriver.Verify(runtime, try Read("RUNTIME_PUBLISHER_SHA256", token), token);
+            try PublicationDriver.Verify(store, try Read("STORE_PUBLISHER_SHA256", token), token);
+        }
+
+        var temp = Native.Call("temporary_directory", NativePacket(0, ByteBuffer.Empty()), 4096, token);
+        if (!temp.IsSuccess)
+            return Result<void,string>.Failure("test.temp");
+        var result = InDirectory(temp.Value.bytes, windows, bulk, data, runtime, store, smoke, token);
+        var released = Native.Call("release_directory", NativePacket(temp.Value.scalar, ByteBuffer.Empty()), 0, CancellationToken.None);
+        if (!released.IsSuccess)
+            return Result<void,string>.Failure("test.cleanup");
+        return result;
+    }
+
+    private static Result<void,string> InDirectory(ByteBuffer parent, bool windows, string bulk, string data,
+        string runtime, string store, bool smoke, CancellationToken token) {
+        var tree = Native.Call("scratch_tree", NativePacket(0, parent), 4096, token);
+        if (!tree.IsSuccess)
+            return Result<void,string>.Failure("test.scratch");
+        string root = tree.Value.bytes.DecodeUtf8();
+        Result<void,string> result = Result<void,string>.Failure("test.incomplete");
+        if (smoke)
+            result = Smoke.Run(root, bulk, data, token);
+        else
+            result = Exercise(root, windows, bulk, data, runtime, store, token);
+        var removed = Native.Call("release_tree", NativePacket(tree.Value.scalar, ByteBuffer.Empty()), 0, CancellationToken.None);
+        if (!removed.IsSuccess)
+            return Result<void,string>.Failure("test.scratch_cleanup");
+        return result;
+    }
+
+    private static Result<void,string> Exercise(string root, bool windows, string bulk, string data,
+        string runtime, string store, CancellationToken token) {
+        try Fixtures.Create(root, windows, token);
+        var worker = Native.Call("current_executable", NativePacket(0, ByteBuffer.Empty()), 4096, token);
+        if (!worker.IsSuccess)
+            return Result<void,string>.Failure("test.executable");
+        Array<string> environment = ["PIPELANG_APPLICATION_STEPS=33554432", "TMPDIR=" + root];
+        if (windows)
+            environment = ["PIPELANG_APPLICATION_STEPS=33554432", "SystemRoot=" + try Read("SYSTEMROOT", token),
+                "TMP=" + root, "TEMP=" + root];
+        var peer = Process.Start(worker.Value.bytes.DecodeUtf8(), ["peer", root], root, environment, 65536, token);
+        if (peer.outcome == ManagedProcessOutcome.Cancelled)
+            return Result<void,string>.Cancelled("test.cancelled");
+        if (peer.outcome != ManagedProcessOutcome.Started)
+            return Result<void,string>.Failure("test.peer_start");
+        try {
+            try PrepareProfile(root, token);
+            return Suite.Tests([root, bulk, data, runtime, store], token);
+        } finally {
+            var stopped = Process.Stop(peer.handle, 1000, 5000);
+            if (stopped.outcome != ManagedProcessOutcome.Stopped || stopped.cleanupError != 0)
+                throw Error("test.peer_cleanup");
+        }
+    }
+
+    private static Result<void,string> PrepareProfile(string root, CancellationToken token) {
+        for (int attempt = 0; attempt < 100; attempt = attempt + 1) {
+            var value = Host.Read(root + "/port", token);
+            if (value.IsSuccess && value.Value != "") {
+                string port = value.Value;
+                for (int i = 0; i < string.Utf8Length(port); i = i + 1) {
+                    int c = string.ByteAtOr(port, i, 0);
+                    if (c < 48 || c > 57)
+                        return Result<void,string>.Failure("test.invalid_port");
+                }
+                var profile = S3Profile("https://localhost:" + port, "bucket", "auto", root + "/cert", "EXAMPLE", "fixture");
+                var encoded = try S3ProfileJsonCodec.EncodeOwned(profile, 65536, false, token);
+                return File.WriteBytesAtomic(root + "/profile", encoded, 65536, token);
+            }
+            var delay = Native.Call("wait_milliseconds", NativePacket(100, ByteBuffer.Empty()), 0, token);
+            if (delay.IsCancelled)
+                return Result<void,string>.Cancelled("test.cancelled");
+            if (!delay.IsSuccess)
+                return Result<void,string>.Failure("test.wait");
+        }
+        return Result<void,string>.Failure("test.peer_timeout");
+    }
+}

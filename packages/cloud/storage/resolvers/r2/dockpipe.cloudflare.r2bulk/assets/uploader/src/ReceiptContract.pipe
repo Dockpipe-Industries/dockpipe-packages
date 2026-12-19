@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.R2;
+
+import PipeLang.Storage.S3;
+
+/// <summary>Check schema-1 identity, exclusive access, resume and changed-generation rejection.
+/// Supply a fresh state path. The source mapping is a wire fixture and is never opened.</summary>
+public Class ReceiptContract {
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count != 1)
+            return Result<void,string>.Failure("expected a fresh absolute ledger path");
+        string origin = "https://example.org";
+        string sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        var items = List<ObjectSpec>.Empty();
+        string key = "sample/é🚀";
+        items.Add(ObjectSpec(key, "/input/payload", 3, sha, "application/octet-stream", "no-cache", false));
+        string identity = try ManifestIdentity.Compute(origin, "bucket", items, List<TrustedEntry>.Empty(), token);
+        // Golden vector for compact sorted JSON with an escaped surrogate pair.
+        if (identity != "4b00efe5d2a6d2ea90f6b526f28aca9bf4a0804b464063070d27ab6934cd23b7")
+            return Result<void,string>.Failure("legacy plan identity changed");
+        var evidence = List<TrustedEntry>.Empty();
+        evidence.Add(TrustedEntry(key, 3, sha, "full-get-sha256", "tag", null, null, null, null));
+        var prior = TrustedManifest(1, origin, "bucket", evidence);
+        var accepted = try Standalone.AdmitReceipts(prior, origin, "bucket", items);
+        if (accepted.Count != 1 || accepted.At(0).ETag != "\"tag\"")
+            return Result<void,string>.Failure("trusted generation lost during admission");
+        if (!Standalone.AdmitReceipts(prior, origin, "other", items).IsFailure)
+            return Result<void,string>.Failure("foreign bucket accepted");
+        var trusted = List<VerifiedObject>.Empty();
+        var ledger = new ManifestLedger(args.At(0), identity, origin, "bucket", items, trusted);
+        var second = new ManifestLedger(args.At(0), identity, origin, "bucket", items, trusted);
+        try ledger.Open(token);
+        if (second.Open(token).IsSuccess)
+            return Result<void,string>.Failure("parallel writers obtained a lease");
+        var receipt = VerifiedObject(origin, "bucket", key, 3, sha, "\"900150983cd24fb0d6963f7d28e17f72\"");
+        try ledger.Save(receipt, token);
+        try ledger.Advance("verified-head", token);
+        try ledger.Close();
+        try second.Open(token);
+        try second.Save(receipt, token);
+        var changed = VerifiedObject(origin, "bucket", key, 3, sha, "\"changed\"");
+        if (!second.Save(changed, token).IsFailure)
+            return Result<void,string>.Failure("changed ETag accepted");
+        try second.Close();
+        var wrong = new ManifestLedger(args.At(0), sha, origin, "bucket", items, trusted);
+        if (!wrong.Open(token).IsFailure)
+            return Result<void,string>.Failure("mismatched plan accepted");
+        try ledger.Open(token);
+        return ledger.Close();
+    }
+}
