@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.BulkTests;
+
+import PipeLang.Packages;
+import PipeLang.Storage.S3;
+import PipeLang.Native;
+import PipeLang.Processes;
+import PipeLang.Networking;
+import PipeLang.Tls;
+import PipeServe.Client.Native;
+
+public Class Suite {
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count == 1 && (args.At(0) == "installed" || args.At(0) == "smoke"))
+            return Installed.Run(args.At(0) == "smoke", token);
+        if (args.Count == 2 && args.At(0) == "peer")
+            return Peer.Serve(args.At(1), token);
+        if (args.Count != 5)
+            return Result<void,string>.Failure("expected scratch, bulk, data, runtime and store paths");
+        return Tests(args, token);
+    }
+
+    public static Result<void,string> Tests(Array<string> args, CancellationToken token) {
+        var test = new Harness(args, token);
+        Recovery.Run(test);
+        Transfer.Run(test);
+        Metadata.Run(test);
+        Controls.Run(test);
+        test.Check(test.passed == 27, "incomplete suite");
+        var runtime = new RuntimeChecks(test, args.At(3));
+        runtime.Run();
+        test.Check(test.passed == 35, "incomplete release suite");
+        var store = new StoreChecks(test, args.At(4));
+        store.Run();
+        test.Check(test.passed == 45, "incomplete store suite");
+        return Result<void,string>.Success();
+    }
+}
