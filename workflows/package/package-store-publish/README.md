@@ -1,81 +1,93 @@
 # package-store-publish
 
-Select `DOCKPIPE_BIN` as the absolute path to the pinned installed Dockpipe CLI.
-Run this maintainer workflow from the package repository.
+## Signed bootstrap
 
-The workflow builds this host's package store with `catalog.build`, installs the
-exact released `dockpipe.cloudflare.r2bulk` package selected by
-`release/r2bulk.lock.json`, and prepares a bounded bulk upload manifest. The lock
-binds the immutable official release manifest URL and SHA-256, package version, archive SHA-256
-and SDK requirements SHA-256. Bootstrap installs the hash-locked SDK in an artifacts
-scope virtual environment and checks its exact dependency versions. It can install
-the declared dependency in skip or dry-run mode; it makes no R2 API calls.
+Set `DOCKPIPE_RELEASE_CHANNEL` before preparation and native installation.
+`staging` selects `staging-public.pem` and the target tag suffixed with
+`-staging`. `production` and Dockpipe's `stable` select `production-public.pem`
+and the original target tag. Keep both distinct public keys under
+`release/r2bulk-candidates/0.2.1/` identical across the two repositories.
+Staging fills a new digest-checked cache from its own tag and installs
+offline using the same immutable lock. Neither channel retries another key.
+The installer must have its signed `SHA256SUMS` and `SHA256SUMS.sig`
+beside it. For offline preparation point `R2_BULK_INPUTS_DIR` at the
+signed release assets and supply the matching digest-addressed cache.
+Supply the target lock and digest for direct execution. The target's
+signed inputs and lock must match the checkout before the installer runs.
+The installer enforces that lock's manifest and archive digests and
+verifies the SDK and native tools. No credentials or key downloads are
+needed for signature verification. Keep the two standalone copies of
+`verify.sh` and `stage-cache.sh` byte-identical under the pins directory.
 
-Immutable payload archives and their checksum files retain their object keys and
-Content-Type values. The nested bulk workflow verifies their current remote
-identity and headers before the final step publishes JSON catalogs and their
-checksum/signature companions in filename order through `dockpipe release upload`.
-The metadata gate checks the exact manifest identity and requires `verified-head`;
-a failed payload stage cannot publish mutable metadata. Metadata files are checked
-for local changes before any metadata upload. No publication transaction across
-multiple metadata objects is claimed.
+## Local PipeLang workflow
 
-This local workflow builds a single host's store. Release pipelines build separate
-stores per OS/CPU pair because resolvers contain native helpers. Do not replace a
-cross-platform catalog with another host's store.
+Use [trusted.yml](trusted.yml) with a local CLI supporting `trusted_executable`.
+Supply physical absolute
+paths with forward slashes. The publisher holds an exclusive lease in the
+selected publication directory for the full release command. The
+DockPipe Packages build guide at `workflows/package/build-publisher/README.md`
+lists the required absolute paths and pins. Its `assets/installer/README.md`
+documents the shared PipeLang installer. Use a separately pinned installer
+and SDK manifest. For a signed release set `DOCKPIPE_INSTALL_CACHE`,
+`DOCKPIPE_INSTALL_LOCK` and `DOCKPIPE_INSTALL_LOCK_SHA256`. Installation
+defaults to offline and refuses the legacy schema for execution. Select
+`DockPipe.Store.Publisher.Run` and the matching bulk executable.
+Build and sign the store separately first. Set `RELEASE_ARTIFACTS_DIR`
+to its repository-relative directory.
+The workflow starts in dry-run mode. Only set `R2_PUBLISH_DRY_RUN=0` for an
+authorized transfer. Use a unique `PUBLICATION_ID` to resume the same plan.
+Omit it for a fresh private output directory. A changed plan requires a
+different directory.
+## Build and publish
 
-## Modes and credentials
+The local [workflow](trusted-build.yml) builds the store before invoking
+the native publisher. Use `trusted.yml` directly for a prepared, signed
+artifact directory. Follow [the candidate guide](../package-r2bulk-release/README.md)
+to prepare the store role. The installer verifies the checkout source.
+The metadata phase rechecks the plan, receipts and source files before
+writing the catalog and signature sidecars.
 
-`R2_PUBLISH_DRY_RUN=1` is the default. Preparation validates the local artifact
-selection and destination; bulk dry run creates no SDK client, uses no credentials
-and performs no provider operations. Metadata publication is skipped. Dry run does
-not prove remote identity or successful publication.
+Select a pinned absolute DockPipe CLI, bucket, HTTPS endpoint and prefix.
+The build workflow also accepts `AWS_ENDPOINT_URL_S3` or a Cloudflare
+account ID. Set `PACKAGE_RELEASE_SKIP_UPLOAD=1` to keep the build and
+skip publication.
 
-`PACKAGE_RELEASE_SKIP_UPLOAD=1` keeps the build step but requires no artifact
-selection or destination for publication preparation. All bulk stages skip before
-SDK/configuration loading and metadata publication skips without reading a state
-receipt. The workflow still requires its released dependency lock and bootstrap.
+For authorized transfers provide a private `R2_PROFILE` or select a
+1Password environment with bucket-scoped service credentials. The build
+workflow uses PipeLang.Storage.S3 to encode a private temporary profile and removes it on
+exit. Supply `R2_AUTHORITY_FILE` on hosts without the Debian CA bundle.
+The standalone native workflow expects an existing profile for transfers.
 
-The existing outer flags accept `1` or `true` to enable a mode. Preparation emits
-strict `true`/`false` values for the nested package's skip and dry-run contract.
-AWS CLI remains a declared dependency for real ordered metadata publication.
-The workflow uses `vault: environment`; supply bucket-scoped upload credentials
-and the non-secret `R2_BUCKET` and HTTPS `R2_ENDPOINT_URL` (or account ID) explicitly.
-No broad account-management credentials or Terraform-state credentials are needed.
+The candidate suite exercises flag handling, UTF-8 names, compound
+extensions, receipt validation, changed inputs and metadata ordering.
+The historical 0.1.1 lock cannot authorize native execution.
 
-```bash
-# Default dry run; no publication credentials are required.
-"$DOCKPIPE_BIN" --workflow-file workflows/package/package-store-publish/config.yml --
+### Trusted PipeLang verifier
 
-# Real publication with an explicitly selected secret environment.
-"$DOCKPIPE_BIN" --workflow-file workflows/package/package-store-publish/config.yml --secret-environment packages-production --var R2_PUBLISH_DRY_RUN=0 --
+Provision a separate verifier from the reviewed producer sources before
+using either publisher. Select `Bootstrap.pipe` and
+`DockPipe.Install.Bootstrap.Run` in the build-publisher workflow, with
+the same source project and pinned SDK inputs as the release producer.
+Set `R2BULK_VERIFIER_BIN` to its absolute executable path and
+`R2BULK_VERIFIER_SHA256` to the independently reviewed build digest.
+Keep both outside the incoming release. Never compute the trusted digest
+from an executable supplied by the release being checked.
 
-# Build and skip all publication stages.
-"$DOCKPIPE_BIN" --workflow-file workflows/package/package-store-publish/config.yml --var PACKAGE_RELEASE_SKIP_UPLOAD=1 --
-```
+The host checks that digest before invoking the verifier. PipeLang selects
+the channel key, rejects duplicate keys, verifies a bounded signature and
+inventory snapshot, checks the literal ordered asset names, and matches
+the installer, optional suite, target inputs and lock against signed hashes.
+The installer runs only after those checks succeed.
 
-Provision bucket/domain infrastructure with `package-store-infra` separately.
-The former `upload-release-artifacts.sh` remains a legacy direct invocation helper;
-this workflow no longer invokes its per-file payload upload loop.
+Use the controller-capable build of Bootstrap with the release tools provider
+(`PIPELANG_TRANSFER_RELEASE_TOOLS=1` during provider staging). The original
+verification-only executable cannot run these workflow steps. The host
+authenticates Bootstrap against its independent pin before each invocation.
+PipeLang selects the channel, creates a private temporary profile when needed,
+checks the signed installer and lock, and launches the verified publisher.
+Use the workflow YAML directly for local and hosted runs.
 
-## Offline checks
-
-```bash
-python3 -B -m unittest discover -s workflows/package/package-store-publish/tests -v
-```
-
-The suite covers immutable/metadata selection, content types, skip/dry-run provider
-isolation, exact payload proof and metadata ordering. Native Windows execution and
-live provider publication require separate validation.
-
-Bootstrap downloads only verified public release assets, then materializes the
-workflow into the explicitly declared `.toolchains/r2bulk/packages` store. The
-store is configured in `dockpipe.config.json` before the workflow starts, so nested
-resolution sees the pinned package. Cached file digests are checked before reuse.
-This preserves the CLI catalog client's redirect policy and never uses a sibling
-checkout as a dependency.
-
-The consumer runner is pinned to released CLI `0.6.33`, including archive hashes
-for every existing target. Older `0.6.25` and `0.6.29` runners do not resolve this
-declared nested package store. Package compilation remains separately qualified
-with `0.6.25`; installed-consumer execution uses the newer pinned runner.
+The [native preparation workflow](../package-r2bulk-release/prepare-store.yml)
+uses signed 0.2.1 assets. Keep `config.yml` and `pipelang.yml` available for
+the existing hosted CLI until it can execute the trusted step. Local tests
+use a compatible CLI and a fresh project. Leave `R2_PUBLISH_DRY_RUN=1`.
