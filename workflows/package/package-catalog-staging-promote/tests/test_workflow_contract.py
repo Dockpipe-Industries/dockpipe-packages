@@ -39,11 +39,18 @@ class WorkflowContractTest(unittest.TestCase):
                 step for step in job['steps']
                 if '--workflow-file' in step.get('run', '')
             ]
-            self.assertEqual(len(runtime_steps), 1)
-            self.assertEqual(
-                runtime_steps[0]['env']['DOCKPIPE_GLOBAL_ROOT'],
-                '${{ runner.temp }}/dockpipe-runtime',
-            )
+            if name == 'test':
+                self.assertEqual(len(runtime_steps), 2)
+                self.assertIn('package-r2bulk-release/prepare-catalog.yml', runtime_steps[0]['run'])
+                self.assertIn('workflows/catalog.test/config.yml', runtime_steps[1]['run'])
+            else:
+                self.assertEqual(len(runtime_steps), 1)
+
+            for step in runtime_steps:
+                self.assertEqual(
+                    step['env']['DOCKPIPE_GLOBAL_ROOT'],
+                    '${{ runner.temp }}/dockpipe-runtime',
+                )
 
     def test_only_explicit_staging_dispatch_can_reach_provider_jobs(self):
         prepare = self.jobs['catalog-prepare']

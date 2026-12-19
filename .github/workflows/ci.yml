@@ -45,6 +45,7 @@ jobs:
       - name: Verify native bulk tools and prepare the catalog suite
         env:
           DOCKPIPE_RELEASE_CHANNEL: ${{ (github.base_ref || github.ref_name) == 'master' && 'production' || 'staging' }}
+          DOCKPIPE_GLOBAL_ROOT: ${{ runner.temp }}/dockpipe-runtime
           VERIFIER_URL: ${{ vars.R2BULK_VERIFIER_URL }}
           R2BULK_VERIFIER_SHA256: d79f544c398ab4c4f6eca411f4051069b1d4d798b7db9603371ba025def628e4
         run: |
