@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Native;
+import PipeServe.Client.Native;
+
+/// <summary>Hold one exclusive output handle across all chunks of a bounded response.</summary>
+public Class ReleaseSink : IHttpBodySink {
+    private int ticket;
+
+    public Result<void,string> Create(string path, CancellationToken token) {
+        var opened = Native.Call("create_output", NativePacket(0, ByteBuffer.FromUtf8(path)), 0, token);
+        if (opened.IsCancelled)
+            return Result<void,string>.Cancelled("install.cancelled");
+        if (opened.IsFailure)
+            return Result<void,string>.Failure("install.create_failed");
+        ticket = opened.Value.scalar;
+        return Result<void,string>.Success();
+    }
+
+    public Result<void,string> Write(ByteBuffer bytes, CancellationToken token) {
+        var written = Native.Call("write_output", NativePacket(ticket, bytes), 0, token);
+        if (written.IsCancelled)
+            return Result<void,string>.Cancelled("install.cancelled");
+        if (written.IsFailure)
+            return Result<void,string>.Failure("install.write_failed");
+        return Result<void,string>.Success();
+    }
+
+    public Result<void,string> Finish() {
+        var synced = Native.Call("finish_output", NativePacket(ticket, ByteBuffer.Empty()), 0, CancellationToken.None);
+        ticket = 0;
+        if (!synced.IsSuccess)
+            return Result<void,string>.Failure("install.flush_failed");
+        return Result<void,string>.Success();
+    }
+}

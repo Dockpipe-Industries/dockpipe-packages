@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeLang.Processes;
+import PipeLang.Native;
+
+/// <summary>Closed release coordinates for the native candidate on the executing host.</summary>
+public Class Producer {
+    public const string Repository = "Dockpipe-Industries/dockpipe-packages";
+    public const string Version = "0.2.2";
+    public string tag;
+    public string releaseTarget;
+    public string channel = "production";
+    public string target;
+    public string suffix;
+    public string cliHash;
+    public string searchPath = "PATH=/usr/bin:/bin";
+    public const string Package = "packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk";
+    public const string Workflow = "workflows/package/package-r2bulk-release";
+    public const string Pins = "release/r2bulk-candidates/0.2.2";
+    public const string LinuxHash = "4d7f00ecf263f782e7c8b50d0063081d4a32a5c6e275d7a32450a89c4e365fa6";
+    public const string CliVersion = "0.6.50-staging.cli.shaacbc318f822f";
+
+    public string root;
+    public string revision;
+    public string output;
+    public string assets;
+    public string cli;
+    public string publicKey;
+    public string keyHash;
+
+    public Producer(Array<string> args, string host) {
+        target = host;
+        suffix = SystemTools.Suffix(host);
+        cliHash = LinuxHash;
+        if (host == "macos-arm64")
+            cliHash = "3c8bd98662db1e4ef143677ce4b4fc530af5f5222500d0e94d444bdf44770adc";
+        if (host == "windows-x64") {
+            cliHash = "84c1935f987e132f499a7f3ff86a9ab4bea72430e76be53b45c55f499a369223";
+            searchPath = "PATH=/ucrt64/bin:/usr/bin:/bin:/c/Windows/System32";
+        }
+        root = args.At(1);
+        revision = args.At(2);
+        output = args.At(3);
+        assets = output + "/assets";
+        cli = args.At(4);
+        publicKey = args.At(5);
+        keyHash = args.At(6);
+        releaseTarget = host;
+        if (publicKey == root + "/" + Pins + "/staging-public.pem") {
+            channel = "staging";
+            releaseTarget = host + "-staging";
+        }
+        tag = Contract.Name + "-v" + Version + "-" + releaseTarget;
+    }
+
+    private static bool Canonical(string path) {
+        return PublicationDriver.Absolute(path) && string.Utf8IndexOf(path, "\\", 0) < 0 && string.Utf8IndexOf(path, "\n", 0) < 0 &&
+            string.Utf8IndexOf(path, "\r", 0) < 0 && string.Utf8IndexOf(path + "/", "/../", 0) < 0 &&
+            string.Utf8IndexOf(path + "/", "/./", 0) < 0 && string.Utf8IndexOf(path + "/", "//", 0) < 0;
+    }
+
+    public Result<void,string> Admit(CancellationToken token) {
+        if (!Canonical(root) || !Canonical(output) ||
+            !Canonical(cli) || !Canonical(publicKey) ||
+            !Format.LowerHex(revision, 40) || !Format.Hash(keyHash) ||
+            string.StartsWith(output + "/", root + "/") ||
+            (target != "linux-x64" && target != "macos-arm64" && target != "windows-x64"))
+            return Result<void,string>.Failure("release.invalid_inputs");
+        try SystemTools.Verify(cli, cliHash, 33554432, token);
+        try SystemTools.Verify(publicKey, keyHash, 16384, token);
+        string version = try ReleaseHost.Execute("env", ["-i", searchPath, cli, "--version"], token);
+        if (version != CliVersion + "\n")
+            return Result<void,string>.Failure("release.wrong_cli");
+        string head = try ReleaseHost.Execute("git", ["--no-replace-objects", "-C", root, "rev-parse", "HEAD"], token);
+        string status = try ReleaseHost.Execute("git", ["-C", root, "status", "--porcelain", "--untracked-files=all",
+            "--ignore-submodules=none"], token);
+        if (head != revision + "\n" || status != "")
+            return Result<void,string>.Failure("release.clean_head_required");
+        return Result<void,string>.Success();
+    }
+
+    private Result<void,string> CheckSigner(CancellationToken token) {
+        string relative = Pins + "/" + channel + "-public.pem";
+        if (publicKey != root + "/" + relative)
+            return Result<void,string>.Failure("release.unreviewed_signer");
+
+        string tracked = try ReleaseHost.Execute("git", ["-C", root, "ls-files", "--error-unmatch", "--",
+            relative], token);
+        return SystemTools.Verify(publicKey, keyHash, 16384, token);
+    }
+
+    private Result<void,string> Export(CancellationToken token) {
+        string tree = try ReleaseHost.Execute("git", ["--no-replace-objects", "-C", root,
+            "ls-tree", "-r", revision, "--", Package, Workflow, Pins, "dockpipe.config.json",
+            "workflows/package/build-publisher/assets/installer/src",
+            "workflows/package/package-store-publish/assets/publisher/src"], token);
+        foreach (string line in Format.Fields(tree, "\n")) {
+            if (line != "" && !string.StartsWith(line, "100644 blob ") && !string.StartsWith(line, "100755 blob "))
+                return Result<void,string>.Failure("release.non_regular_source");
+        }
+        string archive = output + "/source.tar";
+        string exported = try ReleaseHost.Execute("git", ["--no-replace-objects", "-C", root,
+            "-c", "core.autocrlf=false", "archive", "--format=tar", "-o", archive, revision, "--", Package, Workflow, Pins,
+            "dockpipe.config.json", "workflows/package/build-publisher/assets/installer/src",
+            "workflows/package/package-store-publish/assets/publisher/src"], token);
+        string destination = output + "/source";
+        try SystemTools.NewDirectory(destination, token);
+        string extracted = try SystemTools.Tar(["-xf", archive, "-C", destination,
+            "--no-same-owner", "--no-same-permissions"], token);
+        return Result<void,string>.Success();
+    }
+
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count == 1 && args.At(0) == "candidate")
+            return Candidate.Run(token);
+        if (args.Count == 2 && args.At(0) == "workflow")
+            return ReleaseStep.Run(args.At(1), token);
+        if (args.Count == 3 && args.At(0) == "sign")
+            return Signer.Run([args.At(1), args.At(2)], token);
+        if (args.Count == 1 && args.At(0) == "public-key")
+            return Signer.Run(args, token);
+        return Execute(args, token);
+    }
+
+    public static Result<void,string> Execute(Array<string> args, CancellationToken token) {
+        if (args.Count == 10 && args.At(0) == "stage")
+            return Qualification.Stage(args, token);
+        if (args.Count != 9)
+            return Result<void,string>.Failure("release.invalid_arguments");
+        var job = new Producer(args, try SystemTools.Target(token));
+        try job.Admit(token);
+        if (args.At(0) == "produce" || args.At(0) == "qualify") {
+            if (!Canonical(args.At(7)))
+                return Result<void,string>.Failure("release.absolute_paths_required");
+            if (args.At(0) == "produce") {
+                if (!Canonical(args.At(8)) || string.StartsWith(args.At(8), job.root + "/") ||
+                    string.StartsWith(args.At(8), job.output + "/"))
+                    return Result<void,string>.Failure("release.absolute_paths_required");
+                try ReleaseHost.PrivateKey(job.target, args.At(8), token);
+            } else {
+                try job.CheckSigner(token);
+            }
+            try SystemTools.NewDirectory(job.output, token);
+            try SystemTools.NewDirectory(job.assets, token);
+            try job.Export(token);
+            try Qualification.Run(job, args.At(7), token);
+            try job.Admit(token);
+            try Evidence.Prepare(job, token);
+            if (args.At(0) == "qualify")
+                return Result<void,string>.Success();
+            try Evidence.Sign(job, args.At(8), token);
+            return Evidence.Verify(job, token);
+        }
+        if (args.At(0) != "publish" || (args.At(7) != "true" && args.At(7) != "false"))
+            return Result<void,string>.Failure("release.invalid_execute");
+        try Evidence.Verify(job, token);
+        if (args.At(7) == "true") {
+            try job.CheckSigner(token);
+            return Distribution.Publish(job, args.At(8), token);
+        }
+        string names = "";
+        foreach (string name in Evidence.Names(job)) {
+            if (names != "")
+                names = names + ",";
+            names = names + "\"" + name + "\"";
+        }
+        string summary = "{\"dry_run\":true,\"repository\":\"" + Repository + "\",\"tag\":\"" +
+            job.tag + "\",\"source_commit\":\"" + job.revision + "\",\"assets\":[" + names + "]}\n";
+        var result = Native.Call("write_stdout", NativePacket(0, ByteBuffer.FromUtf8(summary)), 0, token);
+        if (!result.IsSuccess)
+            return Result<void,string>.Failure("release.report_failed");
+        return Result<void,string>.Success();
+    }
+}

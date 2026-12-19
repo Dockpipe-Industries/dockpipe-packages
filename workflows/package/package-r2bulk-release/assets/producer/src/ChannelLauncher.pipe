@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Native;
+import PipeLang.Processes;
+import PipeLang.Storage.S3;
+
+/// <summary>Run the offline publication workflow with a scoped S3 profile.</summary>
+public Class ChannelLauncher {
+    private static Result<string,string> Endpoint(bool store, CancellationToken token) {
+        string endpoint = try WorkflowHost.Value("R2_ENDPOINT_URL", "", token);
+        if (store && endpoint == "")
+            endpoint = try WorkflowHost.Value("AWS_ENDPOINT_URL_S3", "", token);
+        if (store && endpoint == "") {
+            string account = try WorkflowHost.Value("R2_ACCOUNT_ID",
+                try WorkflowHost.Value("CLOUDFLARE_ACCOUNT_ID", "", token), token);
+            if (account != "")
+                endpoint = "https://" + account + ".r2.cloudflarestorage.com";
+        }
+        int length = string.Utf8Length(endpoint);
+        if (length > 0 && string.ByteAtOr(endpoint, length - 1, 0) == 47)
+            endpoint = string.Utf8Slice(endpoint, 0, length - 1);
+        return Result<string,string>.Success(endpoint);
+    }
+
+    private static Result<void,string> Profile(bool store, string endpoint, string path, CancellationToken token) {
+        string bucket = try WorkflowHost.Value("DOCKPIPE_RELEASE_BUCKET", "", token);
+        string authority = "/etc/ssl/certs/ca-certificates.crt";
+        string region = "auto";
+        if (store) {
+            bucket = try WorkflowHost.Value("R2_BUCKET", "", token);
+            authority = try WorkflowHost.Path("R2_AUTHORITY_FILE", authority, token);
+            region = try WorkflowHost.Value("AWS_REGION", region, token);
+        }
+        string access = try WorkflowHost.Value("AWS_ACCESS_KEY_ID", "", token);
+        string secret = try WorkflowHost.Value("AWS_SECRET_ACCESS_KEY", "", token);
+        if (endpoint == "" || bucket == "" || access == "" || secret == "" ||
+            try SystemTools.Size(authority, token) < 1)
+            return Result<void,string>.Failure("channel.missing_profile_inputs");
+        var profile = S3Profile(endpoint, bucket, region, authority, access, secret);
+        var data = try S3ProfileJsonCodec.EncodeOwned(profile, 65536, false, token);
+        return File.WriteBytesAtomic(path, data, 65536, token);
+    }
+
+    private static Result<void,string> Launch(bool store, string channel, string version, string candidate, string endpoint, string profile, string dry,
+        CancellationToken token) {
+        string root = try WorkflowHost.Path("DOCKPIPE_STEP_CWD", "", token);
+        string flow = "/workflows/publish/r2/trusted.yml";
+        string bucket = try WorkflowHost.Value("DOCKPIPE_RELEASE_BUCKET", "", token);
+        if (store) {
+            root = try WorkflowHost.Path("DOCKPIPE_SOURCE_ROOT", root, token);
+            flow = "/workflows/package/package-store-publish/trusted.yml";
+            bucket = "";
+        }
+        string cli = try WorkflowHost.Path("DOCKPIPE_BIN", "", token);
+        string env = ReleaseHost.Tool(try SystemTools.Target(token), "env");
+        var child = Process.Run(env, ["-u", "AWS_ACCESS_KEY_ID", "-u", "AWS_SECRET_ACCESS_KEY",
+            "-u", "AWS_SESSION_TOKEN", "-u", "R2BULK_SIGNING_KEY_PEM", "-u", "R2BULK_SIGNING_KEY",
+            "DOCKPIPE_RELEASE_BUCKET=" + bucket,
+            "DOCKPIPE_RELEASE_CHANNEL=" + channel, "RELEASE_VERSION=" + version, "RELEASE_CANDIDATE=" + candidate,
+            "R2_PROFILE=" + profile, "R2_ENDPOINT_URL=" + endpoint, "R2_PUBLISH_DRY_RUN=" + dry,
+            cli, "--workdir", root, "--workflow-file", root + flow, "--"],
+            root, 86400000, 1048576, 65536, token);
+        if (child.outcome == ProcessOutcome.Cancelled)
+            return Result<void,string>.Cancelled("channel.cancelled");
+        if (child.outcome != ProcessOutcome.Exited || child.exitCode != 0 ||
+            child.cleanupError != 0 || child.stdoutTruncated || child.stderrTruncated)
+            return Result<void,string>.Failure("channel.workflow_failed " + string.FromInt(child.exitCode));
+        return WorkflowHost.Print(child.stdout, token);
+    }
+
+    public static Result<void,string> Run(string role, CancellationToken token) {
+        bool store = role == "store";
+        string channel = try WorkflowHost.Value("DOCKPIPE_RELEASE_CHANNEL", "", token);
+        string version = try WorkflowHost.Value("RELEASE_VERSION", "", token);
+        string candidate = try WorkflowHost.Value("RELEASE_CANDIDATE", "", token);
+        if (role == "staging")
+            channel = "staging";
+        if (role == "release")
+            channel = "stable";
+        string dry = try WorkflowHost.Value("R2_PUBLISH_DRY_RUN", "1", token);
+        if (store) {
+            string skip = try WorkflowHost.Value("PACKAGE_RELEASE_SKIP_UPLOAD", "0", token);
+            if (skip == "true" || skip == "1")
+                return Result<void,string>.Success();
+            if (skip != "false" && skip != "0")
+                return Result<void,string>.Failure("channel.invalid_skip");
+            if (dry == "true")
+                dry = "1";
+            if (dry == "false")
+                dry = "0";
+        } else {
+            if (version == "")
+                version = try WorkflowHost.Value("DOCKPIPE_ADAPTER_0", "", token);
+            if (candidate == "")
+                candidate = try WorkflowHost.Value("DOCKPIPE_ADAPTER_1", "", token);
+            if ((channel != "stable" && channel != "staging") || (channel == "stable") != (candidate == "") ||
+                version == "" ||
+                try WorkflowHost.Value("DOCKPIPE_INSTALL_MODE", "offline", token) != "offline")
+                return Result<void,string>.Failure("channel.invalid_runtime");
+        }
+        string endpoint = try Endpoint(store, token);
+        if (dry == "1")
+            return Launch(store, channel, version, candidate, endpoint, "", dry, token);
+        if (dry != "0")
+            return Result<void,string>.Failure("channel.invalid_dry_run");
+        if (store && try WorkflowHost.Value("R2_PROFILE", "", token) != "")
+            return Launch(store, channel, version, candidate, endpoint, try WorkflowHost.Path("R2_PROFILE", "", token), dry, token);
+
+        var scratch = Native.Call("temporary_directory", NativePacket(0, ByteBuffer.Empty()), 4096, token);
+        if (scratch.IsCancelled)
+            return Result<void,string>.Cancelled("channel.cancelled");
+        if (!scratch.IsSuccess)
+            return Result<void,string>.Failure("channel.temporary_directory");
+        string path = scratch.Value.bytes.DecodeUtf8() + "/profile.json";
+        var result = Profile(store, endpoint, path, token);
+        if (result.IsSuccess)
+            result = Launch(store, channel, version, candidate, endpoint, path, dry, token);
+        var ticket = NativePacket(scratch.Value.scalar, ByteBuffer.Empty());
+        var released = Native.Call("release_directory", ticket, 0, CancellationToken.None);
+        if (!released.IsSuccess)
+            return Result<void,string>.Failure("channel.cleanup_failed");
+        return result;
+    }
+}

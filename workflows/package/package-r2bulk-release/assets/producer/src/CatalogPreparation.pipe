@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+import PipeLang.Processes;
+
+/// <summary>Install a catalog rehearsal in an isolated project and bind the suite to its reviewed sources.</summary>
+public Class CatalogPreparation {
+    public static Result<void,string> Run(string root, string work, string cache, string mode,
+        string lockPath, HostedInputs hosted, string output, CancellationToken token) {
+        string project = work + "/project";
+        string source = "/workflows/package/package-store-publish/assets/publisher/src";
+        try SystemTools.NewDirectory(project, token);
+        try SystemTools.Directory(project + source, token);
+        try SystemTools.Copy(root + "/dockpipe.config.json", project + "/dockpipe.config.json", 1048576, token);
+        try SystemTools.Copy(root + source + "/Publisher.pipe", project + source + "/Publisher.pipe", 1048576, token);
+        string permission = try ReleaseHost.Execute("chmod", ["700", work + "/r2bulk-tests"], token);
+        string installed = try SystemTools.Run(work + "/r2bulk-installer", [project, cache, mode, "store",
+            hosted.SdkSha256, work + "/store.env", lockPath, hosted.LockSha256], token);
+        string package = project + "/" + Contract.Store + "/workflows/" + Contract.Name;
+        string toolsPath = package + "/tools.lock.json";
+        var pin = try Contract.Read(lockPath, token);
+        try SystemTools.Verify(toolsPath, pin.ToolsLockSha256.Value, 65536, token);
+        var data = try File.ReadBytes(toolsPath, 65536, token);
+        var tools = try NativeToolsJsonCodec.DecodeOwned(data, new JsonReadLimits {inputBytes = 65536}, true, token);
+        string bin = package + "/bin/";
+        try SystemTools.Verify(bin + "runtime", tools.RuntimeSha256, 16777216, token);
+        try SystemTools.Verify(bin + "store", tools.StoreSha256, 16777216, token);
+        try SystemTools.Verify(bin + "bulk", tools.BulkSha256, 16777216, token);
+        try SystemTools.Verify(bin + "pipelang-data", tools.DataSha256, 16777216, token);
+        var planner = new PublicationPlanner(bin + "pipelang-data");
+        var inventory = try planner.Inventory(root + "/" + Producer.Package, true, token);
+        var files = List<PublicationSource>.Empty();
+        foreach (PublicationSource file in inventory.Files)
+            files.Add(PublicationSource(file.Source, Producer.Package + "/" + file.Relative, file.Size, file.Sha256));
+        try Qualification.Sources(PublicationInventory(files), work + "/sources.sha256", token);
+        try SystemTools.Verify(work + "/sources.sha256", hosted.SourcesSha256, 65536, token);
+
+        string smoke = work + "/r2bulk-tests";
+        try SystemTools.Verify(smoke, hosted.SuiteSha256, 16777216, token);
+        string tested = try SystemTools.Run("/usr/bin/env", ["-i", "PATH=/usr/bin:/bin", "TMPDIR=" + work,
+            "PIPELANG_APPLICATION_STEPS=33554432", "R2_BULK_INSTALLED_ROOT=" + package,
+            "R2_BULK_SHA256=" + tools.BulkSha256, "PIPELANG_DATA_SHA256=" + tools.DataSha256,
+            "PIPELANG_SDK_MANIFEST_SHA256=" + hosted.SdkSha256, smoke, "smoke"], token);
+        string settings = "RUNTIME_PUBLISHER_SHA256=" + tools.RuntimeSha256 + "\nSTORE_PUBLISHER_SHA256=" +
+            tools.StoreSha256 + "\nR2_BULK_INSTALLED_ROOT=" + package + "\nR2_BULK_TEST_BIN=" + work +
+            "/r2bulk-tests\nR2_BULK_TEST_SHA256=" + hosted.SuiteSha256 + "\nR2_BULK_SHA256=" + tools.BulkSha256 +
+            "\nPIPELANG_DATA_SHA256=" + tools.DataSha256 + "\nPIPELANG_SDK_MANIFEST_SHA256=" + hosted.SdkSha256 + "\n";
+        return HostedPreparation.Export(output, settings, token);
+    }
+}

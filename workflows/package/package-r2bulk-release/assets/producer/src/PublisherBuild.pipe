@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Processes;
+
+/// <summary>Build a publisher or a release tool using the selected verified SDK and provider.</summary>
+public Class PublisherBuild {
+    private static Result<string,string> Select(string name, CancellationToken token) {
+        return WorkflowHost.Path(name, "", token);
+    }
+
+    private static Result<string,string> Required(string name, CancellationToken token) {
+        string value = try WorkflowHost.Value(name, "", token);
+        if (value == "")
+            return Result<string,string>.Failure("build.missing " + name);
+        return Result<string,string>.Success(value);
+    }
+
+    private static Result<void,string> CopySources(PublicationPlanner planner, string source, string output, CancellationToken token) {
+        var files = try planner.Inventory(source, false, token);
+        foreach (PublicationSource file in files.Files) {
+            if (Publication.EndsWith(file.Relative, ".pipe")) {
+                string path = output + "/" + file.Relative;
+                try SystemTools.Copy(source + "/" + file.Relative, path, 1048576, token);
+                try SystemTools.Verify(path, file.Sha256, 1048576, token);
+            }
+        }
+        return Result<void,string>.Success();
+    }
+
+    private static Result<string,string> Xcode(Array<string> arguments, CancellationToken token) {
+        string value = try SystemTools.Run("/usr/bin/xcrun", arguments, token);
+        int end = string.Utf8Length(value) - 1;
+        if (end <= 0 || string.ByteAtOr(value, end, 0) != 10)
+            return Result<string,string>.Failure("build.xcode");
+        return Result<string,string>.Success(string.Utf8Slice(value, 0, end));
+    }
+
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        string root = try Select("DOCKPIPE_STEP_CWD", token);
+        string host = try SystemTools.Target(token);
+        string target = try WorkflowHost.Value("PUBLISHER_TARGET", "linux-x64", token);
+        if (!((host == "linux-x64" && (target == "linux-x64" || target == "windows-x64")) ||
+            (host == "macos-arm64" && target == host)))
+            return Result<void,string>.Failure("build.invalid_target");
+        string sdk = try Select("PIPELANG_SDK_PREFIX", token);
+        string model = sdk + "/share/pipelang-model";
+        string manifest = model + "/sdk-manifest.json";
+        string hash = try Required("PIPELANG_SDK_MANIFEST_SHA256", token);
+        string verified = try SystemTools.Run(sdk + "/bin/pipelang-sdk-tool",
+            ["verify", "--prefix", sdk, "--manifest", manifest, "--sha256", hash], token);
+        string refs = try Select("PIPELANG_REFERENCES", token);
+        try SystemTools.Verify(refs, try Required("PIPELANG_REFERENCES_SHA256", token), 1048576, token);
+        string project = try Select("PUBLISHER_PROJECT", token);
+        string output = try Select("PUBLISHER_OUTPUT", token);
+        try SystemTools.Directory(WorkflowHost.Parent(output), token);
+        try SystemTools.NewDirectory(output, token);
+        string entry = try Required("PUBLISHER_ENTRY", token);
+        string source = try WorkflowHost.Value("PUBLISHER_SOURCE", "Publisher.pipe", token);
+        string budget = root + "/" + Producer.Package + "/assets/uploader/compiler-budget.json";
+        string data = model + "/native-application/pipelang-data";
+        var planner = new PublicationPlanner(data);
+        if (entry == "DockPipe.Install.Producer.Run" || entry == "DockPipe.Install.Bootstrap.Run" ||
+            entry == "DockPipe.Install.ReleaseContract.Run" || entry == "DockPipe.Install.SignatureContract.Run" ||
+            entry == "DockPipe.Install.PublisherBuild.Run") {
+            string release = root + "/" + Producer.Workflow;
+            if (project != release + "/assets/producer")
+                return Result<void,string>.Failure("build.unexpected_project");
+            budget = project + "/compiler-budget.json";
+            string merged = output + "/project/src";
+            try SystemTools.Directory(merged, token);
+            try CopySources(planner, project + "/src", merged, token);
+            try CopySources(planner, root + "/workflows/package/build-publisher/assets/installer/src", merged, token);
+            if (entry == "DockPipe.Install.SignatureContract.Run")
+                try SystemTools.Copy(release + "/tests/SignatureContract.pipe", merged + "/SignatureContract.pipe", 1048576, token);
+            if (entry == "DockPipe.Install.ReleaseContract.Run")
+                try SystemTools.Copy(release + "/tests/ReleaseContract.pipe", merged + "/ReleaseContract.pipe", 1048576, token);
+            project = output + "/project";
+        }
+        string binary = output + "/publisher" + SystemTools.Suffix(target);
+        string llc = try Select("PIPELANG_LLC", token);
+        string linker = try Select("PIPELANG_LINKER", token);
+        string link = try Select("PIPELANG_LINK_SDK", token);
+        string linkHash = try Required("PIPELANG_LINK_SHA256", token);
+        string provider = try Select("PIPELANG_NATIVE_DEPENDENCIES", token);
+        string providerHash = try Required("PIPELANG_NATIVE_DEPENDENCIES_SHA256", token);
+        Array<string> options = ["build", "--project-root", project, "--project-entry", source, "--entry", entry,
+            "--source-libraries", refs, "--resource-budget", budget, "--sdk-prefix", sdk, "--sdk-manifest", manifest,
+            "--sdk-manifest-sha256", hash, "--llc", llc, "--linker", linker, "--link-sdk", link,
+            "--link-sdk-sha256", linkHash, "--native-dependencies", provider, "--native-dependencies-sha256", providerHash,
+            "--target", target, "--profile", "release", "--output", binary];
+        if (host == "macos-arm64") {
+            options = ["build", "--project-root", project, "--project-entry", source, "--entry", entry,
+                "--source-libraries", refs, "--resource-budget", budget, "--sdk-prefix", sdk, "--sdk-manifest", manifest,
+                "--sdk-manifest-sha256", hash, "--llc", llc, "--linker", linker, "--link-sdk", link,
+                "--link-sdk-sha256", linkHash, "--native-dependencies", provider, "--native-dependencies-sha256", providerHash,
+                "--target", target, "--dsymutil", try Xcode(["-f", "dsymutil"], token),
+                "--macos-sysroot", try Xcode(["--show-sdk-path"], token),
+                "--macos-sdk-version", try Xcode(["--show-sdk-version"], token), "--profile", "release", "--output", binary];
+        }
+        var build = Process.Run(sdk + "/bin/pipelang", options, root, 3600000, 1048576, 1048576, token);
+        if (build.outcome == ProcessOutcome.Cancelled)
+            return Result<void,string>.Cancelled("build.cancelled");
+        if (build.outcome != ProcessOutcome.Exited || build.exitCode != 0 || build.cleanupError != 0 ||
+            build.stdoutTruncated || build.stderrTruncated) {
+            try WorkflowHost.Print(build.stderr, token);
+            return Result<void,string>.Failure("build.compiler_failed");
+        }
+        string report = try PublicationDriver.Digest(binary, token) + "  " + binary + "\n";
+        var sources = try planner.Inventory(project + "/src", false, token);
+        foreach (PublicationSource file in sources.Files) {
+            if (Publication.EndsWith(file.Relative, ".pipe"))
+                report = report + file.Sha256 + "  " + project + "/src/" + file.Relative + "\n";
+        }
+        report = report + try PublicationDriver.Digest(data, token) + "  " + data + "\n";
+        return WorkflowHost.Print(ByteBuffer.FromUtf8(report), token);
+    }
+}
