@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.BulkTests;
+
+import PipeLang.Packages;
+import PipeLang.Storage.S3;
+import PipeLang.Native;
+import PipeLang.Processes;
+import PipeLang.Networking;
+import PipeLang.Tls;
+import PipeServe.Client.Native;
+
+
+public Class Recovery {
+    public static void Run(Harness test) {
+        Resume(test);
+        Interrupted(test);
+        Verify(test);
+        Existing(test);
+        Conflicts(test);
+        Trusted(test);
+        Corrupt(test);
+        Local(test);
+    }
+
+    private static void Resume(Harness test) {
+        test.Start("missing_upload_resume_and_marker_last");
+        test.Plan(Harness.Item("complete", Harness.Last) + "," + Harness.Item("payload", ""));
+        test.Complete();
+        test.Complete();
+        test.Check(test.Writes() == "payload complete ", "expected one ordered upload");
+        test.Pass();
+    }
+
+    private static void Interrupted(Harness test) {
+        test.Start("interruption_reuses_completed_objects_and_blocks_marker");
+        test.Plan(Harness.Item("first", "") + "," + Harness.Item("interrupted", "") + "," +
+            Harness.Item("marker2", Harness.Last));
+        test.Mode("fail");
+        test.Reject("transfer", "s3.put_failed");
+        test.Phase("transferring");
+        test.Check(Wire.Has(test.Ledger(), "\"objects\":{\"first\":") &&
+            !Wire.Has(test.Ledger(), "interrupted"), "wrong checkpoint");
+        test.Check(!Wire.Has(test.Events(), "marker2"), "marker reached before recovery");
+        test.Mode("normal");
+        test.Complete();
+        test.Check(test.Writes() == "first interrupted interrupted marker2 ", "wrong restart order");
+        test.Pass();
+    }
+
+    private static void Verify(Harness test) {
+        test.Start("standalone_verify_rejects_metadata_with_bad_etag");
+        test.Plan(Harness.Item("prior-corrupt", ""));
+        test.Reject("verify", "s3.etag_mismatch");
+        test.Phase("verifying");
+        test.Check(test.Writes() == "" && Wire.Has(test.Ledger(), "\"objects\":{}"), "invalid receipt");
+        test.Pass();
+    }
+
+    private static void Existing(Harness test) {
+        test.Start("existing_metadata_is_reconciled_against_local_etag");
+        test.Plan(Harness.Item("prior-valid", ""));
+        test.Complete();
+        test.Check(test.Writes() == "" && Wire.Has(test.Ledger(), "head-etag-and-local-sha256"), "wrong evidence");
+        test.Pass();
+    }
+
+    private static void Conflicts(Harness test) {
+        test.Start("unknown_existing_and_remote_mismatch_never_overwritten");
+        Array<string> keys = ["prior-unknown", "prior-size", "prior-digest"];
+        foreach (string key in keys) {
+            test.state = test.state + "x";
+            test.Plan(Harness.Item(key, ""));
+            if (key == "prior-unknown")
+                test.Reject("transfer", "s3.invalid_etag");
+            else
+                test.Reject("transfer", "s3.object_conflict");
+        }
+        test.Check(test.Writes() == "", "overwrite attempted");
+        test.Pass();
+    }
+
+    private static void Trusted(Harness test) {
+        test.Start("trusted_receipt_requires_exact_destination_and_current_etag");
+        test.Plan(Harness.Item("prior-trust", ""));
+        test.Mode("old");
+        test.Trust("prior-trust", "bucket");
+        test.Complete();
+        test.Mode("changed");
+        test.Reject("transfer", "s3.receipt_conflict");
+        string before = test.Events();
+        test.Trust("prior-trust", "other");
+        test.Reject("transfer", "bulk.wrong_receipt_scope");
+        test.Check(test.Events() == before && test.Writes() == "", "trusted receipt bypass");
+        test.Pass();
+    }
+
+    private static void Corrupt(Harness test) {
+        test.Start("corrupt_upload_etag_rejected_before_marker");
+        test.Plan(Harness.Item("bad-upload", "") + "," + Harness.Item("marker7", Harness.Last));
+        test.Reject("transfer", "s3.etag_mismatch");
+        test.Reject("transfer", "s3.etag_mismatch");
+        test.Check(test.Writes() == "bad-upload " && !Wire.Has(test.Events(), "marker7"), "unsafe retry");
+        test.Pass();
+    }
+
+    private static void Local(Harness test) {
+        test.Start("local_hash_mismatch_prevents_upload");
+        test.Plan(Harness.Item("local", ""));
+        test.Write(test.root + "/item", "bad");
+        test.Reject("transfer", "bulk.source_changed");
+        test.Write(test.root + "/item", "abc");
+        test.Check(test.Events() == "", "provider contacted");
+        test.Pass();
+    }
+}

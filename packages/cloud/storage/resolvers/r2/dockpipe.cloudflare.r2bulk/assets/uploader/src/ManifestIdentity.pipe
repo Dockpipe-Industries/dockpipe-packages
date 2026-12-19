@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.R2;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+import PipeLang.Storage.S3;
+
+/// <summary>Schema 1 hashes compact JSON in lexical field order with ASCII escapes.</summary>
+public Class ManifestIdentity {
+    private JsonValueOutput output;
+
+    public ManifestIdentity(JsonValueOutput writer) {
+        output = writer;
+    }
+
+    private static string Escape(int scalar) {
+        string digits = "0123456789abcdef";
+        string escaped = "";
+        for (int index = 0; index < 4; index = index + 1) {
+            escaped = string.Utf8Slice(digits, scalar % 16, 1) + escaped;
+            scalar = scalar / 16;
+        }
+        return "\\u" + escaped;
+    }
+
+    /// <summary>Convert complete UTF-8 JSON values to the legacy ASCII wire representation.</summary>
+    private static Result<string,string> Digest(ByteBuffer bytes, CancellationToken token) {
+        var hash = try StreamDigest.Begin(token);
+        int start = 0;
+        int index = 0;
+        while (index < bytes.Length) {
+            int scalar = int.FromUInt32(bytes.At(index));
+            if (scalar < 127) {
+                index = index + 1;
+                continue;
+            }
+            if (index > start)
+                try hash.Write(bytes.Slice(start, index - start), token);
+            int extra = 0;
+            if (scalar >= 240) {
+                extra = 3;
+                scalar = scalar % 8;
+            } else if (scalar >= 224) {
+                extra = 2;
+                scalar = scalar % 16;
+            } else if (scalar >= 192) {
+                extra = 1;
+                scalar = scalar % 32;
+            }
+            index = index + 1;
+            for (int offset = 0; offset < extra; offset = offset + 1) {
+                scalar = scalar * 64 + int.FromUInt32(bytes.At(index)) % 64;
+                index = index + 1;
+            }
+            string escaped = Escape(scalar);
+            if (scalar >= 65536) {
+                scalar = scalar - 65536;
+                escaped = Escape(55296 + scalar / 1024) + Escape(56320 + scalar % 1024);
+            }
+            try hash.Write(ByteBuffer.FromUtf8(escaped), token);
+            start = index;
+        }
+        if (start < bytes.Length)
+            try hash.Write(bytes.Slice(start, bytes.Length - start), token);
+        return hash.Finish(token);
+    }
+
+    public Result<void,string> Text(string name, string value) {
+        try output.Name(name);
+        return output.WriteText(value);
+    }
+
+    public Result<void,string> Headers(ObjectSpec item) {
+        if (item.CacheControl != "")
+            try Text("cache_control", item.CacheControl);
+        if (item.ContentType != "")
+            try Text("content_type", item.ContentType);
+        return Result<void,string>.Success();
+    }
+
+    public Result<void,string> Trusted(List<TrustedEntry> entries) {
+        string last = "";
+        for (int index = 0; index < entries.Count; index = index + 1) {
+            int selected = -1;
+            for (int cursor = 0; cursor < entries.Count; cursor = cursor + 1) {
+                string key = entries.At(cursor).Key;
+                if (Inventory.Before(last, key) && (selected < 0 || Inventory.Before(key, entries.At(selected).Key)))
+                    selected = cursor;
+            }
+            if (selected < 0)
+                return Result<void,string>.Failure("bulk.invalid_receipt");
+            var entry = entries.At(selected);
+            last = entry.Key;
+            try output.Name(last);
+            try output.BeginObject();
+            if (entry.CacheControl.HasValue)
+                try Text("cache_control", entry.CacheControl.Value);
+            if (entry.ContentType.HasValue)
+                try Text("content_type", entry.ContentType.Value);
+            if (entry.Etag.HasValue)
+                try Text("etag", entry.Etag.Value);
+            try Text("key", last);
+            if (entry.PublishLast.HasValue) {
+                try output.Name("publish_last");
+                try output.WriteBoolean(entry.PublishLast.Value);
+            }
+            try Text("sha256", entry.Sha256);
+            try output.Name("size");
+            try output.WriteInteger(entry.Size);
+            if (entry.Source.HasValue)
+                try Text("source", entry.Source.Value);
+            try Text("verification", entry.Verification);
+            try output.EndObject();
+        }
+        return Result<void,string>.Success();
+    }
+
+    /// <summary>Bind absolute source mappings and the trusted receipt map independently of manifest formatting.</summary>
+    public static Result<string,string> Compute(string endpoint,
+        string bucket,
+        List<ObjectSpec> items,
+        List<TrustedEntry> trusted,
+        CancellationToken token) {
+        var reader = Json.CreateReader();
+        var sink = Json.CreateValueOutput(reader, 1048576);
+        try {
+            var writer = new ManifestIdentity(sink);
+            try sink.BeginObject();
+            try writer.Text("bucket", bucket);
+            try writer.Text("endpoint", endpoint);
+            try sink.Name("objects");
+            try sink.BeginArray();
+            foreach (ObjectSpec item in items) {
+                try sink.BeginObject();
+                try writer.Headers(item);
+                try writer.Text("key", item.Key);
+                try sink.Name("publish_last");
+                try sink.WriteBoolean(item.PublishLast);
+                try writer.Text("sha256", item.Sha256);
+                try sink.Name("size");
+                try sink.WriteInteger(item.Size);
+                try writer.Text("source", item.Source);
+                try sink.EndObject();
+            }
+            try sink.EndArray();
+            try sink.Name("trusted");
+            try sink.BeginObject();
+            try writer.Trusted(trusted);
+            try sink.EndObject();
+            try sink.EndObject();
+            var bytes = try sink.Finish(token);
+            return Digest(bytes, token);
+        } finally {
+            Json.ReleaseValueOutput(sink);
+            Json.ReleaseReader(reader);
+        }
+    }
+}

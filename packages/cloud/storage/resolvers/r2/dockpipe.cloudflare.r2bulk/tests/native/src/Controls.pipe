@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.BulkTests;
+
+import PipeLang.Packages;
+import PipeLang.Storage.S3;
+import PipeLang.Native;
+import PipeLang.Processes;
+import PipeLang.Networking;
+import PipeLang.Tls;
+import PipeServe.Client.Native;
+
+
+public Class Controls {
+    public static void Run(Harness test) {
+        Skip(test);
+        Dry(test);
+        Flags(test);
+        Denied(test);
+        FixedByte(test);
+        Contention(test);
+        Unlock(test);
+        Durability(test);
+        Bounds(test);
+    }
+
+    private static void Skip(Harness test) {
+        test.Start("skip_all_stages_needs_no_configuration_sdk_or_state");
+        string endpoint = test.origin;
+        test.origin = "";
+        test.bucket = "";
+        test.profile = "";
+        test.skip = "true";
+        test.dry = "";
+        Array<string> stages = ["preflight", "transfer", "verify", "status"];
+        foreach (string stage in stages) {
+            string result = test.Stage(stage, "");
+            test.Check(Wire.Has(result, "\"phase\":\"skipped\"") &&
+                Wire.Has(result, "\"provider_operations\":false"), "skip failed");
+        }
+        test.Missing();
+        test.Check(test.Events() == "", "skip contacted provider");
+        test.origin = endpoint;
+        test.Pass();
+    }
+
+    private static void Dry(Harness test) {
+        test.Start("dry_run_is_provider_free_and_same_plan_can_execute");
+        test.Plan(Harness.Item("dry-headers", Harness.Headers));
+        test.dry = "true";
+        test.profile = "";
+        Array<string> stages = ["preflight", "transfer", "verify"];
+        foreach (string stage in stages) {
+            string result = test.Stage(stage, "");
+            test.Check(Wire.Has(result, "\"provider_operations\":false"), "dry run reported operations");
+            test.Phase("dry-run");
+        }
+        test.Check(test.Events() == "" && Wire.Has(test.Ledger(), "\"objects\":{}"), "dry run wrote objects");
+        test.profile = test.root + "/profile";
+        test.dry = "false";
+        test.Complete();
+        test.Check(test.Writes() == "dry-headers ", "dry plan cannot execute");
+        test.Pass();
+    }
+
+    private static void Flags(Harness test) {
+        test.Start("dry_run_validates_inputs_and_flags_are_strict");
+        test.Plan(Harness.Item("flags", ""));
+        string endpoint = test.origin;
+        test.origin = "";
+        test.dry = "true";
+        test.Reject("preflight", "s3.invalid_destination");
+        test.origin = endpoint;
+        Array<string> invalid = ["1", "TRUE", "", "yes", "0"];
+        foreach (string value in invalid) {
+            test.skip = value;
+            test.Reject("transfer", "R2_BULK_SKIP");
+            test.skip = "false";
+            test.dry = value;
+            test.Reject("transfer", "R2_BULK_DRY_RUN");
+        }
+        test.Missing();
+        test.Check(test.Events() == "", "invalid flags admitted");
+        test.Pass();
+    }
+
+    private static void Denied(Harness test) {
+        test.Start("real_sdk_provider_failure_does_not_upload_marker");
+        test.Plan(Harness.Item("denied", "") + "," + Harness.Item("blocked", Harness.Last));
+        test.Reject("transfer", "s3.head_failed");
+        test.Phase("transferring");
+        test.Check(test.Events() == "HEAD denied\n" && Wire.Has(test.Ledger(), "\"objects\":{}"), "provider failure ignored");
+        test.Pass();
+    }
+
+    private static void FixedByte(Harness test) {
+        test.Start("windows_lock_uses_one_fixed_byte_and_releases_it");
+        test.Plan(Harness.Item("fixed", ""));
+        string path = test.state + ".lock";
+        var zero = File.ReadBytes(test.root + "/zero", 1, CancellationToken.None);
+        test.Check(zero.IsSuccess, "missing fixture");
+        var saved = File.WriteBytesAtomic(path, zero.Value.Slice(0, 1), 1, CancellationToken.None);
+        test.Check(saved.IsSuccess, "cannot create legacy lock");
+        string planned = test.Stage("preflight", "");
+        string status = test.Stage("status", "");
+        var bytes = File.ReadBytes(path, 1, CancellationToken.None);
+        test.Check(bytes.IsSuccess && bytes.Value.Length == 1 &&
+            bytes.Value.IndexOf(zero.Value.Slice(0, 1), 0) == 0, "legacy lock byte changed");
+        test.Pass();
+    }
+
+    private static void Contention(Harness test) {
+        test.Start("windows_lock_contention_rejects_without_entering_or_unlocking");
+        test.Plan(Harness.Item("locked", ""));
+        var lease = new ReceiptFile(test.state);
+        test.Check(lease.Open(CancellationToken.None).IsSuccess, "cannot take state lock");
+        test.Reject("transfer", "s3.state_locked");
+        test.Reject("transfer", "s3.state_locked");
+        test.Missing();
+        test.Check(test.Events() == "", "contended operation ran");
+        test.Check(lease.Close().IsSuccess, "unlock failed");
+        string output = test.Stage("preflight", "");
+        test.Phase("planned");
+        test.Pass();
+    }
+
+    private static void Unlock(Harness test) {
+        test.Start("windows_unlocks_when_state_body_fails");
+        test.Plan(Harness.Item("unlock", ""));
+        test.Write(test.state, "{");
+        test.Reject("preflight", "json");
+        test.Check(test.Ledger() == "{", "broken state replaced");
+        var lease = new ReceiptFile(test.state);
+        test.Check(lease.Open(CancellationToken.None).IsSuccess, "restore leaked lock");
+        test.Check(lease.Close().IsSuccess, "unlock failed");
+        test.Pass();
+    }
+
+    private static void Durability(Harness test) {
+        test.Start("windows_directory_durability_is_explicit_and_never_claims_fsync");
+        test.Plan(Harness.Item("sync", ""));
+        test.Complete();
+        var platform = Native.Call("host_target", NativePacket(0, ByteBuffer.Empty()), 64, CancellationToken.None);
+        test.Check(platform.IsSuccess, "host unknown");
+        string expected = "file-and-directory-fsync";
+        if (platform.Value.bytes.DecodeUtf8() == "windows-x64")
+            expected = "file-fsync-and-atomic-replace";
+        string status = test.Stage("status", "");
+        test.Check(Wire.Has(status, expected) && Wire.Has(test.Ledger(), expected), "incorrect durability");
+        test.Pass();
+    }
+
+    private static void Bounds(Harness test) {
+        test.Start("real_sdk_is_explicit_and_bounded");
+        test.Plan(Harness.Item("retry", ""));
+        test.maximum = "1";
+        test.size = "16";
+        test.workers = "2";
+        test.Reject("preflight", "s3.invalid_request_budget");
+        test.workers = "1";
+        string planned = test.Stage("preflight", "");
+        test.Check(Wire.Has(planned, "\"object_workers\":1") &&
+            Wire.Has(planned, "\"multipart_workers\":1"), "unexpected worker budget");
+        test.Reject("transfer", "s3.head_failed");
+        test.Check(test.Events() == "HEAD retry\nHEAD retry\nHEAD retry\n", "retry limit changed");
+        test.Pass();
+    }
+}

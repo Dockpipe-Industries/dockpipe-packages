@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.BulkTests;
+
+import PipeLang.Packages;
+import PipeLang.Processes;
+import PipeLang.Native;
+
+/// <summary>Exercise CLI rejection paths, receipts and read-only status against installed artifacts.</summary>
+public Class Smoke {
+    private static Result<void,string> Check(string root, string bulk, Array<string> args,
+        bool success, string expected, CancellationToken token) {
+        var result = Process.Run(bulk, args, root, 45000, 65536, 65536, token);
+        if (result.outcome == ProcessOutcome.Cancelled)
+            return Result<void,string>.Cancelled("smoke.cancelled");
+        string output = result.stdout.DecodeUtf8() + result.stderr.DecodeUtf8();
+        if (result.outcome != ProcessOutcome.Exited || result.cleanupError != 0 ||
+            result.stdoutTruncated || result.stderrTruncated || (result.exitCode == 0) != success ||
+            (expected != "" && string.Utf8IndexOf(output, expected, 0) < 0))
+            return Result<void,string>.Failure("smoke.unexpected_result " + expected);
+        return Result<void,string>.Success();
+    }
+
+    public static Result<void,string> Run(string root, string bulk, string data, CancellationToken token) {
+        try Check(root, bulk, ["self-test", root + "/receipt.json"], true, "", token);
+        string manifest = root + "/manifest.json";
+        string state = root + "/state.json";
+        string url = "https://example.org";
+        string disabled = "\"provider_operations\":false";
+        try Host.Write(root + "/item", "abc", token);
+        try Host.Write(manifest, "{\"schema\":1,\"objects\":[{\"key\":\"test/object\",\"source\":\"item\"," +
+            "\"size\":3,\"sha256\":\"" + Harness.Hash + "\",\"publish_last\":false}]}", token);
+
+        Array<string> stages = ["preflight", "transfer", "verify", "status"];
+        foreach (string stage in stages)
+            try Check(root, bulk, ["manifest", stage, "true", "false", "", "", "", "", "", "", "4", "1", "4", "16", data],
+                true, disabled, token);
+        Array<string> invalid = ["0", "1", "TRUE", "yes", ""];
+        foreach (string flag in invalid) {
+            try Check(root, bulk, ["manifest", "status", flag, "false", "", "", "", "", "", "", "4", "1", "4", "16", data],
+                false, "R2_BULK_SKIP", token);
+            try Check(root, bulk, ["manifest", "status", "false", flag, "", "", "", "", "", "", "4", "1", "4", "16", data],
+                false, "R2_BULK_DRY_RUN", token);
+        }
+        try Check(root, bulk, ["manifest", "status", "false", "true", url, "bucket", manifest, manifest,
+            "", "", "2", "1", "2", "8", data], false, "bulk.invalid_state", token);
+        try Check(root, bulk, ["manifest", "status", "false", "true", url, "bucket", manifest, state,
+            "", "", "2", "2", "2", "8", data], false, "s3.invalid_request_budget", token);
+        Array<string> status = ["manifest", "status", "false", "true", url, "bucket", manifest, state,
+            "", "", "2", "1", "2", "8", data];
+        try Check(root, bulk, status, true, "\"phase\":\"planned\"", token);
+        var file = Native.Call("physical_stat", NativePacket(0, ByteBuffer.FromUtf8(state)), 0, token);
+        if (!file.IsSuccess || file.Value.scalar != -1)
+            return Result<void,string>.Failure("smoke.created_state");
+        foreach (string stage in stages) {
+            if (stage != "status")
+                try Check(root, bulk, ["manifest", stage, "false", "true", url, "bucket", manifest, state,
+                    "", "", "2", "1", "2", "8", data], true, disabled, token);
+        }
+        try Check(root, bulk, ["manifest", "status", "false", "true", url, "other", manifest, state,
+            "", "", "2", "1", "2", "8", data], false, "bulk.state_mismatch", token);
+        string before = try PublicationDriver.Digest(state, token);
+        try Check(root, bulk, status, true, "\"phase\":\"dry-run\"", token);
+        try PublicationDriver.Verify(state, before, token);
+        try Host.Write(root + "/item", "bad", token);
+        return Check(root, bulk, status, false, "bulk.source_changed", token);
+    }
+}

@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.BulkTests;
+
+import PipeLang.Packages;
+import PipeLang.Storage.S3;
+import PipeLang.Native;
+import PipeLang.Processes;
+import PipeLang.Networking;
+import PipeLang.Tls;
+import PipeServe.Client.Native;
+
+
+/// <summary>Exercise the installed runtime planner and its actual bulk commit gate.</summary>
+public Class RuntimeChecks {
+    private const string Candidate = "1.2.3-staging.123.1.0123456789ab";
+    private const string Stable = "{\"artifact_class\":\"runtime\"}";
+    private Harness test;
+    private string publisher;
+    private string plan;
+    private string catalog;
+    private string pointer;
+
+    public RuntimeChecks(Harness harness, string executable) {
+        test = harness;
+        publisher = executable;
+        plan = harness.root + "/plan";
+        catalog = harness.root + "/artifacts/release-manifest.json";
+        pointer = harness.root + "/latest.json";
+    }
+
+    private string Digest() {
+        var hash = PublicationDriver.Digest(plan, CancellationToken.None);
+        test.Check(hash.IsSuccess, "plan digest unavailable");
+        return hash.Value;
+    }
+
+    private void Prepare(string channel, string candidate, string mode, string error) {
+        Array<string> args = ["prepare", test.helper, test.root + "/artifacts", test.root + "/" + channel,
+            "packages", "1.2.3", candidate, channel, pointer, plan, test.origin, "bucket", mode];
+        string output = test.Invoke(publisher, args, "prepare", error);
+    }
+
+    private PublicationPlan ReadPlan() {
+        var planner = new PublicationPlanner(test.helper);
+        var loaded = planner.Load(plan, Digest(), CancellationToken.None);
+        test.Check(loaded.IsSuccess, "cannot verify release plan");
+        return loaded.Value;
+    }
+
+    private void Gate(string operation, string identity, string error) {
+        Array<string> args = [operation, test.helper, plan, identity, "1", "1", "1", "16", test.state, test.profile];
+        string output = test.Invoke(test.binary, args, operation, error);
+    }
+
+    private void Receipt(string identity, string phase, string endpoint, string bucket) {
+        test.Write(test.state, "{\"schema\":1,\"identity\":\"" + identity +
+            "\",\"endpoint\":\"" + endpoint + "\",\"bucket\":\"" + bucket +
+            "\",\"phase\":\"" + phase + "\",\"objects\":[]}");
+    }
+
+    private void Order(string channel, string candidate, string prefix) {
+        Prepare(channel, candidate, "dry-run", "");
+        var release = ReadPlan();
+        var items = release.Objects;
+        int count = items.Count;
+        test.Check(count >= 9 && release.DryRun, "incomplete dry plan");
+        test.Check(items.At(count - 1).Key == "packages/runtime/latest.json", "pointer must be last");
+        string signatureKey = "apt/dists/" + channel + "/InRelease";
+        string manifest = prefix + "release-manifest.json";
+        if (candidate == "") {
+            test.Check(items.At(count - 2).Key == manifest && items.At(count - 3).Key == signatureKey, "stable order");
+        } else {
+            test.Check(items.At(count - 2).Key == signatureKey && items.At(count - 6).Key == manifest, "staging order");
+            test.Check(Wire.Has(Wire.Read(pointer, CancellationToken.None), candidate), "wrong pointer");
+        }
+        int copies = 0;
+        foreach (PlannedArtifact item in items) {
+            test.Check(string.StartsWith(item.Key, prefix) || string.StartsWith(item.Key, "apt/") ||
+                item.Key == "packages/runtime/latest.json", "key outside channel");
+            if (Wire.Has(item.Key, "pool/runtime.deb") || Wire.Has(item.Key, "/by-hash/")) {
+                test.Check(item.Phase == 0, "late payload");
+                copies = copies + 1;
+            }
+        }
+        if (candidate == "")
+            test.Check(copies == 2, "missing stable payload");
+        else
+            test.Check(copies == 4, "missing permanent or candidate payload");
+    }
+
+    private void Plans() {
+        test.Start("publish_commits_signed_index_after_payloads");
+        test.Write(catalog, Stable);
+        Order("stable", "", "packages/releases/1.2.3/");
+        string signature = test.root + "/stable/dists/stable/InRelease";
+        test.Write(signature, "");
+        Prepare("stable", "", "dry-run", "Signed APT repository is missing");
+        test.Write(signature, "abc");
+        test.Pass();
+
+        test.Start("staging_publication_is_isolated_and_commits_pointer_last");
+        test.Write(catalog, "{\"artifact_class\":\"runtime\",\"channel\":\"staging\",\"version\":\"1.2.3\"," +
+            "\"source_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"candidate\":\"" + Candidate + "\"}");
+        Order("staging", Candidate, "packages/candidates/" + Candidate + "/");
+        Prepare("stable", Candidate, "dry-run", "Staging catalog");
+        Prepare("staging", "../escape", "dry-run", "publication.invalid_artifact");
+        test.Write(catalog, Stable);
+        Prepare("staging", Candidate, "dry-run", "Staging catalog");
+        test.Pass();
+
+        test.Start("bulk_plan_preserves_headers_and_dry_run_has_no_provider_calls");
+        Prepare("stable", "", "dry-run", "");
+        var release = ReadPlan();
+        bool installer = false;
+        foreach (PlannedArtifact item in release.Objects) {
+            if (item.Key == "packages/releases/1.2.3/install.sh")
+                installer = item.Phase == 0 && item.CacheControl == "no-cache" && item.ContentType != "";
+        }
+        Gate("transfer", Digest(), "");
+        test.Check(installer && test.Events() == "", "dry run performed I/O or lost installer headers");
+        test.Missing();
+        test.Pass();
+    }
+
+    private void Receipts() {
+        test.Start("bulk_failure_or_unverified_state_blocks_every_metadata_write");
+        Prepare("stable", "", "publish", "");
+        string identity = Digest();
+        Array<string> phases = ["planned", "transferring", "transferred", "dry-run"];
+        foreach (string phase in phases) {
+            Receipt(identity, phase, test.origin, "bucket");
+            Gate("commit", identity, "bulk.unverified_payloads");
+        }
+        test.Check(test.Events() == "", "unverified state reached provider");
+        test.Pass();
+
+        test.Start("publication_rejects_mismatched_receipts");
+        Receipt(Harness.Hash, "verified-head", test.origin, "bucket");
+        Gate("commit", identity, "s3.state_mismatch");
+        Receipt(identity, "verified-head", test.origin, "other");
+        Gate("commit", identity, "s3.state_mismatch");
+        Receipt(identity, "verified-head", "https://example.invalid", "bucket");
+        Gate("commit", identity, "s3.state_mismatch");
+        test.Check(test.Events() == "", "mismatched receipt reached provider");
+        test.Pass();
+
+        test.Start("changed_metadata_blocks_all_writes");
+        Receipt(identity, "verified-head", test.origin, "bucket");
+        test.Write(catalog, "{}");
+        Gate("commit", identity, "publication.source_changed");
+        test.Write(catalog, Stable);
+        Gate("commit", Harness.Hash, "publication.plan_changed");
+        test.Check(test.Events() == "", "changed plan reached provider");
+        test.Pass();
+    }
+
+    private void Guards() {
+        test.Start("publisher_refuses_existing_versions_and_authentication_failures");
+        string identity = Digest();
+        test.Mode("existing");
+        Gate("transfer", identity, "bulk.catalog_already_published");
+        test.Mode("forbidden");
+        Gate("transfer", identity, "s3.read_failed");
+        test.Mode("pointer-denied");
+        Gate("transfer", identity, "s3.read_failed");
+        test.Check(test.Writes() == "", "failed guard wrote objects");
+        test.Pass();
+
+        test.Start("publisher_requires_a_strictly_newer_native_version");
+        Array<string> versions = ["1.2.3", "1.2.10", "1.3.0"];
+        foreach (string version in versions) {
+            test.Mode(version);
+            Gate("transfer", identity, "bulk.version_must_advance");
+        }
+        test.Mode("invalid");
+        Gate("transfer", identity, "bulk.invalid_version");
+        Array<string> advance = ["advance", "1.2.10", "1.2.9"];
+        string output = test.Invoke(publisher, advance, "advance", "");
+        test.Check(test.Writes() == "", "rollback attempted a write");
+        test.Pass();
+    }
+
+    public void Run() {
+        Plans();
+        Receipts();
+        Guards();
+    }
+}
