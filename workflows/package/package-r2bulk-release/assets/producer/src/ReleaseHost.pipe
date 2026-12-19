@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeLang.Processes;
+import PipeLang.Native;
+
+
+/// <summary>Resolve platform tools independently of the working directory and operator PATH.</summary>
+public Class ReleaseHost {
+    public static string Tool(string target, string name) {
+        if (target == "windows-x64") {
+            if (name == "git")
+                return "C:/Program Files/Git/cmd/git.exe";
+            if (name == "openssl")
+                return "C:/Program Files/Git/ucrt64/bin/openssl.exe";
+            return "C:/Program Files/Git/usr/bin/" + name + ".exe";
+        }
+        if (name == "ls" || name == "chmod" || name == "sleep")
+            return "/bin/" + name;
+        return "/usr/bin/" + name;
+    }
+
+    public static Result<string,string> Execute(string name, Array<string> arguments, CancellationToken token) {
+        string target = try SystemTools.Target(token);
+        string path = Tool(target, name);
+        var child = Process.Run(path, arguments, PublicationDriver.Root(path), 60000, 1048576, 65536, token);
+        if (child.outcome == ProcessOutcome.Cancelled)
+            return Result<string,string>.Cancelled("release.cancelled");
+        if (child.outcome != ProcessOutcome.Exited || child.exitCode != 0 || child.cleanupError != 0 ||
+            child.stdoutTruncated || child.stderrTruncated)
+            return Result<string,string>.Failure("release.tool_failed " + name + " " + string.FromInt(child.exitCode));
+        return Result<string,string>.Success(child.stdout.DecodeUtf8());
+    }
+
+    public static Result<void,string> PrivateKey(string target, string path, CancellationToken token) {
+        int size = try SystemTools.Size(path, token);
+        if (size <= 0 || size > 16384)
+            return Result<void,string>.Failure("release.invalid_signing_key");
+        if (target == "windows-x64") {
+            // Pass the path as data. Git Bash mode bits cannot attest to an NTFS DACL.
+            if (string.Utf8Length(path) > 4096)
+                return Result<void,string>.Failure("release.key_path_limit");
+            string bytes = "";
+            for (int index = 0; index < string.Utf8Length(path); index = index + 1) {
+                if (index != 0)
+                    bytes = bytes + ",";
+                bytes = bytes + string.FromInt(string.ByteAtOr(path, index, 0));
+            }
+            string acl = "$ErrorActionPreference='Stop';$p=[Text.Encoding]::UTF8.GetString([byte[]]@(" + bytes + "));" +
+                "$acl=Get-Acl -LiteralPath $p;$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User;" +
+                "if($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid){exit 1};" +
+                "$rules=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]);" +
+                "if(!$rules.Count){exit 1};foreach($r in $rules){if($r.AccessControlType -eq 'Allow' -and $r.IdentityReference -ne $sid){exit 1}}";
+            string shell = "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+            var result = Process.Run(shell, ["-NoProfile", "-NonInteractive", "-Command", acl], "C:/", 30000, 4096, 4096, token);
+            if (result.outcome == ProcessOutcome.Cancelled)
+                return Result<void,string>.Cancelled("release.cancelled");
+            if (result.outcome != ProcessOutcome.Exited || result.exitCode != 0 || result.cleanupError != 0 ||
+                result.stdout.Length != 0 || result.stderr.Length != 0)
+                return Result<void,string>.Failure("release.private_key_permissions " + string.FromInt(result.exitCode));
+            return Result<void,string>.Success();
+        }
+        string mode = "";
+        if (target == "macos-arm64")
+            mode = try Execute("stat", ["-f", "%Lp", path], token);
+        else
+            mode = try Execute("stat", ["-c", "%a", "--", path], token);
+        if (mode != "600\n" && mode != "400\n")
+            return Result<void,string>.Failure("release.private_key_permissions");
+        return Result<void,string>.Success();
+    }
+}

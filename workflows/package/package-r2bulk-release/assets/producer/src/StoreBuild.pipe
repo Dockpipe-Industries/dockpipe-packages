@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Processes;
+
+/// <summary>Assemble the catalog before making its artifacts available to the publisher.</summary>
+public Class StoreBuild {
+    private static Result<void,string> Invoke(string root, string cli, Array<string> args, CancellationToken token) {
+        var child = Process.Run(cli, args, root, 3600000, 1048576, 1048576, token);
+        if (child.outcome == ProcessOutcome.Cancelled)
+            return Result<void,string>.Cancelled("store.cancelled");
+        if (child.outcome != ProcessOutcome.Exited || child.exitCode != 0 || child.cleanupError != 0 ||
+            child.stdoutTruncated || child.stderrTruncated)
+            return Result<void,string>.Failure("store.build_failed " + string.FromInt(child.exitCode));
+        return WorkflowHost.Print(child.stdout, token);
+    }
+
+    public static Result<void,string> Run(CancellationToken token) {
+        string cwd = try WorkflowHost.Path("DOCKPIPE_STEP_CWD", "", token);
+        string root = try WorkflowHost.Path("DOCKPIPE_SOURCE_ROOT", cwd, token);
+        string cli = try WorkflowHost.Path("DOCKPIPE_BIN", "", token);
+        string relative = try WorkflowHost.Value("RELEASE_ARTIFACTS_DIR", "release/artifacts", token);
+        foreach (string segment in Format.Fields(relative, "/")) {
+            if (segment == "." || segment == ".." || segment == "" || string.Utf8IndexOf(segment, "\\", 0) >= 0)
+                return Result<void,string>.Failure("store.invalid_directory");
+        }
+        string version = try WorkflowHost.Value("RELEASE_VERSION", "", token);
+        if (version == "") {
+            string raw = try Host.Read(root + "/VERSION", token);
+            foreach (string line in Format.Fields(raw, "\n")) {
+                foreach (string word in Format.Fields(line, "\r"))
+                    version = version + word;
+            }
+        }
+        if (version == "")
+            return Result<void,string>.Failure("store.missing_version");
+        string output = root + "/" + relative;
+        try SystemTools.Directory(output, token);
+        Array<string> kinds = ["resolvers", "workflows"];
+        foreach (string kind in kinds) {
+            try Invoke(root, cli, ["package", "compile", kind, "--workdir", root, "--from", root + "/packages", "--force"], token);
+        }
+        // Finalize package-owned artifacts before creating the store.
+        try Invoke(root, cli, ["package", "build", "source", "--workdir", root], token);
+        return Invoke(root, cli, ["package", "build", "store", "--workdir", root, "--out", output, "--version", version], token);
+    }
+}

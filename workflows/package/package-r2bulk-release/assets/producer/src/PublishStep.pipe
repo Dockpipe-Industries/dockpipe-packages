@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Native;
+import PipeLang.Packages;
+
+/// <summary>Prepare the runtime or store invocation from the installer receipt.</summary>
+public Class PublishStep {
+    private static Result<string,string> Output(CancellationToken token) {
+        string parent = try WorkflowHost.Path("DOCKPIPE_OUTPUT_ROOT", "", token) + "/r2-publication";
+        try SystemTools.Directory(parent, token);
+        string id = try WorkflowHost.Value("PUBLICATION_ID", "", token);
+        if (id != "") {
+            for (int index = 0; index < string.Utf8Length(id); index = index + 1) {
+                int c = string.ByteAtOr(id, index, 0);
+                bool letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+                if (!letter && (c < 48 || c > 57) && c != 45 && c != 95)
+                    return Result<string,string>.Failure("workflow.invalid_publication_id");
+            }
+            try SystemTools.Directory(parent + "/" + id, token);
+            return Result<string,string>.Success(parent + "/" + id);
+        }
+        var path = NativePacket(0, ByteBuffer.FromUtf8(parent));
+        var created = Native.Call("unique_directory", path, 4096, token);
+        if (created.IsCancelled)
+            return Result<string,string>.Cancelled("workflow.cancelled");
+        if (!created.IsSuccess)
+            return Result<string,string>.Failure("workflow.create_output");
+        return Result<string,string>.Success(created.Value.bytes.DecodeUtf8());
+    }
+
+    public static Result<void,string> Run(string role, CancellationToken token) {
+        string root = try WorkflowHost.Path("DOCKPIPE_STEP_CWD", "", token);
+        string publisher = try WorkflowHost.Path("DOCKPIPE_PUBLISHER_BIN", "", token);
+        string digest = try WorkflowHost.Value("DOCKPIPE_PUBLISHER_SHA256", "", token);
+        string data = try WorkflowHost.Path("PIPELANG_DATA_BIN", "", token);
+        string dataHash = try WorkflowHost.Value("PIPELANG_DATA_SHA256", "", token);
+        string bulk = try WorkflowHost.Path("R2_BULK_BIN", "", token);
+        string bulkHash = try WorkflowHost.Value("R2_BULK_SHA256", "", token);
+        string sourceHash = try WorkflowHost.Value("DOCKPIPE_PUBLISHER_SOURCE_SHA256", "", token);
+        string profile = try WorkflowHost.Read("R2_PROFILE", "", 1, token);
+        string dry = try WorkflowHost.Value("R2_PUBLISH_DRY_RUN", "1", token);
+        string prefix = try WorkflowHost.Read("R2_PREFIX", "packages", 0, token);
+        string endpoint = try WorkflowHost.Value("R2_ENDPOINT_URL",
+            try WorkflowHost.Value("AWS_ENDPOINT_URL_S3", "", token), token);
+        string bucket = try WorkflowHost.Value("DOCKPIPE_RELEASE_BUCKET",
+            try WorkflowHost.Value("R2_BUCKET", "", token), token);
+        string output = try Output(token);
+        try WorkflowHost.Print(ByteBuffer.FromUtf8("Publication directory " + output + "\n"), token);
+        string path = "/assets/publisher/src/Publisher.pipe";
+        if (role == "store") {
+            string store = root + "/workflows/package/package-store-publish" + path;
+            string sourceRoot = try WorkflowHost.Path("DOCKPIPE_SOURCE_ROOT", root, token);
+            string directory = try WorkflowHost.Read("RELEASE_ARTIFACTS_DIR", "release/artifacts", 1, token);
+            string skip = try WorkflowHost.Value("PACKAGE_RELEASE_SKIP_UPLOAD", "0", token);
+            return WorkflowHost.Execute(publisher, digest, root, ["release", data, dataHash, bulk, bulkHash,
+                output, profile, store, sourceHash, dry, prefix, endpoint, bucket, sourceRoot + "/" + directory, skip], token);
+        }
+        string runtime = root + "/workflows/publish/r2" + path;
+        string version = try WorkflowHost.Value("RELEASE_VERSION", "", token);
+        string candidate = try WorkflowHost.Value("RELEASE_CANDIDATE", "", token);
+        string channel = try WorkflowHost.Value("DOCKPIPE_RELEASE_CHANNEL", "", token);
+        if (version == "" || channel == "")
+            return Result<void,string>.Failure("workflow.release_identity_required");
+        return WorkflowHost.Execute(publisher, digest, root, ["release", data, dataHash, bulk, bulkHash,
+            output, profile, runtime, sourceHash, dry, prefix, endpoint, bucket, root + "/release/artifacts",
+            root + "/release/apt", version, candidate, channel], token);
+    }
+}

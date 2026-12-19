@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeLang.Processes;
+import PipeLang.Native;
+
+
+public json(snake_case) Record TagTarget {
+    public string Type;
+    public string Sha;
+}
+
+public json(snake_case) Record TagReference {
+    public TagTarget Object;
+}
+
+/// <summary>Only an explicit publication may contact GitHub. Never create a tag or overwrite a release.</summary>
+public Class Distribution {
+    private const string Endpoint = "repos/" + Producer.Repository;
+    private const string Repo = "github.com/" + Producer.Repository;
+
+    public static bool Absent(int exitCode, string response) {
+        if (exitCode != 1 || response == "")
+            return false;
+        string status = Format.Fields(response, "\n").At(0);
+        return string.StartsWith(status, "HTTP/2.0 404 ") || string.StartsWith(status, "HTTP/1.1 404 ") ||
+            string.StartsWith(status, "HTTP/2 404 ");
+    }
+
+    private static Result<string,string> Command(string gh, Array<string> arguments, bool absence, CancellationToken token) {
+        var child = Process.Run(gh, arguments, PublicationDriver.Root(gh), 300000, 1048576, 65536, token);
+        if (child.outcome == ProcessOutcome.Cancelled)
+            return Result<string,string>.Cancelled("release.cancelled");
+        if (child.outcome != ProcessOutcome.Exited || child.cleanupError != 0 || child.stdoutTruncated || child.stderrTruncated)
+            return Result<string,string>.Failure("release.github_transport");
+        string output = child.stdout.DecodeUtf8();
+        if (absence) {
+            if (!Absent(child.exitCode, output))
+                return Result<string,string>.Failure("release.absence_unproven");
+        } else if (child.exitCode != 0) {
+            return Result<string,string>.Failure("release.github_failed " + arguments.At(1));
+        }
+        return Result<string,string>.Success(output);
+    }
+
+    public static Result<string,string> Next(string response, string revision, CancellationToken token) {
+        var reference = try TagReferenceJsonCodec.DecodeOwned(ByteBuffer.FromUtf8(response),
+            new JsonReadLimits { inputBytes = 1048576 }, false, token);
+        var target = reference.Object;
+        if (target.Type == "commit" && target.Sha == revision)
+            return Result<string,string>.Success("");
+        if (target.Type == "tag" && Format.LowerHex(target.Sha, 40))
+            return Result<string,string>.Success(Endpoint + "/git/tags/" + target.Sha);
+        return Result<string,string>.Failure("release.tag_mismatch");
+    }
+
+    private static Result<void,string> Tag(string gh, Producer job, CancellationToken token) {
+        string path = Endpoint + "/git/ref/tags/" + job.tag;
+        for (int depth = 0; depth < 4; depth = depth + 1) {
+            string response = try Command(gh, ["api", "--hostname", "github.com", path], false, token);
+            path = try Next(response, job.revision, token);
+            if (path == "")
+                return Result<void,string>.Success();
+        }
+        return Result<void,string>.Failure("release.tag_depth");
+    }
+
+    private static Result<void,string> Readback(Producer job, string cache, string name, CancellationToken token) {
+        string path = job.assets + "/" + name;
+        string digest = try PublicationDriver.Digest(path, token);
+        int size = try SystemTools.Size(path, token);
+        string url = Contract.Base(Producer.Version, job.releaseTarget) + name;
+        for (int attempt = 0; attempt < 5; attempt = attempt + 1) {
+            var scratch = try SystemTools.Temporary(job.output, token);
+            var fetched = PublicRelease.Obtain(job.root, cache, scratch.Path, name, url, digest, size, false, token);
+            try SystemTools.Release(scratch);
+            if (fetched.IsSuccess)
+                return Result<void,string>.Success();
+            if (fetched.IsCancelled)
+                return Result<void,string>.Cancelled("release.cancelled");
+            if (fetched.Error == "install.size_limit" || fetched.Error == "publication.input_digest_mismatch")
+                return Result<void,string>.Failure(fetched.Error);
+            if (attempt < 4) {
+                string waited = try ReleaseHost.Execute("sleep", [string.FromInt(attempt + 1)], token);
+            }
+        }
+        return Result<void,string>.Failure("release.readback_failed " + name);
+    }
+
+    public static Result<void,string> Publish(Producer job, string gh, CancellationToken token) {
+        if (!PublicationDriver.Absolute(gh))
+            return Result<void,string>.Failure("release.absolute_gh_required");
+        if (job.target != "linux-x64") {
+            int roots = try SystemTools.Size(job.root + "/release/public-ca.pem", token);
+            if (roots < 1 || roots > 262144)
+                return Result<void,string>.Failure("release.public_ca_required");
+        }
+        try Tag(gh, job, token);
+        string absent = try Command(gh, ["api", "--hostname", "github.com", "--include",
+            Endpoint + "/releases/tags/" + job.tag], true, token);
+        string cache = job.output + "/public-readback";
+        try SystemTools.NewDirectory(cache, token);
+        string draft = try Command(gh, ["release", "create", job.tag, "--repo", Repo, "--verify-tag", "--draft",
+            "--title", Contract.Name + " " + Producer.Version + " " + job.target, "--notes",
+            "Signed native workflow and hosted tools. Verify SHA256SUMS.sig with the independently pinned public key."], false, token);
+        foreach (string name in Evidence.Names(job)) {
+            string uploaded = try Command(gh, ["release", "upload", job.tag, "--repo", Repo,
+                job.assets + "/" + name], false, token);
+        }
+        try job.Admit(token);
+        try Evidence.Verify(job, token);
+        try Tag(gh, job, token);
+        string published = try Command(gh, ["release", "edit", job.tag, "--repo", Repo,
+            "--draft=false", "--latest=false"], false, token);
+        try Tag(gh, job, token);
+        foreach (string name in Evidence.Names(job))
+            try Readback(job, cache, name, token);
+        job.assets = cache;
+        try Evidence.Verify(job, token);
+        return Host.Write(job.output + "/publication.json", "{\"tag\":\"" + job.tag +
+            "\",\"source_commit\":\"" + job.revision + "\",\"public_readback\":\"all asset SHA-256 values matched\",\"latest\":false}\n", token);
+    }
+}

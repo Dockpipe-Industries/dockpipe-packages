@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "target": "linux-x64",
+  "version": "0.2.0",
+  "installer_sha256": "d4fd03d20c6ef30d4a58a698ef445709b24a72660427bac752a1fd8f03680036",
+  "sdk_sha256": "aa63dd0af9b5f61091b242c70714ea5a5e2274eba0aa2910ca146cb74bfd4632",
+  "suite_sha256": "4216cd08234ad593d8361fcf6181d0112ceb986f860bdf3482b796401be93659",
+  "sources_sha256": "cc0d38a19d4af5a272edd79b1b0810069f1f88d72162d0db9d21d3aee5ea1c6a",
+  "lock_sha256": "d577923e43b37fe62ec04c94765f18e42407ff7fcc1fe15fdc752c545add7000"
+}

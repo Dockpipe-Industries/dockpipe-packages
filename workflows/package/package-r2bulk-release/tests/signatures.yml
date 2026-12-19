@@ -1,0 +1,16 @@
+name: signature-tests
+description: Verify public release assets and exercise signing with disposable keys.
+platforms: [deb, macos, windows]
+vault: none
+docker_preflight: false
+steps:
+  - id: signatures
+    kind: host
+    cwd: repo
+    scopes: {source: repo, artifacts: artifacts}
+    host_builtin: trusted_executable
+    executable:
+      path_env: R2BULK_SIGNATURE_TEST_BIN
+      sha256_env: R2BULK_SIGNATURE_TEST_SHA256
+    vars:
+      PIPELANG_APPLICATION_STEPS: "33554432"

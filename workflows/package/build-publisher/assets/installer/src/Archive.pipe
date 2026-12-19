@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeLang.Processes;
+
+/// <summary>Admit only bounded regular members below the selected workflow root.</summary>
+public Class Archive {
+    private static Result<string,string> Member(string path, bool directory) {
+        string root = "workflows/" + Contract.Name;
+        if (directory && string.ByteAtOr(path, string.Utf8Length(path) - 1, -1) == 47)
+            path = string.Utf8Slice(path, 0, string.Utf8Length(path) - 1);
+        if (path == root && directory)
+            return Result<string,string>.Success(path);
+        if (!string.StartsWith(path, root + "/") || string.Utf8Length(path) > 4096)
+            return Result<string,string>.Failure("install.wrong_archive_root");
+        var parts = Format.Fields(path, "/");
+        if (parts.Count > 64)
+            return Result<string,string>.Failure("install.path_depth");
+        foreach (string part in parts) {
+            if (part != ".dockpipe" && !Format.Safe(part))
+                return Result<string,string>.Failure("install.unsafe_archive_member");
+        }
+        return Result<string,string>.Success(path);
+    }
+
+    public static Result<List<string>,string> Members(string listing) {
+        return ParseMembers(listing, false);
+    }
+
+    /// <summary>Validate GNU tar or BSD tar records before allowing extraction.</summary>
+    public static Result<List<string>,string> ParseMembers(string listing, bool bsd) {
+        int fields = 6;
+        int sizeIndex = 2;
+        if (bsd) {
+            fields = 9;
+            sizeIndex = 4;
+        }
+        var lines = Format.Fields(listing, "\n");
+        if (lines.Count < 2 || lines.Count > 4097 || lines.At(lines.Count - 1) != "")
+            return Result<List<string>,string>.Failure("install.member_limit");
+        string known = "\n";
+        int expanded = 0;
+        var files = List<string>.Empty();
+        for (int index = 0; index < lines.Count - 1; index = index + 1) {
+            var columns = List<string>.Empty();
+            string line = lines.At(index);
+            int length = string.Utf8Length(line);
+            if (bsd && string.ByteAtOr(line, length - 1, -1) == 13)
+                line = string.Utf8Slice(line, 0, length - 1);
+            foreach (string field in Format.Fields(line, " ")) {
+                if (field != "")
+                    columns.Add(field);
+            }
+            if (columns.Count != fields)
+                return Result<List<string>,string>.Failure("install.invalid_archive_header");
+            string mode = columns.At(0);
+            bool directory = string.StartsWith(mode, "d");
+            if (!directory && !string.StartsWith(mode, "-"))
+                return Result<List<string>,string>.Failure("install.archive_link_or_device");
+            string path = try Member(columns.At(fields - 1), directory);
+            string key = Format.Fold(path);
+            if (string.Utf8IndexOf(known, "\n" + key + "\n", 0) >= 0)
+                return Result<List<string>,string>.Failure("install.duplicate_member");
+            known = known + key + "\n";
+            int size = try Storage.Number(columns.At(sizeIndex));
+            if ((directory && size != 0) || size > 16777216 || expanded + size > 67108864)
+                return Result<List<string>,string>.Failure("install.expanded_size");
+            expanded = expanded + size;
+            if (!directory)
+                files.Add(path);
+        }
+        return Result<List<string>,string>.Success(files);
+    }
+
+    private static Result<ByteBuffer,string> Receipt(string scratch, string root, string archiveHash,
+        List<string> files, CancellationToken token) {
+        var reader = Json.CreateReader();
+        var output = Json.CreateValueOutput(reader, 1048576);
+        try {
+            try output.BeginObject();
+            try output.Name("schema");
+            try output.WriteInteger(1);
+            try output.Name("archive_sha256");
+            try output.WriteText(archiveHash);
+            try output.Name("files");
+            try output.BeginObject();
+            int start = string.Utf8Length(root) + 1;
+            foreach (string file in files) {
+                string source = scratch + "/" + file;
+                string name = string.Utf8Slice(source, start, string.Utf8Length(source) - start);
+                string hash = try PublicationDriver.Digest(source, token);
+                try output.Name(name);
+                try output.WriteText(hash);
+            }
+            try output.EndObject();
+            try output.EndObject();
+            return output.Finish(token);
+        } finally {
+            Json.ReleaseValueOutput(output);
+            Json.ReleaseReader(reader);
+        }
+    }
+
+    /// <summary>Extract the same private bytes that passed the checks, then inventory every file.</summary>
+    public static Result<string,string> Expand(string path, string scratch, ReleaseLock pin, CancellationToken token) {
+        string privateCopy = scratch + "/privateCopy.tar.gz";
+        try SystemTools.Copy(path, privateCopy, 67108864, token);
+        try SystemTools.Verify(privateCopy, pin.ArchiveSha256, 67108864, token);
+        string host = try SystemTools.Target(token);
+        string listing = "";
+        if (host == "linux-x64") {
+            listing = try SystemTools.Run("/usr/bin/env", ["-i", "LC_ALL=C", "PATH=/usr/bin:/bin", "/usr/bin/tar",
+                "-tvzf", privateCopy, "--numeric-owner", "--utc", "--full-time", "--quoting-style=escape"], token);
+        } else {
+            listing = try SystemTools.Tar(["-tvzf", privateCopy], token);
+        }
+        var files = try ParseMembers(listing, host != "linux-x64");
+        if (host == "windows-x64") {
+            string outputText = try SystemTools.Tar(["-xkzf", privateCopy, "--no-same-owner", "--no-same-permissions", "-C", scratch], token);
+        } else {
+            string outputText = try SystemTools.Run("/usr/bin/env", ["-i", "LC_ALL=C", "PATH=/usr/bin:/bin", "COPYFILE_DISABLE=1",
+                "/usr/bin/tar", "-xkzf", privateCopy, "--no-same-owner", "--no-same-permissions", "-C", scratch], token);
+        }
+        string root = scratch + "/workflows/" + Contract.Name;
+        var receipt = try Receipt(scratch, root, pin.ArchiveSha256, files, token);
+        try File.WriteBytesAtomic(root + "/.r2bulk-materialization.json", receipt, 1048576, token);
+        return Result<string,string>.Success(root);
+    }
+
+    /// <summary>Never repair or replace an existing installation. Reuse only the same complete tree.</summary>
+    public static Result<void,string> Install(string staged, string workflows, CancellationToken token) {
+        string destination = workflows + "/" + Contract.Name;
+        int kind = try SystemTools.Size(destination, token);
+        if (kind == -1)
+            return SystemTools.Promote(staged, destination, token);
+        if (kind != -2)
+            return Result<void,string>.Failure("install.conflicting_destination");
+        return SystemTools.Compare(staged, destination, token);
+    }
+}
