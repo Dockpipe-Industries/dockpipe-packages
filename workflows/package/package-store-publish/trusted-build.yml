@@ -1,0 +1,67 @@
+name: package-store-publish
+title: Publish a package store
+catalog_type: workflow
+categories: [publishing]
+description: Build package artifacts, verify immutable payloads with the release-locked bulk workflow, then publish ordered metadata. Starts in dry-run mode.
+platforms: [windows, deb, macos]
+vault: environment
+
+dependencies:
+  host:
+    - id: go
+      command: go
+      description: Required to build package-owned Go tools.
+      install:
+        windows: winget install GoLang.Go
+        deb: sudo apt-get update && sudo apt-get install -y golang-go
+    - id: op
+      command: op
+      description: "Required for named 1Password Environments (op run --environment)."
+      install:
+        windows: winget install AgileBits.1Password.CLI
+        deb: sudo apt-get update && sudo apt-get install -y 1password-cli
+
+docker_preflight: false
+
+vars:
+  RELEASE_ARTIFACTS_DIR: "release/artifacts"
+  RELEASE_VERSION: ""
+  PACKAGE_RELEASE_SKIP_UPLOAD: "0"
+  R2_BUCKET: "" # Required for uploads: your publication bucket.
+  R2_PREFIX: "packages/"
+  R2_PUBLISH_DRY_RUN: "1"
+  R2_PROFILE: ""
+  R2_AUTHORITY_FILE: ""
+  R2_ENDPOINT_URL: "" # Your HTTPS endpoint, or configure an account ID below.
+  AWS_ENDPOINT_URL_S3: ""
+  AWS_REGION: "auto"
+  CLOUDFLARE_ACCOUNT_ID: ""
+  R2_ACCOUNT_ID: ""
+  AWS_ACCESS_KEY_ID: ""
+  AWS_SECRET_ACCESS_KEY: ""
+
+steps:
+  - id: build-release-artifacts
+    kind: host
+    cwd: repo
+    scopes:
+      source: repo
+      artifacts: artifacts
+    host_builtin: trusted_executable
+    executable:
+      path_env: R2BULK_VERIFIER_BIN
+      sha256_env: R2BULK_VERIFIER_SHA256
+      args: [build, store]
+    vars:
+      PIPELANG_APPLICATION_STEPS: "33554432"
+
+  - id: publish-native-store
+    kind: host
+    cwd: repo
+    host_builtin: trusted_executable
+    executable:
+      path_env: R2BULK_VERIFIER_BIN
+      sha256_env: R2BULK_VERIFIER_SHA256
+      args: [channel, store]
+    vars:
+      PIPELANG_APPLICATION_STEPS: "33554432"
