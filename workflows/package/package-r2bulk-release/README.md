@@ -33,14 +33,14 @@ For example, Linux stages `hosted/r2bulk-installer`,
 `hosted/r2bulk-tests` and `hosted/linux-x64.inputs.json` alongside
 `candidate/`. The inputs file records the independently checked executable
 digests, SDK inventory digest, source inventory digest and target lock digest.
-Keep the generated 0.2.2 inputs separate from the hosted 0.2.1 pins. Review
+Keep the generated 0.2.2 inputs separate from the historical 0.2.1 pins. Review
 the builds and provenance before any later promotion. Never overwrite
 `release/r2bulk-candidates/0.2.1/`. Comparing local source hashes detects
 drift after qualification. It cannot prove how an executable was built.
 
 For a signed release, retain the exact manifest and archive in the
 candidate cache. The expected Linux release tag is
-`dockpipe.cloudflare.r2bulk-v0.2.1-linux-x64`. The hosted runner needs
+`dockpipe.cloudflare.r2bulk-v0.2.2-linux-x64`. The hosted runner needs
 `r2bulk-installer` and `r2bulk-tests` alongside the manifest and archive
 at that tag. Verify provenance, signatures and public readback before
 promotion. The local candidate workflow uploads nothing.
@@ -51,7 +51,7 @@ Set `DOCKPIPE_RELEASE_CHANNEL` before preparation and native installation.
 `staging` selects `staging-public.pem` and the target tag suffixed with
 `-staging`. `production` and Dockpipe's `stable` select `production-public.pem`
 and the original target tag. Keep both distinct public keys under
-`release/r2bulk-candidates/0.2.1/` identical across the two repositories.
+`release/r2bulk-candidates/0.2.2/` identical across the two repositories.
 Staging fills a new digest-checked cache from its own tag and installs
 offline using the same immutable lock. Neither channel retries another key.
 The installer must have its signed `SHA256SUMS` and `SHA256SUMS.sig`
@@ -295,6 +295,16 @@ owns installation, lock and override validation, profile handling, and
 publisher arguments. CI provisioning and the pre-execution trust checks
 remain host operations. Use the release tools provider described in
 [build-publisher](../build-publisher/README.md) for all three entries.
+
+### Catalog CI inputs
+
+Use the repository variable `R2BULK_VERIFIER_URL` for a public HTTPS copy
+of the independently built Linux x64 verifier. Keep it outside the incoming
+bulk release. The workflow pins the executable digest and DockPipe checks
+it again before running [catalog preparation](prepare-catalog.yml).
+Preparation checks the selected channel signature, lock, suite and source
+inventory before running smoke tests. The catalog then uses the installed
+native package test hook. Missing inputs must fail qualification.
 
 ### TASK-055 local 0.2.2 release
 

@@ -33,7 +33,7 @@ jobs:
       - name: Install catalog test prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ripgrep
+          sudo apt-get install -y --no-install-recommends ripgrep jq openssl
       - name: Verify locked installation integrity
         run: python3 -m unittest discover -s tooling -p test_*.py
       - name: Install the locked Dockpipe version
@@ -42,12 +42,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tooling/fetch_sdk_release.py --output "$RUNNER_TEMP/sdk-inputs"
-      - name: Prepare the hash-locked bulk workflow test runtime
+      - name: Verify native bulk tools and prepare the catalog suite
+        env:
+          DOCKPIPE_RELEASE_CHANNEL: ${{ (github.base_ref || github.ref_name) == 'master' && 'production' || 'staging' }}
+          VERIFIER_URL: ${{ vars.R2BULK_VERIFIER_URL }}
+          R2BULK_VERIFIER_SHA256: d79f544c398ab4c4f6eca411f4051069b1d4d798b7db9603371ba025def628e4
         run: |
-          python3 -m venv "$RUNNER_TEMP/r2bulk-test-runtime"
-          "$RUNNER_TEMP/r2bulk-test-runtime/bin/python" -m pip install --require-hashes --no-deps -r packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk/requirements.lock
-          "$RUNNER_TEMP/r2bulk-test-runtime/bin/python" -m pip check
-          printf 'R2_BULK_PYTHON=%s\n' "$RUNNER_TEMP/r2bulk-test-runtime/bin/python" >> "$GITHUB_ENV"
+          set -euo pipefail
+          verifier=$(mktemp "$RUNNER_TEMP/r2bulk-verifier.XXXXXXXX")
+          curl --disable --fail --silent --show-error --location --max-redirs 3 \
+            --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 16777216 \
+            --output "$verifier" -- "${VERIFIER_URL:?Set R2BULK_VERIFIER_URL to the independent Linux x64 verifier}"
+          echo "$R2BULK_VERIFIER_SHA256  $verifier" | sha256sum --check
+          chmod 700 "$verifier"
+          export R2BULK_VERIFIER_BIN="$verifier"
+          "$DOCKPIPE_BIN" --no-vault --no-op-inject --no-compile-deps \
+            --workflow-file workflows/package/package-r2bulk-release/prepare-catalog.yml --
       - name: Build and test through Dockpipe
         env:
           DOCKPIPE_GLOBAL_ROOT: ${{ runner.temp }}/dockpipe-runtime

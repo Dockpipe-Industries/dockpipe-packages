@@ -8,30 +8,12 @@ vault: environment
 
 dependencies:
   host:
-    - id: bash
-      command: bash
-      description: Required to run the release mirror scripts.
-      install:
-        windows: winget install Git.Git
-        deb: sudo apt-get update && sudo apt-get install -y bash
     - id: go
       command: go
       description: Required to build package-owned Go tools.
       install:
         windows: winget install GoLang.Go
         deb: sudo apt-get update && sudo apt-get install -y golang-go
-    - id: python3
-      command: python3
-      description: Required for release bootstrap, publication plans and the bulk SDK runtime.
-      install:
-        windows: winget install Python.Python.3.12
-        deb: sudo apt-get update && sudo apt-get install -y python3 python3-venv
-    - id: aws
-      command: aws
-      description: Required for ordered metadata publication (AWS CLI v2 S3-compatible upload).
-      install:
-        windows: winget install Amazon.AWSCLI
-        deb: sudo apt-get update && sudo apt-get install -y awscli
     - id: op
       command: op
       description: "Required for named 1Password Environments (op run --environment)."
@@ -48,6 +30,8 @@ vars:
   R2_BUCKET: "" # Required for uploads: your publication bucket.
   R2_PREFIX: "packages/"
   R2_PUBLISH_DRY_RUN: "1"
+  R2_PROFILE: ""
+  R2_AUTHORITY_FILE: ""
   R2_ENDPOINT_URL: "" # Your HTTPS endpoint, or configure an account ID below.
   AWS_ENDPOINT_URL_S3: ""
   AWS_REGION: "auto"
@@ -63,37 +47,21 @@ steps:
     scopes:
       source: repo
       artifacts: artifacts
-    run:
-      - assets/scripts/build-release-artifacts.sh
+    host_builtin: trusted_executable
+    executable:
+      path_env: R2BULK_VERIFIER_BIN
+      sha256_env: R2BULK_VERIFIER_SHA256
+      args: [build, store]
+    vars:
+      PIPELANG_APPLICATION_STEPS: "33554432"
 
-  - id: bootstrap-bulk-publication
+  - id: publish-native-store
     kind: host
     cwd: repo
-    outputs: bootstrap.env
-    scopes:
-      source: repo
-      artifacts: artifacts
-    cmd: python3 workflows/package/package-store-publish/assets/scripts/bootstrap.py
-
-  - id: prepare-bulk-publication
-    kind: host
-    cwd: repo
-    outputs: bulk-publication.env
-    scopes:
-      source: repo
-      artifacts: artifacts
-    run:
-      - assets/scripts/prepare-bulk-publication.sh
-
-  - id: immutable-payloads
-    workflow: dockpipe.cloudflare.r2bulk
-    package: dockpipe-cloudflare
-
-  - id: publish-store-metadata
-    kind: host
-    cwd: repo
-    scopes:
-      source: repo
-      artifacts: artifacts
-    run:
-      - assets/scripts/publish-store-metadata.sh
+    host_builtin: trusted_executable
+    executable:
+      path_env: R2BULK_VERIFIER_BIN
+      sha256_env: R2BULK_VERIFIER_SHA256
+      args: [channel, store]
+    vars:
+      PIPELANG_APPLICATION_STEPS: "33554432"
