@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+
+/// <summary>Bind an independently verified installer to the selected channel and target.</summary>
+public Class InstallStep {
+    public static Result<void,string> Run(string role, CancellationToken token) {
+        string root = try WorkflowHost.Path("DOCKPIPE_STEP_CWD", "", token);
+        string target = try SystemTools.Target(token);
+        string pins = root + "/" + Bootstrap.Pins;
+        string channel = try WorkflowHost.Value("DOCKPIPE_RELEASE_CHANNEL", "", token);
+        if (channel == "stable")
+            channel = "production";
+        if (channel != "production" && channel != "staging")
+            return Result<void,string>.Failure("install.invalid_channel");
+        string local = root + "/bin/.local/r2bulk/" + Bootstrap.Version + "/" + target;
+        string assets = try WorkflowHost.Path("R2_BULK_INPUTS_DIR", local + "/" + channel + "/assets", token);
+        string installer = try WorkflowHost.Path("DOCKPIPE_INSTALLER_BIN",
+            assets + "/r2bulk-installer" + SystemTools.Suffix(target), token);
+        string defaultLock = pins + "/" + target + ".lock.json";
+        if (target == "linux-x64")
+            defaultLock = root + "/release/r2bulk.lock.json";
+        string lockFile = try WorkflowHost.Path("DOCKPIPE_INSTALL_LOCK", defaultLock, token);
+        string suppliedHash = try WorkflowHost.Value("DOCKPIPE_INSTALL_LOCK_SHA256", "", token);
+        if ((try WorkflowHost.Value("DOCKPIPE_INSTALL_LOCK", "", token) == "") != (suppliedHash == ""))
+            return Result<void,string>.Failure("install.lock_pair_required");
+
+        string inputs = pins + "/" + target + ".inputs.json";
+        string sums = WorkflowHost.Parent(installer) + "/SHA256SUMS";
+        string expected = try PublicationDriver.Digest(inputs, token);
+        try Bootstrap.Verify([pins, channel, sums, installer, lockFile], token);
+        var data = try File.ReadBytes(inputs, 65536, token);
+        try SystemTools.Verify(inputs, expected, 65536, token);
+        var hosted = try HostedInputsJsonCodec.DecodeOwned(data, new JsonReadLimits { inputBytes = 65536 }, true, token);
+        if (hosted.Schema != 1 || hosted.Target != target || hosted.Version != Bootstrap.Version ||
+            (suppliedHash != "" && suppliedHash != hosted.LockSha256) ||
+            try WorkflowHost.Value("DOCKPIPE_INSTALLER_SHA256", hosted.InstallerSha256, token) != hosted.InstallerSha256 ||
+            try WorkflowHost.Value("PIPELANG_SDK_MANIFEST_SHA256", hosted.SdkSha256, token) != hosted.SdkSha256)
+            return Result<void,string>.Failure("install.override_mismatch");
+
+        string cache = try WorkflowHost.Path("DOCKPIPE_INSTALL_CACHE", local + "/cache", token);
+        string output = try WorkflowHost.Path("DOCKPIPE_OUTPUT_ROOT", "", token);
+        try SystemTools.Directory(output, token);
+        string receipt = try WorkflowHost.Path("DOCKPIPE_STEP_OUTPUTS_FILE", output + "/bootstrap.env", token);
+        string mode = try WorkflowHost.Value("DOCKPIPE_INSTALL_MODE", "offline", token);
+        return WorkflowHost.Execute(installer, hosted.InstallerSha256, root,
+            [root, cache, mode, role, hosted.SdkSha256, receipt, lockFile, hosted.LockSha256], token);
+    }
+}

@@ -1,16 +1,56 @@
 name: package-r2bulk-release
-description: Build, qualify and explicitly publish the isolated R2 bulk workflow release.
+description: Qualify and sign the native workflow. Publishing requires explicit execution.
+platforms: [deb, macos, windows]
+vault: none
 docker_preflight: false
+vars:
+  R2BULK_RELEASE_ACTION: produce
+  R2BULK_RELEASE_EXECUTE: "false"
+  R2BULK_RELEASE_CHANNEL: ""
+control:
+  schema: 1
+  kind: host
+  inputs:
+    action: {type: string, env: R2BULK_RELEASE_ACTION}
+    execute: {type: bool, env: R2BULK_RELEASE_EXECUTE}
+    channel: {type: string, env: R2BULK_RELEASE_CHANNEL}
+  source: |
+    if (inputs.action == "publish") {
+        if (inputs.channel != "staging" && inputs.channel != "production")
+            return Result<void,string>.Failure("release.invalid_channel");
+        try steps.producer.Run("publish", inputs.channel, inputs.execute);
+    } else {
+        if (inputs.execute)
+            return Result<void,string>.Failure("release.invalid_execute");
+        if (inputs.action == "produce") {
+            try steps.producer.Run("produce", "", false);
+            try steps.producer.Run("publish", "", false);
+        } else {
+            if (inputs.action != "staging" && inputs.action != "production")
+                return Result<void,string>.Failure("release.invalid_action");
+            try steps.producer.Run("prepare", inputs.action, false);
+            try steps.producer.Run("qualify", inputs.action, false);
+            try steps.producer.Run("sign", inputs.action, false);
+            try steps.producer.Run("publish", inputs.action, false);
+        }
+    }
 steps:
-  - id: build
+  - id: producer
     kind: host
+    control:
+      parameters:
+        - {name: operation, type: string, env: RELEASE_OPERATION}
+        - {name: channel, type: string, env: RELEASE_CHANNEL}
+        - {name: execute, type: bool, env: RELEASE_EXECUTE}
     cwd: repo
-    cmd: python3 workflows/package/package-r2bulk-release/assets/scripts/release.py build
-  - id: qualify
-    kind: host
-    cwd: repo
-    cmd: python3 workflows/package/package-r2bulk-release/assets/scripts/release.py qualify
-  - id: publish
-    kind: host
-    cwd: repo
-    cmd: python3 workflows/package/package-r2bulk-release/assets/scripts/release.py publish
+    host_builtin: trusted_executable
+    executable:
+      path_env: R2BULK_PRODUCER_BIN
+      sha256_env: R2BULK_PRODUCER_SHA256
+      args: [workflow, producer]
+    vars:
+      PIPELANG_APPLICATION_STEPS: "33554432"
+      BASH_ENV: ""
+      ENV: ""
+      OPENSSL_CONF: ""
+      OPENSSL_MODULES: ""

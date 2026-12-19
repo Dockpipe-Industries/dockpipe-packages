@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Native;
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeLang.Processes;
+
+/// <summary>Use a fresh temporary project. The test never touches an installed consumer.</summary>
+public Class InstallerContract {
+    private static Result<void,string> Boundaries() {
+        if (!PublicRelease.Allowed("https://release-assets.githubusercontent.com/item?sig=value") ||
+            PublicRelease.Allowed("http://github.com/file") ||
+            PublicRelease.Allowed("https://github.com.attacker.invalid/file") ||
+            PublicRelease.Allowed("https://user@github.com/file") ||
+            PublicRelease.Allowed("https://github.com:8443/file") ||
+            PublicRelease.Allowed("https://github.com/file#fragment"))
+            return Result<void,string>.Failure("test.redirect_policy");
+        string prefix = "workflows/" + Contract.Name + "/";
+        string file = "-rw-r--r-- 0/0 8 2026-01-01 10:00:00 ";
+        string bsd = "-rw-r--r--  0 owner  group  8 Oct 29 21:28 ";
+        string windows = bsd + prefix + "config.yml\r\n";
+        string mac = bsd + prefix + "package.yml\n";
+        if (!Archive.ParseMembers(windows + mac, true).IsSuccess ||
+            Archive.ParseMembers(windows + bsd + prefix + "CONFIG.yml\n", true).IsSuccess ||
+            Archive.ParseMembers(bsd + prefix + "../escape\n", true).IsSuccess ||
+            Archive.ParseMembers("lrwxrwxrwx 0 owner group 0 Oct 29 21:28 " + prefix + "link\n", true).IsSuccess ||
+            Archive.ParseMembers("-rw------- 0 owner group 16777217 Oct 29 21:28 " + prefix + "payload\n", true).IsSuccess)
+            return Result<void,string>.Failure("test.bsd_member_policy");
+        string valid = file + prefix + "config.yml\n";
+        if (!Archive.Members(valid).IsSuccess || Archive.Members(valid + valid).IsSuccess ||
+            Archive.Members(file + prefix + "../escape\n").IsSuccess ||
+            Archive.Members(file + prefix + ".r2bulk-materialization.json\n").IsSuccess ||
+            Archive.Members(file + "/outside\n").IsSuccess ||
+            Archive.Members(file + prefix + "a\\b\n").IsSuccess ||
+            Archive.Members("lrwxrwxrwx 0/0 0 2026-01-01 10:00:00 " + prefix + "link\n").IsSuccess ||
+            Archive.Members("-rw------- 0/0 16777217 2026-01-01 10:00:00 " + prefix + "payload\n").IsSuccess)
+            return Result<void,string>.Failure("test.member_policy");
+        return Result<void,string>.Success();
+    }
+
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        try Boundaries();
+        if (args.Count != 4)
+            return Result<void,string>.Failure("test.expected_scratch_cache_sdk_lock");
+        var scratch = try SystemTools.Temporary(args.At(0), token);
+        string project = scratch.Path;
+        string candidate = args.At(3);
+        string digest = try PublicationDriver.Digest(candidate, token);
+        string config = project + "/dockpipe.config.json";
+        string store = "{\"kind\":\"store\",\"path\":\"" + Contract.Store + "\"}";
+        string declared = "{\"packages\":{\"sources\":[" + store + "]}}";
+        Array<string> verify = [project, args.At(1), "offline", "verify", args.At(2), "-", candidate, digest];
+        try Host.Write(config, "{\"packages\":{\"sources\":[]}}", token);
+        if (!Installer.Run(verify, token).IsFailure)
+            return Result<void,string>.Failure("test.undeclared_store");
+        try Host.Write(config, declared, token);
+        if (!Installer.Run([project, args.At(1), "offline", "verify", args.At(2), "-", candidate, args.At(2)], token).IsFailure)
+            return Result<void,string>.Failure("test.bad_lock_digest");
+        if (!Installer.Run([project, args.At(1), "offline", "verify", digest, "-", candidate, digest], token).IsFailure)
+            return Result<void,string>.Failure("test.bad_sdk_digest");
+        try Installer.Run(verify, token);
+        try Installer.Run(verify, token);
+        string root = project + "/" + Contract.Store + "/workflows/" + Contract.Name;
+        string receipt = root + "/.r2bulk-materialization.json";
+        string expected = try Host.Read(receipt, token);
+        try Host.Write(receipt, "{}", token);
+        if (!Installer.Run(verify, token).IsFailure)
+            return Result<void,string>.Failure("test.changed_receipt");
+        try Host.Write(receipt, expected, token);
+        try Host.Write(root + "/unexpected", "extra", token);
+        if (!Installer.Run(verify, token).IsFailure)
+            return Result<void,string>.Failure("test.extra_member");
+        var removed = Native.Call("unlink_regular", NativePacket(0, ByteBuffer.FromUtf8(root + "/unexpected")), 0, token);
+        if (!removed.IsSuccess)
+            return Result<void,string>.Failure("test.cleanup");
+        try Installer.Run(verify, token);
+        try Host.Write(root + "/bin/bulk" + SystemTools.Suffix(try SystemTools.Target(token)), "changed", token);
+        if (!Installer.Run(verify, token).IsFailure)
+            return Result<void,string>.Failure("test.changed_binary");
+        return Result<void,string>.Success();
+    }
+}

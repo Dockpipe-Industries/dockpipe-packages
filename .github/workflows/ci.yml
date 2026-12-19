@@ -33,7 +33,7 @@ jobs:
       - name: Install catalog test prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ripgrep
+          sudo apt-get install -y --no-install-recommends ripgrep jq openssl
       - name: Verify locked installation integrity
         run: python3 -m unittest discover -s tooling -p test_*.py
       - name: Install the locked Dockpipe version
@@ -42,12 +42,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tooling/fetch_sdk_release.py --output "$RUNNER_TEMP/sdk-inputs"
-      - name: Prepare the hash-locked bulk workflow test runtime
-        run: |
-          python3 -m venv "$RUNNER_TEMP/r2bulk-test-runtime"
-          "$RUNNER_TEMP/r2bulk-test-runtime/bin/python" -m pip install --require-hashes --no-deps -r packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk/requirements.lock
-          "$RUNNER_TEMP/r2bulk-test-runtime/bin/python" -m pip check
-          printf 'R2_BULK_PYTHON=%s\n' "$RUNNER_TEMP/r2bulk-test-runtime/bin/python" >> "$GITHUB_ENV"
+      - name: Verify native bulk tools and prepare the catalog suite
+        env:
+          DOCKPIPE_RELEASE_CHANNEL: ${{ (github.base_ref || github.ref_name) == 'master' && 'production' || 'staging' }}
+        run: bash workflows/package/package-r2bulk-release/assets/native/prepare.sh catalog
       - name: Build and test through Dockpipe
         env:
           DOCKPIPE_GLOBAL_ROOT: ${{ runner.temp }}/dockpipe-runtime

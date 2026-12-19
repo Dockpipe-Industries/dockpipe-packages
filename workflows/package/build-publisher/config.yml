@@ -1,0 +1,16 @@
+name: build-publisher
+description: Compile one PipeLang publication entry against independently pinned SDK and provider inputs.
+platforms: [deb, macos]
+vault: none
+docker_preflight: false
+steps:
+  - id: compile
+    kind: host
+    cwd: repo
+    host_builtin: trusted_executable
+    executable:
+      path_env: PUBLISHER_BUILD_BIN
+      sha256_env: PUBLISHER_BUILD_SHA256
+      args: []
+    vars:
+      PIPELANG_APPLICATION_STEPS: "33554432"

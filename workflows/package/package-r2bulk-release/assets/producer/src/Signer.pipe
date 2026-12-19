@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Native;
+import PipeLang.Packages;
+
+/// <summary>Sign a qualified inventory inside the selected 1Password environment.</summary>
+public Class Signer {
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        bool exportPublic = args.Count == 1 && args.At(0) == "public-key";
+        if (!exportPublic && args.Count != 2)
+            return Result<void,string>.Failure("sign.invalid_arguments");
+        var name = ByteBuffer.FromUtf8("R2BULK_SIGNING_KEY_PEM");
+        var key = Native.Call("p256_open_env", NativePacket(0, name), 1024, token);
+        if (key.IsCancelled)
+            return Result<void,string>.Cancelled("sign.cancelled");
+        if (key.IsFailure)
+            return Result<void,string>.Failure("sign.invalid_key");
+        if (exportPublic) {
+            var output = Native.Call("write_stdout", NativePacket(0, key.Value.bytes), 0, token);
+            if (output.IsCancelled)
+                return Result<void,string>.Cancelled("sign.cancelled");
+            if (!output.IsSuccess)
+                return Result<void,string>.Failure("sign.output_failed");
+            return Result<void,string>.Success();
+        }
+
+        string path = args.At(0);
+        string publicPath = args.At(1);
+        if (!PublicationDriver.Absolute(path) || !PublicationDriver.Absolute(publicPath) ||
+            try SystemTools.Size(publicPath, token) < 1 || try SystemTools.Size(path, token) < 1 ||
+            try SystemTools.Size(path + ".sig", token) != -1)
+            return Result<void,string>.Failure("sign.invalid_files");
+        if (try Host.Read(publicPath, token) != key.Value.bytes.DecodeUtf8())
+            return Result<void,string>.Failure("sign.wrong_key");
+        var data = try File.ReadBytes(path, 16384, token);
+        var signature = Native.Call("p256_sign_sha256", NativePacket(key.Value.scalar, data), 72, token);
+        if (signature.IsCancelled)
+            return Result<void,string>.Cancelled("sign.cancelled");
+        if (!signature.IsSuccess)
+            return Result<void,string>.Failure("sign.failed");
+        var scratch = try SystemTools.Temporary(WorkflowHost.Parent(path), token);
+        var result = Commit(scratch.Path + "/signature", path, signature.Value.bytes, token);
+        var cleanup = SystemTools.Release(scratch);
+        if (result.IsSuccess)
+            return cleanup;
+        return result;
+    }
+
+
+    private static Result<void,string> Commit(string staged, string path, ByteBuffer signature, CancellationToken token) {
+        try File.WriteBytesAtomic(staged, signature, 72, token);
+        return SystemTools.Promote(staged, path + ".sig", token);
+    }
+}

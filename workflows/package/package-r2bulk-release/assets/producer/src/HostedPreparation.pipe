@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+import PipeLang.Native;
+import PipeLang.Processes;
+
+public json(snake_case) Record RunnerLock {
+    public string Version;
+    public string Url;
+    public int SizeBytes;
+    public string Sha256;
+    public string Executable;
+    public int ExecutableSizeBytes;
+}
+
+/// <summary>Admit hosted inputs before starting an installer or writing runner outputs.</summary>
+public Class HostedPreparation {
+    public static Result<void,string> Export(string output, string settings, CancellationToken token) {
+        try Host.Write(output, settings, token);
+        if (try WorkflowHost.Value("GITHUB_ENV", "", token) == "")
+            return Result<void,string>.Success();
+        string file = try WorkflowHost.Path("GITHUB_ENV", "", token);
+        if (file == output)
+            return Result<void,string>.Failure("prepare.distinct_output_required");
+        string previous = "";
+        int size = try SystemTools.Size(file, token);
+        if (size > 1048576 || size < -1)
+            return Result<void,string>.Failure("prepare.invalid_environment_file");
+        if (size > 0) {
+            previous = try Host.Read(file, token);
+            if (!Publication.EndsWith(previous, "\n"))
+                previous = previous + "\n";
+        }
+        return Host.Write(file, previous + settings, token);
+    }
+
+    private static Result<void,string> Acquire(string root, string local, string remote,
+        string name, string work, int limit, CancellationToken token) {
+        if (local != "")
+            return SystemTools.Copy(local + "/" + name, work + "/" + name, limit, token);
+        return PublicRelease.Fetch(root, remote + name, work + "/" + name, limit, token);
+    }
+
+    private static Result<void,string> StageChannelCache(string root, string work, string origin,
+        ReleaseLock pin, CancellationToken token) {
+        string directory = work + "/cache/" + pin.ManifestSha256;
+        try SystemTools.NewDirectory(work + "/cache", token);
+        try SystemTools.NewDirectory(directory, token);
+        string manifest = "packages-store-manifest.json";
+        string archive = Contract.Tarball(pin.Version);
+        string first = try PublicRelease.Obtain(root, directory, work, manifest, origin + manifest,
+            pin.ManifestSha256, 1048576, false, token);
+        string second = try PublicRelease.Obtain(root, directory, work, archive, origin + archive,
+            pin.ArchiveSha256, 67108864, false, token);
+        return Result<void,string>.Success();
+    }
+
+    private static Result<string,string> Runner(string root, string work, bool offline, CancellationToken token) {
+        string location = root + "/workflows/publish/r2/";
+        var content = try File.ReadBytes(location + "runner.lock.json", 65536, token);
+        var runner = try RunnerLockJsonCodec.DecodeOwned(content, new JsonReadLimits {inputBytes = 65536}, true, token);
+        if (!string.StartsWith(runner.Url, "https://github.com/Dockpipe-Industries/dockpipe/releases/download/") ||
+            runner.Executable != "dockpipe" || runner.SizeBytes < 1 || runner.SizeBytes > 16777216 ||
+            runner.ExecutableSizeBytes < 1 || runner.ExecutableSizeBytes > 33554432 ||
+            !Format.Hash(runner.Sha256) || runner.Version != Producer.CliVersion)
+            return Result<string,string>.Failure("prepare.invalid_runner_lock");
+        string archive = work + "/cli.tar.gz";
+        if (offline)
+            try SystemTools.Copy(try WorkflowHost.Path("DOCKPIPE_BOOTSTRAP_ARCHIVE", "", token), archive, runner.SizeBytes, token);
+        else
+            try PublicRelease.Fetch(root, runner.Url, archive, runner.SizeBytes, token);
+        try SystemTools.Verify(archive, runner.Sha256, runner.SizeBytes, token);
+        if (try SystemTools.Size(archive, token) != runner.SizeBytes ||
+            try SystemTools.Tar(["-tzf", archive], token) != "dockpipe\n")
+            return Result<string,string>.Failure("prepare.runner_archive");
+        string extracted = try SystemTools.Tar(["-xzf", archive, "-C", work, "--no-same-owner",
+            "--no-same-permissions", "--", "dockpipe"], token);
+        string cli = work + "/dockpipe";
+        try SystemTools.Verify(cli, Producer.LinuxHash, runner.ExecutableSizeBytes, token);
+        if (try SystemTools.Size(cli, token) != runner.ExecutableSizeBytes)
+            return Result<string,string>.Failure("prepare.runner_size");
+        string permission = try ReleaseHost.Execute("chmod", ["700", cli], token);
+        if (try SystemTools.Run(cli, ["--version"], token) != runner.Version + "\n")
+            return Result<string,string>.Failure("prepare.runner_version");
+        var validation = Process.Run(cli, ["workflow", "validate", location + "pipelang.yml"], root, 60000, 65536, 65536, token);
+        if (validation.outcome == ProcessOutcome.Cancelled)
+            return Result<string,string>.Cancelled("prepare.cancelled");
+        if (validation.outcome != ProcessOutcome.Exited || validation.exitCode != 0 || validation.cleanupError != 0 ||
+            validation.stderrTruncated || validation.stdoutTruncated)
+            return Result<string,string>.Failure("prepare.incompatible_runner");
+        return Result<string,string>.Success("DOCKPIPE_BIN=" + cli + "\n");
+    }
+
+    public static Result<void,string> Run(string role, CancellationToken token) {
+        if (try SystemTools.Target(token) != "linux-x64" || (role != "runtime" && role != "store" && role != "catalog"))
+            return Result<void,string>.Failure("prepare.invalid_role_or_host");
+        string channel = try WorkflowHost.Value("DOCKPIPE_RELEASE_CHANNEL", "", token);
+        if (channel != "stable" && channel != "production" && channel != "staging")
+            return Result<void,string>.Failure("prepare.invalid_channel");
+        string root = try WorkflowHost.Path("DOCKPIPE_STEP_CWD", "", token);
+        string pins = root + "/" + Bootstrap.Pins;
+        string lockPath = pins + "/linux-x64.lock.json";
+        if (role == "runtime")
+            lockPath = root + "/release/r2bulk.lock.json";
+        string inputs = pins + "/linux-x64.inputs.json";
+        string inputHash = try PublicationDriver.Digest(inputs, token);
+        var bytes = try File.ReadBytes(inputs, 65536, token);
+        var hosted = try HostedInputsJsonCodec.DecodeOwned(bytes, new JsonReadLimits {inputBytes = 65536}, true, token);
+        if (hosted.Schema != 1 || hosted.Target != "linux-x64" || hosted.Version != Bootstrap.Version ||
+            !Format.Hash(hosted.SdkSha256))
+            return Result<void,string>.Failure("prepare.invalid_inputs");
+        try SystemTools.Verify(lockPath, hosted.LockSha256, 65536, token);
+        var pin = try Contract.Read(lockPath, token);
+        if (pin.Version != Bootstrap.Version || pin.Schema != 2)
+            return Result<void,string>.Failure("prepare.invalid_lock");
+
+        string temp = try WorkflowHost.Path("RUNNER_TEMP", "/tmp", token);
+        var directory = Native.Call("unique_directory", NativePacket(0, ByteBuffer.FromUtf8(temp)), 4096, token);
+        if (directory.IsCancelled)
+            return Result<void,string>.Cancelled("prepare.cancelled");
+        if (!directory.IsSuccess)
+            return Result<void,string>.Failure("prepare.scratch");
+        string work = directory.Value.bytes.DecodeUtf8();
+        string origin = Contract.Base(pin.Version, hosted.Target);
+        if (channel == "staging")
+            origin = string.Utf8Slice(origin, 0, string.Utf8Length(origin) - 1) + "-staging/";
+        string local = "";
+        if (try WorkflowHost.Value("R2_BULK_INPUTS_DIR", "", token) != "")
+            local = try WorkflowHost.Path("R2_BULK_INPUTS_DIR", "", token);
+        string installer = work + "/r2bulk-installer";
+        try Acquire(root, local, origin, "r2bulk-installer", work, 16777216, token);
+        try Acquire(root, local, origin, "SHA256SUMS", work, 16384, token);
+        try Acquire(root, local, origin, "SHA256SUMS.sig", work, 72, token);
+        try SystemTools.Verify(installer, hosted.InstallerSha256, 16777216, token);
+        string sums = work + "/SHA256SUMS";
+        if (role == "catalog") {
+            try Acquire(root, local, origin, "r2bulk-tests", work, 16777216, token);
+            try SystemTools.Verify(work + "/r2bulk-tests", hosted.SuiteSha256, 16777216, token);
+            try Bootstrap.Verify([pins, channel, sums, installer, lockPath, work + "/r2bulk-tests"], token);
+        } else {
+            try Bootstrap.Verify([pins, channel, sums, installer, lockPath], token);
+        }
+        try SystemTools.Verify(inputs, inputHash, 65536, token);
+        string permission = try ReleaseHost.Execute("chmod", ["700", installer], token);
+        string mode = "offline";
+        string cache = work + "/cache";
+        if (local != "")
+            cache = try WorkflowHost.Path("DOCKPIPE_INSTALL_CACHE", "", token);
+        else if (channel == "staging")
+            try StageChannelCache(root, work, origin, pin, token);
+        else
+            mode = "online";
+        string settings = "";
+        if (role == "runtime")
+            settings = try Runner(root, work, local != "", token);
+        string artifacts = try WorkflowHost.Path("DOCKPIPE_OUTPUT_ROOT", "", token);
+        try SystemTools.Directory(artifacts, token);
+        string output = try WorkflowHost.Path("DOCKPIPE_STEP_OUTPUTS_FILE", artifacts + "/prepared.env", token);
+        if (role == "catalog")
+            return CatalogPreparation.Run(root, work, cache, mode, lockPath, hosted, output, token);
+        string verified = try SystemTools.Run(installer, [root, cache, mode, role, hosted.SdkSha256,
+            work + "/verified.env", lockPath, hosted.LockSha256], token);
+        settings = settings + "DOCKPIPE_INSTALLER_BIN=" + installer + "\nDOCKPIPE_INSTALLER_SHA256=" +
+            hosted.InstallerSha256 + "\nDOCKPIPE_INSTALL_LOCK=" + lockPath + "\nDOCKPIPE_INSTALL_LOCK_SHA256=" +
+            hosted.LockSha256 + "\nDOCKPIPE_INSTALL_MODE=offline\nDOCKPIPE_INSTALL_CACHE=" + cache +
+            "\nPIPELANG_SDK_MANIFEST_SHA256=" + hosted.SdkSha256 + "\n";
+        return HostedPreparation.Export(output, settings, token);
+    }
+}

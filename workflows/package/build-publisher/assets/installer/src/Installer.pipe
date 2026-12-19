@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeLang.Processes;
+
+/// <summary>Verify a release independently of the publisher and its cloud credentials.</summary>
+public Class Installer {
+    private static Result<void,string> Install(Array<string> args, ReleaseLock pin,
+        string cache, string workflows, string scratch, string downloads, CancellationToken token) {
+        bool offline = args.At(2) == "offline";
+        string manifest = try PublicRelease.Obtain(args.At(0), cache, downloads, "packages-store-manifest.json",
+            pin.ManifestUrl, pin.ManifestSha256, 1048576, offline, token);
+        var bytes = try File.ReadBytes(manifest, 1048576, token);
+        var limits = new JsonReadLimits { inputBytes = 1048576 };
+        var document = try ReleaseManifestJsonCodec.DecodeOwned(bytes, limits, true, token);
+        if (document.Schema != 1 || document.Packages.Workflows.Count != 1)
+            return Result<void,string>.Failure("install.unexpected_catalog");
+        var item = document.Packages.Workflows.At(0);
+        if (item.Name != pin.Package || item.Version != pin.Version || item.Sha256 != pin.ArchiveSha256 ||
+            item.Tarball != Contract.Tarball(pin.Version))
+            return Result<void,string>.Failure("install.manifest_mismatch");
+        string target = "";
+        if (pin.Schema == 2)
+            target = try SystemTools.Target(token);
+        string path = try PublicRelease.Obtain(args.At(0), cache, downloads, item.Tarball, Contract.Base(pin.Version, target) + item.Tarball,
+            pin.ArchiveSha256, 67108864, offline, token);
+        string staged = try Archive.Expand(path, scratch, pin, token);
+        string exports = try Toolchain.Check(staged, pin, args.At(4), args.At(3), args.At(0), token);
+        try Archive.Install(staged, workflows, token);
+        if (pin.Schema == 2) {
+            string confirmed = try Toolchain.Check(workflows + "/" + Contract.Name, pin,
+                args.At(4), args.At(3), args.At(0), token);
+            if (confirmed != exports)
+                return Result<void,string>.Failure("install.changed_after_install");
+            if (exports != "")
+                try Host.Write(args.At(5), exports, token);
+        }
+        return Result<void,string>.Success();
+    }
+
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count == 4 && args.At(0) == "pack")
+            return Bundle.Pack(args.At(1), args.At(2), args.At(3), token);
+        if ((args.Count != 6 && args.Count != 8) || (args.At(2) != "online" && args.At(2) != "offline") ||
+            (args.At(3) != "verify" && args.At(3) != "runtime" && args.At(3) != "store"))
+            return Result<void,string>.Failure("install.invalid_arguments");
+        string project = args.At(0);
+        string lockFile = project + "/release/r2bulk.lock.json";
+        if (args.Count == 8) {
+            lockFile = args.At(6);
+            try SystemTools.Verify(lockFile, args.At(7), 65536, token);
+        }
+        var pin = try Contract.Read(lockFile, token);
+        if (args.Count == 8)
+            try PublicationDriver.Verify(lockFile, args.At(7), token);
+        if (args.At(3) != "verify" && pin.Schema != 2)
+            return Result<void,string>.Failure("install.native_release_required");
+        try Contract.CheckProject(project, token);
+        string cache = args.At(1) + "/" + pin.ManifestSha256;
+        string workflows = project + "/" + Contract.Store + "/workflows";
+        try SystemTools.Directory(workflows, token);
+        try SystemTools.Directory(cache, token);
+        var scratch = try SystemTools.Temporary(workflows, token);
+        var downloads = SystemTools.Temporary(cache, token);
+        var result = Result<void,string>.Failure("install.cache_scratch");
+        if (downloads.IsSuccess) {
+            result = Install(args, pin, cache, workflows, scratch.Path, downloads.Value.Path, token);
+            var cleanup = SystemTools.Release(downloads.Value);
+            if (result.IsSuccess)
+                result = cleanup;
+        }
+        if (downloads.IsCancelled)
+            result = Result<void,string>.Cancelled("install.cancelled");
+        var cleaned = SystemTools.Release(scratch);
+        if (result.IsSuccess)
+            return cleaned;
+        return result;
+    }
+}

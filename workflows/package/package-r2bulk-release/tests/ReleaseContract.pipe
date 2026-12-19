@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeLang.Processes;
+import PipeLang.Native;
+
+
+/// <summary>Use a verified local dry run and a fresh scratch directory. Never contact a provider.</summary>
+public Class ReleaseContract {
+    private static Result<void,string> Decisions(string revision, CancellationToken token) {
+        if (!Distribution.Absent(1, "HTTP/2.0 404 Not Found\n") ||
+            Distribution.Absent(0, "HTTP/2.0 404 Not Found\n") || Distribution.Absent(1, "") ||
+            Distribution.Absent(1, "HTTP/2.0 401 Unauthorized\nHTTP/2.0 404 Not Found\n") ||
+            Distribution.Absent(1, "HTTP/2.0 4040 Bad\n"))
+            return Result<void,string>.Failure("test.absence");
+        string commit = "{\"object\":{\"type\":\"commit\",\"sha\":\"" + revision + "\"}}";
+        string annotated = "{\"object\":{\"type\":\"tag\",\"sha\":\"" + revision + "\"}}";
+        if (try Distribution.Next(commit, revision, token) != "" ||
+            try Distribution.Next(annotated, revision, token) != "repos/" + Producer.Repository + "/git/tags/" + revision ||
+            !Distribution.Next(commit, "different", token).IsFailure ||
+            !Distribution.Next("{\"object\":{\"type\":\"tag\",\"sha\":\"../\"}}", revision, token).IsFailure)
+            return Result<void,string>.Failure("test.tag");
+        if (!Qualification.Suite("PASS first\nPASS first\n").IsFailure ||
+            !Qualification.Suite("SKIP case\n").IsFailure ||
+            !Qualification.Phases("", "skipped", token).IsFailure)
+            return Result<void,string>.Failure("test.qualification");
+        string prefix = "workflows/" + Contract.Name + "/";
+        if (!Archive.Members("-rw-r--r-- 0/0 8 2026-01-01 10:00:00 " + prefix + "../escape\n").IsFailure ||
+            !Archive.Members("lrwxrwxrwx 0/0 0 2026-01-01 10:00:00 " + prefix + "link\n").IsFailure)
+            return Result<void,string>.Failure("test.archive");
+        return Result<void,string>.Success();
+    }
+
+    private static Result<void,string> RejectCatalogCases(string project, string manifest, ReleaseLock original,
+        string sdk, CancellationToken token) {
+        string file = project + "/manifest";
+        try Host.Write(file, manifest, token);
+        string hash = try PublicationDriver.Digest(file, token);
+        string cache = project + "/" + hash;
+        try SystemTools.NewDirectory(cache, token);
+        try SystemTools.Promote(file, cache + "/packages-store-manifest.json", token);
+        string lockPath = project + "/lock.json";
+        var pin = ReleaseLock(2, Contract.Name, Producer.Version, original.ManifestUrl, hash, original.ArchiveSha256,
+            original.RequirementsLockSha256, original.ToolsLockSha256);
+        var encoded = try ReleaseLockJsonCodec.EncodeOwned(pin, 65536, false, token);
+        try File.WriteBytesAtomic(lockPath, encoded, 65536, token);
+        string digest = try PublicationDriver.Digest(lockPath, token);
+        var installation = Installer.Run([project, project, "offline", "verify", sdk, "-", lockPath, digest], token);
+        if (!installation.IsFailure)
+            return Result<void,string>.Failure("test.accepted_catalog");
+        if (installation.Error != "install.manifest_mismatch" && installation.Error != "install.unexpected_catalog" &&
+            string.Utf8IndexOf(installation.Error, "unknown", 0) < 0)
+            return Result<void,string>.Failure("test.wrong_catalog_error " + installation.Error);
+        return Result<void,string>.Success();
+    }
+
+    private static Result<void,string> CatalogCases(Producer job, string scratch, CancellationToken token) {
+        try SystemTools.Copy(job.root + "/dockpipe.config.json", scratch + "/dockpipe.config.json", 1048576, token);
+        var pin = try Contract.Read(job.assets + "/" + job.target + ".lock.json", token);
+        var bytes = try File.ReadBytes(job.assets + "/" + job.target + ".inputs.json", 65536, token);
+        var inputs = try HostedInputsJsonCodec.DecodeOwned(bytes, new JsonReadLimits { inputBytes = 65536 }, true, token);
+        string start = "{\"schema\":1,\"packages\":{\"workflows\":[";
+        string entry = "{\"name\":\"" + Contract.Name + "\",\"sha256\":\"" + pin.ArchiveSha256 + "\",\"version\":\"";
+        string valid = entry + Producer.Version + "\",\"tarball\":\"" + Contract.Tarball(Producer.Version) + "\"}";
+        try RejectCatalogCases(scratch, start + valid + "," + valid + "]}}", pin, inputs.SdkSha256, token);
+        try RejectCatalogCases(scratch, start + valid + "],\"resolvers\":[]}}", pin, inputs.SdkSha256, token);
+        try RejectCatalogCases(scratch, start + entry + "0.1.1\",\"tarball\":\"" + Contract.Tarball(Producer.Version) +
+            "\"}]}}", pin, inputs.SdkSha256, token);
+        return RejectCatalogCases(scratch, start + entry + Producer.Version + "\",\"tarball\":\"../bad\"}]}}", pin, inputs.SdkSha256, token);
+    }
+
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count != 9 || args.At(0) != "publish" || args.At(7) != "false")
+            return Result<void,string>.Failure("test.invalid_arguments");
+        try Producer.Run(args, token);
+        var job = new Producer(args, try SystemTools.Target(token));
+        string scratch = args.At(8);
+        try SystemTools.NewDirectory(scratch, token);
+        try Decisions(job.revision, token);
+        try CatalogCases(job, scratch, token);
+        Array<string> invalid = ["publish", job.root, job.revision, job.output, job.cli, job.publicKey, job.keyHash, "yes", "-"];
+        if (!Producer.Run(invalid, token).IsFailure)
+            return Result<void,string>.Failure("test.invalid_flag");
+        string assets = scratch + "/assets";
+        try SystemTools.NewDirectory(assets, token);
+        foreach (string name in Evidence.Names(job))
+            try SystemTools.Copy(job.assets + "/" + name, assets + "/" + name, 67108864, token);
+        job.assets = assets;
+        try Evidence.Verify(job, token);
+        job.revision = "wrong";
+        if (!Evidence.Verify(job, token).IsFailure)
+            return Result<void,string>.Failure("test.wrong_source");
+        job.revision = args.At(2);
+        try Host.Write(assets + "/extra", "extra", token);
+        if (!Evidence.Verify(job, token).IsFailure)
+            return Result<void,string>.Failure("test.extra_file");
+        try SystemTools.Promote(assets + "/extra", scratch + "/extra", token);
+        string archive = assets + "/" + Contract.Tarball(Producer.Version);
+        try SystemTools.Promote(archive, scratch + "/archive", token);
+        if (!Evidence.Verify(job, token).IsFailure)
+            return Result<void,string>.Failure("test.missing_file");
+        try Host.Write(archive, "modified", token);
+        if (!Evidence.Verify(job, token).IsFailure)
+            return Result<void,string>.Failure("test.modified_file");
+        try SystemTools.Promote(archive, scratch + "/modified", token);
+        try SystemTools.Promote(scratch + "/archive", archive, token);
+        try Evidence.Verify(job, token);
+        try Host.Write(assets + "/SHA256SUMS.sig", "invalid", token);
+        if (!Evidence.Verify(job, token).IsFailure)
+            return Result<void,string>.Failure("test.signature");
+        return Result<void,string>.Success();
+    }
+}
