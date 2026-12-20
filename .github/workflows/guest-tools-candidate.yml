@@ -46,12 +46,8 @@ jobs:
         run: |
           python -B -m unittest discover -s packages/vm/guest-tools/tests -p 'test_candidate*.py'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - if: github.event_name == 'pull_request'
-        uses: Dockpipe-Industries/dockpipe/.github/actions/locked-cli@f4dd4073440988b53fa8971c44c3adc461f00adb
-      - name: Install the locked public CLI for the release producer
-        if: github.event_name == 'push'
-        shell: pwsh
-        run: python -B tooling/bootstrap_dockpipe.py --output "$env:RUNNER_TEMP/dockpipe"
+      - if: (github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/dev'))
+        uses: Dockpipe-Industries/dockpipe/.github/actions/locked-cli@713a234d6aeb70f39280a7aad7c8d6008c55d990
       - name: Acquire exact locked inputs and qualify native Windows delivery
         shell: pwsh
         env:
