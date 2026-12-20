@@ -54,9 +54,37 @@ jobs:
         run: |
           set -euo pipefail
           verifier=$(mktemp "$RUNNER_TEMP/r2bulk-verifier.XXXXXXXX")
-          curl --disable --fail --silent --show-error --location --max-redirs 3 \
-            --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 16777216 \
-            --output "$verifier" -- "${VERIFIER_URL:?Set R2BULK_VERIFIER_URL to the independent Linux x64 verifier}"
+          if [[ "$DOCKPIPE_RELEASE_CHANNEL" == staging ]]; then
+            version=0.2.2
+            origin="https://packages.staging.dockpipe.com/packages/candidates/dockpipe.cloudflare.r2bulk-v$version-linux-x64-staging"
+            lock="release/r2bulk-candidates/$version/linux-x64.lock.json"
+            manifest=$(jq -er --arg version "$version" '
+              select(.version == $version and .package == "dockpipe.cloudflare.r2bulk")
+              | .manifest_sha256 | select(test("^[a-f0-9]{64}$"))' "$lock")
+            inputs=$(mktemp -d "$RUNNER_TEMP/r2bulk-inputs.XXXXXXXX")
+            cache="$inputs/cache/$manifest"
+            mkdir -p "$cache"
+
+            fetch() {
+              curl --disable --fail --silent --show-error --proto '=https' \
+                --max-time 120 --max-filesize "$3" --output "$2" -- "$origin/$1"
+            }
+
+            fetch r2bulk-verifier "$verifier" 16777216
+            fetch SHA256SUMS "$inputs/SHA256SUMS" 16384
+            fetch SHA256SUMS.sig "$inputs/SHA256SUMS.sig" 72
+            fetch r2bulk-installer "$inputs/r2bulk-installer" 16777216
+            fetch r2bulk-tests "$inputs/r2bulk-tests" 16777216
+            archive="dockpipe-workflow-dockpipe.cloudflare.r2bulk-$version.tar.gz"
+            fetch packages-store-manifest.json "$cache/packages-store-manifest.json" 1048576
+            fetch "$archive" "$cache/$archive" 67108864
+            export R2_BULK_INPUTS_DIR="$inputs"
+            export DOCKPIPE_INSTALL_CACHE="$inputs/cache"
+          else
+            curl --disable --fail --silent --show-error --location --max-redirs 3 \
+              --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 16777216 \
+              --output "$verifier" -- "${VERIFIER_URL:?Set R2BULK_VERIFIER_URL to the independent Linux x64 verifier}"
+          fi
           echo "$R2BULK_VERIFIER_SHA256  $verifier" | sha256sum --check
           chmod 700 "$verifier"
           export R2BULK_VERIFIER_BIN="$verifier"

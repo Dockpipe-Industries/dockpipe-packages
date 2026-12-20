@@ -17,7 +17,7 @@ identify individual tested archives. Both consumers must use the same bytes
 per target. Supply the matching cache, lock and independently reviewed lock
 digest. Keep the archive with the lock. Repacking can change its digest,
 even with unchanged binaries. The separate installer digest and SDK pin
-remain required. These candidate locks have no published release assets.
+remain required. The locks retain their original GitHub release identity.
 The current release and its clean-checkout and provenance requirements remain
 separate. The local workflow cannot promote the catalog or write to GitHub.
 
@@ -52,8 +52,12 @@ Set `DOCKPIPE_RELEASE_CHANNEL` before preparation and native installation.
 `-staging`. `production` and Dockpipe's `stable` select `production-public.pem`
 and the original target tag. Keep both distinct public keys under
 `release/r2bulk-candidates/0.2.2/` identical across the two repositories.
-Staging fills a new digest-checked cache from its own tag and installs
-offline using the same immutable lock. Neither channel retries another key.
+For staging catalog CI, the runner fetches the Linux x64 verifier, installer,
+tests, checksum inventory, signature, store manifest and package archive from
+`https://packages.staging.dockpipe.com/packages/candidates/dockpipe.cloudflare.r2bulk-v0.2.2-linux-x64-staging/`.
+The workflow pins the verifier independently and supplies the downloaded files
+to its offline mode. The installer verifies the original signed lock and cache
+without contacting GitHub Releases. Neither channel retries another key.
 The installer must have its signed `SHA256SUMS` and `SHA256SUMS.sig`
 beside it. For offline preparation point `R2_BULK_INPUTS_DIR` at the
 signed release assets and supply the matching digest-addressed cache.
@@ -61,8 +65,7 @@ Supply the target lock and digest for direct execution. The target's
 signed inputs and lock must match the checkout before the installer runs.
 The installer enforces that lock's manifest and archive digests and
 verifies the SDK and native tools. No credentials or key downloads are
-needed for signature verification. Keep the two standalone copies of
-`verify.sh` and `stage-cache.sh` byte-identical under the pins directory.
+needed for signature verification.
 
 The local catalog job uses [prepare-catalog.yml](prepare-catalog.yml) before package
 discovery. It verifies the selected lock, installer, uploader and suite
