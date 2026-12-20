@@ -70,9 +70,7 @@ def require_public_cli_candidate(source):
             or type(entry.get('executable_size_bytes')) is not int
             or not 0 < entry['executable_size_bytes'] <= 64 << 20):
         raise ValueError('Windows CLI acquisition requires its exact owning public archive hash and sizes')
-    # The shared bootstrap remains responsible for actual public transfer,
-    # archive/executable integrity and native version execution. This early guard
-    # prevents expensive Qt acquisition with the knowingly incompatible old pin.
+    # Both workflow paths must supply the exact executable pinned by the consumer.
     return entry
 
 
@@ -86,7 +84,7 @@ def main():
     if not source.is_absolute() or not work.is_absolute() or work.exists():
         raise ValueError('Select an explicit source and fresh native workspace')
     build_candidate.hosted_identity(os.environ)
-    require_public_cli_candidate(source)
+    entry = require_public_cli_candidate(source)
     work.mkdir(parents=True)
     component = source / build_candidate.COMPONENT
     lock = json.loads((component / 'tooling/toolchain.lock.json').read_bytes())
@@ -105,12 +103,8 @@ def main():
     qt = work / 'Qt'
     subprocess.run([str(python), '-B', str(component / 'tooling/install_toolchain.py'),
                     '--archives', str(archives), '--output', str(qt)], check=True, timeout=600)
-    subprocess.run([str(python), '-B', str(source / 'tooling/bootstrap_dockpipe.py'),
-                    '--output', str(work / 'cli')], check=True, timeout=180)
-    binary = work / 'cli/dockpipe.exe'
-    # bootstrap_dockpipe independently verifies the locked public archive,
-    # executable size and native version before this executable digest is used.
-    cli_sha = build_candidate.candidate.digest(binary.read_bytes())
+    binary = Path(os.environ["DOCKPIPE_BIN"])
+    cli_sha = entry["executable_sha256"]
     git = shutil.which('git.exe')
     if not git:
         raise ValueError('Native Git executable is required to admit actual source bytes')

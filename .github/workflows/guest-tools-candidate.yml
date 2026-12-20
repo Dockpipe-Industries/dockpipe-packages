@@ -46,6 +46,12 @@ jobs:
         run: |
           python -B -m unittest discover -s packages/vm/guest-tools/tests -p 'test_candidate*.py'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - if: github.event_name == 'pull_request'
+        uses: Dockpipe-Industries/dockpipe/.github/actions/locked-cli@f4dd4073440988b53fa8971c44c3adc461f00adb
+      - name: Install the locked public CLI for the release producer
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: python -B tooling/bootstrap_dockpipe.py --output "$env:RUNNER_TEMP/dockpipe"
       - name: Acquire exact locked inputs and qualify native Windows delivery
         shell: pwsh
         env:
@@ -57,6 +63,7 @@ jobs:
           python -B packages/vm/guest-tools/tooling/candidate_ci.py --source "$env:GITHUB_WORKSPACE" --work "$env:RUNNER_TEMP/guest-tools-native"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
         with:
           name: guest-tools-native-candidate
           path: ${{ runner.temp }}/guest-tools-native/candidate/prepared/

@@ -208,8 +208,10 @@ Python 3.13.7 is selected explicitly. The setup-python action is pinned to offic
 `83679a892e2d95755f2dac6acb0bfd1e9ac5d548`; other action pins reuse the owning
 core's reviewed candidate lane pins.
 
-The workflow acquires Dockpipe through the owning `dockpipe.lock.json` and
-`tooling/bootstrap_dockpipe.py`. The guard accepts CLI candidates with numeric
+Pull requests reproduce the locked CLI from its public source. The dev producer
+uses `tooling/bootstrap_dockpipe.py` to verify the official release archive. Both
+paths check the version and the emitter checks the executable SHA-256 against
+`dockpipe.lock.json`. Only dev retains the prepared candidate. The guard accepts CLI candidates with numeric
 base 0.6.26 or newer and their exact full-source candidate identities. It also
 accepts the reviewed version 0.6.33 release
 `v0.6.33-staging.40247668385.1.b107ea64782c`, mapped explicitly to source
@@ -218,7 +220,7 @@ Windows environment repair `f01897a4ce7eb8cf6d6d4141490264555a0844ef` and
 allocation fix `0684173fb7b304fed1d8d5d884aef921784cd90d`. Other staging
 release identities require review; numeric version alone does not admit them.
 The exact official Windows archive URL, checksum and bounded sizes remain
-required. The shared bootstrap verifies actual downloaded bytes and the native
+required. The release bootstrap verifies actual downloaded bytes and the native
 CLI version before building. Guard acceptance does not replace the hosted
 native build and qualification. Historical 0.6.0/0.6.25 candidate bases and the
 old stable pin remain rejected. No task-local CLI, sibling source build,
