@@ -84,7 +84,7 @@ def main():
     if not source.is_absolute() or not work.is_absolute() or work.exists():
         raise ValueError('Select an explicit source and fresh native workspace')
     build_candidate.hosted_identity(os.environ)
-    entry = require_public_cli_candidate(source)
+    cli_entry = require_public_cli_candidate(source)
     work.mkdir(parents=True)
     component = source / build_candidate.COMPONENT
     lock = json.loads((component / 'tooling/toolchain.lock.json').read_bytes())
@@ -104,7 +104,7 @@ def main():
     subprocess.run([str(python), '-B', str(component / 'tooling/install_toolchain.py'),
                     '--archives', str(archives), '--output', str(qt)], check=True, timeout=600)
     binary = Path(os.environ["DOCKPIPE_BIN"])
-    cli_sha = entry["executable_sha256"]
+    cli_sha = cli_entry["executable_sha256"]
     git = shutil.which('git.exe')
     if not git:
         raise ValueError('Native Git executable is required to admit actual source bytes')
