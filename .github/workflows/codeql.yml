@@ -31,12 +31,14 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v7
+      - if: matrix.language == 'go' && github.event_name == 'pull_request'
+        uses: Dockpipe-Industries/dockpipe/.github/actions/locked-cli@f4dd4073440988b53fa8971c44c3adc461f00adb
       - uses: actions/setup-go@v7
         if: matrix.language == 'go'
         with:
           go-version: '1.26.10'
       - name: Install the locked Dockpipe version
-        if: matrix.language == 'go'
+        if: matrix.language == 'go' && github.event_name != 'pull_request'
         run: python3 tooling/bootstrap_dockpipe.py --output "$RUNNER_TEMP/dockpipe"
       - name: Fetch the pinned public Dockpipe SDK
         if: matrix.language == 'go'

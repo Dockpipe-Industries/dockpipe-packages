@@ -27,6 +27,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - if: github.event_name == 'pull_request'
+        uses: Dockpipe-Industries/dockpipe/.github/actions/locked-cli@f4dd4073440988b53fa8971c44c3adc461f00adb
       - uses: actions/setup-go@v7
         with:
           go-version: '1.26.10'
@@ -37,6 +39,7 @@ jobs:
       - name: Verify locked installation integrity
         run: python3 -m unittest discover -s tooling -p test_*.py
       - name: Install the locked Dockpipe version
+        if: github.event_name != 'pull_request'
         run: python3 tooling/bootstrap_dockpipe.py --output "$RUNNER_TEMP/dockpipe"
       - name: Fetch the pinned Dockpipe SDK
         env:
@@ -72,6 +75,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
+      - if: github.event_name == 'pull_request'
+        uses: Dockpipe-Industries/dockpipe/.github/actions/locked-cli@f4dd4073440988b53fa8971c44c3adc461f00adb
       - uses: actions/setup-go@v7
         with:
           go-version: '1.26.10'
@@ -81,6 +86,7 @@ jobs:
       - name: Verify locked installation integrity
         run: python -m unittest discover -s tooling -p test_*.py
       - name: Install the official checksum-verified Dockpipe release
+        if: github.event_name != 'pull_request'
         shell: pwsh
         run: python tooling/bootstrap_dockpipe.py --output "$env:RUNNER_TEMP/dockpipe"
       - name: Fetch the pinned Dockpipe SDK
