@@ -37,7 +37,7 @@ class MacLaneTest(unittest.TestCase):
         path = self.fixture.save_lock(document)
         actual, profile = native_store.load_lock(path, 'darwin-arm64')
         self.assertEqual(actual['accepted_platforms'], ['darwin-arm64'])
-        self.assertEqual(profile['native_inputs']['compiler']['version'], '17.0.0.17000603')
+        self.assertEqual(profile['native_inputs']['compiler']['version'], '21.0.0.21000101')
         for change in ('missing-recipe', 'mixed-input', 'wrong-baseline'):
             invalid = copy.deepcopy(document)
             candidate = invalid['profiles']['darwin-arm64']
@@ -65,7 +65,7 @@ class MacLaneTest(unittest.TestCase):
     def test_native_ci_uses_os_framework_reader_and_job_local_xcode_selection(self):
         workflow = (ROOT / '.github/workflows/native-store-candidate.yml').read_text()
         self.assertIn("if: matrix.platform != 'darwin-arm64'", workflow)
-        self.assertIn('DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer', workflow)
+        self.assertIn('DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer', workflow)
         self.assertNotIn('xcode-select', workflow)
         self.assertNotIn('native-extractor-darwin-arm64.lock.txt', workflow)
         example = json.loads((ROOT / 'release/native-store.lock.example.json').read_text())

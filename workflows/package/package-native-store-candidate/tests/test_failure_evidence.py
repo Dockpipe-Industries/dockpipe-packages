@@ -16,7 +16,7 @@ class FailureEvidenceTests(unittest.TestCase):
         ]
         self.assertEqual(len(uploads), 1)
         upload = uploads[0]
-        self.assertEqual(upload['if'], 'always()')
+        self.assertEqual(upload['if'], "always() && github.event_name != 'pull_request'")
         self.assertEqual(upload['with']['if-no-files-found'], 'error')
         self.assertIn('native', workflow['jobs']['publish']['needs'])
         self.assertNotIn('always()', workflow['jobs']['publish']['if'])

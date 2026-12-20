@@ -276,7 +276,7 @@ class NativeInputsTest(unittest.TestCase):
             return original_read_bytes(path)
         self.enterContext(patch.object(Path, 'read_bytes', read_fixture))
         recipe = self.recipes['windows-amd64']
-        receipt = {'schema':1,'compiler_id':'MSVC','compiler_version':'19.52.37029.0',
+        receipt = {'schema':1,'compiler_id':'MSVC','compiler_version':'19.52.37032.0',
                    'windows_sdk_version':'10.0.26100.0',
                    'acquisition_sha256':recipe['compiler']['acquisition_sha256'],
                    'acquisition_mode':'hosted-exact', 'installation':str(installation),
@@ -302,7 +302,7 @@ class NativeInputsTest(unittest.TestCase):
                        'DOCKPIPE_NATIVE_MSVC_RECEIPT':str(path), 'INCLUDE':'declared include',
                        'LIB':'declared library', 'GH_TOKEN':'must not reach compiler'}
         with patch.object(native_inputs.subprocess, 'run', return_value=SimpleNamespace(
-                stdout='Compiler Version 19.52.37029 for x64',stderr='')):
+                stdout='Compiler Version 19.52.37032 for x64',stderr='')):
             result = native_inputs.compiler_environment(recipe, self.root / 'tools', environment)
         original_acquisition = receipt['acquisition_sha256']
         descriptor_bytes = (Path(__file__).resolve().parents[4] /
@@ -370,10 +370,10 @@ class NativeInputsTest(unittest.TestCase):
         files = {path.name for path in (source / 'release/native-compiler').iterdir()}
         self.assertEqual(files, {'windows-hosted-19.52.json'})
         descriptor = json.loads((source / 'release/native-compiler/windows-hosted-19.52.json').read_bytes())
-        self.assertEqual(descriptor['display_sdk']['source_sha'], '5f127e3732d7c367fcff891aa7aa9bc6b3e2fb3b')
+        self.assertEqual(descriptor['display_sdk']['source_sha'], '20519c1b87c252b5259589c3d58c3ebf1d708ee0')
         self.assertEqual(descriptor['display_sdk']['compiler_version'], descriptor['compiler_version'])
         self.assertEqual(descriptor['compiler_payload']['compiler_sha256'],
-                         '87b094e4fb3c646247b8eb515b5daa4fd73f991fe7cc42e98c0c9e3d3805d6fb')
+                         'd8c46a127d398eba987caecda686ec54f8563774535d364a784aaffac7daadee')
         self.assertFalse(descriptor['policy']['installer_execution'])
         self.assertFalse(descriptor['policy']['system_installation'])
         self.assertFalse(descriptor['policy']['fallback'])

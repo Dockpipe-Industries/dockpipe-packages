@@ -3,10 +3,10 @@
   "platform": "darwin-arm64",
   "runner": "macos-26",
   "deployment_target": "15.0",
-  "sdk_version": "26.2",
+  "sdk_version": "26.5",
   "compiler": {
     "id": "AppleClang",
-    "version": "17.0.0.17000603",
+    "version": "21.0.0.21000101",
     "os_id": "macos",
     "os_version": "15.0"
   },
@@ -187,7 +187,7 @@
     "sha256": null,
     "required_compiler": {
       "id": "AppleClang",
-      "version": "17.0.0.17000603",
+      "version": "21.0.0.21000101",
       "os_id": "macos",
       "os_version": "15.0"
     }
