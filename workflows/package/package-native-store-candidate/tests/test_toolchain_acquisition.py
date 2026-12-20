@@ -38,6 +38,17 @@ class ToolchainTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             acquire.admit_redirect(self.entry['url'], 'https://example.com/file')
 
+    def test_snapshot_is_limited_to_dated_amd64_compiler_packages(self):
+        url = ('https://snapshot.ubuntu.com/ubuntu/20261030T000000Z/pool/main/g/'
+               'gcc-11/g++-11_11.4.0-1ubuntu1~22.04.3_amd64.deb')
+        acquire.admit_url(url)
+        for invalid in (url.replace('20261030T000000Z', 'latest'),
+                        url.replace('gcc-11', 'unrelated'),
+                        url.replace('amd64', 'arm64'),
+                        url + '?revision=latest'):
+            with self.subTest(url=invalid), self.assertRaises(ValueError):
+                acquire.admit_url(invalid)
+
     def test_signed_github_transport_does_not_admit_authored_query_urls(self):
         origin = 'https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake.tar.gz'
         transport = ('https://release-assets.githubusercontent.com/'

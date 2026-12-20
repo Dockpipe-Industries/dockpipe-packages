@@ -303,7 +303,8 @@ extern "C" @DECLARATION@ std::string native_value() {
         full_version = f'{short_version}{build_number:05d}'
         assertion = f'_MSC_VER == {short_version} && _MSC_FULL_VER == {full_version}'
     elif target == 'darwin-arm64':
-        assertion = '__clang_major__ == 17'
+        major = int(compiler_version.split('.')[0])
+        assertion = f'__clang_major__ == {major}'
     else:
         assertion = '__GNUC__ == 11 && __GNUC_MINOR__ == 4'
 
