@@ -6,7 +6,6 @@ import PipeLang.Json;
 import PipeLang.Processes;
 import PipeLang.Native;
 
-
 public json(snake_case) Record HostedInputs {
     public int Schema;
     public string Target;
@@ -20,14 +19,26 @@ public json(snake_case) Record HostedInputs {
 
 /// <summary>Sign the closed inventory. The verification key and its pin come from outside the release.</summary>
 public Class Evidence {
+    /// <summary>Enumerate the expected evidence files for a release job.</summary>
+    /// <param name="job">Target and release inputs for this job.</param>
+    /// <returns>The paths required for this release.</returns>
     public static Array<string> Names(Producer job) {
         return AssetNames(job.target, job.suffix);
     }
 
+    /// <summary>Select asset names for a target and executable suffix.</summary>
+    /// <param name="target">Selected platform or installation destination.</param>
+    /// <param name="suffix">Platform-specific executable suffix.</param>
+    /// <returns>The platform-specific asset names.</returns>
     public static Array<string> AssetNames(string target, string suffix) {
         return VersionedNames(target, suffix, Producer.Version);
     }
 
+    /// <summary>Bind the platform asset names to the candidate version.</summary>
+    /// <param name="target">Selected platform or installation destination.</param>
+    /// <param name="suffix">Platform-specific executable suffix.</param>
+    /// <param name="version">Exact candidate version.</param>
+    /// <returns>The version-qualified asset names.</returns>
     public static Array<string> VersionedNames(string target, string suffix, string version) {
         return [Contract.Tarball(version), target + ".inputs.json", target + ".lock.json",
             "packages-store-manifest.json", "provenance.json", "qualification.json", "r2bulk-installer" + suffix,
@@ -42,14 +53,19 @@ public Class Evidence {
                 int size = try SystemTools.Size(path, token);
                 if (size <= 0 || size > 67108864)
                     return Result<string,string>.Failure("release.invalid_asset " + name);
+
                 string hash = try PublicationDriver.Digest(path, token);
                 sums = sums + hash + "  " + name + "\n";
             }
         }
+
         return Result<string,string>.Success(sums);
     }
 
-    private static Result<void,string> Receipt(string path, string expected, bool create, CancellationToken token) {
+    private static Result<void,string> Receipt(string path,
+        string expected,
+        bool create,
+        CancellationToken token) {
         if (create)
             return Host.Write(path, expected, token);
         if (try Host.Read(path, token) != expected)
@@ -57,25 +73,31 @@ public Class Evidence {
         return Result<void,string>.Success();
     }
 
+    /// <summary>Bind the prepared files to their expected release identity.</summary>
     private static Result<void,string> Bind(Producer job, bool create, CancellationToken token) {
         string assets = job.assets + "/";
         string pins = job.root + "/" + Producer.Pins + "/";
         string inputs = assets + job.target + ".inputs.json";
         string lockPath = assets + job.target + ".lock.json";
         try SystemTools.Verify(inputs, try PublicationDriver.Digest(pins + job.target + ".inputs.json", token), 65536, token);
+
         var bytes = try File.ReadBytes(inputs, 65536, token);
         var hosted = try HostedInputsJsonCodec.DecodeOwned(bytes, new JsonReadLimits { inputBytes = 65536 }, true, token);
         if (hosted.Schema != 1 || hosted.Version != Producer.Version || hosted.Target != job.target ||
             hosted.LockSha256 != try PublicationDriver.Digest(pins + job.target + ".lock.json", token))
             return Result<void,string>.Failure("release.invalid_inputs");
+
         try SystemTools.Verify(lockPath, hosted.LockSha256, 65536, token);
+
         var pin = try Contract.Read(lockPath, token);
         if (pin.Schema != 2 || pin.Version != Producer.Version)
             return Result<void,string>.Failure("release.invalid_lock");
+
         try SystemTools.Verify(assets + "packages-store-manifest.json", pin.ManifestSha256, 1048576, token);
         try SystemTools.Verify(assets + Contract.Tarball(Producer.Version), pin.ArchiveSha256, 67108864, token);
         try SystemTools.Verify(assets + "r2bulk-installer" + job.suffix, hosted.InstallerSha256, 16777216, token);
         try SystemTools.Verify(assets + "r2bulk-tests" + job.suffix, hosted.SuiteSha256, 16777216, token);
+
         string inventory = try PublicationDriver.Digest(assets + "source-inventory.json", token);
         int archiveSize = try SystemTools.Size(assets + Contract.Tarball(Producer.Version), token);
         string common = "{\"schema\":1,\"repository\":\"" + Producer.Repository + "\",\"tag\":\"" + job.tag +
@@ -89,11 +111,18 @@ public Class Evidence {
             "\"skip_phases\":3,\"provider_operations\":false}\n", create, token);
     }
 
+    /// <summary>Prepare checksums and evidence for the qualified job.</summary>
+    /// <param name="job">Target and release inputs for this job.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Prepare(Producer job, CancellationToken token) {
         try Bind(job, true, token);
         return Host.Write(job.assets + "/SHA256SUMS", try Checksums(job, token), token);
     }
 
+    /// <summary>Sign the prepared evidence using the specified signing input.</summary>
+    /// <param name="job">Target and release inputs for this job.</param>
+    /// <param name="privateKey">Signing input for the selected release.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Sign(Producer job, string privateKey, CancellationToken token) {
         string path = job.assets + "/SHA256SUMS";
         try ReleaseHost.PrivateKey(job.target, privateKey, token);
@@ -102,17 +131,23 @@ public Class Evidence {
         return Result<void,string>.Success();
     }
 
+    /// <summary>Authenticate release evidence before admitting the candidate.</summary>
+    /// <param name="job">Target and release inputs for this job.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Verify(Producer job, CancellationToken token) {
         try SystemTools.Directory(job.assets, token);
         string listing = try ReleaseHost.Execute("ls", ["-1A", job.assets], token);
         int count = 0;
+
         foreach (string line in Format.Fields(listing, "\n")) {
             if (line != "")
                 count = count + 1;
         }
+
         string path = job.assets + "/SHA256SUMS";
         if (count != Names(job).Count || try SystemTools.Size(path, token) <= 0 || try SystemTools.Size(path + ".sig", token) <= 0)
             return Result<void,string>.Failure("release.invalid_inventory");
+
         try SystemTools.Verify(job.publicKey, job.keyHash, 16384, token);
         try VerifySignature(job.publicKey, path, token);
         if (try Host.Read(path, token) != try Checksums(job, token))
@@ -121,11 +156,15 @@ public Class Evidence {
     }
 
     /// <summary>Verify the exact signed bytes for both full releases and installer bootstraps.</summary>
+    /// <param name="key">Path to the trusted channel public key.</param>
+    /// <param name="path">Filesystem path selected by the caller.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> VerifySignature(string key, string path, CancellationToken token) {
         // Some OpenSSL builds ignore bytes following a valid ECDSA signature.
         var signature = try File.ReadBytes(path + ".sig", 72, token);
         if (signature.Length < 8 || signature.At(0) != 48u || int.FromUInt32(signature.At(1)) != signature.Length - 2)
             return Result<void,string>.Failure("release.invalid_signature_envelope");
+
         string verified = try ReleaseHost.Execute("openssl", ["dgst", "-sha256", "-verify", key,
             "-signature", path + ".sig", path], token);
         if (verified != "Verified OK\n" && verified != "Verified OK\r\n")

@@ -17,7 +17,11 @@ public Class PublisherBuild {
         return Result<string,string>.Success(value);
     }
 
-    private static Result<void,string> CopySources(PublicationPlanner planner, string source, string output, CancellationToken token) {
+    /// <summary>Stage the publisher source files for compilation.</summary>
+    private static Result<void,string> CopySources(PublicationPlanner planner,
+        string source,
+        string output,
+        CancellationToken token) {
         var files = try planner.Inventory(source, false, token);
         foreach (PublicationSource file in files.Files) {
             if (Publication.EndsWith(file.Relative, ".pipe")) {
@@ -26,6 +30,7 @@ public Class PublisherBuild {
                 try SystemTools.Verify(path, file.Sha256, 1048576, token);
             }
         }
+
         return Result<void,string>.Success();
     }
 
@@ -37,6 +42,9 @@ public Class PublisherBuild {
         return Result<string,string>.Success(string.Utf8Slice(value, 0, end));
     }
 
+    /// <summary>Compile the publisher from its selected source and SDK inputs.</summary>
+    /// <param name="args">Ordered command arguments.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Run(Array<string> args, CancellationToken token) {
         string root = try Select("DOCKPIPE_STEP_CWD", token);
         string host = try SystemTools.Target(token);
@@ -44,6 +52,7 @@ public Class PublisherBuild {
         if (!((host == "linux-x64" && (target == "linux-x64" || target == "windows-x64")) ||
             (host == "macos-arm64" && target == host)))
             return Result<void,string>.Failure("build.invalid_target");
+
         string sdk = try Select("PIPELANG_SDK_PREFIX", token);
         string model = sdk + "/share/pipelang-model";
         string manifest = model + "/sdk-manifest.json";
@@ -52,10 +61,12 @@ public Class PublisherBuild {
             ["verify", "--prefix", sdk, "--manifest", manifest, "--sha256", hash], token);
         string refs = try Select("PIPELANG_REFERENCES", token);
         try SystemTools.Verify(refs, try Required("PIPELANG_REFERENCES_SHA256", token), 1048576, token);
+
         string project = try Select("PUBLISHER_PROJECT", token);
         string output = try Select("PUBLISHER_OUTPUT", token);
         try SystemTools.Directory(WorkflowHost.Parent(output), token);
         try SystemTools.NewDirectory(output, token);
+
         string entry = try Required("PUBLISHER_ENTRY", token);
         string source = try WorkflowHost.Value("PUBLISHER_SOURCE", "Publisher.pipe", token);
         string budget = root + "/" + Producer.Package + "/assets/uploader/compiler-budget.json";
@@ -78,6 +89,7 @@ public Class PublisherBuild {
                 try SystemTools.Copy(release + "/tests/ReleaseContract.pipe", merged + "/ReleaseContract.pipe", 1048576, token);
             project = output + "/project";
         }
+
         string binary = output + "/publisher" + SystemTools.Suffix(target);
         string llc = try Select("PIPELANG_LLC", token);
         string linker = try Select("PIPELANG_LINKER", token);
@@ -99,6 +111,7 @@ public Class PublisherBuild {
                 "--macos-sysroot", try Xcode(["--show-sdk-path"], token),
                 "--macos-sdk-version", try Xcode(["--show-sdk-version"], token), "--profile", "release", "--output", binary];
         }
+
         var build = Process.Run(sdk + "/bin/pipelang", options, root, 3600000, 1048576, 1048576, token);
         if (build.outcome == ProcessOutcome.Cancelled)
             return Result<void,string>.Cancelled("build.cancelled");
@@ -107,13 +120,16 @@ public Class PublisherBuild {
             try WorkflowHost.Print(build.stderr, token);
             return Result<void,string>.Failure("build.compiler_failed");
         }
+
         string report = try PublicationDriver.Digest(binary, token) + "  " + binary + "\n";
         var sources = try planner.Inventory(project + "/src", false, token);
+
         foreach (PublicationSource file in sources.Files) {
             if (Publication.EndsWith(file.Relative, ".pipe"))
                 report = report + file.Sha256 + "  " + project + "/src/" + file.Relative + "\n";
         }
         report = report + try PublicationDriver.Digest(data, token) + "  " + data + "\n";
+
         return WorkflowHost.Print(ByteBuffer.FromUtf8(report), token);
     }
 }

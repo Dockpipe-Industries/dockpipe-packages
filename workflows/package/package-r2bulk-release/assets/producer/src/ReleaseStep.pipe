@@ -12,23 +12,31 @@ public Class ReleaseStep {
             variable = "R2BULK_PRODUCTION_ENVIRONMENT_ID";
         else if (channel != "staging")
             return Result<string,string>.Failure("release.invalid_channel");
+
         string environment = try WorkflowHost.Value(variable, "", token);
         if (string.Utf8Length(environment) != 26)
             return Result<string,string>.Failure("release.invalid_environment");
+
         for (int index = 0; index < 26; index = index + 1) {
             int c = string.ByteAtOr(environment, index, 0);
             if ((c < 97 || c > 122) && (c < 48 || c > 57))
                 return Result<string,string>.Failure("release.invalid_environment");
         }
+
         return Result<string,string>.Success(environment);
     }
 
-    private static Result<void,string> Sign(string root, string output, string key,
-        string environment, CancellationToken token) {
+    /// <summary>Run the signing operation in the selected channel environment.</summary>
+    private static Result<void,string> Sign(string root,
+        string output,
+        string key,
+        string environment,
+        CancellationToken token) {
         string op = try WorkflowHost.Path("R2BULK_OP_BIN", "/usr/bin/op", token);
         string producer = try WorkflowHost.Path("R2BULK_PRODUCER_BIN", "", token);
         string hash = try WorkflowHost.Value("R2BULK_PRODUCER_SHA256", "", token);
         try SystemTools.Verify(producer, hash, 33554432, token);
+
         string sums = output + "/assets/SHA256SUMS";
         // Only the isolated child receives the 1Password environment. Never report its streams.
         var signingProcess = Process.Run(op, ["run", "--environment", environment, "--",
@@ -41,6 +49,9 @@ public Class ReleaseStep {
         return Evidence.VerifySignature(key, sums, token);
     }
 
+    /// <summary>Dispatch the requested release action in its configured signing environment.</summary>
+    /// <param name="action">Release action selected by the workflow.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Run(string action, CancellationToken token) {
         string operation = try WorkflowHost.Value("RELEASE_OPERATION", "", token);
         if (action == "producer" && (operation == "prepare" || operation == "sign"))
@@ -50,12 +61,14 @@ public Class ReleaseStep {
         if (channel != "" && (try WorkflowHost.Value("R2BULK_SIGNING_KEY", "", token) != "" ||
             try WorkflowHost.Value("R2BULK_SIGNING_KEY_PEM", "", token) != ""))
             return Result<void,string>.Failure("release.unexpected_parent_key");
+
         string environment = "";
         if (action == "prepare" || action == "sign") {
             environment = try SigningEnvironment(channel, token);
             if (action == "prepare")
                 return Result<void,string>.Success();
         }
+
         string key = "";
         if (channel == "staging" || channel == "production")
             key = root + "/" + Producer.Pins + "/" + channel + "-public.pem";
@@ -63,6 +76,7 @@ public Class ReleaseStep {
             key = try WorkflowHost.Path("R2BULK_PUBLIC_KEY", "", token);
         else
             return Result<void,string>.Failure("release.invalid_channel");
+
         string output = try WorkflowHost.Path("R2BULK_RELEASE_OUTPUT", "", token);
         string keyHash = try WorkflowHost.Value("R2BULK_PUBLIC_KEY_SHA256", "", token);
         if (action == "sign") {
@@ -71,6 +85,7 @@ public Class ReleaseStep {
         }
         if (action != "producer")
             return Result<void,string>.Failure("release.invalid_step");
+
         string revision = try WorkflowHost.Value("R2BULK_SOURCE_COMMIT", "", token);
         string cli = try WorkflowHost.Path("DOCKPIPE_BIN", "", token);
         string input = "";
@@ -85,6 +100,7 @@ public Class ReleaseStep {
         } else {
             return Result<void,string>.Failure("release.invalid_operation");
         }
+
         return Producer.Execute([operation, root, revision, output, cli, key, keyHash, input, option], token);
     }
 }

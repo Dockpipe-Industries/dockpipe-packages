@@ -16,7 +16,9 @@ public Class Bootstrap {
         return ReleaseHost.Execute("openssl", ["pkey", "-pubin", "-in", path, "-pubout"], token);
     }
 
-    private static Result<void,string> Check(Array<string> args, string scratch, CancellationToken token) {
+    private static Result<void,string> Check(Array<string> args,
+        string scratch,
+        CancellationToken token) {
         string target = try SystemTools.Target(token);
         string suffix = SystemTools.Suffix(target);
         string pins = args.At(0) + "/";
@@ -44,16 +46,20 @@ public Class Bootstrap {
         var lines = Format.Fields(try Host.Read(sums, token), "\n");
         if (lines.Count != signedCount + 1 || lines.At(signedCount) != "")
             return Result<void,string>.Failure("bootstrap.invalid_inventory");
+
         var hashes = List<string>.Empty();
+
         for (int index = 0; index < signedCount; index = index + 1) {
             string line = lines.At(index);
             if (string.Utf8Length(line) < 67)
                 return Result<void,string>.Failure("bootstrap.invalid_line");
+
             string digest = string.Utf8Slice(line, 0, 64);
             if (!Format.Hash(digest) || line != digest + "  " + names.At(index))
                 return Result<void,string>.Failure("bootstrap.invalid_line");
             hashes.Add(digest);
         }
+
         try SystemTools.Verify(pins + inputs, hashes.At(1), 65536, token);
         try SystemTools.Verify(pins + lockName, hashes.At(2), 65536, token);
         try SystemTools.Verify(args.At(4), hashes.At(2), 65536, token);
@@ -63,6 +69,9 @@ public Class Bootstrap {
         return Result<void,string>.Success();
     }
 
+    /// <summary>Prepare the local tools needed to verify the release.</summary>
+    /// <param name="args">Ordered command arguments.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Run(Array<string> args, CancellationToken token) {
         if (args.Count == 2 && args.At(0) == "prepare")
             return HostedPreparation.Run(args.At(1), token);
@@ -79,17 +88,23 @@ public Class Bootstrap {
             if (args.At(0) == "publish")
                 return PublishStep.Run(args.At(1), token);
         }
+
         return Verify(args, token);
     }
 
+    /// <summary>Validate the bootstrap inputs and channel public key.</summary>
+    /// <param name="args">Ordered command arguments.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Verify(Array<string> args, CancellationToken token) {
         if (args.Count != 5 && args.Count != 6)
             return Result<void,string>.Failure("bootstrap.invalid_arguments");
+
         var scratch = Native.Call("temporary_directory", NativePacket(0, ByteBuffer.Empty()), 4096, token);
         if (scratch.IsCancelled)
             return Result<void,string>.Cancelled("bootstrap.cancelled");
         if (scratch.IsFailure)
             return Result<void,string>.Failure("bootstrap.temporary_directory");
+
         var result = Check(args, scratch.Value.bytes.DecodeUtf8(), token);
         var handle = NativePacket(scratch.Value.scalar, ByteBuffer.Empty());
         var released = Native.Call("release_directory", handle, 0, CancellationToken.None);

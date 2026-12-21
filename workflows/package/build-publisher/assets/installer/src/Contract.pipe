@@ -68,16 +68,24 @@ public Class Contract {
     public const string Store = ".toolchains/r2bulk/packages";
     private const string Releases = "https://github.com/Dockpipe-Industries/dockpipe-packages/releases/download/";
 
+    /// <summary>Derive the release location from its version and platform.</summary>
+    /// <param name="version">Exact candidate version.</param>
+    /// <param name="target">Selected platform or installation destination.</param>
     public static string Base(string version, string target) {
         if (target != "")
             return Releases + Name + "-v" + version + "-" + target + "/";
         return Releases + Name + "-v" + version + "/";
     }
 
+    /// <summary>Derive the expected archive name from the release version.</summary>
+    /// <param name="version">Exact candidate version.</param>
     public static string Tarball(string version) {
         return "dockpipe-workflow-" + Name + "-" + version + ".tar.gz";
     }
 
+    /// <summary>Read a bounded release contract file.</summary>
+    /// <param name="path">Filesystem path selected by the caller.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<ReleaseLock,string> Read(string path, CancellationToken token) {
         var bytes = try File.ReadBytes(path, 65536, token);
         var limits = new JsonReadLimits { inputBytes = 65536 };
@@ -90,6 +98,7 @@ public Class Contract {
             pin.ManifestUrl != Base(pin.Version, target) + "packages-store-manifest.json" ||
             !Format.Hash(pin.ManifestSha256) || !Format.Hash(pin.ArchiveSha256))
             return Result<ReleaseLock,string>.Failure("install.invalid_release_lock");
+
         foreach (string number in numbers) {
             int value = try Storage.Number(number);
             if (string.FromInt(value) != number)
@@ -104,14 +113,19 @@ public Class Contract {
         return Result<ReleaseLock,string>.Failure("install.invalid_dependency_lock");
     }
 
+    /// <summary>Check the installation project before using its release inputs.</summary>
+    /// <param name="root">Root directory for the selected inputs.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> CheckProject(string root, CancellationToken token) {
         var bytes = try File.ReadBytes(root + "/dockpipe.config.json", 1048576, token);
         var limits = new JsonReadLimits { inputBytes = 1048576 };
         var config = try ProjectConfigurationJsonCodec.DecodeOwned(bytes, limits, false, token);
+
         foreach (StoreSource source in config.Packages.Sources) {
             if (source.Kind == "store" && source.Path.HasValue && source.Path.Value == Store)
                 return Result<void,string>.Success();
         }
+
         return Result<void,string>.Failure("install.undeclared_store");
     }
 }

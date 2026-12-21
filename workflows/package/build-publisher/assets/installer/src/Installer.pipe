@@ -7,8 +7,14 @@ import PipeLang.Processes;
 
 /// <summary>Verify a release independently of the publisher and its cloud credentials.</summary>
 public Class Installer {
-    private static Result<void,string> Install(Array<string> args, ReleaseLock pin,
-        string cache, string workflows, string scratch, string downloads, CancellationToken token) {
+    /// <summary>Stage the verified tools before updating the installation.</summary>
+    private static Result<void,string> Install(Array<string> args,
+        ReleaseLock pin,
+        string cache,
+        string workflows,
+        string scratch,
+        string downloads,
+        CancellationToken token) {
         bool offline = args.At(2) == "offline";
         string manifest = try PublicRelease.Obtain(args.At(0), cache, downloads, "packages-store-manifest.json",
             pin.ManifestUrl, pin.ManifestSha256, 1048576, offline, token);
@@ -17,10 +23,12 @@ public Class Installer {
         var document = try ReleaseManifestJsonCodec.DecodeOwned(bytes, limits, true, token);
         if (document.Schema != 1 || document.Packages.Workflows.Count != 1)
             return Result<void,string>.Failure("install.unexpected_catalog");
+
         var item = document.Packages.Workflows.At(0);
         if (item.Name != pin.Package || item.Version != pin.Version || item.Sha256 != pin.ArchiveSha256 ||
             item.Tarball != Contract.Tarball(pin.Version))
             return Result<void,string>.Failure("install.manifest_mismatch");
+
         string target = "";
         if (pin.Schema == 2)
             target = try SystemTools.Target(token);
@@ -37,31 +45,40 @@ public Class Installer {
             if (exports != "")
                 try Host.Write(args.At(5), exports, token);
         }
+
         return Result<void,string>.Success();
     }
 
+    /// <summary>Validate the selected release and install the verified tool bundle.</summary>
+    /// <param name="args">Ordered command arguments.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Run(Array<string> args, CancellationToken token) {
         if (args.Count == 4 && args.At(0) == "pack")
             return Bundle.Pack(args.At(1), args.At(2), args.At(3), token);
         if ((args.Count != 6 && args.Count != 8) || (args.At(2) != "online" && args.At(2) != "offline") ||
             (args.At(3) != "verify" && args.At(3) != "runtime" && args.At(3) != "store"))
             return Result<void,string>.Failure("install.invalid_arguments");
+
         string project = args.At(0);
         string lockFile = project + "/release/r2bulk.lock.json";
         if (args.Count == 8) {
             lockFile = args.At(6);
             try SystemTools.Verify(lockFile, args.At(7), 65536, token);
         }
+
         var pin = try Contract.Read(lockFile, token);
         if (args.Count == 8)
             try PublicationDriver.Verify(lockFile, args.At(7), token);
         if (args.At(3) != "verify" && pin.Schema != 2)
             return Result<void,string>.Failure("install.native_release_required");
+
         try Contract.CheckProject(project, token);
+
         string cache = args.At(1) + "/" + pin.ManifestSha256;
         string workflows = project + "/" + Contract.Store + "/workflows";
         try SystemTools.Directory(workflows, token);
         try SystemTools.Directory(cache, token);
+
         var scratch = try SystemTools.Temporary(workflows, token);
         var downloads = SystemTools.Temporary(cache, token);
         var result = Result<void,string>.Failure("install.cache_scratch");

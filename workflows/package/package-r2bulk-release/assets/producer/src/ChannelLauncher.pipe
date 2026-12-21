@@ -17,13 +17,17 @@ public Class ChannelLauncher {
             if (account != "")
                 endpoint = "https://" + account + ".r2.cloudflarestorage.com";
         }
+
         int length = string.Utf8Length(endpoint);
         if (length > 0 && string.ByteAtOr(endpoint, length - 1, 0) == 47)
             endpoint = string.Utf8Slice(endpoint, 0, length - 1);
         return Result<string,string>.Success(endpoint);
     }
 
-    private static Result<void,string> Profile(bool store, string endpoint, string path, CancellationToken token) {
+    private static Result<void,string> Profile(bool store,
+        string endpoint,
+        string path,
+        CancellationToken token) {
         string bucket = try WorkflowHost.Value("DOCKPIPE_RELEASE_BUCKET", "", token);
         string authority = "/etc/ssl/certs/ca-certificates.crt";
         string region = "auto";
@@ -32,17 +36,27 @@ public Class ChannelLauncher {
             authority = try WorkflowHost.Path("R2_AUTHORITY_FILE", authority, token);
             region = try WorkflowHost.Value("AWS_REGION", region, token);
         }
+
         string access = try WorkflowHost.Value("AWS_ACCESS_KEY_ID", "", token);
         string secret = try WorkflowHost.Value("AWS_SECRET_ACCESS_KEY", "", token);
         if (endpoint == "" || bucket == "" || access == "" || secret == "" ||
             try SystemTools.Size(authority, token) < 1)
             return Result<void,string>.Failure("channel.missing_profile_inputs");
+
         var profile = S3Profile(endpoint, bucket, region, authority, access, secret);
         var data = try S3ProfileJsonCodec.EncodeOwned(profile, 65536, false, token);
+
         return File.WriteBytesAtomic(path, data, 65536, token);
     }
 
-    private static Result<void,string> Launch(bool store, string channel, string version, string candidate, string endpoint, string profile, string dry,
+    /// <summary>Start the requested channel workflow with its selected profile.</summary>
+    private static Result<void,string> Launch(bool store,
+        string channel,
+        string version,
+        string candidate,
+        string endpoint,
+        string profile,
+        string dry,
         CancellationToken token) {
         string root = try WorkflowHost.Path("DOCKPIPE_STEP_CWD", "", token);
         string flow = "/workflows/publish/r2/trusted.yml";
@@ -52,6 +66,7 @@ public Class ChannelLauncher {
             flow = "/workflows/package/package-store-publish/trusted.yml";
             bucket = "";
         }
+
         string cli = try WorkflowHost.Path("DOCKPIPE_BIN", "", token);
         string env = ReleaseHost.Tool(try SystemTools.Target(token), "env");
         var child = Process.Run(env, ["-u", "AWS_ACCESS_KEY_ID", "-u", "AWS_SECRET_ACCESS_KEY",
@@ -69,6 +84,9 @@ public Class ChannelLauncher {
         return WorkflowHost.Print(child.stdout, token);
     }
 
+    /// <summary>Launch the selected workflow role with its channel configuration.</summary>
+    /// <param name="role">Workflow role to execute.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Run(string role, CancellationToken token) {
         bool store = role == "store";
         string channel = try WorkflowHost.Value("DOCKPIPE_RELEASE_CHANNEL", "", token);
@@ -99,6 +117,7 @@ public Class ChannelLauncher {
                 try WorkflowHost.Value("DOCKPIPE_INSTALL_MODE", "offline", token) != "offline")
                 return Result<void,string>.Failure("channel.invalid_runtime");
         }
+
         string endpoint = try Endpoint(store, token);
         if (dry == "1")
             return Launch(store, channel, version, candidate, endpoint, "", dry, token);
@@ -112,6 +131,7 @@ public Class ChannelLauncher {
             return Result<void,string>.Cancelled("channel.cancelled");
         if (!scratch.IsSuccess)
             return Result<void,string>.Failure("channel.temporary_directory");
+
         string path = scratch.Value.bytes.DecodeUtf8() + "/profile.json";
         var result = Profile(store, endpoint, path, token);
         if (result.IsSuccess)

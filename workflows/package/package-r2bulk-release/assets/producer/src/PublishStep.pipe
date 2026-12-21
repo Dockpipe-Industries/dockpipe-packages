@@ -17,9 +17,12 @@ public Class PublishStep {
                 if (!letter && (c < 48 || c > 57) && c != 45 && c != 95)
                     return Result<string,string>.Failure("workflow.invalid_publication_id");
             }
+
             try SystemTools.Directory(parent + "/" + id, token);
+
             return Result<string,string>.Success(parent + "/" + id);
         }
+
         var path = NativePacket(0, ByteBuffer.FromUtf8(parent));
         var created = Native.Call("unique_directory", path, 4096, token);
         if (created.IsCancelled)
@@ -29,6 +32,9 @@ public Class PublishStep {
         return Result<string,string>.Success(created.Value.bytes.DecodeUtf8());
     }
 
+    /// <summary>Execute the selected publisher with the installed toolchain.</summary>
+    /// <param name="role">Workflow role to execute.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Run(string role, CancellationToken token) {
         string root = try WorkflowHost.Path("DOCKPIPE_STEP_CWD", "", token);
         string publisher = try WorkflowHost.Path("DOCKPIPE_PUBLISHER_BIN", "", token);
@@ -47,15 +53,18 @@ public Class PublishStep {
             try WorkflowHost.Value("R2_BUCKET", "", token), token);
         string output = try Output(token);
         try WorkflowHost.Print(ByteBuffer.FromUtf8("Publication directory " + output + "\n"), token);
+
         string path = "/assets/publisher/src/Publisher.pipe";
         if (role == "store") {
             string store = root + "/workflows/package/package-store-publish" + path;
             string sourceRoot = try WorkflowHost.Path("DOCKPIPE_SOURCE_ROOT", root, token);
             string directory = try WorkflowHost.Read("RELEASE_ARTIFACTS_DIR", "release/artifacts", 1, token);
             string skip = try WorkflowHost.Value("PACKAGE_RELEASE_SKIP_UPLOAD", "0", token);
+
             return WorkflowHost.Execute(publisher, digest, root, ["release", data, dataHash, bulk, bulkHash,
                 output, profile, store, sourceHash, dry, prefix, endpoint, bucket, sourceRoot + "/" + directory, skip], token);
         }
+
         string runtime = root + "/workflows/publish/r2" + path;
         string version = try WorkflowHost.Value("RELEASE_VERSION", "", token);
         string candidate = try WorkflowHost.Value("RELEASE_CANDIDATE", "", token);

@@ -6,7 +6,6 @@ import PipeLang.Json;
 import PipeLang.Processes;
 import PipeLang.Native;
 
-
 public json(snake_case) Record TagTarget {
     public string Type;
     public string Sha;
@@ -21,20 +20,31 @@ public Class Distribution {
     private const string Endpoint = "repos/" + Producer.Repository;
     private const string Repo = "github.com/" + Producer.Repository;
 
+    /// <summary>Distinguish a missing release from an unexpected command failure.</summary>
+    /// <param name="exitCode">Exit status of the release command.</param>
+    /// <param name="response">Response returned by the remote service.</param>
+    /// <returns>True only for the expected missing-release response.</returns>
     public static bool Absent(int exitCode, string response) {
         if (exitCode != 1 || response == "")
             return false;
+
         string status = Format.Fields(response, "\n").At(0);
+
         return string.StartsWith(status, "HTTP/2.0 404 ") || string.StartsWith(status, "HTTP/1.1 404 ") ||
             string.StartsWith(status, "HTTP/2 404 ");
     }
 
-    private static Result<string,string> Command(string gh, Array<string> arguments, bool absence, CancellationToken token) {
+    /// <summary>Invoke the release command and capture its outcome.</summary>
+    private static Result<string,string> Command(string gh,
+        Array<string> arguments,
+        bool absence,
+        CancellationToken token) {
         var child = Process.Run(gh, arguments, PublicationDriver.Root(gh), 300000, 1048576, 65536, token);
         if (child.outcome == ProcessOutcome.Cancelled)
             return Result<string,string>.Cancelled("release.cancelled");
         if (child.outcome != ProcessOutcome.Exited || child.cleanupError != 0 || child.stdoutTruncated || child.stderrTruncated)
             return Result<string,string>.Failure("release.github_transport");
+
         string output = child.stdout.DecodeUtf8();
         if (absence) {
             if (!Absent(child.exitCode, output))
@@ -42,9 +52,14 @@ public Class Distribution {
         } else if (child.exitCode != 0) {
             return Result<string,string>.Failure("release.github_failed " + arguments.At(1));
         }
+
         return Result<string,string>.Success(output);
     }
 
+    /// <summary>Determine the next release operation from the response and revision.</summary>
+    /// <param name="response">Response returned by the remote service.</param>
+    /// <param name="revision">Exact source revision for this release.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<string,string> Next(string response, string revision, CancellationToken token) {
         var reference = try TagReferenceJsonCodec.DecodeOwned(ByteBuffer.FromUtf8(response),
             new JsonReadLimits { inputBytes = 1048576 }, false, token);
@@ -64,14 +79,20 @@ public Class Distribution {
             if (path == "")
                 return Result<void,string>.Success();
         }
+
         return Result<void,string>.Failure("release.tag_depth");
     }
 
-    private static Result<void,string> Readback(Producer job, string cache, string name, CancellationToken token) {
+    /// <summary>Compare the uploaded release with the expected inventory.</summary>
+    private static Result<void,string> Readback(Producer job,
+        string cache,
+        string name,
+        CancellationToken token) {
         string path = job.assets + "/" + name;
         string digest = try PublicationDriver.Digest(path, token);
         int size = try SystemTools.Size(path, token);
         string url = Contract.Base(Producer.Version, job.releaseTarget) + name;
+
         for (int attempt = 0; attempt < 5; attempt = attempt + 1) {
             var scratch = try SystemTools.Temporary(job.output, token);
             var fetched = PublicRelease.Obtain(job.root, cache, scratch.Path, name, url, digest, size, false, token);
@@ -86,9 +107,14 @@ public Class Distribution {
                 string waited = try ReleaseHost.Execute("sleep", [string.FromInt(attempt + 1)], token);
             }
         }
+
         return Result<void,string>.Failure("release.readback_failed " + name);
     }
 
+    /// <summary>Publish the verified job outputs and check the remote readback.</summary>
+    /// <param name="job">Target and release inputs for this job.</param>
+    /// <param name="gh">GitHub client for this release.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Publish(Producer job, string gh, CancellationToken token) {
         if (!PublicationDriver.Absolute(gh))
             return Result<void,string>.Failure("release.absolute_gh_required");
@@ -98,10 +124,12 @@ public Class Distribution {
                 return Result<void,string>.Failure("release.public_ca_required");
         }
         try Tag(gh, job, token);
+
         string absent = try Command(gh, ["api", "--hostname", "github.com", "--include",
             Endpoint + "/releases/tags/" + job.tag], true, token);
         string cache = job.output + "/public-readback";
         try SystemTools.NewDirectory(cache, token);
+
         string draft = try Command(gh, ["release", "create", job.tag, "--repo", Repo, "--verify-tag", "--draft",
             "--title", Contract.Name + " " + Producer.Version + " " + job.target, "--notes",
             "Signed native workflow and hosted tools. Verify SHA256SUMS.sig with the independently pinned public key."], false, token);
@@ -109,16 +137,20 @@ public Class Distribution {
             string uploaded = try Command(gh, ["release", "upload", job.tag, "--repo", Repo,
                 job.assets + "/" + name], false, token);
         }
+
         try job.Admit(token);
         try Evidence.Verify(job, token);
         try Tag(gh, job, token);
+
         string published = try Command(gh, ["release", "edit", job.tag, "--repo", Repo,
             "--draft=false", "--latest=false"], false, token);
         try Tag(gh, job, token);
+
         foreach (string name in Evidence.Names(job))
             try Readback(job, cache, name, token);
         job.assets = cache;
         try Evidence.Verify(job, token);
+
         return Host.Write(job.output + "/publication.json", "{\"tag\":\"" + job.tag +
             "\",\"source_commit\":\"" + job.revision + "\",\"public_readback\":\"all asset SHA-256 values matched\",\"latest\":false}\n", token);
     }

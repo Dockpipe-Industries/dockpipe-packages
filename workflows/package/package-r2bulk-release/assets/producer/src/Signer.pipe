@@ -6,10 +6,14 @@ import PipeLang.Packages;
 
 /// <summary>Sign a qualified inventory inside the selected 1Password environment.</summary>
 public Class Signer {
+    /// <summary>Export the public key or sign the inventory using the environment key.</summary>
+    /// <param name="args">Ordered command arguments.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Run(Array<string> args, CancellationToken token) {
         bool exportPublic = args.Count == 1 && args.At(0) == "public-key";
         if (!exportPublic && args.Count != 2)
             return Result<void,string>.Failure("sign.invalid_arguments");
+
         var name = ByteBuffer.FromUtf8("R2BULK_SIGNING_KEY_PEM");
         var key = Native.Call("p256_open_env", NativePacket(0, name), 1024, token);
         if (key.IsCancelled)
@@ -33,12 +37,14 @@ public Class Signer {
             return Result<void,string>.Failure("sign.invalid_files");
         if (try Host.Read(publicPath, token) != key.Value.bytes.DecodeUtf8())
             return Result<void,string>.Failure("sign.wrong_key");
+
         var data = try File.ReadBytes(path, 16384, token);
         var signature = Native.Call("p256_sign_sha256", NativePacket(key.Value.scalar, data), 72, token);
         if (signature.IsCancelled)
             return Result<void,string>.Cancelled("sign.cancelled");
         if (!signature.IsSuccess)
             return Result<void,string>.Failure("sign.failed");
+
         var scratch = try SystemTools.Temporary(WorkflowHost.Parent(path), token);
         var result = Commit(scratch.Path + "/signature", path, signature.Value.bytes, token);
         var cleanup = SystemTools.Release(scratch);
@@ -47,8 +53,11 @@ public Class Signer {
         return result;
     }
 
-
-    private static Result<void,string> Commit(string staged, string path, ByteBuffer signature, CancellationToken token) {
+    /// <summary>Write the signature after the selected key has passed admission.</summary>
+    private static Result<void,string> Commit(string staged,
+        string path,
+        ByteBuffer signature,
+        CancellationToken token) {
         try File.WriteBytesAtomic(staged, signature, 72, token);
         return SystemTools.Promote(staged, path + ".sig", token);
     }

@@ -6,7 +6,6 @@ import PipeLang.Json;
 import PipeLang.Processes;
 import PipeLang.Native;
 
-
 public json(snake_case) Record PhaseProof {
     public string Stage;
     public string Phase;
@@ -19,10 +18,15 @@ public Class Qualification {
         return SystemTools.Verify(staged, try PublicationDriver.Digest(original, token), 1048576, token);
     }
 
-    private static Result<string,string> Local(Producer job, string label, Array<string> arguments, CancellationToken token) {
+    /// <summary>Run the local qualification steps before accepting evidence.</summary>
+    private static Result<string,string> Local(Producer job,
+        string label,
+        Array<string> arguments,
+        CancellationToken token) {
         var child = Process.Run(ReleaseHost.Tool(job.target, "env"), arguments, job.output + "/source", 300000, 65536, 65536, token);
         if (child.outcome == ProcessOutcome.Cancelled)
             return Result<string,string>.Cancelled("release.cancelled");
+
         string log = child.stdout.DecodeUtf8();
         try Host.Write(job.output + "/" + label + ".log", log, token);
         try Host.Write(job.output + "/" + label + ".err", child.stderr.DecodeUtf8(), token);
@@ -32,6 +36,10 @@ public Class Qualification {
         return Result<string,string>.Success(log);
     }
 
+    /// <summary>Check that the log contains the expected qualification phases.</summary>
+    /// <param name="log">Qualification log to inspect.</param>
+    /// <param name="expected">Required phase sequence.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Phases(string log, string expected, CancellationToken token) {
         Array<string> stages = ["preflight", "transfer", "verify"];
         int count = 0;
@@ -49,7 +57,10 @@ public Class Qualification {
         return Result<void,string>.Success();
     }
 
-    private static Result<void,string> Exercise(Producer job, string installed, NativeTools tools, CancellationToken token) {
+    private static Result<void,string> Exercise(Producer job,
+        string installed,
+        NativeTools tools,
+        CancellationToken token) {
         string project = job.output + "/project";
         try SystemTools.NewDirectory(project, token);
         string config = installed + "/config.yml";
@@ -77,6 +88,8 @@ public Class Qualification {
         return Phases(dry, "dry-run", token);
     }
 
+    /// <summary>Check the transfer suite evidence before accepting the candidate.</summary>
+    /// <param name="log">Qualification log to inspect.</param>
     public static Result<void,string> Suite(string log) {
         var passed = List<string>.Empty();
         foreach (string raw in Format.Fields(log, "\n")) {
@@ -87,6 +100,7 @@ public Class Qualification {
             if (line != "") {
                 if (!string.StartsWith(line, "PASS ") || line == "PASS ")
                     return Result<void,string>.Failure("release.unexpected_test_result");
+
                 foreach (string prior in passed) {
                     if (prior == line)
                         return Result<void,string>.Failure("release.duplicate_test");
@@ -99,11 +113,18 @@ public Class Qualification {
         return Result<void,string>.Success();
     }
 
-    public static Result<void,string> Sources(PublicationInventory inventory, string sources, CancellationToken token) {
+    /// <summary>Verify that the source inventory matches the qualification inputs.</summary>
+    /// <param name="inventory">Verified artifact inventory.</param>
+    /// <param name="sources">Source files covered by the inventory.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Sources(PublicationInventory inventory,
+        string sources,
+        CancellationToken token) {
         string tests = "";
         string uploader = "";
         string budget = "";
         string prefix = Producer.Package + "/";
+
         foreach (PublicationSource file in inventory.Files) {
             if (string.StartsWith(file.Relative, prefix)) {
                 string relative = string.Utf8Slice(file.Relative, string.Utf8Length(prefix),
@@ -119,10 +140,13 @@ public Class Qualification {
                     budget = line;
             }
         }
+
         return Host.Write(sources, tests + uploader + budget, token);
     }
 
     /// <summary>Generate review inputs outside the checkout. Never promote the generated pins.</summary>
+    /// <param name="args">Ordered command arguments.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Stage(Array<string> args, CancellationToken token) {
         string target = try SystemTools.Target(token);
         string suffix = SystemTools.Suffix(target);
@@ -131,33 +155,44 @@ public Class Qualification {
         var pin = try Contract.Read(lockPath, token);
         if (pin.Schema != 2 || pin.Version != Producer.Version || !Format.Hash(args.At(7)))
             return Result<void,string>.Failure("release.invalid_candidate");
+
         string cache = candidate + "/candidate/cache/" + pin.ManifestSha256 + "/";
         try SystemTools.Verify(cache + "packages-store-manifest.json", pin.ManifestSha256, 1048576, token);
         try SystemTools.Verify(cache + Contract.Tarball(Producer.Version), pin.ArchiveSha256, 67108864, token);
         try SystemTools.Verify(args.At(3), args.At(4), 16777216, token);
         try SystemTools.Verify(args.At(5), args.At(6), 16777216, token);
         try SystemTools.Verify(args.At(8), args.At(9), 16777216, token);
+
         var planner = new PublicationPlanner(args.At(8));
         var inventory = try planner.Inventory(args.At(1) + "/" + Producer.Package, true, token);
         var files = List<PublicationSource>.Empty();
+
         foreach (PublicationSource file in inventory.Files)
             files.Add(PublicationSource(file.Source, Producer.Package + "/" + file.Relative, file.Size, file.Sha256));
         string hosted = candidate + "/hosted";
         try SystemTools.NewDirectory(hosted, token);
+
         string installer = hosted + "/r2bulk-installer" + suffix;
         string suite = hosted + "/r2bulk-tests" + suffix;
         try SystemTools.Copy(args.At(3), installer, 16777216, token);
         try SystemTools.Copy(args.At(5), suite, 16777216, token);
         try SystemTools.Verify(installer, args.At(4), 16777216, token);
         try SystemTools.Verify(suite, args.At(6), 16777216, token);
+
         string sources = hosted + "/sources.sha256";
         try Sources(PublicationInventory(files), sources, token);
+
         var inputs = HostedInputs(1, target, Producer.Version, args.At(4), args.At(7), args.At(6),
             try PublicationDriver.Digest(sources, token), try PublicationDriver.Digest(lockPath, token));
         var encoded = try HostedInputsJsonCodec.EncodeOwned(inputs, 65536, false, token);
+
         return File.WriteBytesAtomic(hosted + "/" + target + ".inputs.json", encoded, 65536, token);
     }
 
+    /// <summary>Qualify the selected candidate before producing release evidence.</summary>
+    /// <param name="job">Target and release inputs for this job.</param>
+    /// <param name="candidate">Candidate selected for qualification.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Run(Producer job, string candidate, CancellationToken token) {
         string source = job.output + "/source";
         string pins = source + "/" + Producer.Pins + "/";
@@ -166,34 +201,41 @@ public Class Qualification {
         var pin = try Contract.Read(lockPath, token);
         if (pin.Schema != 2 || pin.Version != Producer.Version)
             return Result<void,string>.Failure("release.invalid_version");
+
         string cache = candidate + "/candidate/cache/" + pin.ManifestSha256;
         try SystemTools.Copy(lockPath, assets + job.target + ".lock.json", 65536, token);
         try SystemTools.Copy(pins + job.target + ".inputs.json", assets + job.target + ".inputs.json", 65536, token);
         try SystemTools.Copy(cache + "/packages-store-manifest.json", assets + "packages-store-manifest.json", 1048576, token);
+
         string archive = Contract.Tarball(Producer.Version);
         try SystemTools.Copy(cache + "/" + archive, assets + archive, 67108864, token);
         try SystemTools.Copy(candidate + "/hosted/r2bulk-tests" + job.suffix, assets + "r2bulk-tests" + job.suffix, 16777216, token);
         try SystemTools.Copy(candidate + "/hosted/r2bulk-installer" + job.suffix, assets + "r2bulk-installer" + job.suffix, 16777216, token);
         try SystemTools.Verify(assets + archive, pin.ArchiveSha256, 67108864, token);
         try SystemTools.Verify(assets + "packages-store-manifest.json", pin.ManifestSha256, 1048576, token);
+
         string installer = assets + "r2bulk-installer" + job.suffix;
         string suite = assets + "r2bulk-tests" + job.suffix;
         var inputBytes = try File.ReadBytes(assets + job.target + ".inputs.json", 65536, token);
         var inputs = try HostedInputsJsonCodec.DecodeOwned(inputBytes, new JsonReadLimits { inputBytes = 65536 }, true, token);
         if (inputs.Schema != 1 || inputs.Target != job.target || inputs.Version != Producer.Version)
             return Result<void,string>.Failure("release.wrong_hosted_inputs");
+
         try SystemTools.Verify(lockPath, inputs.LockSha256, 65536, token);
         try SystemTools.Verify(installer, inputs.InstallerSha256, 16777216, token);
         try SystemTools.Verify(suite, inputs.SuiteSha256, 16777216, token);
         if (job.suffix == "") {
             string executable = try ReleaseHost.Execute("chmod", ["700", installer, suite], token);
         }
+
         string project = job.output + "/offline";
         try SystemTools.NewDirectory(project, token);
         try SystemTools.Copy(source + "/dockpipe.config.json", project + "/dockpipe.config.json", 1048576, token);
+
         string publisher = "/workflows/package/package-store-publish/assets/publisher/src";
         try SystemTools.Directory(project + publisher, token);
         try SystemTools.Copy(source + publisher + "/Publisher.pipe", project + publisher + "/Publisher.pipe", 1048576, token);
+
         string home = "HOME=" + job.output;
         string bootstrap = try Local(job, "bootstrap", ["-i", job.searchPath, home, "SystemRoot=C:/Windows", "PIPELANG_APPLICATION_STEPS=33554432",
             installer, project, candidate + "/candidate/cache", "offline", "store", inputs.SdkSha256,
@@ -206,6 +248,7 @@ public Class Qualification {
         try Match(packageRoot + "/config.yml", installed + "/config.yml", token);
         try Match(packageRoot + "/package.yml", installed + "/package.yml", token);
         try Match(packageRoot + "/tests/run.yml", installed + "/tests/run.yml", token);
+
         var bytes = try File.ReadBytes(installed + "/tools.lock.json", 65536, token);
         var tools = try NativeToolsJsonCodec.DecodeOwned(bytes, new JsonReadLimits { inputBytes = 65536 }, true, token);
         var planner = new PublicationPlanner(installed + "/bin/pipelang-data" + job.suffix);
@@ -213,6 +256,7 @@ public Class Qualification {
         string sources = job.output + "/sources.sha256";
         try Sources(inventory, sources, token);
         try SystemTools.Verify(sources, inputs.SourcesSha256, 65536, token);
+
         string smoke = try Local(job, "smoke", ["-i", job.searchPath, home, "SystemRoot=C:/Windows", "TMPDIR=" + job.output,
             "TEMP=" + job.output, "TMP=" + job.output,
             "PIPELANG_APPLICATION_STEPS=33554432", "R2_BULK_SHA256=" + tools.BulkSha256,
@@ -227,10 +271,13 @@ public Class Qualification {
             "R2_BULK_INSTALLED_ROOT=" + installed, suite, "installed"], token);
         try Suite(log);
         try Exercise(job, installed, tools, token);
+
         var files = List<PublicationSource>.Empty();
+
         foreach (PublicationSource file in inventory.Files)
             files.Add(PublicationSource(file.Relative, file.Relative, file.Size, file.Sha256));
         var encoded = try PublicationInventoryJsonCodec.EncodeOwned(PublicationInventory(files), 1048576, false, token);
+
         return File.WriteBytesAtomic(assets + "source-inventory.json", encoded, 1048576, token);
     }
 }

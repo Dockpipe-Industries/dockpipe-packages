@@ -15,21 +15,28 @@ public Class Archive {
             return Result<string,string>.Success(path);
         if (!string.StartsWith(path, root + "/") || string.Utf8Length(path) > 4096)
             return Result<string,string>.Failure("install.wrong_archive_root");
+
         var parts = Format.Fields(path, "/");
         if (parts.Count > 64)
             return Result<string,string>.Failure("install.path_depth");
+
         foreach (string part in parts) {
             if (part != ".dockpipe" && !Format.Safe(part))
                 return Result<string,string>.Failure("install.unsafe_archive_member");
         }
+
         return Result<string,string>.Success(path);
     }
 
+    /// <summary>Parse the archive listing and reject unsupported members.</summary>
+    /// <param name="listing">Member listing returned by the archive tool.</param>
     public static Result<List<string>,string> Members(string listing) {
         return ParseMembers(listing, false);
     }
 
     /// <summary>Validate GNU tar or BSD tar records before allowing extraction.</summary>
+    /// <param name="listing">Member listing returned by the archive tool.</param>
+    /// <param name="bsd">Whether to use the BSD tool conventions.</param>
     public static Result<List<string>,string> ParseMembers(string listing, bool bsd) {
         int fields = 6;
         int sizeIndex = 2;
@@ -37,12 +44,15 @@ public Class Archive {
             fields = 9;
             sizeIndex = 4;
         }
+
         var lines = Format.Fields(listing, "\n");
         if (lines.Count < 2 || lines.Count > 4097 || lines.At(lines.Count - 1) != "")
             return Result<List<string>,string>.Failure("install.member_limit");
+
         string known = "\n";
         int expanded = 0;
         var files = List<string>.Empty();
+
         for (int index = 0; index < lines.Count - 1; index = index + 1) {
             var columns = List<string>.Empty();
             string line = lines.At(index);
@@ -55,10 +65,12 @@ public Class Archive {
             }
             if (columns.Count != fields)
                 return Result<List<string>,string>.Failure("install.invalid_archive_header");
+
             string mode = columns.At(0);
             bool directory = string.StartsWith(mode, "d");
             if (!directory && !string.StartsWith(mode, "-"))
                 return Result<List<string>,string>.Failure("install.archive_link_or_device");
+
             string path = try Member(columns.At(fields - 1), directory);
             string key = Format.Fold(path);
             if (string.Utf8IndexOf(known, "\n" + key + "\n", 0) >= 0)
@@ -71,11 +83,15 @@ public Class Archive {
             if (!directory)
                 files.Add(path);
         }
+
         return Result<List<string>,string>.Success(files);
     }
 
-    private static Result<ByteBuffer,string> Receipt(string scratch, string root, string archiveHash,
-        List<string> files, CancellationToken token) {
+    private static Result<ByteBuffer,string> Receipt(string scratch,
+        string root,
+        string archiveHash,
+        List<string> files,
+        CancellationToken token) {
         var reader = Json.CreateReader();
         var output = Json.CreateValueOutput(reader, 1048576);
         try {
@@ -86,7 +102,9 @@ public Class Archive {
             try output.WriteText(archiveHash);
             try output.Name("files");
             try output.BeginObject();
+
             int start = string.Utf8Length(root) + 1;
+
             foreach (string file in files) {
                 string source = scratch + "/" + file;
                 string name = string.Utf8Slice(source, start, string.Utf8Length(source) - start);
@@ -94,8 +112,10 @@ public Class Archive {
                 try output.Name(name);
                 try output.WriteText(hash);
             }
+
             try output.EndObject();
             try output.EndObject();
+
             return output.Finish(token);
         } finally {
             Json.ReleaseValueOutput(output);
@@ -104,10 +124,18 @@ public Class Archive {
     }
 
     /// <summary>Extract the same private bytes that passed the checks, then inventory every file.</summary>
-    public static Result<string,string> Expand(string path, string scratch, ReleaseLock pin, CancellationToken token) {
+    /// <param name="path">Filesystem path selected by the caller.</param>
+    /// <param name="scratch">Private working directory for temporary files.</param>
+    /// <param name="pin">Reviewed toolchain identity.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<string,string> Expand(string path,
+        string scratch,
+        ReleaseLock pin,
+        CancellationToken token) {
         string privateCopy = scratch + "/privateCopy.tar.gz";
         try SystemTools.Copy(path, privateCopy, 67108864, token);
         try SystemTools.Verify(privateCopy, pin.ArchiveSha256, 67108864, token);
+
         string host = try SystemTools.Target(token);
         string listing = "";
         if (host == "linux-x64") {
@@ -116,6 +144,7 @@ public Class Archive {
         } else {
             listing = try SystemTools.Tar(["-tvzf", privateCopy], token);
         }
+
         var files = try ParseMembers(listing, host != "linux-x64");
         if (host == "windows-x64") {
             string outputText = try SystemTools.Tar(["-xkzf", privateCopy, "--no-same-owner", "--no-same-permissions", "-C", scratch], token);
@@ -123,13 +152,18 @@ public Class Archive {
             string outputText = try SystemTools.Run("/usr/bin/env", ["-i", "LC_ALL=C", "PATH=/usr/bin:/bin", "COPYFILE_DISABLE=1",
                 "/usr/bin/tar", "-xkzf", privateCopy, "--no-same-owner", "--no-same-permissions", "-C", scratch], token);
         }
+
         string root = scratch + "/workflows/" + Contract.Name;
         var receipt = try Receipt(scratch, root, pin.ArchiveSha256, files, token);
         try File.WriteBytesAtomic(root + "/.r2bulk-materialization.json", receipt, 1048576, token);
+
         return Result<string,string>.Success(root);
     }
 
     /// <summary>Never repair or replace an existing installation. Reuse only the same complete tree.</summary>
+    /// <param name="staged">Staged artifact to inspect.</param>
+    /// <param name="workflows">Workflow fixture directory.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Install(string staged, string workflows, CancellationToken token) {
         string destination = workflows + "/" + Contract.Name;
         int kind = try SystemTools.Size(destination, token);

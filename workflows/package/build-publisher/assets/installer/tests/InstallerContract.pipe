@@ -16,6 +16,7 @@ public Class InstallerContract {
             PublicRelease.Allowed("https://github.com:8443/file") ||
             PublicRelease.Allowed("https://github.com/file#fragment"))
             return Result<void,string>.Failure("test.redirect_policy");
+
         string prefix = "workflows/" + Contract.Name + "/";
         string file = "-rw-r--r-- 0/0 8 2026-01-01 10:00:00 ";
         string bsd = "-rw-r--r--  0 owner  group  8 Oct 29 21:28 ";
@@ -27,6 +28,7 @@ public Class InstallerContract {
             Archive.ParseMembers("lrwxrwxrwx 0 owner group 0 Oct 29 21:28 " + prefix + "link\n", true).IsSuccess ||
             Archive.ParseMembers("-rw------- 0 owner group 16777217 Oct 29 21:28 " + prefix + "payload\n", true).IsSuccess)
             return Result<void,string>.Failure("test.bsd_member_policy");
+
         string valid = file + prefix + "config.yml\n";
         if (!Archive.Members(valid).IsSuccess || Archive.Members(valid + valid).IsSuccess ||
             Archive.Members(file + prefix + "../escape\n").IsSuccess ||
@@ -39,10 +41,14 @@ public Class InstallerContract {
         return Result<void,string>.Success();
     }
 
+    /// <summary>Exercise installer boundary and admission cases.</summary>
+    /// <param name="args">Ordered command arguments.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Run(Array<string> args, CancellationToken token) {
         try Boundaries();
         if (args.Count != 4)
             return Result<void,string>.Failure("test.expected_scratch_cache_sdk_lock");
+
         var scratch = try SystemTools.Temporary(args.At(0), token);
         string project = scratch.Path;
         string candidate = args.At(3);
@@ -54,26 +60,32 @@ public Class InstallerContract {
         try Host.Write(config, "{\"packages\":{\"sources\":[]}}", token);
         if (!Installer.Run(verify, token).IsFailure)
             return Result<void,string>.Failure("test.undeclared_store");
+
         try Host.Write(config, declared, token);
         if (!Installer.Run([project, args.At(1), "offline", "verify", args.At(2), "-", candidate, args.At(2)], token).IsFailure)
             return Result<void,string>.Failure("test.bad_lock_digest");
         if (!Installer.Run([project, args.At(1), "offline", "verify", digest, "-", candidate, digest], token).IsFailure)
             return Result<void,string>.Failure("test.bad_sdk_digest");
+
         try Installer.Run(verify, token);
         try Installer.Run(verify, token);
+
         string root = project + "/" + Contract.Store + "/workflows/" + Contract.Name;
         string receipt = root + "/.r2bulk-materialization.json";
         string expected = try Host.Read(receipt, token);
         try Host.Write(receipt, "{}", token);
         if (!Installer.Run(verify, token).IsFailure)
             return Result<void,string>.Failure("test.changed_receipt");
+
         try Host.Write(receipt, expected, token);
         try Host.Write(root + "/unexpected", "extra", token);
         if (!Installer.Run(verify, token).IsFailure)
             return Result<void,string>.Failure("test.extra_member");
+
         var removed = Native.Call("unlink_regular", NativePacket(0, ByteBuffer.FromUtf8(root + "/unexpected")), 0, token);
         if (!removed.IsSuccess)
             return Result<void,string>.Failure("test.cleanup");
+
         try Installer.Run(verify, token);
         try Host.Write(root + "/bin/bulk" + SystemTools.Suffix(try SystemTools.Target(token)), "changed", token);
         if (!Installer.Run(verify, token).IsFailure)

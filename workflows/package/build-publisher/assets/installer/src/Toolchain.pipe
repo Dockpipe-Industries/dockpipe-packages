@@ -7,10 +7,15 @@ import PipeLang.Processes;
 
 /// <summary>Replace interpreter dependency resolution with an exact target, SDK and executable set.</summary>
 public Class Toolchain {
+    /// <summary>Check the toolchain descriptor against the selected pin.</summary>
+    /// <param name="root">Root directory for the selected inputs.</param>
+    /// <param name="pin">Reviewed toolchain identity.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Descriptor(string root, ReleaseLock pin, CancellationToken token) {
         string descriptor = try Host.Read(root + "/package.yml", token);
         int versions = 0;
         int names = 0;
+
         foreach (string line in Format.Fields(descriptor, "\n")) {
             if (string.StartsWith(line, "version:")) {
                 if (line != "version: " + pin.Version)
@@ -35,6 +40,7 @@ public Class Toolchain {
         var limits = new JsonReadLimits { inputBytes = 1048576 };
         var sdk = try SdkInventoryJsonCodec.DecodeOwned(bytes, limits, false, token);
         int matches = 0;
+
         foreach (InstalledFile file in sdk.Files) {
             if (file.Path == "share/pipelang-model/native-application/pipelang-data" + SystemTools.Suffix(tools.Target)) {
                 if (file.Sha256 != tools.DataSha256 || file.Bytes <= 0 || file.Bytes > 16777216)
@@ -47,14 +53,28 @@ public Class Toolchain {
         return Result<void,string>.Success();
     }
 
-    private static Result<void,string> Executable(string root, string name, string digest, CancellationToken token) {
+    private static Result<void,string> Executable(string root,
+        string name,
+        string digest,
+        CancellationToken token) {
         string path = root + "/bin/" + name;
         try SystemTools.Verify(path, digest, 16777216, token);
         return SystemTools.Executable(path, token);
     }
 
-    public static Result<string,string> Check(string root, ReleaseLock pin, string sdkHash,
-        string consumer, string project, CancellationToken token) {
+    /// <summary>Verify the compiler, SDK and project bindings before invoking the consumer.</summary>
+    /// <param name="root">Root directory for the selected inputs.</param>
+    /// <param name="pin">Reviewed toolchain identity.</param>
+    /// <param name="sdkHash">Expected digest of the SDK manifest.</param>
+    /// <param name="consumer">Selected toolchain consumer.</param>
+    /// <param name="project">Project directory containing the release configuration.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<string,string> Check(string root,
+        ReleaseLock pin,
+        string sdkHash,
+        string consumer,
+        string project,
+        CancellationToken token) {
         try Descriptor(root, pin, token);
         if (pin.Schema == 1) {
             try SystemTools.Verify(root + "/requirements.lock", pin.RequirementsLockSha256.Value, 1048576, token);
@@ -62,8 +82,10 @@ public Class Toolchain {
                 return Result<string,string>.Failure("install.legacy_verification_only");
             return Result<string,string>.Success("");
         }
+
         string lockPath = root + "/tools.lock.json";
         try SystemTools.Verify(lockPath, pin.ToolsLockSha256.Value, 65536, token);
+
         var bytes = try File.ReadBytes(lockPath, 65536, token);
         var limits = new JsonReadLimits { inputBytes = 65536 };
         var tools = try NativeToolsJsonCodec.DecodeOwned(bytes, limits, true, token);
@@ -79,6 +101,7 @@ public Class Toolchain {
         try Executable(root, "store" + suffix, tools.StoreSha256, token);
         if (consumer == "verify")
             return Result<string,string>.Success("");
+
         string publisher = tools.RuntimeSha256;
         string source = tools.RuntimeSourceSha256;
         string workflow = "publish/r2";
@@ -87,6 +110,7 @@ public Class Toolchain {
             source = tools.StoreSourceSha256;
             workflow = "package/package-store-publish";
         }
+
         try PublicationDriver.Verify(project + "/workflows/" + workflow + "/assets/publisher/src/Publisher.pipe",
             source, token);
         string bin = project + "/" + Contract.Store + "/workflows/" + Contract.Name + "/bin/";

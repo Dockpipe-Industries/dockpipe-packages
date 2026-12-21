@@ -7,7 +7,10 @@ import PipeLang.Processes;
 
 /// <summary>Prepare an unsigned package in a fresh directory outside the source tree.</summary>
 public Class Candidate {
-    private static Result<void,string> Copy(string file, string digest, string output, CancellationToken token) {
+    private static Result<void,string> Copy(string file,
+        string digest,
+        string output,
+        CancellationToken token) {
         try SystemTools.Verify(file, digest, 16777216, token);
         try SystemTools.Copy(file, output, 16777216, token);
         return SystemTools.Verify(output, digest, 16777216, token);
@@ -17,16 +20,22 @@ public Class Candidate {
         string path = try WorkflowHost.Path(name + "_BIN", "", token);
         try SystemTools.Executable(path, token);
         try SystemTools.Verify(path, try WorkflowHost.Value(name + "_SHA256", "", token), 16777216, token);
+
         return Result<string,string>.Success(path);
     }
 
-    private static Result<void,string> Assemble(string root, string work, string target, CancellationToken token) {
+    /// <summary>Assemble the target bundle in its staging directory.</summary>
+    private static Result<void,string> Assemble(string root,
+        string work,
+        string target,
+        CancellationToken token) {
         string suffix = SystemTools.Suffix(target);
         string sdk = try WorkflowHost.Path("PIPELANG_SDK_PREFIX", "", token);
         string model = sdk + "/share/pipelang-model";
         string sdkHash = try WorkflowHost.Value("PIPELANG_SDK_MANIFEST_SHA256", "", token);
         string manifest = model + "/sdk-manifest.json";
         try SystemTools.Verify(manifest, sdkHash, 1048576, token);
+
         string report = try SystemTools.Run(sdk + "/bin/pipelang-sdk-tool" + suffix,
             ["verify", "--prefix", sdk, "--manifest", manifest, "--sha256", sdkHash], token);
         string inputs = work + "/inputs";
@@ -40,6 +49,7 @@ public Class Candidate {
         try Copy(root + "/workflows/package/package-store-publish/assets/publisher/src/Publisher.pipe",
             try WorkflowHost.Value("STORE_PUBLISHER_SOURCE_SHA256", "", token), inputs + "/store/Publisher.pipe", token);
         try Copy(manifest, sdkHash, package + "/sdk-manifest.json", token);
+
         string data = model + "/native-application/pipelang-data" + suffix;
         string dataHash = try PublicationDriver.Digest(data, token);
         try Copy(data, dataHash, package + "/bin/pipelang-data" + suffix, token);
@@ -51,7 +61,9 @@ public Class Candidate {
             try Copy(try Tool(label, token), try WorkflowHost.Value(label + "_SHA256", "", token),
                 package + "/bin/" + names.At(index) + suffix, token);
         }
+
         Array<string> files = ["config.yml", "package.yml", "tests/run.yml"];
+
         foreach (string file in files)
             try SystemTools.Copy(root + "/" + Producer.Package + "/" + file, package + "/" + file, 1048576, token);
         string installer = try Tool("DOCKPIPE_INSTALLER", token);
@@ -62,16 +74,25 @@ public Class Candidate {
         string packed = try SystemTools.Run(installer, ["pack", inputs, candidate, Producer.Version], token);
         string testReport = try SystemTools.Run(test, [work, candidate + "/cache", sdkHash, lockPath], token);
         try Exercise(root, work, installer, suite, target, dataHash, sdkHash, token);
+
         return Qualification.Stage(["stage", root, work, installer,
             try WorkflowHost.Value("DOCKPIPE_INSTALLER_SHA256", "", token), suite,
             try WorkflowHost.Value("R2_BULK_TEST_SHA256", "", token), sdkHash, data, dataHash], token);
     }
 
-    private static Result<void,string> Exercise(string root, string work, string installer, string suite,
-        string target, string dataHash, string sdkHash, CancellationToken token) {
+    /// <summary>Exercise the staged tools before recording qualification.</summary>
+    private static Result<void,string> Exercise(string root,
+        string work,
+        string installer,
+        string suite,
+        string target,
+        string dataHash,
+        string sdkHash,
+        CancellationToken token) {
         string project = work + "/permission-test";
         try SystemTools.NewDirectory(project, token);
         try SystemTools.Copy(root + "/dockpipe.config.json", project + "/dockpipe.config.json", 1048576, token);
+
         string lockPath = work + "/candidate/r2bulk.lock.json";
         Array<string> args = [project, work + "/candidate/cache", "offline", "verify", sdkHash, "-", lockPath,
             try PublicationDriver.Digest(lockPath, token)];
@@ -79,6 +100,7 @@ public Class Candidate {
         string installed = project + "/" + Contract.Store + "/workflows/" + Contract.Name;
         string env = ReleaseHost.Tool(target, "env");
         Array<string> modes = ["smoke", "installed"];
+
         foreach (string mode in modes) {
             var tests = Process.Run(env, ["R2_BULK_INSTALLED_ROOT=" + installed, "PIPELANG_DATA_SHA256=" + dataHash,
                 suite, mode], work, 300000, 65536, 65536, token);
@@ -100,11 +122,13 @@ public Class Candidate {
         } else {
             string changed = try ReleaseHost.Execute("chmod", ["a-x", worker], token);
         }
+
         var damaged = Process.Run(installer, args, project, 60000, 4096, 4096, token);
         if (target == "windows-x64") {
             var removed = Native.Call("unlink_regular", NativePacket(0, ByteBuffer.FromUtf8(worker)), 0, CancellationToken.None);
             if (!removed.IsSuccess)
                 return Result<void,string>.Failure("candidate.restore");
+
             try SystemTools.Promote(work + "/saved-worker", worker, CancellationToken.None);
         } else {
             string permission = try ReleaseHost.Execute("chmod", ["u+x", worker], CancellationToken.None);
@@ -115,17 +139,24 @@ public Class Candidate {
             damaged.stdoutTruncated || damaged.stderrTruncated ||
             string.Utf8IndexOf(damaged.stdout.DecodeUtf8() + damaged.stderr.DecodeUtf8(), reason, 0) < 0)
             return Result<void,string>.Failure("candidate.damage_check");
+
         string restored = try SystemTools.Run(installer, args, token);
+
         return Result<void,string>.Success();
     }
 
     // Keep the deep installation tree out of Windows workspace paths.
-    private static Result<void,string> StageWindows(string root, string work, string destination, CancellationToken token) {
+    /// <summary>Stage the additional Windows inputs required by the candidate.</summary>
+    private static Result<void,string> StageWindows(string root,
+        string work,
+        string destination,
+        CancellationToken token) {
         try Assemble(root, work, "windows-x64", token);
         var pin = try Contract.Read(work + "/candidate/r2bulk.lock.json", token);
         string cache = "/candidate/cache/" + pin.ManifestSha256 + "/";
         try SystemTools.Directory(destination + "/candidate/cache/" + pin.ManifestSha256, token);
         try SystemTools.Directory(destination + "/hosted", token);
+
         Array<string> files = ["/candidate/r2bulk.lock.json", cache + "packages-store-manifest.json",
             cache + Contract.Tarball(Producer.Version), "/hosted/windows-x64.inputs.json",
             "/hosted/sources.sha256", "/hosted/r2bulk-installer.exe", "/hosted/r2bulk-tests.exe"];
@@ -134,17 +165,22 @@ public Class Candidate {
             try SystemTools.Copy(work + file, destination + file, 67108864, token);
             try SystemTools.Verify(destination + file, hash, 67108864, token);
         }
+
         return Result<void,string>.Success();
     }
 
+    /// <summary>Assemble and exercise the target-specific candidate.</summary>
+    /// <param name="token">Cancellation requested by the caller.</param>
     public static Result<void,string> Run(CancellationToken token) {
         string root = try WorkflowHost.Path("DOCKPIPE_STEP_CWD", "", token);
         string parent = try WorkflowHost.Path("DOCKPIPE_OUTPUT_ROOT", "", token) + "/native-candidates";
         try SystemTools.Directory(parent, token);
+
         string target = try SystemTools.Target(token);
         var unique = Native.Call("unique_directory", NativePacket(0, ByteBuffer.FromUtf8(parent)), 4096, token);
         if (!unique.IsSuccess)
             return Result<void,string>.Failure("candidate.output");
+
         string destination = unique.Value.bytes.DecodeUtf8();
         if (target == "windows-x64") {
             string parentPath = try WorkflowHost.Path("TEMP", try WorkflowHost.Value("TMP", "", token), token);
@@ -155,6 +191,7 @@ public Class Candidate {
         } else {
             try Assemble(root, destination, target, token);
         }
+
         return WorkflowHost.Print(ByteBuffer.FromUtf8("Qualified local candidate " + destination + "/candidate\n"), token);
     }
 }

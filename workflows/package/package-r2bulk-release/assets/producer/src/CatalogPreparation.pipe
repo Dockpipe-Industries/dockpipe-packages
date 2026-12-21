@@ -7,14 +7,30 @@ import PipeLang.Processes;
 
 /// <summary>Install a catalog rehearsal in an isolated project and bind the suite to its reviewed sources.</summary>
 public Class CatalogPreparation {
-    public static Result<void,string> Run(string root, string work, string cache, string mode,
-        string lockPath, HostedInputs hosted, string output, CancellationToken token) {
+    /// <summary>Stage the catalog inputs selected by the release lock and execution mode.</summary>
+    /// <param name="root">Root directory for the selected inputs.</param>
+    /// <param name="work">Private workspace for intermediate output.</param>
+    /// <param name="cache">Local directory for verified downloads.</param>
+    /// <param name="mode">Mode selected by the workflow.</param>
+    /// <param name="lockPath">Path to the reviewed release lock.</param>
+    /// <param name="hosted">Reviewed tool, SDK and source hashes for the hosted job.</param>
+    /// <param name="output">Destination path.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Run(string root,
+        string work,
+        string cache,
+        string mode,
+        string lockPath,
+        HostedInputs hosted,
+        string output,
+        CancellationToken token) {
         string project = work + "/project";
         string source = "/workflows/package/package-store-publish/assets/publisher/src";
         try SystemTools.NewDirectory(project, token);
         try SystemTools.Directory(project + source, token);
         try SystemTools.Copy(root + "/dockpipe.config.json", project + "/dockpipe.config.json", 1048576, token);
         try SystemTools.Copy(root + source + "/Publisher.pipe", project + source + "/Publisher.pipe", 1048576, token);
+
         string permission = try ReleaseHost.Execute("chmod", ["700", work + "/r2bulk-tests"], token);
         string installed = try SystemTools.Run(work + "/r2bulk-installer", [project, cache, mode, "store",
             hosted.SdkSha256, work + "/store.env", lockPath, hosted.LockSha256], token);
@@ -22,6 +38,7 @@ public Class CatalogPreparation {
         string toolsPath = package + "/tools.lock.json";
         var pin = try Contract.Read(lockPath, token);
         try SystemTools.Verify(toolsPath, pin.ToolsLockSha256.Value, 65536, token);
+
         var data = try File.ReadBytes(toolsPath, 65536, token);
         var tools = try NativeToolsJsonCodec.DecodeOwned(data, new JsonReadLimits {inputBytes = 65536}, true, token);
         string bin = package + "/bin/";
@@ -29,9 +46,11 @@ public Class CatalogPreparation {
         try SystemTools.Verify(bin + "store", tools.StoreSha256, 16777216, token);
         try SystemTools.Verify(bin + "bulk", tools.BulkSha256, 16777216, token);
         try SystemTools.Verify(bin + "pipelang-data", tools.DataSha256, 16777216, token);
+
         var planner = new PublicationPlanner(bin + "pipelang-data");
         var inventory = try planner.Inventory(root + "/" + Producer.Package, true, token);
         var files = List<PublicationSource>.Empty();
+
         foreach (PublicationSource file in inventory.Files)
             files.Add(PublicationSource(file.Source, Producer.Package + "/" + file.Relative, file.Size, file.Sha256));
         try Qualification.Sources(PublicationInventory(files), work + "/sources.sha256", token);
