@@ -39,6 +39,7 @@ class ToolchainTests(unittest.TestCase):
             acquire.admit_redirect(self.entry['url'], 'https://example.com/file')
 
     def test_snapshot_is_limited_to_dated_amd64_compiler_packages(self):
+        """Reject mutable package URLs and other architectures in the compiler snapshot."""
         url = ('https://snapshot.ubuntu.com/ubuntu/20261030T000000Z/pool/main/g/'
                'gcc-11/g++-11_11.4.0-1ubuntu1~22.04.3_amd64.deb')
         acquire.admit_url(url)
