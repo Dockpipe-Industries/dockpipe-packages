@@ -17,7 +17,7 @@ import framework_extract
 import macho_metadata
 import private_pkgconfig
 
-BASELINE = {'id': 'AppleClang', 'version': '17.0.0.17000603', 'os_id': 'macos', 'os_version': '15.0'}
+BASELINE = {'id': 'AppleClang', 'version': '21.0.0.21000101', 'os_id': 'macos', 'os_version': '15.0'}
 PATCH_SHA256 = '69a03882576fd264a287a21d3dd298638e8fd58515552acb645edff6ab90526b'
 PACKAGES = {'glib', 'gettext', 'pcre2', 'json-c', 'libunistring', 'libffi', 'zlib'}
 MAX_ASSET = 256 << 20
@@ -285,8 +285,8 @@ def prepare(recipe, root, toolchain, cache, fetch, acquire, environment):
     if any(not path.is_absolute() or not path.is_file() for path in (cmake, pkgconfig)):
         raise ValueError('Select the explicit admitted native CMake/pkg-config toolchain')
     sdk = run(['/usr/bin/xcrun', '--sdk', 'macosx', '--show-sdk-path'], environment)
-    if run(['/usr/bin/xcrun', '--sdk', 'macosx', '--show-sdk-version'], environment) != '26.2':
-        raise ValueError('Native SDK must match the published macOS26/AppleClang17 baseline')
+    if run(['/usr/bin/xcrun', '--sdk', 'macosx', '--show-sdk-version'], environment) != '26.5':
+        raise ValueError('Native SDK must match the published macOS26/AppleClang21 baseline')
     sdk = str(Path(sdk).resolve(strict=True))
     environment['SDKROOT'] = sdk
     probe = root / 'compiler-probe'
@@ -357,6 +357,6 @@ def prepare(recipe, root, toolchain, cache, fetch, acquire, environment):
         'patch_sha256': PATCH_SHA256, 'runtime_libraries': [{'path': str(runtime), 'sha256': digest(runtime)}],
         'licenses': licenses}, indent=2) + '\n')
     (root / 'macos-input-derivations.json').write_text(json.dumps({'schema': 1, 'source_libraries': transformations,
-        'deployment_target': '15.0', 'sdk_version': '26.2', 'compiler': identity,
+        'deployment_target': '15.0', 'sdk_version': '26.5', 'compiler': identity,
         'private_pkgconfig': pkgconfig_metadata, 'native_store_qualified': False}, indent=2) + '\n')
     return {'qt': qt, 'gio': gio, 'broker': broker.parent, 'broker_provenance': provenance}, environment

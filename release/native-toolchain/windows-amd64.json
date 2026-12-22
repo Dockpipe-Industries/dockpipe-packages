@@ -3,10 +3,10 @@
   "platform": "windows-amd64",
   "compiler": {
     "id": "MSVC",
-    "version": "19.52.37029.0",
+    "version": "19.52.37032.0",
     "os_id": "windows",
     "os_version": "2025",
-    "acquisition_sha256": "f82505e3088c0769fe57aee41a9d7204a60db33019427b925134a8de595552be",
+    "acquisition_sha256": "42a999abaeb3adba55e20f2ed9a1112733ab22276c528de8fa6a2699bb0b7ba3",
     "acquisition_mode": "hosted-exact"
   },
   "inputs": [

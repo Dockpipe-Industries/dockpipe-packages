@@ -4,24 +4,24 @@
   "runner_label": "windows-2025-vs2026",
   "runner_label_documentation": "https://github.com/actions/runner-images/blob/main/README.md",
   "observed_image": {
-    "version": "20261116.315",
-    "software_documentation": "https://github.com/actions/runner-images/blob/win25-vs2026/20261116.315/images/windows/Windows2025-VS2026-Readme.md",
+    "version": "20261213.340.1",
+    "software_documentation": "https://github.com/actions/runner-images/blob/win25-vs2026/20261213.340/images/windows/Windows2025-VS2026-Readme.md",
     "immutable_image_pin": false
   },
   "installation_relative_to_program_files": "Microsoft Visual Studio/18/Enterprise",
   "toolset_version": "14.52.37025",
-  "compiler_version": "19.52.37029.0",
+  "compiler_version": "19.52.37032.0",
   "windows_sdk_version": "10.0.26100.0",
   "windows_sdk_relative_to_program_files_x86": "Windows Kits/10",
   "compiler_payload": {
     "package": "Microsoft.VC.14.52.Tools.HostX64.TargetX64.base",
-    "version": "14.52.37029",
-    "url": "https://download.visualstudio.microsoft.com/download/pr/aad09a18-fd5d-45d3-91e5-9fc87e932d9f/e8805f002246115e6c5a8444ba87a9f30e86c35943129f798f6deb99825685f8/Microsoft.VC.14.52.Tools.HostX64.TargetX64.base.vsix",
-    "sha256": "e8805f002246115e6c5a8444ba87a9f30e86c35943129f798f6deb99825685f8",
-    "size_bytes": 30010709,
+    "version": "14.52.37032",
+    "url": "https://download.visualstudio.microsoft.com/download/pr/46b417e6-7d6b-4378-ac91-3797f9bff50f/0386d1aee8fe2a6800220cae6a2d3b68a2e658557b5ac53dd7bf86eee8044605/Microsoft.VC.14.52.Tools.HostX64.TargetX64.base.vsix",
+    "sha256": "0386d1aee8fe2a6800220cae6a2d3b68a2e658557b5ac53dd7bf86eee8044605",
+    "size_bytes": 30016077,
     "compiler_path": "VC/Tools/MSVC/14.52.37025/bin/Hostx64/x64/cl.exe",
-    "compiler_sha256": "87b094e4fb3c646247b8eb515b5daa4fd73f991fe7cc42e98c0c9e3d3805d6fb",
-    "compiler_pe_version": "19.52.37029.0",
+    "compiler_sha256": "d8c46a127d398eba987caecda686ec54f8563774535d364a784aaffac7daadee",
+    "compiler_pe_version": "19.52.37032.0",
     "machine": "x64"
   },
   "desktop_runtime": {
@@ -107,15 +107,15 @@
     "policy": "matching host runtime; no System32 harvesting or VM-module redistribution"
   },
   "display_sdk": {
-    "source_sha": "5f127e3732d7c367fcff891aa7aa9bc6b3e2fb3b",
-    "tag": "display-sdk-1.0.0-windows-amd64-staging.5f127e3732d7c367fcff891aa7aa9bc6b3e2fb3b",
+    "source_sha": "20519c1b87c252b5259589c3d58c3ebf1d708ee0",
+    "tag": "display-sdk-1.0.0-windows-amd64-staging.20519c1b87c252b5259589c3d58c3ebf1d708ee0",
     "metadata": {
-      "url": "https://github.com/Dockpipe-Industries/dockpipe/releases/download/display-sdk-1.0.0-windows-amd64-staging.5f127e3732d7c367fcff891aa7aa9bc6b3e2fb3b/sdk-release.json",
-      "sha256": "64364447ae3a53fdad2570c4e316ddb66ec1ca2af637aa736433ec397d9fa516",
+      "url": "https://github.com/Dockpipe-Industries/dockpipe/releases/download/display-sdk-1.0.0-windows-amd64-staging.20519c1b87c252b5259589c3d58c3ebf1d708ee0/sdk-release.json",
+      "sha256": "54ecbe56413b7165be4d74455c8dc75a99997b827557ed8ad7c2e2658559af44",
       "size_bytes": 978
     },
     "compiler_id": "MSVC",
-    "compiler_version": "19.52.37029.0",
+    "compiler_version": "19.52.37032.0",
     "qt_version": "6.10.3"
   },
   "policy": {

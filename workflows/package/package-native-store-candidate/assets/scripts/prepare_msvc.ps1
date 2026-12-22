@@ -95,7 +95,7 @@ $descriptor = Get-Content -Raw -LiteralPath $AcquisitionFile | ConvertFrom-Json
 if ($descriptor.schema -ne 1 -or $descriptor.acquisition_mode -ne 'hosted-exact' -or
     $descriptor.runner_label -ne 'windows-2025-vs2026' -or
     $descriptor.toolset_version -ne '14.52.37025' -or
-    $descriptor.compiler_version -ne '19.52.37029.0' -or
+    $descriptor.compiler_version -ne '19.52.37032.0' -or
     $descriptor.windows_sdk_version -ne '10.0.26100.0') {
     throw 'Unsupported exact hosted Microsoft compiler profile.'
 }
@@ -184,7 +184,7 @@ if (-not $observation.WaitForExit(15000)) {
 }
 $observed = $stdout.GetAwaiter().GetResult() + $stderr.GetAwaiter().GetResult()
 $observation.Dispose()
-if ($observed.Length -gt 65536 -or $observed -notmatch 'Compiler Version 19\.52\.37029\b') {
+if ($observed.Length -gt 65536 -or $observed -notmatch 'Compiler Version 19\.52\.37032\b') {
     throw 'Hosted compiler execution differs from the exact admitted ABI.'
 }
 New-Item -ItemType Directory -Path $WorkDirectory | Out-Null
@@ -199,7 +199,7 @@ $receiptData = @{
     schema = 1
     acquisition_mode = 'hosted-exact'
     compiler_id = 'MSVC'
-    compiler_version = '19.52.37029.0'
+    compiler_version = '19.52.37032.0'
     windows_sdk_version = '10.0.26100.0'
     acquisition_sha256 = (Get-FileHash -LiteralPath $AcquisitionFile -Algorithm SHA256).Hash.ToLowerInvariant()
     installation = $installation

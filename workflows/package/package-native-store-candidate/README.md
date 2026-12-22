@@ -80,7 +80,7 @@ merely because the VM SDK pin changes.
 
 The source template requires Linux amd64, Windows amd64 and Darwin arm64.
 Each target must pass its real native preparation, build, tests and immutable
-publisher checks. The Mac release baseline is macOS 26/Xcode 26.2/SDK 26.2;
+publisher checks. The Mac release baseline is macOS 26/Xcode 26.6/SDK 26.5;
 prior paired-host macOS 27 evidence does not qualify that lane. Linux arm64 and
 Darwin Intel have no admitted catalog profiles. No cross-build or other host's
 store silently fills a missing target.
@@ -88,7 +88,7 @@ store silently fills a missing target.
 The native recipes use Qt 6.10.3 and exact upstream payload hashes, sizes,
 package identities and license inventories. The Linux profile requires Ubuntu
 22.04 and GNU 11.4.0; it does not silently select the legacy Ubuntu 24.04 lane.
-The Windows profile requires MSVC 19.52.37029.0 and Windows SDK 10.0.26100.0.
+The Windows profile requires MSVC 19.52.37032.0 and Windows SDK 10.0.26100.0.
 Every run rehashes its declared archive bytes before bounded extraction.
 Acquisition alone does not establish native compiler or producer qualification.
 
@@ -161,8 +161,8 @@ additional immutable asset. Every native run must produce a successful ABI
 probe receipt before package artifacts may enter publication.
 
 The Darwin arm64 dispatcher pins official Go/CMake/Ninja bytes and builds the same
-pkgconf source with the explicitly selected Xcode 26.2 compiler and SDK 26.2.
-It requires the macos-26 arm64 runner, AppleClang 17.0.0.17000603 and deployment
+pkgconf source with the explicitly selected Xcode 26.6 compiler and SDK 26.5.
+It requires the macos-26 arm64 runner, AppleClang 21.0.0.21000101 and deployment
 floor 15.0. Job-local `DEVELOPER_DIR` selects Xcode without changing machine
 selection. Exact compiler paths/hashes, SDK identity, dynamic libc++ admission
 and the native shared-library consumer are recorded. The CMake application is
@@ -173,7 +173,7 @@ Evidence from another macOS baseline does not satisfy those gates.
 
 The private GIO pkg-config graph includes exact official Homebrew libffi3.8.0
 and zlib1.3.2 bottles from the same pinned formula commit as GLib. Their actual
-metadata, headers, libraries and licenses are hash-bound inputs. SDK26.2 remains
+metadata, headers, libraries and licenses are hash-bound inputs. SDK26.5 remains
 the selected compiler/system-library boundary; it is not assumed to ship `.pc`
 files. Before broker or display builds, the recipe admits the complete private
 GIO flags graph with ambient pkg-config search disabled. Existing Apple system
@@ -268,7 +268,7 @@ publication planner requires `--qualification native|source-only`.
 The example's `accepted_platforms` is the intended required build/publication
 set and exactly equals its three profile keys: Linux amd64, Windows amd64 and
 Darwin arm64. This field is not evidence of successful qualification. Selecting
-Darwin requires its real Mac26/Xcode26.2/SDK26.2 native job and publisher result;
+Darwin requires its real Mac26/Xcode26.6/SDK26.5 native job and publisher result;
 missing, failed or partial platform output cannot publish that candidate. The
 example still contains unresolved dependency slots and is not an admitted lock.
 Choose a smaller candidate only by explicitly removing both the profile and its
@@ -276,7 +276,7 @@ platform entry, preserving exact ownership and all checks for every selected hos
 
 
 The Windows profile matches the public Display SDK's exact compiler
-MSVC 19.52.37029.0 and pins desktop CRT 14.52.37029.0. Qt 6.10.3, GIO 2.90.1
+MSVC 19.52.37032.0 and pins desktop CRT 14.52.37029.0. Qt 6.10.3, GIO 2.90.1
 and Windows SDK 10.0.26100.0 remain unchanged. Only the admitted ten-file desktop
 CRT is copied beside the disposable C++ shared-library ABI probe. The probe
 checks actual loaded CRT module paths and rejects System32 runtime fallback.

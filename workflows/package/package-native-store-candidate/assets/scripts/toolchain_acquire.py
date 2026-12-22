@@ -12,7 +12,7 @@ import urllib.request
 
 MAX_INPUT = 128 << 20
 ALLOWED_HOSTS = {'go.dev', 'dl.google.com', 'github.com', 'release-assets.githubusercontent.com',
-                 'archive.ubuntu.com', 'distfiles.ariadne.space', 'raw.githubusercontent.com', 'files.pythonhosted.org'}
+                 'archive.ubuntu.com', 'snapshot.ubuntu.com', 'distfiles.ariadne.space', 'raw.githubusercontent.com', 'files.pythonhosted.org'}
 
 
 def digest(path):
@@ -29,6 +29,11 @@ def admit_url(url):
             or parsed.username or parsed.password or parsed.port not in (None, 443)
             or parsed.query or parsed.fragment or '..' in urllib.parse.unquote(parsed.path).split('/')):
         raise ValueError('Tool acquisition requires an admitted official HTTPS host')
+
+    if parsed.hostname == 'snapshot.ubuntu.com':
+        package = r'/ubuntu/[0-9]{8}T[0-9]{6}Z/pool/main/g/gcc-[0-9]+/[a-z0-9+._~-]+_amd64\.deb'
+        if not re.fullmatch(package, parsed.path):
+            raise ValueError('Expected a dated Ubuntu snapshot of an amd64 GCC package')
 
 
 def admit_redirect(origin, destination):

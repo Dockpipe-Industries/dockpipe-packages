@@ -89,7 +89,7 @@
         "id": "libexpat1-dev-amd64",
         "destination": "gio",
         "asset": {
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/e/expat/libexpat1-dev_2.4.7-1ubuntu0.9_amd64.deb",
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261030T000000Z/pool/main/e/expat/libexpat1-dev_2.4.7-1ubuntu0.9_amd64.deb",
           "sha256": "5ed152003cdb6e840985d41a5fbc72a72dfe2e92e187d57b66052de3ea8ee2cd",
           "size_bytes": 151246,
           "format": "deb",
@@ -102,7 +102,7 @@
         "id": "libexpat1-amd64",
         "destination": "gio",
         "asset": {
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/e/expat/libexpat1_2.4.7-1ubuntu0.9_amd64.deb",
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261030T000000Z/pool/main/e/expat/libexpat1_2.4.7-1ubuntu0.9_amd64.deb",
           "sha256": "0ee31596316d2275ab351d11290c63e7547fff0ecd7f431e56855cb7c5f18588",
           "size_bytes": 96926,
           "format": "deb",
@@ -1601,10 +1601,10 @@
     "platform": "windows-amd64",
     "compiler": {
       "id": "MSVC",
-      "version": "19.52.37029.0",
+      "version": "19.52.37032.0",
       "os_id": "windows",
       "os_version": "2025",
-      "acquisition_sha256": "f82505e3088c0769fe57aee41a9d7204a60db33019427b925134a8de595552be",
+      "acquisition_sha256": "42a999abaeb3adba55e20f2ed9a1112733ab22276c528de8fa6a2699bb0b7ba3",
       "acquisition_mode": "hosted-exact"
     },
     "archives": [

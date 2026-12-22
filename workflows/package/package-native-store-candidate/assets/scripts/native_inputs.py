@@ -92,7 +92,7 @@ def validate(recipe, target):
             or type(recipe['schema']) is not int or recipe['schema'] != 1 or recipe['platform'] != target):
         raise ValueError('Unsupported native multiarchive recipe')
     expected = ({'id': 'GNU', 'version': '11.4.0', 'os_id': 'ubuntu', 'os_version': '22.04'}
-                if target == 'linux-amd64' else {'id': 'MSVC', 'version': '19.52.37029.0', 'os_id': 'windows', 'os_version': '2025', 'acquisition_mode': 'hosted-exact'})
+                if target == 'linux-amd64' else {'id': 'MSVC', 'version': '19.52.37032.0', 'os_id': 'windows', 'os_version': '2025', 'acquisition_mode': 'hosted-exact'})
     compiler = dict(recipe['compiler']) if isinstance(recipe['compiler'], dict) else {}
     if target == 'windows-amd64':
         acquisition = compiler.pop('acquisition_sha256', '')

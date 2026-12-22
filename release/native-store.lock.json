@@ -254,7 +254,7 @@
             "id": "libexpat1-dev-amd64",
             "destination": "gio",
             "asset": {
-              "url": "https://archive.ubuntu.com/ubuntu/pool/main/e/expat/libexpat1-dev_2.4.7-1ubuntu0.9_amd64.deb",
+              "url": "https://snapshot.ubuntu.com/ubuntu/20261030T000000Z/pool/main/e/expat/libexpat1-dev_2.4.7-1ubuntu0.9_amd64.deb",
               "sha256": "5ed152003cdb6e840985d41a5fbc72a72dfe2e92e187d57b66052de3ea8ee2cd",
               "size_bytes": 151246,
               "format": "deb",
@@ -267,7 +267,7 @@
             "id": "libexpat1-amd64",
             "destination": "gio",
             "asset": {
-              "url": "https://archive.ubuntu.com/ubuntu/pool/main/e/expat/libexpat1_2.4.7-1ubuntu0.9_amd64.deb",
+              "url": "https://snapshot.ubuntu.com/ubuntu/20261030T000000Z/pool/main/e/expat/libexpat1_2.4.7-1ubuntu0.9_amd64.deb",
               "sha256": "0ee31596316d2275ab351d11290c63e7547fff0ecd7f431e56855cb7c5f18588",
               "size_bytes": 96926,
               "format": "deb",
@@ -1763,7 +1763,7 @@
       },
       "toolchain_recipe": {
         "path": "release/native-toolchain/linux-amd64.json",
-        "sha256": "f99c1b9466c0251a87e6c2b49e047eb8d901beaeb75691f8e78be9f8cae43c26"
+        "sha256": "f2a6889bd56184ce653d71acdbbdd84debc059f740c0ee6386f4876b4e46421b"
       },
       "compatibility_overlay": {
         "source_commit": "30859228a77ba20a23a4b69ab81aae133d6ccfe9",
@@ -1809,8 +1809,8 @@
           "root": ""
         },
         "display_sdk": {
-          "url": "https://github.com/Dockpipe-Industries/dockpipe/releases/download/display-sdk-1.0.0-windows-amd64-staging.5f127e3732d7c367fcff891aa7aa9bc6b3e2fb3b/DockPipeDisplaySDK-1.0.0-windows-amd64.tar.gz",
-          "sha256": "a58fa0a10766ca713bcfa44b0c9bc68df4bce00c0a15bf686e766cf965204a26",
+          "url": "https://github.com/Dockpipe-Industries/dockpipe/releases/download/display-sdk-1.0.0-windows-amd64-staging.20519c1b87c252b5259589c3d58c3ebf1d708ee0/DockPipeDisplaySDK-1.0.0-windows-amd64.tar.gz",
+          "sha256": "ab122e2d4ec3b6757db0c84631987d63d160abc2a60cf72b90f844359ba2cde9",
           "size_bytes": 8609,
           "format": "tar.gz",
           "root": "DockPipeDisplaySDK-1.0.0-windows-amd64"
@@ -1923,10 +1923,10 @@
         "platform": "windows-amd64",
         "compiler": {
           "id": "MSVC",
-          "version": "19.52.37029.0",
+          "version": "19.52.37032.0",
           "os_id": "windows",
           "os_version": "2025",
-          "acquisition_sha256": "f82505e3088c0769fe57aee41a9d7204a60db33019427b925134a8de595552be",
+          "acquisition_sha256": "42a999abaeb3adba55e20f2ed9a1112733ab22276c528de8fa6a2699bb0b7ba3",
           "acquisition_mode": "hosted-exact"
         },
         "archives": [
@@ -2760,7 +2760,7 @@
       },
       "toolchain_recipe": {
         "path": "release/native-toolchain/windows-amd64.json",
-        "sha256": "03087b6c9c28f6dbb865fa6a7de58cad477ebc6ba4f02bd721a9fce1f11b844f"
+        "sha256": "7c48950e2f32df2c3007a8c0221edcbefeed4773119777d509d3d9a9dd7ca737"
       },
       "compatibility_overlay": {
         "source_commit": "30859228a77ba20a23a4b69ab81aae133d6ccfe9",
@@ -2806,9 +2806,9 @@
           "root": ""
         },
         "display_sdk": {
-          "url": "https://github.com/Dockpipe-Industries/dockpipe/releases/download/display-sdk-1.0.0-darwin-arm64-staging.79bb110c712e0d71d8bcde4cecff725f3c107a49/DockPipeDisplaySDK-1.0.0-darwin-arm64.tar.gz",
-          "sha256": "0d9bbc44758c68af8b86c0855293b090eec7ca66a0b3d18cf2552282107610ae",
-          "size_bytes": 8553,
+          "url": "https://github.com/Dockpipe-Industries/dockpipe/releases/download/display-sdk-1.0.0-darwin-arm64-staging.20519c1b87c252b5259589c3d58c3ebf1d708ee0/DockPipeDisplaySDK-1.0.0-darwin-arm64.tar.gz",
+          "sha256": "414a822eaf3c29901b4b309c5cb43654075a9db6e2d6dba08192b1cd2832e625",
+          "size_bytes": 8591,
           "format": "tar.gz",
           "root": "DockPipeDisplaySDK-1.0.0-darwin-arm64"
         },
@@ -2920,7 +2920,7 @@
         "platform": "darwin-arm64",
         "compiler": {
           "id": "AppleClang",
-          "version": "17.0.0.17000603",
+          "version": "21.0.0.21000101",
           "os_id": "macos",
           "os_version": "15.0"
         },
@@ -3362,7 +3362,7 @@
       },
       "toolchain_recipe": {
         "path": "release/native-toolchain/darwin-arm64.json",
-        "sha256": "5c33b44df67fa25822a0fbc0f560af2c0d6239c0d2db8e64bab2028fc3dc9882"
+        "sha256": "8e4de87f5715473175cc8853c84ef7ad3254f75fd80c16c25ea29d12598efc83"
       },
       "compatibility_overlay": {
         "source_commit": "30859228a77ba20a23a4b69ab81aae133d6ccfe9",

@@ -1,5 +1,12 @@
 name: Immutable native catalog candidate
 on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/native-store-candidate.yml'
+      - 'release/native-*'
+      - 'release/native-*/**'
+      - 'workflows/package/package-native-store-candidate/**'
   push:
     branches: [dev]
   workflow_dispatch:
@@ -54,8 +61,8 @@ jobs:
       - name: Select the explicit macOS baseline without changing global Xcode selection
         if: matrix.platform == 'darwin-arm64'
         run: |
-          test -d /Applications/Xcode_26.2.app/Contents/Developer
-          echo 'DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer' >> "$GITHUB_ENV"
+          test -d /Applications/Xcode_26.6.app/Contents/Developer
+          echo 'DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer' >> "$GITHUB_ENV"
       - name: Admit exact preinstalled Microsoft compiler and desktop CRT on hosted Windows
         if: matrix.platform == 'windows-amd64'
         shell: pwsh
@@ -71,7 +78,7 @@ jobs:
           DOCKPIPE_NATIVE_FETCH: '1'
         run: python -B workflows/package/package-native-store-candidate/assets/scripts/bootstrap.py
       - uses: actions/upload-artifact@v7.0.2
-        if: always()
+        if: always() && github.event_name != 'pull_request'
         with:
           name: native-catalog-${{ matrix.platform }}-${{ github.sha }}
           path: ${{ runner.temp }}/native-store-output
