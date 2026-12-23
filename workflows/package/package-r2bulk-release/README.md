@@ -12,14 +12,19 @@ against that installation. The suite binds a temporary loopback TLS listener. Wi
 short private temporary directory and checks the copy in the artifact
 scope before reporting success.
 
-The existing signed 0.2.1 locks in `release/r2bulk-candidates/0.2.1/<target>.lock.json`
+The signed 0.2.2 locks in `release/r2bulk-candidates/0.2.2/<target>.lock.json`
 identify individual tested archives. Both consumers must use the same bytes
 per target. Supply the matching cache, lock and independently reviewed lock
 digest. Keep the archive with the lock. Repacking can change its digest,
 even with unchanged binaries. The separate installer digest and SDK pin
-remain required. These candidate locks have no published release assets.
+remain required. The locks retain their original GitHub release identity.
 The current release and its clean-checkout and provenance requirements remain
 separate. The local workflow cannot promote the catalog or write to GitHub.
+
+The producer reads the native [candidate descriptors](assets/candidate/)
+while the catalog package still uses its earlier workflow. Candidate assembly
+and clean qualification must use the same three files. The store publisher
+source is part of the same checkout.
 
 ## Hosted inputs and offline rehearsal
 
@@ -33,14 +38,14 @@ For example, Linux stages `hosted/r2bulk-installer`,
 `hosted/r2bulk-tests` and `hosted/linux-x64.inputs.json` alongside
 `candidate/`. The inputs file records the independently checked executable
 digests, SDK inventory digest, source inventory digest and target lock digest.
-Keep the generated 0.2.2 inputs separate from the hosted 0.2.1 pins. Review
+Keep the generated 0.2.2 inputs separate from the historical 0.2.1 pins. Review
 the builds and provenance before any later promotion. Never overwrite
 `release/r2bulk-candidates/0.2.1/`. Comparing local source hashes detects
 drift after qualification. It cannot prove how an executable was built.
 
 For a signed release, retain the exact manifest and archive in the
 candidate cache. The expected Linux release tag is
-`dockpipe.cloudflare.r2bulk-v0.2.1-linux-x64`. The hosted runner needs
+`dockpipe.cloudflare.r2bulk-v0.2.2-linux-x64`. The hosted runner needs
 `r2bulk-installer` and `r2bulk-tests` alongside the manifest and archive
 at that tag. Verify provenance, signatures and public readback before
 promotion. The local candidate workflow uploads nothing.
@@ -51,9 +56,13 @@ Set `DOCKPIPE_RELEASE_CHANNEL` before preparation and native installation.
 `staging` selects `staging-public.pem` and the target tag suffixed with
 `-staging`. `production` and Dockpipe's `stable` select `production-public.pem`
 and the original target tag. Keep both distinct public keys under
-`release/r2bulk-candidates/0.2.1/` identical across the two repositories.
-Staging fills a new digest-checked cache from its own tag and installs
-offline using the same immutable lock. Neither channel retries another key.
+`release/r2bulk-candidates/0.2.2/` identical across the two repositories.
+For staging catalog CI, the runner fetches the Linux x64 verifier, installer,
+tests, checksum inventory, signature, store manifest and package archive from
+`https://packages.staging.dockpipe.com/packages/candidates/dockpipe.cloudflare.r2bulk-v0.2.2-linux-x64-staging/`.
+The workflow pins the verifier independently and supplies the downloaded files
+to its offline mode. The installer verifies the original signed lock and cache
+without contacting GitHub Releases. Neither channel retries another key.
 The installer must have its signed `SHA256SUMS` and `SHA256SUMS.sig`
 beside it. For offline preparation point `R2_BULK_INPUTS_DIR` at the
 signed release assets and supply the matching digest-addressed cache.
@@ -61,8 +70,7 @@ Supply the target lock and digest for direct execution. The target's
 signed inputs and lock must match the checkout before the installer runs.
 The installer enforces that lock's manifest and archive digests and
 verifies the SDK and native tools. No credentials or key downloads are
-needed for signature verification. Keep the two standalone copies of
-`verify.sh` and `stage-cache.sh` byte-identical under the pins directory.
+needed for signature verification.
 
 The local catalog job uses [prepare-catalog.yml](prepare-catalog.yml) before package
 discovery. It verifies the selected lock, installer, uploader and suite
@@ -94,7 +102,7 @@ toolchain store. It exports offline installer settings for the subsequent
 No service credentials are needed. Keep `R2_PUBLISH_DRY_RUN=1` for rehearsal.
 The historical 0.1.1 release remains available at its original tag.
 
-## Signed native 0.2.1 releases
+## Signed native 0.2.2 releases
 
 The release workflow uses embedded PipeLang control. Build the controller
 explicitly in the release checkout before running it. Rebuild on each
@@ -110,7 +118,7 @@ The [release workflow](config.yml) consumes the exact bytes from a qualified
 candidate. It never rebuilds a differently hashed archive, updates consumer
 locks, promotes the catalog, selects a latest release or writes to R2.
 Each host qualifies and signs only its own reviewed lock and hosted inputs.
-Production uses `dockpipe.cloudflare.r2bulk-v0.2.1-<target>` and staging appends
+Production uses `dockpipe.cloudflare.r2bulk-v0.2.2-<target>` and staging appends
 `-staging`. Run the producer on
 the target machine even when the executable was cross-compiled.
 
@@ -208,6 +216,14 @@ independently pinned hashes. A signature alone does not update those pins.
 
 ### Offline acceptance
 
+Run the [native signature contract](tests/signatures.yml) once per channel.
+Set `DOCKPIPE_RELEASE_CHANNEL` to `staging` or `production` and select that
+channel's signed 0.2.2 assets. Supply absolute paths and independently
+reviewed SHA-256 values for the signature test, producer and verifier.
+The contract checks both acceptance and rejection of the opposite channel.
+A direct staging installation requires `DOCKPIPE_INSTALL_MODE=offline`
+and the cache prepared for staging.
+
 Remove the signing key from the environment. Use a fresh absolute scratch
 path for `R2BULK_TEST_OUTPUT`. Run the contract against the signed output
 to exercise invalid catalogs, unsafe archives, ambiguous HTTP responses,
@@ -215,7 +231,7 @@ wrong tags, invalid flags, changed inventory and signature failures.
 
 ```bash
 export PIPELANG_APPLICATION_STEPS=33554432
-R2_BULK_INPUTS_DIR="$R2BULK_RELEASE_OUTPUT/assets" DOCKPIPE_RELEASE_CHANNEL="$R2BULK_RELEASE_ACTION" \
+R2_BULK_INPUTS_DIR="$R2BULK_RELEASE_OUTPUT/assets" DOCKPIPE_RELEASE_CHANNEL="${DOCKPIPE_RELEASE_CHANNEL:?Select staging or production}" \
   "$DOCKPIPE_BIN" --workdir "$PWD" --workflow-file "$PWD/workflows/package/package-r2bulk-release/tests/signatures.yml" --
 "$R2BULK_CONTRACT_BIN" publish "$PWD" "$R2BULK_SOURCE_COMMIT" "$R2BULK_RELEASE_OUTPUT" \
   "$DOCKPIPE_BIN" "$R2BULK_PUBLIC_KEY" "$R2BULK_PUBLIC_KEY_SHA256" false "$R2BULK_TEST_OUTPUT"
@@ -305,7 +321,7 @@ The local producer pins CLI candidate 0.6.50-staging.cli.shaacbc318f822f from co
 [Signature tests](tests/signatures.yml) require an independently provisioned
 `R2BULK_SIGNATURE_TEST_BIN` and `R2BULK_SIGNATURE_TEST_SHA256`, plus the
 producer and verifier paths and reviewed hashes. Select staging or production
-with `DOCKPIPE_RELEASE_CHANNEL` and supply the signed 0.2.1 asset directory
+with `DOCKPIPE_RELEASE_CHANNEL` and supply the signed 0.2.2 asset directory
 as `R2_BULK_INPUTS_DIR`. The tests work on copies, generate disposable keys
 and need no 1Password session. Use `R2BULK_OP_BIN` for release signing
 on hosts where the operator CLI is outside /usr/bin. Never run the signing

@@ -1,0 +1,87 @@
+module DockPipe.Store;
+
+import PipeLang.Packages;
+
+public Class Publisher : IPublicationPlan {
+    /// Route immutable archives and ordered catalog sidecars for the package store.
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count > 0 && args.At(0) == "release")
+            return PublicationDriver.Publish(args, 15, new Publisher(), token);
+        if (args.Count > 0 && args.At(0) == "prepare")
+            return Prepare(args, token);
+        if (args.Count == 5 && args.At(0) == "verify")
+            return Publication.Verify(args.At(1), args.At(2), args.At(3), args.At(4), token);
+        if (args.Count == 4 && args.At(0) == "mode") {
+            string skip = "false";
+            string dryRun = "false";
+            if (Publication.Enabled(args.At(2)))
+                skip = "true";
+            if (Publication.Enabled(args.At(3)))
+                dryRun = "true";
+            Array<string> flags = [skip, dryRun];
+            return Publication.Command(args.At(1), flags, token);
+        }
+        if (args.Count == 7 && args.At(0) == "upload") {
+            Array<string> upload = ["release", "upload", args.At(5), "--bucket", args.At(2),
+                "--endpoint-url", args.At(3), "--key", args.At(4), "--content-type", args.At(6)];
+            return Publication.Command(args.At(1), upload, token);
+        }
+        if (args.Count < 3 || args.At(0) != "plan")
+            return Result<void,string>.Failure("store.invalid_request");
+        var objects = List<PublicationObject>.Empty();
+        for (int index = 3; index < args.Count; index = index + 1) {
+            string name = args.At(index);
+            objects.Add(Destination(index - 3, args.At(2), name));
+        }
+        return Publication.Write(args.At(1), objects, token);
+    }
+
+    /// <summary>Verify pinned inputs before planning, even for provider-free dry runs.</summary>
+    public Result<bool,string> Plan(Array<string> args, string prefix, string plan, string mode,
+        CancellationToken token) {
+        if (try PublicationDriver.Flag(args.At(14)))
+            return Result<bool,string>.Success(false);
+        Array<string> prepare = ["prepare", args.At(1), args.At(13), prefix, plan, args.At(11), args.At(12), mode];
+        try Prepare(prepare, token);
+        return Result<bool,string>.Success(true);
+    }
+
+    /// <summary>Hash the release directory and prepare immutable objects before catalog sidecars.</summary>
+    private static Result<void,string> Prepare(Array<string> args, CancellationToken token) {
+        if (args.Count != 8 || (args.At(7) != "dry-run" && args.At(7) != "publish"))
+            return Result<void,string>.Failure("store.invalid_prepare");
+        var planner = new PublicationPlanner(args.At(1));
+        var inventory = try planner.Inventory(args.At(2), false, token);
+        foreach (PublicationSource file in inventory.Files)
+            try planner.Add(file, Destination(0, args.At(3), file.Relative));
+        return planner.Save(args.At(4), args.At(5), args.At(6), args.At(7) == "dry-run", token);
+    }
+
+    private static PublicationObject Destination(int index, string prefix, string name) {
+        int phase = 0;
+        if (Publication.EndsWith(name, ".json") || Publication.EndsWith(name, ".json.sha256") ||
+            Publication.EndsWith(name, ".json.sig") || Publication.EndsWith(name, ".json.asc"))
+            phase = 1;
+        return PublicationObject(index, Publication.Key(prefix, name), phase, ContentType(name), "");
+    }
+
+    private static string ContentType(string name) {
+        if (Publication.EndsWith(name, ".json"))
+            return "application/json";
+        if (Publication.EndsWith(name, ".sha256"))
+            return "text/plain; charset=utf-8";
+        if (Publication.EndsWith(name, ".tar.gz"))
+            return "application/gzip";
+        if (Publication.EndsWith(name, ".zip"))
+            return "application/zip";
+        if (Publication.EndsWith(name, ".deb"))
+            return "application/vnd.debian.binary-package";
+        if (Publication.EndsWith(name, ".rpm"))
+            return "application/x-rpm";
+        if (Publication.EndsWith(name, ".msi"))
+            return "application/x-msi";
+        if (Publication.EndsWith(name, ".pkg.tar.zst"))
+            return "application/zstd";
+        return "application/octet-stream";
+    }
+}

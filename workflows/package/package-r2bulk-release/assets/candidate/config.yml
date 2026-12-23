@@ -1,0 +1,33 @@
+name: dockpipe.cloudflare.r2bulk
+title: Transfer immutable objects to Cloudflare R2
+catalog_type: workflow
+categories: [storage, publishing]
+namespace: dockpipe-cloudflare
+description: Validate, transfer and verify immutable object manifests using PipeLang.Storage.S3.
+platforms: [windows, deb, macos]
+docker_preflight: false
+vars:
+  R2_BULK_STAGE: "all"
+  R2_BULK_SKIP: "false"
+  R2_BULK_DRY_RUN: "true"
+  R2_BULK_MANIFEST: ""
+  R2_BULK_STATE: ""
+  R2_BULK_TRUSTED_RECEIPTS: ""
+  R2_BULK_OBJECT_WORKERS: "4"
+  R2_BULK_MULTIPART_WORKERS: "1"
+  R2_BULK_PART_MIB: "16"
+  R2_BULK_MAX_REQUESTS: "4"
+  R2_BUCKET: ""
+  R2_ENDPOINT_URL: ""
+  R2_PROFILE: ""
+steps:
+  - id: publish
+    kind: host
+    cwd: repo
+    host_builtin: trusted_executable
+    executable:
+      path_env: R2_BULK_BIN
+      sha256_env: R2_BULK_SHA256
+      args: [workflow]
+    vars:
+      PIPELANG_APPLICATION_STEPS: "33554432"

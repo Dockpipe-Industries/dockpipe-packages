@@ -6,6 +6,14 @@ import PipeLang.Json;
 import PipeLang.Processes;
 import PipeLang.Native;
 
+public json(snake_case) Record ReleasePreview {
+    public bool DryRun;
+    public string Repository;
+    public string Tag;
+    public string SourceCommit;
+    public List<string> Assets;
+}
+
 /// <summary>Closed release coordinates for the native candidate on the executing host.</summary>
 public Class Producer {
     public const string Repository = "Dockpipe-Industries/dockpipe-packages";
@@ -19,6 +27,7 @@ public Class Producer {
     public string searchPath = "PATH=/usr/bin:/bin";
     public const string Package = "packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk";
     public const string Workflow = "workflows/package/package-r2bulk-release";
+    public const string Descriptors = Workflow + "/assets/candidate";
     public const string Pins = "release/r2bulk-candidates/0.2.2";
     public const string LinuxHash = "4d7f00ecf263f782e7c8b50d0063081d4a32a5c6e275d7a32450a89c4e365fa6";
     public const string CliVersion = "0.6.50-staging.cli.shaacbc318f822f";
@@ -186,17 +195,16 @@ public Class Producer {
             return Distribution.Publish(job, args.At(8), token);
         }
 
-        string names = "";
+        var names = List<string>.Empty();
+        foreach (string name in Evidence.Names(job))
+            names.Add(name);
 
-        foreach (string name in Evidence.Names(job)) {
-            if (names != "")
-                names = names + ",";
-            names = names + "\"" + name + "\"";
-        }
-
-        string summary = "{\"dry_run\":true,\"repository\":\"" + Repository + "\",\"tag\":\"" +
-            job.tag + "\",\"source_commit\":\"" + job.revision + "\",\"assets\":[" + names + "]}\n";
-        var result = Native.Call("write_stdout", NativePacket(0, ByteBuffer.FromUtf8(summary)), 0, token);
+        var preview = ReleasePreview(true, Repository, job.tag, job.revision, names);
+        var summary = try ReleasePreviewJsonCodec.EncodeOwned(preview, 65536, false, token);
+        summary.Append(ByteBuffer.FromUtf8("\n"));
+        var result = Native.Call("write_stdout", NativePacket(0, summary), 0, token);
+        if (result.IsCancelled)
+            return Result<void,string>.Cancelled("release.cancelled");
         if (!result.IsSuccess)
             return Result<void,string>.Failure("release.report_failed");
         return Result<void,string>.Success();

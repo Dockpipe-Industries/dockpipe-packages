@@ -15,6 +15,13 @@ public json(snake_case) Record TagReference {
     public TagTarget Object;
 }
 
+public json(snake_case) Record PublicationReport {
+    public string Tag;
+    public string SourceCommit;
+    public string PublicReadback;
+    public bool Latest;
+}
+
 /// <summary>Only an explicit publication may contact GitHub. Never create a tag or overwrite a release.</summary>
 public Class Distribution {
     private const string Endpoint = "repos/" + Producer.Repository;
@@ -151,7 +158,8 @@ public Class Distribution {
         job.assets = cache;
         try Evidence.Verify(job, token);
 
-        return Host.Write(job.output + "/publication.json", "{\"tag\":\"" + job.tag +
-            "\",\"source_commit\":\"" + job.revision + "\",\"public_readback\":\"all asset SHA-256 values matched\",\"latest\":false}\n", token);
+        var report = PublicationReport(job.tag, job.revision, "all asset SHA-256 values matched", false);
+        var bytes = try PublicationReportJsonCodec.EncodeOwned(report, 65536, false, token);
+        return Host.Write(job.output + "/publication.json", bytes.DecodeUtf8() + "\n", token);
     }
 }
