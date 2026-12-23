@@ -17,7 +17,22 @@ public Class BulkWorkflow {
         return Result<string,string>.Success(value.Value.bytes.DecodeUtf8());
     }
 
+    /// <summary>Validate stage and skip before resolving any helper, state or provider bindings.</summary>
     public static Result<void,string> Run(CancellationToken token) {
+        string selected = try Read("R2_BULK_STAGE", "all", 0, token);
+        Array<string> stages = [selected];
+        if (selected == "all")
+            stages = ["preflight", "transfer", "verify"];
+        else if (selected != "preflight" && selected != "transfer" && selected != "verify" && selected != "status")
+            return Result<void,string>.Failure("bulk.invalid_stage");
+
+        string skip = try Read("R2_BULK_SKIP", "false", 0, token);
+        if (try Standalone.Flag(skip, "R2_BULK_SKIP")) {
+            foreach (string stage in stages)
+                try Standalone.Skipped(stage, token);
+            return Result<void,string>.Success();
+        }
+
         string data = try Read("PIPELANG_DATA_BIN", "", 1, token);
         string digest = try Read("PIPELANG_DATA_SHA256", "", 0, token);
         if (!PublicationDriver.Absolute(data) || !Format.Hash(digest))
@@ -29,16 +44,8 @@ public Class BulkWorkflow {
         if (!executable.IsSuccess)
             return Result<void,string>.Failure("bulk.invalid_data_tool");
 
-        string selected = try Read("R2_BULK_STAGE", "all", 0, token);
-        Array<string> stages = [selected];
-        if (selected == "all")
-            stages = ["preflight", "transfer", "verify"];
-        else if (selected != "preflight" && selected != "transfer" && selected != "verify" && selected != "status")
-            return Result<void,string>.Failure("bulk.invalid_stage");
-
         foreach (string stage in stages) {
-            try Standalone.Run(["manifest", stage,
-                try Read("R2_BULK_SKIP", "false", 0, token),
+            try Standalone.Run(["manifest", stage, skip,
                 try Read("R2_BULK_DRY_RUN", "true", 0, token),
                 try Read("R2_ENDPOINT_URL", "", 0, token),
                 try Read("R2_BUCKET", "", 0, token),

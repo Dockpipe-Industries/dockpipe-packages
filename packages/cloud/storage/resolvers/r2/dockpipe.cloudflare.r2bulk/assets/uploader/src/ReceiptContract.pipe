@@ -6,6 +6,25 @@ import PipeLang.Storage.S3;
 /// <summary>Check schema-1 identity, exclusive access, resume and changed-generation rejection.
 /// Supply a fresh state path. The source mapping is a wire fixture and is never opened.</summary>
 public Class ReceiptContract {
+    /// <summary>These exact schema-1 wire fixtures differ only by an explicit null.
+    /// The expected digests come from the original sorted ASCII JSON encoding.</summary>
+    private static Result<void,string> Legacy(List<ObjectSpec> items,
+        string optionalField,
+        string expected,
+        CancellationToken token) {
+        string origin = "https://example.org";
+        string wire = "{\"schema\":1,\"endpoint\":\"https://example.org\",\"bucket\":\"bucket\",\"objects\":[" +
+            "{\"key\":\"sample/é🚀\",\"size\":3,\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"," +
+            "\"verification\":\"full-get-sha256\"" + optionalField + "}]}";
+        var prior = try TrustedInput.Decode(ByteBuffer.FromUtf8(wire), token);
+        var receipts = try Standalone.AdmitReceipts(prior.Manifest, origin, "bucket", items);
+        string digest = try ManifestIdentity.Compute(origin, "bucket", items, prior.Manifest.Objects, prior.Nulls, token);
+        if (digest != expected || receipts.Count != 1 || receipts.At(0).ETag != "")
+            return Result<void,string>.Failure("legacy trusted receipt changed");
+        return Result<void,string>.Success();
+    }
+
+    /// <summary>Verify wire identities and durable receipt retries under an exclusive lease.</summary>
     public static Result<void,string> Run(Array<string> args, CancellationToken token) {
         if (args.Count != 1)
             return Result<void,string>.Failure("expected a fresh absolute ledger path");
@@ -14,10 +33,13 @@ public Class ReceiptContract {
         var items = List<ObjectSpec>.Empty();
         string key = "sample/é🚀";
         items.Add(ObjectSpec(key, "/input/payload", 3, sha, "application/octet-stream", "no-cache", false));
-        string identity = try ManifestIdentity.Compute(origin, "bucket", items, List<TrustedEntry>.Empty(), token);
+        string identity = try ManifestIdentity.Compute(origin, "bucket", items, List<TrustedEntry>.Empty(),
+            List<ReceiptNulls>.Empty(), token);
         // Golden vector for compact sorted JSON with an escaped surrogate pair.
         if (identity != "4b00efe5d2a6d2ea90f6b526f28aca9bf4a0804b464063070d27ab6934cd23b7")
             return Result<void,string>.Failure("legacy plan identity changed");
+        try Legacy(items, "", "356d10b94b7df0d623dc5a6cd7318c1eb7165ae277c98f3207abf5e2559e2067", token);
+        try Legacy(items, ",\"etag\":null", "511edb30100d3a34bad3bb920346954a87b67bd1d74371144cbbc6e0c3ab5123", token);
         var evidence = List<TrustedEntry>.Empty();
         evidence.Add(TrustedEntry(key, 3, sha, "full-get-sha256", "tag", null, null, null, null));
         var prior = TrustedManifest(1, origin, "bucket", evidence);
@@ -29,10 +51,13 @@ public Class ReceiptContract {
         var trusted = List<VerifiedObject>.Empty();
         var ledger = new ManifestLedger(args.At(0), identity, origin, "bucket", items, trusted);
         var second = new ManifestLedger(args.At(0), identity, origin, "bucket", items, trusted);
+        var receipt = VerifiedObject(origin, "bucket", key, 3, sha, "\"900150983cd24fb0d6963f7d28e17f72\"");
+        // No lease means both the original replace and its duplicate retry must fail.
+        if (!ledger.Save(receipt, token).IsFailure || !ledger.Save(receipt, token).IsFailure)
+            return Result<void,string>.Failure("duplicate hid an unsuccessful receipt write");
         try ledger.Open(token);
         if (second.Open(token).IsSuccess)
             return Result<void,string>.Failure("parallel writers obtained a lease");
-        var receipt = VerifiedObject(origin, "bucket", key, 3, sha, "\"900150983cd24fb0d6963f7d28e17f72\"");
         try ledger.Save(receipt, token);
         try ledger.Advance("verified-head", token);
         try ledger.Close();
