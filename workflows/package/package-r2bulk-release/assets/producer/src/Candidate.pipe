@@ -65,7 +65,7 @@ public Class Candidate {
         Array<string> files = ["config.yml", "package.yml", "tests/run.yml"];
 
         foreach (string file in files)
-            try SystemTools.Copy(root + "/" + Producer.Package + "/" + file, package + "/" + file, 1048576, token);
+            try SystemTools.Copy(root + "/" + Producer.Descriptors + "/" + file, package + "/" + file, 1048576, token);
         string installer = try Tool("DOCKPIPE_INSTALLER", token);
         string test = try Tool("INSTALLER_TEST", token);
         string suite = try Tool("R2_BULK_TEST", token);

@@ -8,10 +8,13 @@ src/lib/pipelang/coreir/unicode/CaseFolding-17.0.0.txt text eol=lf
 # Native admission hashes these exact source-bound descriptor bytes on Windows.
 release/native-compiler/windows-hosted-19.52.json text eol=lf
 # The native release verifies these bytes against the same reviewed pins on all hosts.
-release/r2bulk-candidates/0.2.0/*.json text eol=lf
+release/r2bulk-candidates/*/*.json text eol=lf
 workflows/package/package-store-publish/assets/publisher/src/*.pipe text eol=lf
 packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk/tests/native/src/*.pipe text eol=lf
 packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk/assets/uploader/src/*.pipe text eol=lf
 packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk/assets/uploader/compiler-budget.json text eol=lf
 packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk/*.yml text eol=lf
-release/r2bulk-candidates/0.2.0/*-public.pem text eol=lf
+release/r2bulk-candidates/*/*-public.pem text eol=lf
+packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk/tests/*.yml text eol=lf
+release/r2bulk.lock.json text eol=lf
+workflows/package/package-r2bulk-release/assets/candidate/**/*.yml text eol=lf

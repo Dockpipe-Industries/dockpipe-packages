@@ -9,6 +9,12 @@ import PipeLang.Native;
 /// <summary>Use a verified local dry run and a fresh scratch directory. Never contact a provider.</summary>
 public Class ReleaseContract {
     private static Result<void,string> Decisions(string revision, CancellationToken token) {
+        try InstallStep.CheckMode("staging", "offline");
+        try InstallStep.CheckMode("production", "online");
+        if (!InstallStep.CheckMode("staging", "online").IsFailure ||
+            !InstallStep.CheckMode("production", "unknown").IsFailure)
+            return Result<void,string>.Failure("test.install_mode");
+
         if (!Distribution.Absent(1, "HTTP/2.0 404 Not Found\n") ||
             Distribution.Absent(0, "HTTP/2.0 404 Not Found\n") || Distribution.Absent(1, "") ||
             Distribution.Absent(1, "HTTP/2.0 401 Unauthorized\nHTTP/2.0 404 Not Found\n") ||

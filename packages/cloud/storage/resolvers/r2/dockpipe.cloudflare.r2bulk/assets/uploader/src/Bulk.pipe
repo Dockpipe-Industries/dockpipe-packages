@@ -63,11 +63,40 @@ public Class Bulk {
         return Result<void,string>.Success();
     }
 
-    /// <summary>Check immutable catalogs and bind the pointer generation before the first write.</summary>
-    private static Result<string,string> Guard(PublicationPlan plan, ObjectCommit target, CancellationToken token) {
+    private static ObjectSpec Metadata(PlannedArtifact item) {
+        return ObjectSpec(item.Key, item.Source, item.Size, item.Sha256,
+            item.ContentType, item.CacheControl, true);
+    }
+
+    /// <summary>Accept a previously written object only after checking its headers and
+    /// reading the exact generation back against the reviewed size and SHA-256.</summary>
+    private static Result<void,string> Reconcile(PublicationPlan plan,
+        SignedSession session,
+        PlannedArtifact item,
+        ClientResponse head,
+        CancellationToken token) {
+        string tag = try ObjectCommit.Generation(head);
+        string digest = try BulkUpload.Field(head, "x-amz-meta-sha256");
+        string content = try BulkUpload.Field(head, "content-type");
+        string cache = try BulkUpload.Field(head, "cache-control");
+        if (tag == "" || digest != item.Sha256 || (item.ContentType != "" && content != item.ContentType) ||
+            (item.CacheControl != "" && cache != item.CacheControl))
+            return Result<void,string>.Failure("bulk.published_metadata_changed");
+        var read = try S3Requests.Head(plan.Endpoint, plan.Bucket, item.Key);
+        read.method = "GET";
+        read.headers.Add(ClientHeader("if-match", ByteBuffer.FromUtf8(tag)));
+        return session.VerifyBody(read, Metadata(item), token);
+    }
+
+    /// <summary>Reject existing catalogs on fresh plans and bind the pointer generation
+    /// on every attempt, including recovery from a failed conditional PUT.</summary>
+    private static Result<string,string> Guard(PublicationPlan plan,
+        ObjectCommit target,
+        bool resuming,
+        CancellationToken token) {
         string generation = "";
         foreach (PlannedArtifact item in plan.Objects) {
-            if (item.Phase == 5) {
+            if (item.Phase == 5 && !resuming) {
                 var catalog = try target.Current(item.Key, false, token);
                 if (catalog.status != 404)
                     return Result<string,string>.Failure("bulk.catalog_already_published");
@@ -86,48 +115,72 @@ public Class Bulk {
         return Result<string,string>.Success(generation);
     }
 
+    /// <summary>Recheck all metadata sources after payload verification, then commit in
+    /// plan order. Stop on the first failed check, checkpoint, write or readback.</summary>
     private static Result<void,string> Publish(PublicationPlan plan,
+        SignedSession session,
         ObjectCommit target,
+        TransferLedger ledger,
         string generation,
         CancellationToken token) {
+        foreach (PlannedArtifact entry in plan.Objects) {
+            if (entry.Phase != 0)
+                try session.CheckSource(Metadata(entry), token);
+        }
+        bool resuming = ledger.Phase() == "publishing-catalog";
         foreach (PlannedArtifact item in plan.Objects) {
             if (item.Phase == 0)
                 continue;
             string expected = "";
+            if (resuming && item.Phase <= 5) {
+                var previous = try target.Current(item.Key, false, token);
+                if (item.Phase < 5 || previous.status != 404) {
+                    try Reconcile(plan, session, item, previous, token);
+                    continue;
+                }
+            }
             if (item.Phase == 10) {
                 expected = generation;
-            } else if (item.Phase != 5) {
+            } else if (item.Phase == 5) {
+                // A lost PUT response is ambiguous. Persist intent before sending it.
+                if (!resuming)
+                    try ledger.Advance("publishing-catalog", token);
+            } else {
                 var head = try target.Current(item.Key, false, token);
                 expected = try ObjectCommit.Generation(head);
             }
-            var metadata = ObjectSpec(item.Key, item.Source, item.Size, item.Sha256,
-                item.ContentType, item.CacheControl, true);
-            try target.Commit(metadata, expected, token);
+            try target.Commit(Metadata(item), expected, token);
         }
         return Result<void,string>.Success();
     }
 
+    /// <summary>Open a provider session, guard versions and checkpoint payload transfers.
+    /// Only a verified commit can write metadata. A retry preserves catalog intent and
+    /// rechecks payloads. Any provider or ledger failure stops further progress.</summary>
     private static Result<void,string> Apply(PublicationPlan plan,
         TransferBudget limits,
         TransferLedger ledger,
         string operation,
         string profile,
         CancellationToken token) {
-        if (operation == "commit" && ledger.Phase() != "verified-head")
+        bool resuming = ledger.Phase() == "publishing-catalog";
+        if (operation == "commit" && ledger.Phase() != "verified-head" && !resuming)
             return Result<void,string>.Failure("bulk.unverified_payloads");
         var session = try S3Connection.Open(profile, plan.Endpoint, plan.Bucket, ledger, token);
         var target = new ObjectCommit(session, plan.Endpoint, plan.Bucket);
-        string generation = try Guard(plan, target, token);
-        if (operation == "transfer")
+        string generation = try Guard(plan, target, resuming, token);
+        if (operation == "transfer" && !resuming)
             try ledger.Advance("transferring", token);
         var payloads = try Payloads(plan, limits, token);
         var uploader = new ParallelUpload(profile, plan.Endpoint, plan.Bucket, limits, session);
-        try uploader.Run(payloads, ledger.Objects(), operation != "transfer", token);
+        try uploader.Run(payloads, ledger.Objects(), resuming || operation != "transfer", token);
+        if (resuming && operation != "commit")
+            return Result<void,string>.Success();
         if (operation == "transfer")
             return ledger.Advance("transferred", token);
         if (operation == "verify")
             return ledger.Advance("verified-head", token);
-        try Publish(plan, target, generation, token);
+        try Publish(plan, session, target, ledger, generation, token);
         return ledger.Advance("committed", token);
     }
 

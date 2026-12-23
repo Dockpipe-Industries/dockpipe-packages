@@ -24,6 +24,7 @@ public json(snake_case) Record ObjectReceipt {
 /// <summary>Preserve the schema-1 keyed state consumed by existing release gates.</summary>
 public Class ManifestLedger : IReceiptStore {
     private ReceiptFile file;
+    private bool checkpointPending = false;
     private ReceiptHeader header;
     private List<ObjectSpec> items;
     private List<VerifiedObject> trusted;
@@ -110,6 +111,7 @@ public Class ManifestLedger : IReceiptStore {
 
     public Result<void,string> Open(CancellationToken token) {
         try file.Open(token);
+        checkpointPending = false;
         objects = List<VerifiedObject>.Empty();
         labels = List<string>.Empty();
         header.Phase = "planned";
@@ -174,7 +176,9 @@ public Class ManifestLedger : IReceiptStore {
 
     public Result<void,string> Checkpoint(CancellationToken token) {
         var bytes = try Encode(token);
-        return file.Replace(bytes, token);
+        try file.Replace(bytes, token);
+        checkpointPending = false;
+        return Result<void,string>.Success();
     }
 
     /// <summary>Reject generation changes even when local file bytes still match.</summary>
@@ -185,6 +189,8 @@ public Class ManifestLedger : IReceiptStore {
             if (receipt.Key == previous.Key) {
                 if (receipt.ETag != previous.ETag || receipt.Size != previous.Size || receipt.Sha256 != previous.Sha256)
                     return Result<void,string>.Failure("bulk.generation_changed");
+                if (checkpointPending)
+                    return Checkpoint(token);
                 return Result<void,string>.Success();
             }
         }
@@ -195,6 +201,7 @@ public Class ManifestLedger : IReceiptStore {
         }
         labels.Add(label);
         objects.Add(receipt);
-        return Advance(header.Phase, token);
+        checkpointPending = true;
+        return Checkpoint(token);
     }
 }

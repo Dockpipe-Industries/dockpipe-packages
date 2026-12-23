@@ -6,6 +6,16 @@ import PipeLang.Packages;
 
 /// <summary>Bind an independently verified installer to the selected channel and target.</summary>
 public Class InstallStep {
+    /// <summary>The installer can fetch only the production URL. Staging must use
+    /// the verified cache populated by hosted preparation for its own channel.</summary>
+    public static Result<void,string> CheckMode(string channel, string mode) {
+        if (channel == "staging" && mode != "offline")
+            return Result<void,string>.Failure("install.staging_requires_offline");
+        if (mode != "online" && mode != "offline")
+            return Result<void,string>.Failure("install.invalid_mode");
+        return Result<void,string>.Success();
+    }
+
     /// <summary>Install the verified transfer tools for the selected workflow role.</summary>
     /// <param name="role">Workflow role to execute.</param>
     /// <param name="token">Cancellation requested by the caller.</param>
@@ -19,12 +29,15 @@ public Class InstallStep {
         if (channel != "production" && channel != "staging")
             return Result<void,string>.Failure("install.invalid_channel");
 
+        string mode = try WorkflowHost.Value("DOCKPIPE_INSTALL_MODE", "offline", token);
+        try CheckMode(channel, mode);
+
         string local = root + "/bin/.local/r2bulk/" + Bootstrap.Version + "/" + target;
         string assets = try WorkflowHost.Path("R2_BULK_INPUTS_DIR", local + "/" + channel + "/assets", token);
         string installer = try WorkflowHost.Path("DOCKPIPE_INSTALLER_BIN",
             assets + "/r2bulk-installer" + SystemTools.Suffix(target), token);
         string defaultLock = pins + "/" + target + ".lock.json";
-        if (target == "linux-x64")
+        if (role == "runtime" && target == "linux-x64")
             defaultLock = root + "/release/r2bulk.lock.json";
         string lockFile = try WorkflowHost.Path("DOCKPIPE_INSTALL_LOCK", defaultLock, token);
         string suppliedHash = try WorkflowHost.Value("DOCKPIPE_INSTALL_LOCK_SHA256", "", token);
@@ -51,7 +64,6 @@ public Class InstallStep {
         try SystemTools.Directory(output, token);
 
         string receipt = try WorkflowHost.Path("DOCKPIPE_STEP_OUTPUTS_FILE", output + "/bootstrap.env", token);
-        string mode = try WorkflowHost.Value("DOCKPIPE_INSTALL_MODE", "offline", token);
 
         return WorkflowHost.Execute(installer, hosted.InstallerSha256, root,
             [root, cache, mode, role, hosted.SdkSha256, receipt, lockFile, hosted.LockSha256], token);

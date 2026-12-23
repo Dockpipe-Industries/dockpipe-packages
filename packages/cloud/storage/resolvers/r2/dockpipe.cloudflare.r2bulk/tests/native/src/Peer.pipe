@@ -2,6 +2,7 @@
 module DockPipe.BulkTests;
 
 import PipeLang.Packages;
+import PipeLang.Json;
 import PipeLang.Storage.S3;
 import PipeLang.Native;
 import PipeLang.Processes;
@@ -9,11 +10,18 @@ import PipeLang.Networking;
 import PipeLang.Tls;
 import PipeServe.Client.Native;
 
+public json(snake_case) Record FixturePointer {
+    public string Version;
+}
+
 /// <summary>Expose only synthetic objects. Each test owns a distinct key prefix.</summary>
 public Class Peer {
     private const string Empty = "Connection: close\r\nContent-Length: 0\r\n\r\n";
     private const string SHA = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     private const string LargeSHA = "50a7e84f67381aefa3b6a5e0a2e7e0960707f26fb25708234a0088b27df46f41";
+    private const string Pointer = "packages/runtime/latest.json";
+    private const string Catalog = "packages/releases/1.2.3/release-manifest.json";
+    private List<WireRequest> runtimeObjects = List<WireRequest>.Empty();
     private string events = "ready\n";
     private string stored = "\n";
     private string mode = "";
@@ -83,22 +91,64 @@ public Class Peer {
             Wire.Require(content == "" && cache == "", "unrequested metadata");
     }
 
+    /// <summary>Serve the real runtime plan, including conditional pointer replacement
+    /// and generation-bound reads of the exact bodies received from the uploader.</summary>
+    private string Runtime(WireRequest request, string key) {
+        if (key == Catalog && mode == "existing")
+            return "200 OK\r\n" + Empty;
+        if (key == Catalog && mode == "forbidden")
+            return "403 Forbidden\r\n" + Empty;
+        foreach (WireRequest previous in runtimeObjects) {
+            if (previous.Target != key)
+                continue;
+            Wire.Require(request.Method == "GET" || request.Method == "HEAD", "runtime object overwritten");
+            string headers = "200 OK\r\nConnection: close\r\nETag: \"stored\"\r\n" +
+                "Content-Type: " + Wire.Field(previous.Head, "content-type") + "\r\n" +
+                "Cache-Control: " + Wire.Field(previous.Head, "cache-control") + "\r\n" +
+                "x-amz-meta-sha256: " + previous.Hash + "\r\n" +
+                "Content-Length: " + string.FromInt(previous.Size) + "\r\n\r\n";
+            if (request.Method == "HEAD")
+                return headers;
+            Wire.Require(Wire.Field(request.Head, "if-match") == "\"stored\"", "unguarded runtime readback");
+            if (key == Catalog && mode == "corrupt-catalog")
+                return headers + "!" + string.Utf8Slice(previous.Body, 1, previous.Size - 1);
+            return headers + previous.Body;
+        }
+        string generation = "\"fixture\"";
+        if (mode == "1.2.2")
+            generation = "\"newer-fixture\"";
+        if (request.Method == "GET" && key == Pointer) {
+            if (mode == "pointer-denied")
+                return "403 Forbidden\r\n" + Empty;
+            string version = mode;
+            if (mode == "corrupt-catalog")
+                version = "1.2.2";
+            var bytes = FixturePointerJsonCodec.EncodeOwned(FixturePointer(version), 1024, false, CancellationToken.None);
+            Wire.Require(bytes.IsSuccess, "cannot encode prior pointer");
+            return "200 OK\r\nConnection: close\r\nETag: " + generation + "\r\nContent-Length: " +
+                string.FromInt(bytes.Value.Length) + "\r\n\r\n" + bytes.Value.DecodeUtf8();
+        }
+        if (request.Method == "HEAD")
+            return "404 Missing\r\n" + Empty;
+        Wire.Require(request.Method == "PUT" && Wire.Field(request.Head, "x-amz-meta-sha256") == request.Hash,
+            "invalid runtime upload");
+        if (key == Pointer) {
+            Wire.Require(Wire.Field(request.Head, "if-match") == generation && Wire.Has(request.Body, "1.2.3"),
+                "stale pointer generation or wrong version");
+            if (mode == "1.2.1")
+                return "412 Precondition Failed\r\n" + Empty;
+        } else {
+            Wire.Require(Wire.Field(request.Head, "if-none-match") == "*", "unconditional runtime create");
+        }
+        runtimeObjects.Add(request);
+        return "200 OK\r\n" + Empty;
+    }
+
     private string Response(WireRequest request) {
         var fields = Format.Fields(request.Target, "?");
         string key = fields.At(0);
-        if (key == "packages/releases/1.2.3/release-manifest.json") {
-            if (mode == "existing")
-                return "200 OK\r\n" + Empty;
-            if (mode == "forbidden")
-                return "403 Forbidden\r\n" + Empty;
-        }
-        if (request.Method == "GET" && key == "packages/runtime/latest.json") {
-            if (mode == "pointer-denied")
-                return "403 Forbidden\r\n" + Empty;
-            string pointer = "{\"version\":\"" + mode + "\"}";
-            return "200 OK\r\nConnection: close\r\nETag: \"fixture\"\r\nContent-Length: " +
-                string.FromInt(string.Utf8Length(pointer)) + "\r\n\r\n" + pointer;
-        }
+        if (string.StartsWith(key, "packages/") || string.StartsWith(key, "apt/"))
+            return Runtime(request, key);
         if (request.Method == "GET" && string.StartsWith(key, "store/"))
             return Head(key) + "abc";
         if (request.Method == "HEAD")
@@ -113,10 +163,14 @@ public Class Peer {
             string number = "1";
             string tag = "96995b58d4cbf6aaa9041b4f00c7f6ae";
             if (request.Size == 17) {
+                Wire.Require(request.Hash == "0a88111852095cae045340ea1f0b279944b2a756a213d9b50107d7489771e159",
+                    "corrupt final part");
                 number = "2";
                 tag = "f3c8bdb6b9df478f227af2ce61c8a5a1";
             } else {
                 Wire.Require(request.Size == 8388608, "unexpected part length");
+                Wire.Require(request.Hash == "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74",
+                    "corrupt first part");
             }
             Wire.Require(fields.At(1) == "partNumber=" + number + "&uploadId=ab%2F%2B", "unexpected part target");
             parts = parts + number;
@@ -151,6 +205,8 @@ public Class Peer {
         mode = Wire.Read(root + "/mode", token);
         events = events + request.Method + " " + request.Target + "\n";
         try Host.Write(root + "/events", events, token);
+        if (mode == "change-sidecar" && request.Method == "HEAD" && request.Target == "store/package.tar.gz")
+            try Host.Write(root + "/store/store.json.sha256", "bad", token);
         string reply = Response(request);
         if (request.Method == "HEAD" && string.StartsWith(request.Target, "wave") &&
             string.StartsWith(reply, "404")) {

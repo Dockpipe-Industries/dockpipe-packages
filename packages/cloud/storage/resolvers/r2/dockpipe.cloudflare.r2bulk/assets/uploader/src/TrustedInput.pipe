@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.R2;
+
+import PipeLang.Json;
+
+/// <summary>Schema 1 includes explicitly null fields in the identity, even though they
+/// supply no value to the transfer. Keep their presence in receipt order.</summary>
+public Record ReceiptNulls {
+    public bool CacheControl;
+    public bool ContentType;
+    public bool Etag;
+    public bool PublishLast;
+    public bool Source;
+}
+
+public Record TrustedEvidence {
+    public TrustedManifest Manifest;
+    public List<ReceiptNulls> Nulls;
+}
+
+public Class TrustedInput {
+    private List<ReceiptNulls> nulls = List<ReceiptNulls>.Empty();
+    private JsonReader reader;
+    private JsonValueOutput output;
+
+    private TrustedInput(JsonReader input, JsonValueOutput writer) {
+        reader = input;
+        output = writer;
+    }
+
+    private Result<string,string> Name(JsonNode member) {
+        int length = try reader.NameLength(member);
+        var bytes = try reader.NameSlice(member, 0, length);
+        return Result<string,string>.Success(bytes.DecodeUtf8());
+    }
+
+    /// <summary>Project only known optional nulls out of the generated codec's input.
+    /// Required, unknown and incorrectly typed members still undergo strict decoding.</summary>
+    private Result<ReceiptNulls,string> Entry(JsonNode row, CancellationToken token) {
+        if (try reader.Kind(row) != JsonKind.Object)
+            return Result<ReceiptNulls,string>.Failure("bulk.invalid_row");
+        var fields = ReceiptNulls(false, false, false, false, false);
+        int count = try reader.Count(row);
+        try output.BeginObject();
+        for (int index = 0; index < count; index = index + 1) {
+            var member = try reader.At(row, index);
+            string name = try Name(member);
+            if (try reader.Kind(member) == JsonKind.Null) {
+                if (name == "cache_control")
+                    fields.CacheControl = true;
+                else if (name == "content_type")
+                    fields.ContentType = true;
+                else if (name == "etag")
+                    fields.Etag = true;
+                else if (name == "publish_last")
+                    fields.PublishLast = true;
+                else if (name == "source")
+                    fields.Source = true;
+                else
+                    return Result<ReceiptNulls,string>.Failure("bulk.invalid_receipt");
+                continue;
+            }
+            try output.Name(name);
+            try output.WriteValue(member, token);
+        }
+        try output.EndObject();
+        return Result<ReceiptNulls,string>.Success(fields);
+    }
+
+    /// <summary>Build the typed input and capture explicit nulls in the same pass.</summary>
+    private Result<ByteBuffer,string> Project(JsonNode root, CancellationToken token) {
+        if (try reader.Kind(root) != JsonKind.Object)
+            return Result<ByteBuffer,string>.Failure("bulk.invalid_root");
+        int count = try reader.Count(root);
+        try output.BeginObject();
+        for (int index = 0; index < count; index = index + 1) {
+            var member = try reader.At(root, index);
+            string name = try Name(member);
+            try output.Name(name);
+            if (name != "objects" || try reader.Kind(member) != JsonKind.Array) {
+                try output.WriteValue(member, token);
+                continue;
+            }
+            try output.BeginArray();
+            int rows = try reader.Count(member);
+            for (int row = 0; row < rows; row = row + 1) {
+                var entry = try reader.At(member, row);
+                nulls.Add(try Entry(entry, token));
+            }
+            try output.EndArray();
+        }
+        try output.EndObject();
+        return output.Finish(token);
+    }
+
+    /// <summary>Decode legacy evidence without collapsing absent and explicitly null optional members.</summary>
+    public static Result<TrustedEvidence,string> Decode(ByteBuffer bytes,
+        CancellationToken token) {
+        var limits = new JsonReadLimits { inputBytes = 1048576 };
+        var parser = Json.CreateReader();
+        var sink = Json.CreateValueOutput(parser, 1048576);
+        try {
+            int document = try parser.BeginDocument(limits);
+            try {
+                try parser.AppendDocument(document, bytes);
+                var root = try parser.CompleteDocument(document, token);
+                var input = new TrustedInput(parser, sink);
+                var projected = try input.Project(root, token);
+                var manifest = try TrustedManifestJsonCodec.DecodeOwned(projected, limits, true, token);
+                return Result<TrustedEvidence,string>.Success(TrustedEvidence(manifest, input.nulls));
+            } finally {
+                var closed = parser.CloseDocument(document);
+                if (!closed.IsSuccess)
+                    throw Error(closed.Error);
+            }
+        } finally {
+            Json.ReleaseValueOutput(sink);
+            Json.ReleaseReader(parser);
+        }
+    }
+}

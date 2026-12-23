@@ -2,6 +2,7 @@
 module DockPipe.BulkTests;
 
 import PipeLang.Packages;
+import PipeLang.Json;
 import PipeLang.Storage.S3;
 import PipeLang.Native;
 import PipeLang.Processes;
@@ -10,10 +11,17 @@ import PipeLang.Tls;
 import PipeServe.Client.Native;
 
 
+public json(snake_case) Record RuntimeCatalog {
+    public string ArtifactClass;
+    public string Version;
+    public string? Channel;
+    public string? SourceSha;
+    public string? Candidate;
+}
+
 /// <summary>Exercise the installed runtime planner and its actual bulk commit gate.</summary>
 public Class RuntimeChecks {
     private const string Candidate = "1.2.3-staging.123.1.0123456789ab";
-    private const string Stable = "{\"artifact_class\":\"runtime\"}";
     private Harness test;
     private string publisher;
     private string plan;
@@ -52,10 +60,22 @@ public Class RuntimeChecks {
         string output = test.Invoke(test.binary, args, operation, error);
     }
 
+    /// <summary>Write a schema-valid ledger with only the scope or phase under test varied.</summary>
     private void Receipt(string identity, string phase, string endpoint, string bucket) {
-        test.Write(test.state, "{\"schema\":1,\"identity\":\"" + identity +
-            "\",\"endpoint\":\"" + endpoint + "\",\"bucket\":\"" + bucket +
-            "\",\"phase\":\"" + phase + "\",\"objects\":[]}");
+        var state = TransferState(1, identity, endpoint, bucket, phase, List<VerifiedObject>.Empty());
+        var bytes = TransferStateJsonCodec.EncodeOwned(state, 65536, false, CancellationToken.None);
+        test.Check(bytes.IsSuccess, "cannot encode ledger");
+        test.Write(test.state, bytes.Value.DecodeUtf8());
+    }
+
+    /// <summary>Recreate the catalog independently of any previous publisher invocation.</summary>
+    private void WriteCatalog(bool staging) {
+        var record = RuntimeCatalog("runtime", "1.2.3", null, null, null);
+        if (staging)
+            record = RuntimeCatalog("runtime", "1.2.3", "staging", "0123456789abcdef0123456789abcdef01234567", Candidate);
+        var bytes = RuntimeCatalogJsonCodec.EncodeOwned(record, 65536, false, CancellationToken.None);
+        test.Check(bytes.IsSuccess, "cannot encode catalog");
+        test.Write(catalog, bytes.Value.DecodeUtf8());
     }
 
     private void Order(string channel, string candidate, string prefix) {
@@ -90,7 +110,7 @@ public Class RuntimeChecks {
 
     private void Plans() {
         test.Start("publish_commits_signed_index_after_payloads");
-        test.Write(catalog, Stable);
+        WriteCatalog(false);
         Order("stable", "", "packages/releases/1.2.3/");
         string signature = test.root + "/stable/dists/stable/InRelease";
         test.Write(signature, "");
@@ -99,12 +119,11 @@ public Class RuntimeChecks {
         test.Pass();
 
         test.Start("staging_publication_is_isolated_and_commits_pointer_last");
-        test.Write(catalog, "{\"artifact_class\":\"runtime\",\"channel\":\"staging\",\"version\":\"1.2.3\"," +
-            "\"source_sha\":\"0123456789abcdef0123456789abcdef01234567\",\"candidate\":\"" + Candidate + "\"}");
+        WriteCatalog(true);
         Order("staging", Candidate, "packages/candidates/" + Candidate + "/");
         Prepare("stable", Candidate, "dry-run", "Staging catalog");
         Prepare("staging", "../escape", "dry-run", "publication.invalid_artifact");
-        test.Write(catalog, Stable);
+        WriteCatalog(false);
         Prepare("staging", Candidate, "dry-run", "Staging catalog");
         test.Pass();
 
@@ -124,6 +143,7 @@ public Class RuntimeChecks {
 
     private void Receipts() {
         test.Start("bulk_failure_or_unverified_state_blocks_every_metadata_write");
+        WriteCatalog(false);
         Prepare("stable", "", "publish", "");
         string identity = Digest();
         Array<string> phases = ["planned", "transferring", "transferred", "dry-run"];
@@ -148,7 +168,7 @@ public Class RuntimeChecks {
         Receipt(identity, "verified-head", test.origin, "bucket");
         test.Write(catalog, "{}");
         Gate("commit", identity, "publication.source_changed");
-        test.Write(catalog, Stable);
+        WriteCatalog(false);
         Gate("commit", Harness.Hash, "publication.plan_changed");
         test.Check(test.Events() == "", "changed plan reached provider");
         test.Pass();
@@ -156,6 +176,8 @@ public Class RuntimeChecks {
 
     private void Guards() {
         test.Start("publisher_refuses_existing_versions_and_authentication_failures");
+        WriteCatalog(false);
+        Prepare("stable", "", "publish", "");
         string identity = Digest();
         test.Mode("existing");
         Gate("transfer", identity, "bulk.catalog_already_published");
@@ -177,7 +199,32 @@ public Class RuntimeChecks {
         Array<string> advance = ["advance", "1.2.10", "1.2.9"];
         string output = test.Invoke(publisher, advance, "advance", "");
         test.Check(test.Writes() == "", "rollback attempted a write");
+        PublishNewer(identity);
         test.Pass();
+    }
+
+    /// <summary>Lose the first pointer race after writing the immutable catalog.
+    /// A changed catalog must block recovery, then the original plan may retry only the pointer.</summary>
+    private void PublishNewer(string identity) {
+        test.Mode("1.2.1");
+        Gate("transfer", identity, "");
+        Gate("verify", identity, "");
+        Gate("commit", identity, "s3.conditional_commit_failed");
+        test.Phase("publishing-catalog");
+        string first = test.Writes();
+        test.Check(Publication.EndsWith(first, "packages/releases/1.2.3/release-manifest.json packages/runtime/latest.json "),
+            "catalog or pointer missing");
+        test.Mode("corrupt-catalog");
+        Gate("commit", identity, "s3.remote_digest_mismatch");
+        test.Mode("1.2.3");
+        Gate("commit", identity, "bulk.version_must_advance");
+        test.Check(test.Writes() == first, "unsafe recovery write");
+        test.Mode("1.2.2");
+        Gate("transfer", identity, "");
+        Gate("verify", identity, "");
+        Gate("commit", identity, "");
+        test.Phase("committed");
+        test.Check(test.Writes() == first + "packages/runtime/latest.json ", "replayed committed metadata");
     }
 
     public void Run() {

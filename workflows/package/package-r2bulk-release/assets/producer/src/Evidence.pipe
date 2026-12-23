@@ -17,6 +17,43 @@ public json(snake_case) Record HostedInputs {
     public string LockSha256;
 }
 
+/// <summary>Declaration order and the trailing LF are part of the signed receipt bytes.</summary>
+public json(snake_case) Record ReleaseProvenance {
+    public int Schema;
+    public string Repository;
+    public string Tag;
+    public string SourceCommit;
+    public string Target;
+    public string ArchiveSha256;
+    public string Package;
+    public string Version;
+    public string ToolsLockSha256;
+    public int ArchiveBytes;
+    public string CliSha256;
+    public string CliVersion;
+    public string PublicKeySha256;
+    public string InventorySha256;
+    public string SdkSha256;
+}
+
+public json(snake_case) Record QualificationReceipt {
+    public int Schema;
+    public string Repository;
+    public string Tag;
+    public string SourceCommit;
+    public string Target;
+    public string ArchiveSha256;
+    public string Package;
+    public string Version;
+    public string ToolsLockSha256;
+    public int ArchiveBytes;
+    public int Passed;
+    public int Skipped;
+    public int DryRunPhases;
+    public int SkipPhases;
+    public bool ProviderOperations;
+}
+
 /// <summary>Sign the closed inventory. The verification key and its pin come from outside the release.</summary>
 public Class Evidence {
     /// <summary>Enumerate the expected evidence files for a release job.</summary>
@@ -100,15 +137,17 @@ public Class Evidence {
 
         string inventory = try PublicationDriver.Digest(assets + "source-inventory.json", token);
         int archiveSize = try SystemTools.Size(assets + Contract.Tarball(Producer.Version), token);
-        string common = "{\"schema\":1,\"repository\":\"" + Producer.Repository + "\",\"tag\":\"" + job.tag +
-            "\",\"source_commit\":\"" + job.revision + "\",\"target\":\"" + job.target + "\",\"archive_sha256\":\"" + pin.ArchiveSha256 +
-            "\",\"package\":\"" + Contract.Name + "\",\"version\":\"" + Producer.Version +
-            "\",\"tools_lock_sha256\":\"" + pin.ToolsLockSha256.Value + "\",\"archive_bytes\":" + string.FromInt(archiveSize);
-        try Receipt(assets + "provenance.json", common + ",\"cli_sha256\":\"" + job.cliHash +
-            "\",\"cli_version\":\"" + Producer.CliVersion + "\",\"public_key_sha256\":\"" + job.keyHash +
-            "\",\"inventory_sha256\":\"" + inventory + "\",\"sdk_sha256\":\"" + hosted.SdkSha256 + "\"}\n", create, token);
-        return Receipt(assets + "qualification.json", common + ",\"passed\":45,\"skipped\":0,\"dry_run_phases\":3," +
-            "\"skip_phases\":3,\"provider_operations\":false}\n", create, token);
+        var provenance = ReleaseProvenance(1, Producer.Repository, job.tag, job.revision, job.target,
+            pin.ArchiveSha256, Contract.Name, Producer.Version, pin.ToolsLockSha256.Value, archiveSize,
+            job.cliHash, Producer.CliVersion, job.keyHash, inventory, hosted.SdkSha256);
+        var qualification = QualificationReceipt(1, Producer.Repository, job.tag, job.revision, job.target,
+            pin.ArchiveSha256, Contract.Name, Producer.Version, pin.ToolsLockSha256.Value, archiveSize,
+            45, 0, 3, 3, false);
+        var provenanceBytes = try ReleaseProvenanceJsonCodec.EncodeOwned(provenance, 65536, false, token);
+        var qualificationBytes = try QualificationReceiptJsonCodec.EncodeOwned(qualification, 65536, false, token);
+
+        try Receipt(assets + "provenance.json", provenanceBytes.DecodeUtf8() + "\n", create, token);
+        return Receipt(assets + "qualification.json", qualificationBytes.DecodeUtf8() + "\n", create, token);
     }
 
     /// <summary>Prepare checksums and evidence for the qualified job.</summary>

@@ -12,6 +12,19 @@ public json(snake_case) Record PhaseProof {
     public bool ProviderOperations;
 }
 
+public Record QualificationItem {
+    public string Source;
+    public string Key;
+    public int Size;
+    public string Sha256;
+    public bool PublishLast;
+}
+
+public json(snake_case) Record QualificationManifest {
+    public int Schema;
+    public List<QualificationItem> Objects;
+}
+
 /// <summary>Exercise the hosted bootstrap and the installed workflow without provider credentials.</summary>
 public Class Qualification {
     private static Result<void,string> Match(string original, string staged, CancellationToken token) {
@@ -72,12 +85,15 @@ public Class Qualification {
         string skipped = try Local(job, "skip", ["-i", job.searchPath, home,
             "USERPROFILE=" + project, "APPDATA=" + project, "LOCALAPPDATA=" + project,
             "TMPDIR=" + job.output, "TEMP=" + job.output, "TMP=" + job.output,
-            "SystemRoot=C:/Windows", "ComSpec=C:/Windows/System32/cmd.exe", bulk, data, bulkPin, dataPin,
+            "SystemRoot=C:/Windows", "ComSpec=C:/Windows/System32/cmd.exe", bulk, bulkPin,
             "R2_BULK_SKIP=true", "R2_BULK_DRY_RUN=false", job.cli, "--workflow-file", config, "--workdir", project], token);
         try Phases(skipped, "skipped", token);
         try Host.Write(project + "/item", "abc", token);
-        try Host.Write(project + "/objects.json", "{\"schema\":1,\"objects\":[{\"source\":\"item\",\"key\":\"qualification/item\"," +
-            "\"size\":3,\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"publish_last\":false}]}", token);
+        var items = List<QualificationItem>.Empty();
+        items.Add(QualificationItem("item", "qualification/item", 3,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", false));
+        var manifest = try QualificationManifestJsonCodec.EncodeOwned(QualificationManifest(1, items), 4096, false, token);
+        try File.WriteBytesAtomic(project + "/objects.json", manifest, 4096, token);
         string dry = try Local(job, "dry-run", ["-i", job.searchPath, home,
             "USERPROFILE=" + project, "APPDATA=" + project, "LOCALAPPDATA=" + project,
             "TMPDIR=" + job.output, "TEMP=" + job.output, "TMP=" + job.output,
@@ -241,7 +257,7 @@ public Class Qualification {
             installer, project, candidate + "/candidate/cache", "offline", "store", inputs.SdkSha256,
             job.output + "/verified.env", lockPath, inputs.LockSha256], token);
         string installed = project + "/" + Contract.Store + "/workflows/" + Contract.Name;
-        string packageRoot = source + "/" + Producer.Package;
+        string packageRoot = source + "/" + Producer.Descriptors;
         string descriptor = try Host.Read(packageRoot + "/package.yml", token);
         if (string.Utf8IndexOf(descriptor, "\nversion: " + Producer.Version + "\n", 0) < 0)
             return Result<void,string>.Failure("release.source_version");
