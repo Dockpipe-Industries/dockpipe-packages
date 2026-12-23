@@ -125,6 +125,12 @@ public Class StoreChecks {
         Gate("commit", identity, "bulk.unverified_payloads");
         test.Check(test.Writes() == "store/package.tar.gz store/package.tar.gz.sha256 ", "early metadata");
         Gate("verify", identity, "");
+        test.Mode("change-sidecar");
+        Gate("commit", identity, "s3.source_changed");
+        test.Check(test.Writes() == "store/package.tar.gz store/package.tar.gz.sha256 ",
+            "metadata written after a sidecar changed during the payload check");
+        test.Write(test.root + "/store/store.json.sha256", "abc");
+        test.Mode("normal");
         Gate("commit", identity, "");
         test.Phase("committed");
         test.Check(test.Writes() == "store/package.tar.gz store/package.tar.gz.sha256 store/store.json store/store.json.sha256 ",

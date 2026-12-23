@@ -78,7 +78,20 @@ public Class ManifestIdentity {
         return Result<void,string>.Success();
     }
 
-    public Result<void,string> Trusted(List<TrustedEntry> entries) {
+    private Result<void,string> NullableText(string name, string? value, bool explicitNull) {
+        if (value.HasValue)
+            return Text(name, value.Value);
+        if (explicitNull) {
+            try output.Name(name);
+            try output.WriteNull();
+        }
+        return Result<void,string>.Success();
+    }
+
+    /// <summary>Write receipts by sorted key, preserving each row's original null fields.</summary>
+    public Result<void,string> Trusted(List<TrustedEntry> entries, List<ReceiptNulls> nulls) {
+        if (entries.Count != nulls.Count)
+            return Result<void,string>.Failure("bulk.invalid_receipt");
         string last = "";
         for (int index = 0; index < entries.Count; index = index + 1) {
             int selected = -1;
@@ -93,22 +106,22 @@ public Class ManifestIdentity {
             last = entry.Key;
             try output.Name(last);
             try output.BeginObject();
-            if (entry.CacheControl.HasValue)
-                try Text("cache_control", entry.CacheControl.Value);
-            if (entry.ContentType.HasValue)
-                try Text("content_type", entry.ContentType.Value);
-            if (entry.Etag.HasValue)
-                try Text("etag", entry.Etag.Value);
+            var fields = nulls.At(selected);
+            try NullableText("cache_control", entry.CacheControl, fields.CacheControl);
+            try NullableText("content_type", entry.ContentType, fields.ContentType);
+            try NullableText("etag", entry.Etag, fields.Etag);
             try Text("key", last);
             if (entry.PublishLast.HasValue) {
                 try output.Name("publish_last");
                 try output.WriteBoolean(entry.PublishLast.Value);
+            } else if (fields.PublishLast) {
+                try output.Name("publish_last");
+                try output.WriteNull();
             }
             try Text("sha256", entry.Sha256);
             try output.Name("size");
             try output.WriteInteger(entry.Size);
-            if (entry.Source.HasValue)
-                try Text("source", entry.Source.Value);
+            try NullableText("source", entry.Source, fields.Source);
             try Text("verification", entry.Verification);
             try output.EndObject();
         }
@@ -120,6 +133,7 @@ public Class ManifestIdentity {
         string bucket,
         List<ObjectSpec> items,
         List<TrustedEntry> trusted,
+        List<ReceiptNulls> nulls,
         CancellationToken token) {
         var reader = Json.CreateReader();
         var sink = Json.CreateValueOutput(reader, 1048576);
@@ -145,7 +159,7 @@ public Class ManifestIdentity {
             try sink.EndArray();
             try sink.Name("trusted");
             try sink.BeginObject();
-            try writer.Trusted(trusted);
+            try writer.Trusted(trusted, nulls);
             try sink.EndObject();
             try sink.EndObject();
             var bytes = try sink.Finish(token);

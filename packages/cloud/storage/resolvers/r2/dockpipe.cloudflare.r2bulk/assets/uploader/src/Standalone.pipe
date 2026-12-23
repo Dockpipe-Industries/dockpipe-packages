@@ -40,14 +40,41 @@ public json(snake_case) Record TrustedManifest {
     public List<TrustedEntry> Objects;
 }
 
+public json(snake_case) Record SkippedStage {
+    public string Phase;
+    public string Stage;
+    public bool ProviderOperations;
+}
+
+public json(snake_case) Record StageSummary {
+    public string Phase;
+    public string? Stage;
+    public int Objects;
+    public int Bytes;
+    public string? Identity;
+    public bool? ProviderOperations;
+    public int? ObjectWorkers;
+    public int? MultipartWorkers;
+    public bool? FullGetPerformed;
+    public string? Durability;
+}
+
 /// <summary>Admit the standalone schema-1 bulk manifest without any publisher dependency.</summary>
 public Class Standalone {
-    private static Result<bool,string> Flag(string value, string name) {
+    /// <summary>Accept only the two literal bulk workflow flags.</summary>
+    public static Result<bool,string> Flag(string value, string name) {
         if (value == "true")
             return Result<bool,string>.Success(true);
         if (value == "false")
             return Result<bool,string>.Success(false);
         return Result<bool,string>.Failure(name + " must be true or false");
+    }
+
+    /// <summary>Report a skipped stage without reading any paths or contacting storage.</summary>
+    public static Result<void,string> Skipped(string stage, CancellationToken token) {
+        var record = SkippedStage("skipped", stage, false);
+        var bytes = try SkippedStageJsonCodec.EncodeOwned(record, 1024, false, token);
+        return Report.Write(bytes.DecodeUtf8(), token);
     }
 
     private static Result<void,string> Input(string path, CancellationToken token) {
@@ -116,7 +143,7 @@ public Class Standalone {
         if (stage != "preflight" && stage != "transfer" && stage != "verify" && stage != "status")
             return Result<void,string>.Failure("bulk.invalid_stage");
         if (try Flag(args.At(2), "R2_BULK_SKIP"))
-            return Report.Write("{\"phase\":\"skipped\",\"stage\":\"" + stage + "\",\"provider_operations\":false}", token);
+            return Skipped(stage, token);
         bool dry = try Flag(args.At(3), "R2_BULK_DRY_RUN");
         string endpoint = args.At(4);
         string bucket = args.At(5);
@@ -162,15 +189,17 @@ public Class Standalone {
         }
         try ObjectPlan.Validate(endpoint, bucket, limits, items, token);
         var entries = List<TrustedEntry>.Empty();
+        var nulls = List<ReceiptNulls>.Empty();
         var receipts = List<VerifiedObject>.Empty();
         if (trusted != "") {
             try Input(trusted, token);
             var evidence = try File.ReadBytes(trusted, 1048576, token);
-            var prior = try TrustedManifestJsonCodec.DecodeOwned(evidence, jsonLimits, true, token);
-            receipts = try AdmitReceipts(prior, endpoint, bucket, items);
-            entries = prior.Objects;
+            var prior = try TrustedInput.Decode(evidence, token);
+            receipts = try AdmitReceipts(prior.Manifest, endpoint, bucket, items);
+            entries = prior.Manifest.Objects;
+            nulls = prior.Nulls;
         }
-        string digest = try ManifestIdentity.Compute(endpoint, bucket, items, entries, token);
+        string digest = try ManifestIdentity.Compute(endpoint, bucket, items, entries, nulls, token);
         var ledger = new ManifestLedger(state, digest, endpoint, bucket, items, receipts);
         try ledger.Open(token);
         var result = Transfer(ledger, stage, dry, profile, endpoint, bucket, limits, items, receipts, token);
@@ -182,25 +211,28 @@ public Class Standalone {
         return result;
     }
 
-    private static Result<void,string> Summary(string stage, bool dry, List<ObjectSpec> items,
-        TransferBudget limits, string identity, CancellationToken token) {
+    /// <summary>Report the completed stage. A transfer has no separate summary.</summary>
+    private static Result<void,string> Summary(string stage,
+        bool dry,
+        List<ObjectSpec> items,
+        TransferBudget limits,
+        string identity,
+        CancellationToken token) {
+        if (!dry && stage == "transfer")
+            return Result<void,string>.Success();
         int total = 0;
         foreach (ObjectSpec item in items)
             total = total + item.Size;
-        string totals = ",\"objects\":" + string.FromInt(items.Count) + ",\"bytes\":" + string.FromInt(total);
-        if (dry)
-            return Report.Write("{\"phase\":\"dry-run\",\"stage\":\"" + stage + "\"" + totals +
-                ",\"identity\":\"" + identity + "\",\"provider_operations\":false}", token);
-        if (stage == "preflight")
-            return Report.Write("{\"phase\":\"planned\"" + totals + ",\"identity\":\"" + identity +
-                "\",\"object_workers\":" + string.FromInt(limits.Workers) +
-                ",\"multipart_workers\":" + string.FromInt(limits.PartWorkers) + "}", token);
-        if (stage == "verify") {
+        var record = StageSummary("dry-run", stage, items.Count, total, identity, false, null, null, null, null);
+        if (!dry && stage == "preflight") {
+            record = StageSummary("planned", null, items.Count, total, identity, null,
+                limits.Workers, limits.PartWorkers, null, null);
+        } else if (!dry) {
             string durability = try Report.Durability(token);
-            return Report.Write("{\"phase\":\"verified-head\"" + totals +
-                ",\"full_get_performed\":false,\"durability\":\"" + durability + "\"}", token);
+            record = StageSummary("verified-head", null, items.Count, total, null, null, null, null, false, durability);
         }
-        return Result<void,string>.Success();
+        var bytes = try StageSummaryJsonCodec.EncodeOwned(record, 4096, false, token);
+        return Report.Write(bytes.DecodeUtf8(), token);
     }
 
     private static Result<void,string> Transfer(ManifestLedger ledger,
