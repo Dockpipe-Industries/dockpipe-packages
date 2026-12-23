@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.R2;
+
+import PipeLang.Native;
+import PipeLang.Packages;
+
+/// <summary>Bind the public workflow contract to the same manifest stages as the CLI.</summary>
+public Class BulkWorkflow {
+    private static Result<string,string> Read(string name, string fallback, int path, CancellationToken token) {
+        var value = Native.Call("environment_value", NativePacket(path, ByteBuffer.FromUtf8(name)), 4096, token);
+        if (value.IsCancelled)
+            return Result<string,string>.Cancelled("bulk.cancelled");
+        if (value.IsFailure)
+            return Result<string,string>.Failure("bulk.invalid_binding " + name);
+        if (value.Value.scalar == 0)
+            return Result<string,string>.Success(fallback);
+        return Result<string,string>.Success(value.Value.bytes.DecodeUtf8());
+    }
+
+    /// <summary>Validate stage and skip before resolving any helper, state or provider bindings.</summary>
+    public static Result<void,string> Run(CancellationToken token) {
+        string selected = try Read("R2_BULK_STAGE", "all", 0, token);
+        Array<string> stages = [selected];
+        if (selected == "all")
+            stages = ["preflight", "transfer", "verify"];
+        else if (selected != "preflight" && selected != "transfer" && selected != "verify" && selected != "status")
+            return Result<void,string>.Failure("bulk.invalid_stage");
+
+        string skip = try Read("R2_BULK_SKIP", "false", 0, token);
+        if (try Standalone.Flag(skip, "R2_BULK_SKIP")) {
+            foreach (string stage in stages)
+                try Standalone.Skipped(stage, token);
+            return Result<void,string>.Success();
+        }
+
+        string data = try Read("PIPELANG_DATA_BIN", "", 1, token);
+        string digest = try Read("PIPELANG_DATA_SHA256", "", 0, token);
+        if (!PublicationDriver.Absolute(data) || !Format.Hash(digest))
+            return Result<void,string>.Failure("bulk.invalid_data_tool");
+        try PublicationDriver.Verify(data, digest, token);
+        var executable = Native.Call("executable_target", NativePacket(0, ByteBuffer.FromUtf8(data)), 0, token);
+        if (executable.IsCancelled)
+            return Result<void,string>.Cancelled("bulk.cancelled");
+        if (!executable.IsSuccess)
+            return Result<void,string>.Failure("bulk.invalid_data_tool");
+
+        foreach (string stage in stages) {
+            try Standalone.Run(["manifest", stage, skip,
+                try Read("R2_BULK_DRY_RUN", "true", 0, token),
+                try Read("R2_ENDPOINT_URL", "", 0, token),
+                try Read("R2_BUCKET", "", 0, token),
+                try Read("R2_BULK_MANIFEST", "", 1, token),
+                try Read("R2_BULK_STATE", "", 1, token),
+                try Read("R2_BULK_TRUSTED_RECEIPTS", "", 1, token),
+                try Read("R2_PROFILE", "", 1, token),
+                try Read("R2_BULK_OBJECT_WORKERS", "4", 0, token),
+                try Read("R2_BULK_MULTIPART_WORKERS", "1", 0, token),
+                try Read("R2_BULK_MAX_REQUESTS", "4", 0, token),
+                try Read("R2_BULK_PART_MIB", "16", 0, token), data], token);
+        }
+        return Result<void,string>.Success();
+    }
+}

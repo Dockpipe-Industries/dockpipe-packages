@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.BulkTests;
+
+import PipeLang.Packages;
+import PipeLang.Storage.S3;
+import PipeLang.Native;
+import PipeLang.Processes;
+import PipeLang.Networking;
+import PipeLang.Tls;
+import PipeServe.Client.Native;
+
+/// <summary>Invoke the installed binary and observe its public CLI, state and wire contracts.</summary>
+public Class Harness {
+    public const string Hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    public const string Headers = ",\"content_type\":\"application/octet-stream\",\"cache_control\":\"no-cache\"";
+    public const string Last = ",\"publish_last\":true";
+    public string root;
+    public string origin;
+    public string bucket = "bucket";
+    public string state;
+    public string trusted = "";
+    public string workers = "1";
+    public string parts = "1";
+    public string maximum = "4";
+    public string size = "8";
+    public string skip = "false";
+    public string dry = "false";
+    public string profile;
+    public int passed = 0;
+    public string binary;
+    public string helper;
+    private string scenario;
+    private string prefix;
+
+    public Harness(Array<string> args, CancellationToken cancellation) {
+        root = args.At(0);
+        binary = args.At(1);
+        helper = args.At(2);
+        origin = "https://localhost:" + Wire.Read(root + "/port", cancellation);
+        profile = root + "/profile";
+    }
+
+    public void Write(string path, string text) {
+        var result = Host.Write(path, text, CancellationToken.None);
+        Wire.Require(result.IsSuccess, "fixture write failed " + path);
+    }
+
+    public void Mode(string value) {
+        Write(root + "/mode", value);
+    }
+
+    public void Start(string name) {
+        scenario = name;
+        prefix = Wire.Read(root + "/events", CancellationToken.None);
+        state = root + "/state-" + string.FromInt(passed);
+        bucket = "bucket";
+        trusted = "";
+        workers = "1";
+        parts = "1";
+        maximum = "4";
+        size = "8";
+        dry = "false";
+        skip = "false";
+        profile = root + "/profile";
+        Mode("normal");
+    }
+
+    public void Check(bool condition, string message) {
+        Wire.Require(condition, scenario + " " + message);
+    }
+
+    public void Pass() {
+        var result = Native.Call("write_stdout", NativePacket(0, ByteBuffer.FromUtf8("PASS " + scenario + "\n")), 0, CancellationToken.None);
+        Check(result.IsSuccess, "cannot report result");
+        passed = passed + 1;
+    }
+
+    public string Events() {
+        string current = Wire.Read(root + "/events", CancellationToken.None);
+        Check(string.StartsWith(current, prefix), "unexpected peer reset");
+        int offset = string.Utf8Length(prefix);
+        return string.Utf8Slice(current, offset, string.Utf8Length(current) - offset);
+    }
+
+    public string Writes() {
+        string keys = "";
+        foreach (string line in Format.Fields(Events(), "\n")) {
+            if (string.StartsWith(line, "PUT "))
+                keys = keys + string.Utf8Slice(line, 4, string.Utf8Length(line) - 4) + " ";
+        }
+        return keys;
+    }
+
+    public string Ledger() {
+        return Wire.Read(state, CancellationToken.None);
+    }
+
+    public void Phase(string phase) {
+        Check(Wire.Has(Ledger(), "\"phase\":\"" + phase + "\""), "expected phase " + phase);
+    }
+
+    public void Missing() {
+        var file = Native.Call("physical_stat", NativePacket(0, ByteBuffer.FromUtf8(state)), 0, CancellationToken.None);
+        Check(file.IsSuccess && file.Value.scalar == -1, "unexpected state file");
+    }
+
+    public static string Item(string key, string fields) {
+        return "{\"key\":\"" + key + "\",\"source\":\"item\",\"size\":3,\"sha256\":\"" + Hash + "\"" + fields + "}";
+    }
+
+    public void Plan(string items) {
+        Write(root + "/manifest", "{\"schema\":1,\"objects\":[" + items + "]}");
+    }
+
+    public void Trust(string key, string destination) {
+        trusted = root + "/trusted";
+        Write(trusted, "{\"schema\":1,\"endpoint\":\"" + origin + "\",\"bucket\":\"" + destination +
+            "\",\"objects\":[" + Item(key, ",\"verification\":\"full-get-sha256\",\"etag\":\"old\"") + "]}");
+    }
+
+    public string Stage(string operation, string expectedError) {
+        Array<string> args = ["manifest", operation, skip, dry, origin, bucket, root + "/manifest",
+            state, trusted, profile, workers, parts, maximum, size, helper];
+        if (skip == "true")
+            args = ["manifest", operation, skip, dry, "", "", "", "", "", "", "", "", "", "", ""];
+        return Invoke(binary, args, operation, expectedError);
+    }
+
+    public string Invoke(string tool, Array<string> args, string operation, string expectedError) {
+        var child = Process.Run(tool, args, root, 45000, 65536, 4096, CancellationToken.None);
+        Check(child.outcome == ProcessOutcome.Exited && child.cleanupError == 0 &&
+            !child.stdoutTruncated && !child.stderrTruncated, "child failed " + operation);
+        string errors = child.stderr.DecodeUtf8();
+        if (expectedError == "") {
+            Check(child.exitCode == 0, operation + " failed " + errors);
+        } else {
+            Check(child.exitCode != 0 && Wire.Has(errors, expectedError), "expected " + expectedError + " got " + errors);
+        }
+        return child.stdout.DecodeUtf8();
+    }
+
+    public void Reject(string operation, string error) {
+        string output = Stage(operation, error);
+        Check(!Wire.Has(output, "verified-head"), "failure claimed verification");
+    }
+
+    public void RunTransfer() {
+        string output = Stage("transfer", "");
+        Phase("transferred");
+    }
+
+    public void Complete() {
+        RunTransfer();
+        string summary = Stage("verify", "");
+        Phase("verified-head");
+        Check(Wire.Has(summary, "\"full_get_performed\":false"), "missing HEAD summary");
+    }
+}

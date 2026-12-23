@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.BulkTests;
+
+import PipeLang.Native;
+import PipeLang.Packages;
+import PipeLang.Processes;
+
+public Class Fixtures {
+    private static Result<void,string> Command(string exe, Array<string> args, string root, CancellationToken token) {
+        var child = Process.Run(exe, args, root, 45000, 65536, 65536, token);
+        if (child.outcome == ProcessOutcome.Cancelled)
+            return Result<void,string>.Cancelled("fixture.cancelled");
+        if (child.outcome != ProcessOutcome.Exited || child.exitCode != 0 || child.cleanupError != 0 ||
+            child.stdoutTruncated || child.stderrTruncated)
+            return Result<void,string>.Failure("fixture.command " + exe + " exit " + string.FromInt(child.exitCode));
+        return Result<void,string>.Success();
+    }
+
+    public static Result<void,string> Create(string root, bool windows, CancellationToken token) {
+        Array<string> directories = ["real", "artifacts", "store", "batch", "stable/pool", "staging/pool",
+            "stable/dists/stable/by-hash/SHA256", "staging/dists/staging/by-hash/SHA256"];
+        foreach (string name in directories) {
+            var directory = Native.Call("physical_directory", NativePacket(0, ByteBuffer.FromUtf8(root + "/" + name)), 0, token);
+            if (!directory.IsSuccess)
+                return Result<void,string>.Failure("fixture.directory");
+        }
+        Array<string> files = ["item", "real/fixture", "artifacts/install.sh", "store/package.tar.gz",
+            "store/package.tar.gz.sha256", "store/store.json", "store/store.json.sha256", "batch/tést.deb",
+            "batch/app.pkg.tar.zst", "batch/store.json.asc", "batch/store.json.sig"];
+        foreach (string name in files)
+            try Host.Write(root + "/" + name, "abc", token);
+        for (int i = 0; i < 72; i = i + 1) {
+            string number = string.FromInt(i);
+            if (i < 10)
+                number = "0" + number;
+            try Host.Write(root + "/batch/pkg-" + number + ".zip", "abc", token);
+        }
+        Array<string> channels = ["stable", "staging"];
+        Array<string> indexes = ["Packages", "Release", "Release.gpg", "InRelease", "by-hash/SHA256/item"];
+        foreach (string channel in channels) {
+            try Host.Write(root + "/" + channel + "/pool/runtime.deb", "abc", token);
+            foreach (string name in indexes)
+                try Host.Write(root + "/" + channel + "/dists/" + channel + "/" + name, "abc", token);
+        }
+        string openssl = "/usr/bin/openssl";
+        string dd = "/bin/dd";
+        if (windows) {
+            openssl = "C:/Program Files/Git/ucrt64/bin/openssl.exe";
+            dd = "C:/Program Files/Git/usr/bin/dd.exe";
+            // cmd requires bare switches. Use the same Git environment adapter as the release host.
+            try Command("C:/Program Files/Git/usr/bin/env.exe", ["MSYS2_ARG_CONV_EXCL=*",
+                "C:/Windows/System32/cmd.exe", "/d", "/c", "mklink", "/J", "linked", "real"], root, token);
+        } else {
+            try Command("/bin/ln", ["-s", "real", "linked"], root, token);
+        }
+        try Command(dd, ["if=/dev/zero", "of=zero", "bs=1", "count=1"], root, token);
+        try Command(dd, ["if=/dev/zero", "of=large", "bs=8388625", "count=1"], root, token);
+        try Host.Write(root + "/mode", "normal", token);
+        try Host.Write(root + "/openssl.cnf", "[req]\nprompt = no\ndistinguished_name = dn\n[dn]\nCN = localhost\n" +
+            "[ext]\nsubjectAltName = DNS:localhost\nbasicConstraints = critical,CA:TRUE\n", token);
+        return Command(openssl, ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "key",
+            "-out", "cert", "-days", "1", "-config", "openssl.cnf", "-extensions", "ext"], root, token);
+    }
+}

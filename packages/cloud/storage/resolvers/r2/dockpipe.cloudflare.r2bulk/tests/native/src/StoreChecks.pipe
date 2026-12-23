@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.BulkTests;
+
+import PipeLang.Packages;
+import PipeLang.Storage.S3;
+import PipeLang.Native;
+import PipeLang.Processes;
+import PipeLang.Networking;
+import PipeLang.Tls;
+import PipeServe.Client.Native;
+
+
+/// <summary>Run the installed store planner and commit only to the loopback peer.</summary>
+public Class StoreChecks {
+    private Harness test;
+    private string publisher;
+    private string plan;
+
+    public StoreChecks(Harness harness, string executable) {
+        test = harness;
+        publisher = executable;
+        plan = harness.root + "/store-plan";
+    }
+
+    private string Digest(string path) {
+        var result = PublicationDriver.Digest(path, CancellationToken.None);
+        test.Check(result.IsSuccess, "digest failed");
+        return result.Value;
+    }
+
+    private PublicationPlan Prepare(string folder, string mode) {
+        Array<string> args = ["prepare", test.helper, test.root + "/" + folder, "store",
+            plan, test.origin, "bucket", mode];
+        string output = test.Invoke(publisher, args, "prepare", "");
+        var planner = new PublicationPlanner(test.helper);
+        var loaded = planner.Load(plan, Digest(plan), CancellationToken.None);
+        test.Check(loaded.IsSuccess, "store plan rejected");
+        return loaded.Value;
+    }
+
+    private void Gate(string operation, string identity, string error) {
+        Array<string> args = [operation, test.helper, plan, identity, "1", "1", "1", "16", test.state, test.profile];
+        string output = test.Invoke(test.binary, args, operation, error);
+    }
+
+    private void CheckInventory() {
+        test.Start("manifest_preserves_keys_content_types_and_separates_metadata");
+        var small = Prepare("store", "dry-run");
+        var items = small.Objects;
+        test.Check(small.DryRun && items.Count == 4 && items.At(0).Key == "store/package.tar.gz" &&
+            items.At(0).ContentType == "application/gzip" && items.At(1).Key == "store/package.tar.gz.sha256" &&
+            items.At(1).Phase == 0 && items.At(2).Phase == 1 && items.At(3).Phase == 1, "store order");
+        test.Pass();
+
+        test.Start("compound_extensions_and_utf8_filenames_across_batches");
+        var batch = Prepare("batch", "publish");
+        bool deb = false;
+        bool zstd = false;
+        foreach (PlannedArtifact item in batch.Objects) {
+            if (item.Key == "store/tést.deb")
+                deb = item.ContentType == "application/vnd.debian.binary-package";
+            if (item.Key == "store/app.pkg.tar.zst")
+                zstd = item.ContentType == "application/zstd";
+        }
+        test.Check(deb && zstd && batch.Objects.Count == 76 &&
+            batch.Objects.At(74).Key == "store/store.json.asc" &&
+            batch.Objects.At(75).Key == "store/store.json.sig", "lost batch or sidecar");
+        test.Pass();
+
+        test.Start("last_batch_change_blocks_first_upload");
+        string identity = Digest(plan);
+        test.Write(test.root + "/batch/store.json.sig", "bad");
+        Gate("transfer", identity, "publication.source_changed");
+        test.Check(test.Events() == "", "partial transfer");
+        test.Pass();
+    }
+
+    private void CheckFlags() {
+        test.Start("skip_does_not_require_files_or_destination");
+        Array<string> skip = ["release", test.helper, Digest(test.helper), test.binary, Digest(test.binary),
+            test.root, "", test.root + "/item", Harness.Hash, "0", "", "", "", "", "1"];
+        string skipped = test.Invoke(publisher, skip, "release", "");
+        test.Check(test.Events() == "", "skip contacted provider");
+        test.Pass();
+
+        test.Start("outer_flags_translate_to_strict_bulk_boolean_contract");
+        Array<string> enabled = ["1", "true", "0", "false"];
+        foreach (string value in enabled) {
+            var flag = PublicationDriver.Flag(value);
+            test.Check(flag.IsSuccess && flag.Value == (value == "true" || value == "1"), "invalid flag");
+        }
+        test.Check(PublicationDriver.Flag("yes").IsFailure, "loose flag");
+        test.Pass();
+
+        test.Start("dry_run_never_writes_metadata_or_requires_verified_state");
+        var dry = Prepare("store", "dry-run");
+        Gate("commit", Digest(plan), "");
+        test.Check(dry.DryRun && test.Events() == "", "dry-run contacted provider");
+        test.Missing();
+        test.Pass();
+    }
+
+    private void CheckCommit() {
+        test.Start("missing_or_wrong_payload_proof_blocks_metadata");
+        var live = Prepare("store", "publish");
+        string identity = Digest(plan);
+        Gate("commit", identity, "bulk.unverified_payloads");
+        test.Check(test.Events() == "", "missing proof reached provider");
+        test.Pass();
+
+        test.Start("changed_payload_manifest_identity_blocks_all_metadata_writes");
+        Gate("commit", Harness.Hash, "publication.plan_changed");
+        test.Check(test.Events() == "", "changed identity reached provider");
+        test.Pass();
+
+        test.Start("changed_metadata_blocks_all_metadata_writes");
+        test.Write(test.root + "/store/store.json.sha256", "bad");
+        Gate("commit", identity, "publication.source_changed");
+        test.Write(test.root + "/store/store.json.sha256", "abc");
+        test.Check(test.Events() == "", "changed metadata reached provider");
+        test.Pass();
+
+        test.Start("metadata_publishes_in_original_order_only_after_exact_payload_proof");
+        Gate("transfer", identity, "");
+        Gate("commit", identity, "bulk.unverified_payloads");
+        test.Check(test.Writes() == "store/package.tar.gz store/package.tar.gz.sha256 ", "early metadata");
+        Gate("verify", identity, "");
+        test.Mode("change-sidecar");
+        Gate("commit", identity, "s3.source_changed");
+        test.Check(test.Writes() == "store/package.tar.gz store/package.tar.gz.sha256 ",
+            "metadata written after a sidecar changed during the payload check");
+        test.Write(test.root + "/store/store.json.sha256", "abc");
+        test.Mode("normal");
+        Gate("commit", identity, "");
+        test.Phase("committed");
+        test.Check(test.Writes() == "store/package.tar.gz store/package.tar.gz.sha256 store/store.json store/store.json.sha256 ",
+            "metadata order changed");
+        test.Pass();
+    }
+
+    public void Run() {
+        CheckInventory();
+        CheckFlags();
+        CheckCommit();
+    }
+}

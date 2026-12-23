@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.BulkTests;
+
+import PipeLang.Packages;
+import PipeLang.Storage.S3;
+import PipeLang.Native;
+import PipeLang.Processes;
+import PipeLang.Networking;
+import PipeLang.Tls;
+import PipeServe.Client.Native;
+
+
+public Class Metadata {
+    public static void Run(Harness test) {
+        Headers(test);
+        Changed(test);
+        Prior(test);
+        Trusted(test);
+        Legacy(test);
+        Invalid(test);
+    }
+
+    private static void Headers(Harness test) {
+        test.Start("publishing_headers_are_transferred_verified_and_receipted");
+        test.Plan(Harness.Item("payload-headers", Harness.Headers) + "," +
+            Harness.Item("marker-headers", Harness.Headers + Harness.Last));
+        test.Complete();
+        test.Complete();
+        test.Check(test.Writes() == "payload-headers marker-headers ", "wrong header uploads");
+        test.Check(Wire.Has(test.Ledger(), "\"cache_control\":\"no-cache\"") &&
+            Wire.Has(test.Ledger(), "\"content_type\":\"application/octet-stream\""), "header receipt lost");
+        test.Pass();
+    }
+
+    private static void Changed(Harness test) {
+        test.Start("changed_remote_headers_reject_resume_even_with_durable_receipt");
+        test.Plan(Harness.Item("changed-headers", Harness.Headers));
+        test.Complete();
+        test.Mode("missing-type");
+        test.Reject("transfer", "s3.object_conflict");
+        test.Mode("missing-cache");
+        test.Reject("transfer", "s3.object_conflict");
+        test.Check(test.Writes() == "changed-headers ", "overwrote changed headers");
+        test.Pass();
+    }
+
+    private static void Prior(Harness test) {
+        test.Start("existing_header_mismatch_blocks_marker_and_never_overwrites");
+        test.Mode("missing-type");
+        test.Plan(Harness.Item("prior-headers", Harness.Headers) + "," + Harness.Item("marker15", Harness.Last));
+        test.Reject("transfer", "s3.object_conflict");
+        test.Check(test.Writes() == "" && !Wire.Has(test.Events(), "marker15"), "header mismatch ignored");
+        test.Pass();
+    }
+
+    private static void Trusted(Harness test) {
+        test.Start("trusted_receipt_cannot_bypass_explicit_headers");
+        test.Mode("old");
+        test.Plan(Harness.Item("prior-trust2", Harness.Headers));
+        test.Trust("prior-trust2", "bucket");
+        test.Reject("transfer", "s3.object_conflict");
+        test.Check(test.Writes() == "", "trusted header overwrite");
+        test.Pass();
+    }
+
+    private static void Legacy(Harness test) {
+        test.Start("headers_bind_state_and_omission_preserves_legacy_identity");
+        test.Plan(Harness.Item("identity", ""));
+        string expected = "{\"bucket\":\"bucket\",\"endpoint\":\"" + test.origin +
+            "\",\"objects\":[{\"key\":\"identity\",\"publish_last\":false,\"sha256\":\"" + Harness.Hash +
+            "\",\"size\":3,\"source\":\"" + test.root + "/item\"}],\"trusted\":{}}";
+        var digest = StreamDigest.Begin(CancellationToken.None);
+        test.Check(digest.IsSuccess, "digest unavailable");
+        var written = digest.Value.Write(ByteBuffer.FromUtf8(expected), CancellationToken.None);
+        test.Check(written.IsSuccess, "digest update failed");
+        var hash = digest.Value.Finish(CancellationToken.None);
+        string output = test.Stage("preflight", "");
+        test.Check(hash.IsSuccess && Wire.Has(test.Ledger(), "\"identity\":\"" + hash.Value + "\""), "legacy identity changed");
+        test.Plan(Harness.Item("identity", Harness.Headers));
+        test.Reject("preflight", "bulk.state_mismatch");
+        test.Pass();
+    }
+
+    private static void Invalid(Harness test) {
+        test.Start("invalid_headers_fail_before_remote_operations");
+        string longValue = "x";
+        while (string.Utf8Length(longValue) < 1024)
+            longValue = longValue + longValue;
+        Array<string> values = ["null", "true", "12", "\"\"", "\" \"", "\"text/plain\\r\\nInjected: value\"",
+            "\"text/plain\\t\"", "\"café\"", "\"" + longValue + "x\""];
+        Array<string> fields = ["content_type", "cache_control"];
+        foreach (string field in fields) {
+            foreach (string value in values) {
+                test.Plan(Harness.Item("invalid", ",\"" + field + "\":" + value));
+                if (value == "null" || value == "true" || value == "12")
+                    test.Reject("transfer", "json");
+                else
+                    test.Reject("transfer", "bulk.invalid_header");
+            }
+        }
+        test.Missing();
+        test.Check(test.Events() == "", "invalid header reached provider");
+        test.Pass();
+    }
+}

@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.R2;
+
+import PipeLang.Packages;
+import PipeLang.Storage.S3;
+import PipeLang.Json;
+import PipeLang.Native;
+
+public Record ManifestEntry {
+    public string Source;
+    public string Key;
+    public int Size;
+    public string Sha256;
+    public string? ContentType;
+    public string? CacheControl;
+    public bool? PublishLast;
+}
+
+public json(snake_case) Record UploadManifest {
+    public int Schema;
+    public List<ManifestEntry> Objects;
+}
+
+public Record TrustedEntry {
+    public string Key;
+    public int Size;
+    public string Sha256;
+    public string Verification;
+    public string? Etag;
+    public string? Source;
+    public string? ContentType;
+    public string? CacheControl;
+    public bool? PublishLast;
+}
+
+public json(snake_case) Record TrustedManifest {
+    public int Schema;
+    public string Endpoint;
+    public string Bucket;
+    public List<TrustedEntry> Objects;
+}
+
+public json(snake_case) Record SkippedStage {
+    public string Phase;
+    public string Stage;
+    public bool ProviderOperations;
+}
+
+public json(snake_case) Record StageSummary {
+    public string Phase;
+    public string? Stage;
+    public int Objects;
+    public int Bytes;
+    public string? Identity;
+    public bool? ProviderOperations;
+    public int? ObjectWorkers;
+    public int? MultipartWorkers;
+    public bool? FullGetPerformed;
+    public string? Durability;
+}
+
+/// <summary>Admit the standalone schema-1 bulk manifest without any publisher dependency.</summary>
+public Class Standalone {
+    /// <summary>Accept only the two literal bulk workflow flags.</summary>
+    public static Result<bool,string> Flag(string value, string name) {
+        if (value == "true")
+            return Result<bool,string>.Success(true);
+        if (value == "false")
+            return Result<bool,string>.Success(false);
+        return Result<bool,string>.Failure(name + " must be true or false");
+    }
+
+    /// <summary>Report a skipped stage without reading any paths or contacting storage.</summary>
+    public static Result<void,string> Skipped(string stage, CancellationToken token) {
+        var record = SkippedStage("skipped", stage, false);
+        var bytes = try SkippedStageJsonCodec.EncodeOwned(record, 1024, false, token);
+        return Report.Write(bytes.DecodeUtf8(), token);
+    }
+
+    private static Result<void,string> Input(string path, CancellationToken token) {
+        var kind = Native.Call("physical_stat", NativePacket(0, ByteBuffer.FromUtf8(path)), 0, token);
+        if (kind.IsCancelled)
+            return Result<void,string>.Cancelled("bulk.cancelled");
+        if (kind.IsFailure || kind.Value.scalar < 0)
+            return Result<void,string>.Failure("bulk.invalid_input_path");
+        return Result<void,string>.Success();
+    }
+
+    private static Result<string,string> Header(string? value) {
+        if (!value.HasValue)
+            return Result<string,string>.Success("");
+        if (value.Value == "" || !ObjectPlan.Header(value.Value))
+            return Result<string,string>.Failure("bulk.invalid_header");
+        return Result<string,string>.Success(value.Value);
+    }
+
+    private static Result<string,string> Parent(string absolute) {
+        int end = string.Utf8Length(absolute) - 1;
+        while (end >= 0 && string.ByteAtOr(absolute, end, -1) != 47)
+            end = end - 1;
+        if (end < 0)
+            return Result<string,string>.Failure("bulk.absolute_path_required");
+        return Result<string,string>.Success(string.Utf8Slice(absolute, 0, end + 1));
+    }
+
+    /// <summary>Return the validated receipts to the coordinator, including evidence that needs full readback.</summary>
+    public static Result<List<VerifiedObject>,string> AdmitReceipts(TrustedManifest manifest,
+        string endpoint,
+        string bucket,
+        List<ObjectSpec> items) {
+        var receipts = List<VerifiedObject>.Empty();
+        if (manifest.Schema != 1 || manifest.Endpoint != endpoint || manifest.Bucket != bucket)
+            return Result<List<VerifiedObject>,string>.Failure("bulk.wrong_receipt_scope");
+        string keys = "\n";
+        foreach (TrustedEntry record in manifest.Objects) {
+            if (record.Verification != "full-get-sha256" || !Publication.ValidKey(record.Key) ||
+                string.Utf8IndexOf(keys, "\n" + record.Key + "\n", 0) >= 0)
+                return Result<List<VerifiedObject>,string>.Failure("bulk.invalid_receipt");
+            keys = keys + record.Key + "\n";
+            foreach (ObjectSpec item in items) {
+                if (item.Key != record.Key)
+                    continue;
+                if (item.Size != record.Size || item.Sha256 != record.Sha256)
+                    return Result<List<VerifiedObject>,string>.Failure("bulk.wrong_receipt_identity");
+                // A receipt without a generation requires independent current readback.
+                string tag = "";
+                if (record.Etag.HasValue && record.Etag.Value != "") {
+                    tag = record.Etag.Value;
+                    if (!string.StartsWith(tag, "\""))
+                        tag = "\"" + tag + "\"";
+                }
+                receipts.Add(VerifiedObject(endpoint, bucket, item.Key, item.Size, item.Sha256, tag));
+            }
+        }
+        return Result<List<VerifiedObject>,string>.Success(receipts);
+    }
+
+    /// <summary>Run one stage with explicitly selected source, receipt and state paths.</summary>
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count != 15)
+            return Result<void,string>.Failure("bulk.invalid_manifest_arguments");
+        string stage = args.At(1);
+        if (stage != "preflight" && stage != "transfer" && stage != "verify" && stage != "status")
+            return Result<void,string>.Failure("bulk.invalid_stage");
+        if (try Flag(args.At(2), "R2_BULK_SKIP"))
+            return Skipped(stage, token);
+        bool dry = try Flag(args.At(3), "R2_BULK_DRY_RUN");
+        string endpoint = args.At(4);
+        string bucket = args.At(5);
+        string path = args.At(6);
+        string state = args.At(7);
+        string trusted = args.At(8);
+        string profile = args.At(9);
+        if (!PublicationDriver.Absolute(path) || !PublicationDriver.Absolute(state) ||
+            path == state || state == trusted || state == profile || !Publication.ValidKey(string.Utf8Slice(state, 1, string.Utf8Length(state) - 1)))
+            return Result<void,string>.Failure("bulk.invalid_state");
+        int workers = try Storage.Number(args.At(10));
+        int partWorkers = try Storage.Number(args.At(11));
+        int requests = try Storage.Number(args.At(12));
+        int partMiB = try Storage.Number(args.At(13));
+        var limits = TransferBudget(workers, partWorkers, requests, partMiB);
+        var planner = new PublicationPlanner(args.At(14));
+        string root = try Parent(path);
+        try Input(path, token);
+        var bytes = try File.ReadBytes(path, 1048576, token);
+        var jsonLimits = new JsonReadLimits { inputBytes = 1048576 };
+        var manifest = try UploadManifestJsonCodec.DecodeOwned(bytes, jsonLimits, true, token);
+        if (manifest.Schema != 1)
+            return Result<void,string>.Failure("bulk.invalid_manifest");
+        var items = List<ObjectSpec>.Empty();
+        foreach (ManifestEntry entry in manifest.Objects) {
+            string source = entry.Source;
+            if (!PublicationDriver.Absolute(source)) {
+                if (!Publication.ValidKey(source))
+                    return Result<void,string>.Failure("bulk.invalid_source");
+                source = root + source;
+            }
+            if (source == state || source == state + ".lock" || source == profile ||
+                !Publication.ValidKey(string.Utf8Slice(source, 1, string.Utf8Length(source) - 1)))
+                return Result<void,string>.Failure("bulk.unsafe_source");
+            try Input(source, token);
+            var file = try planner.Inspect(source, token);
+            if (file.Size != entry.Size || file.Sha256 != entry.Sha256)
+                return Result<void,string>.Failure("bulk.source_changed");
+            string content = try Header(entry.ContentType);
+            string cache = try Header(entry.CacheControl);
+            bool last = entry.PublishLast.HasValue && entry.PublishLast.Value;
+            items.Add(ObjectSpec(entry.Key, source, file.Size, file.Sha256, content, cache, last));
+        }
+        try ObjectPlan.Validate(endpoint, bucket, limits, items, token);
+        var entries = List<TrustedEntry>.Empty();
+        var nulls = List<ReceiptNulls>.Empty();
+        var receipts = List<VerifiedObject>.Empty();
+        if (trusted != "") {
+            try Input(trusted, token);
+            var evidence = try File.ReadBytes(trusted, 1048576, token);
+            var prior = try TrustedInput.Decode(evidence, token);
+            receipts = try AdmitReceipts(prior.Manifest, endpoint, bucket, items);
+            entries = prior.Manifest.Objects;
+            nulls = prior.Nulls;
+        }
+        string digest = try ManifestIdentity.Compute(endpoint, bucket, items, entries, nulls, token);
+        var ledger = new ManifestLedger(state, digest, endpoint, bucket, items, receipts);
+        try ledger.Open(token);
+        var result = Transfer(ledger, stage, dry, profile, endpoint, bucket, limits, items, receipts, token);
+        if (result.IsSuccess && stage != "status")
+            result = Summary(stage, dry, items, limits, digest, token);
+        var closed = ledger.Close();
+        if (result.IsSuccess)
+            return closed;
+        return result;
+    }
+
+    /// <summary>Report the completed stage. A transfer has no separate summary.</summary>
+    private static Result<void,string> Summary(string stage,
+        bool dry,
+        List<ObjectSpec> items,
+        TransferBudget limits,
+        string identity,
+        CancellationToken token) {
+        if (!dry && stage == "transfer")
+            return Result<void,string>.Success();
+        int total = 0;
+        foreach (ObjectSpec item in items)
+            total = total + item.Size;
+        var record = StageSummary("dry-run", stage, items.Count, total, identity, false, null, null, null, null);
+        if (!dry && stage == "preflight") {
+            record = StageSummary("planned", null, items.Count, total, identity, null,
+                limits.Workers, limits.PartWorkers, null, null);
+        } else if (!dry) {
+            string durability = try Report.Durability(token);
+            record = StageSummary("verified-head", null, items.Count, total, null, null, null, null, false, durability);
+        }
+        var bytes = try StageSummaryJsonCodec.EncodeOwned(record, 4096, false, token);
+        return Report.Write(bytes.DecodeUtf8(), token);
+    }
+
+    private static Result<void,string> Transfer(ManifestLedger ledger,
+        string stage,
+        bool dry,
+        string profile,
+        string endpoint,
+        string bucket,
+        TransferBudget limits,
+        List<ObjectSpec> items,
+        List<VerifiedObject> receipts,
+        CancellationToken token) {
+        if (stage == "status")
+            return ledger.Status(token);
+        if (dry)
+            return ledger.Advance("dry-run", token);
+        if (stage == "preflight")
+            return ledger.Checkpoint(token);
+        var session = try S3Connection.Open(profile, endpoint, bucket, ledger, token);
+        if (stage == "transfer")
+            try ledger.Advance("transferring", token);
+        else
+            try ledger.Advance("verifying", token);
+        var uploader = new ParallelUpload(profile, endpoint, bucket, limits, session);
+        uploader.RequirePartETag = true;
+        try uploader.Run(items, receipts, stage == "verify", token);
+        if (stage == "verify")
+            return ledger.Advance("verified-head", token);
+        return ledger.Advance("transferred", token);
+    }
+}

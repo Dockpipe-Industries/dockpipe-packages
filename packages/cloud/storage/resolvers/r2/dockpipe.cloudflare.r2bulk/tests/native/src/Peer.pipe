@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.BulkTests;
+
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeLang.Storage.S3;
+import PipeLang.Native;
+import PipeLang.Processes;
+import PipeLang.Networking;
+import PipeLang.Tls;
+import PipeServe.Client.Native;
+
+public json(snake_case) Record FixturePointer {
+    public string Version;
+}
+
+/// <summary>Expose only synthetic objects. Each test owns a distinct key prefix.</summary>
+public Class Peer {
+    private const string Empty = "Connection: close\r\nContent-Length: 0\r\n\r\n";
+    private const string SHA = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    private const string LargeSHA = "50a7e84f67381aefa3b6a5e0a2e7e0960707f26fb25708234a0088b27df46f41";
+    private const string Pointer = "packages/runtime/latest.json";
+    private const string Catalog = "packages/releases/1.2.3/release-manifest.json";
+    private List<WireRequest> runtimeObjects = List<WireRequest>.Empty();
+    private string events = "ready\n";
+    private string stored = "\n";
+    private string mode = "";
+    private string parts = "";
+    private int pendingUploads = 0;
+    private List<TlsSession> waitingClients = List<TlsSession>.Empty();
+
+    private static string StoreType(string key) {
+        if (Publication.EndsWith(key, ".sha256"))
+            return "text/plain; charset=utf-8";
+        if (Publication.EndsWith(key, ".json"))
+            return "application/json";
+        return "application/gzip";
+    }
+
+    private string Head(string key) {
+        if (key == "denied")
+            return "403 Forbidden\r\n" + Empty;
+        if (key == "retry")
+            return "503 Unavailable\r\n" + Empty;
+        bool present = Wire.Has(stored, "\n" + key + "\n");
+        if (!present && !string.StartsWith(key, "prior"))
+            return "404 Missing\r\n" + Empty;
+        string headers = "200 OK\r\nConnection: close\r\n";
+        string tag = "900150983cd24fb0d6963f7d28e17f72";
+        string size = "3";
+        string hash = SHA;
+        if (string.StartsWith(key, "multi")) {
+            tag = "75a841aba1b02dc52d7eb2e307976f19-2";
+            size = "8388625";
+            hash = LargeSHA;
+        }
+        if (key == "prior-size")
+            size = "4";
+        if (key == "prior-digest")
+            hash = LargeSHA;
+        if (key == "prior-corrupt" || key == "bad-upload")
+            tag = "corrupt";
+        if (string.StartsWith(key, "prior-trust")) {
+            hash = "";
+            tag = mode;
+        }
+        if (hash != "" && key != "prior-unknown")
+            headers = headers + "x-amz-meta-sha256: " + hash + "\r\n";
+        if (key != "prior-unknown")
+            headers = headers + "ETag: \"" + tag + "\"\r\n";
+        if (string.StartsWith(key, "store/"))
+            headers = headers + "Content-Type: " + StoreType(key) + "\r\n";
+        if (Wire.Has(key, "headers")) {
+            if (mode != "missing-type")
+                headers = headers + "Content-Type: application/octet-stream\r\n";
+            if (mode != "missing-cache")
+                headers = headers + "Cache-Control: no-cache\r\n";
+        }
+        return headers + "Content-Length: " + size + "\r\n\r\n";
+    }
+
+    private void ValidateMetadata(WireRequest request, string key, string hash) {
+        Wire.Require(Wire.Field(request.Head, "x-amz-meta-sha256") == hash, "missing object digest");
+        string content = Wire.Field(request.Head, "content-type");
+        string cache = Wire.Field(request.Head, "cache-control");
+        if (string.StartsWith(key, "store/"))
+            Wire.Require(content == StoreType(key) && cache == "", "store header loss");
+        else if (Wire.Has(key, "headers"))
+            Wire.Require(content == "application/octet-stream" && cache == "no-cache", "header loss");
+        else
+            Wire.Require(content == "" && cache == "", "unrequested metadata");
+    }
+
+    /// <summary>Serve the real runtime plan, including conditional pointer replacement
+    /// and generation-bound reads of the exact bodies received from the uploader.</summary>
+    private string Runtime(WireRequest request, string key) {
+        if (key == Catalog && mode == "existing")
+            return "200 OK\r\n" + Empty;
+        if (key == Catalog && mode == "forbidden")
+            return "403 Forbidden\r\n" + Empty;
+        foreach (WireRequest previous in runtimeObjects) {
+            if (previous.Target != key)
+                continue;
+            Wire.Require(request.Method == "GET" || request.Method == "HEAD", "runtime object overwritten");
+            string headers = "200 OK\r\nConnection: close\r\nETag: \"stored\"\r\n" +
+                "Content-Type: " + Wire.Field(previous.Head, "content-type") + "\r\n" +
+                "Cache-Control: " + Wire.Field(previous.Head, "cache-control") + "\r\n" +
+                "x-amz-meta-sha256: " + previous.Hash + "\r\n" +
+                "Content-Length: " + string.FromInt(previous.Size) + "\r\n\r\n";
+            if (request.Method == "HEAD")
+                return headers;
+            Wire.Require(Wire.Field(request.Head, "if-match") == "\"stored\"", "unguarded runtime readback");
+            if (key == Catalog && mode == "corrupt-catalog")
+                return headers + "!" + string.Utf8Slice(previous.Body, 1, previous.Size - 1);
+            return headers + previous.Body;
+        }
+        string generation = "\"fixture\"";
+        if (mode == "1.2.2")
+            generation = "\"newer-fixture\"";
+        if (request.Method == "GET" && key == Pointer) {
+            if (mode == "pointer-denied")
+                return "403 Forbidden\r\n" + Empty;
+            string version = mode;
+            if (mode == "corrupt-catalog")
+                version = "1.2.2";
+            var bytes = FixturePointerJsonCodec.EncodeOwned(FixturePointer(version), 1024, false, CancellationToken.None);
+            Wire.Require(bytes.IsSuccess, "cannot encode prior pointer");
+            return "200 OK\r\nConnection: close\r\nETag: " + generation + "\r\nContent-Length: " +
+                string.FromInt(bytes.Value.Length) + "\r\n\r\n" + bytes.Value.DecodeUtf8();
+        }
+        if (request.Method == "HEAD")
+            return "404 Missing\r\n" + Empty;
+        Wire.Require(request.Method == "PUT" && Wire.Field(request.Head, "x-amz-meta-sha256") == request.Hash,
+            "invalid runtime upload");
+        if (key == Pointer) {
+            Wire.Require(Wire.Field(request.Head, "if-match") == generation && Wire.Has(request.Body, "1.2.3"),
+                "stale pointer generation or wrong version");
+            if (mode == "1.2.1")
+                return "412 Precondition Failed\r\n" + Empty;
+        } else {
+            Wire.Require(Wire.Field(request.Head, "if-none-match") == "*", "unconditional runtime create");
+        }
+        runtimeObjects.Add(request);
+        return "200 OK\r\n" + Empty;
+    }
+
+    private string Response(WireRequest request) {
+        var fields = Format.Fields(request.Target, "?");
+        string key = fields.At(0);
+        if (string.StartsWith(key, "packages/") || string.StartsWith(key, "apt/"))
+            return Runtime(request, key);
+        if (request.Method == "GET" && string.StartsWith(key, "store/"))
+            return Head(key) + "abc";
+        if (request.Method == "HEAD")
+            return Head(key);
+        if (request.Method == "POST" && fields.At(1) == "uploads=") {
+            ValidateMetadata(request, key, LargeSHA);
+            parts = "";
+            string xml = "<InitiateMultipartUploadResult><UploadId>ab/+</UploadId></InitiateMultipartUploadResult>";
+            return "200 OK\r\nConnection: close\r\nContent-Length: " + string.FromInt(string.Utf8Length(xml)) + "\r\n\r\n" + xml;
+        }
+        if (request.Method == "PUT" && fields.Count == 2) {
+            string number = "1";
+            string tag = "96995b58d4cbf6aaa9041b4f00c7f6ae";
+            if (request.Size == 17) {
+                Wire.Require(request.Hash == "0a88111852095cae045340ea1f0b279944b2a756a213d9b50107d7489771e159",
+                    "corrupt final part");
+                number = "2";
+                tag = "f3c8bdb6b9df478f227af2ce61c8a5a1";
+            } else {
+                Wire.Require(request.Size == 8388608, "unexpected part length");
+                Wire.Require(request.Hash == "2daeb1f36095b44b318410b3f4e8b5d989dcc7bb023d1426c492dab0a3053e74",
+                    "corrupt first part");
+            }
+            Wire.Require(fields.At(1) == "partNumber=" + number + "&uploadId=ab%2F%2B", "unexpected part target");
+            parts = parts + number;
+            return "200 OK\r\nETag: \"" + tag + "\"\r\n" + Empty;
+        }
+        Wire.Require(Wire.Field(request.Head, "if-none-match") == "*", "unconditional object write");
+        Wire.Require(!Wire.Has(stored, "\n" + key + "\n") && !string.StartsWith(key, "prior"), "overwrite");
+        if (request.Method == "POST") {
+            Wire.Require(fields.At(1) == "uploadId=ab%2F%2B" && parts == "12", "multipart order");
+            Wire.Require(Wire.Has(request.Body, "<PartNumber>1</PartNumber><ETag>\"96995b58d4cbf6aaa9041b4f00c7f6ae\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"f3c8bdb6b9df478f227af2ce61c8a5a1\"</ETag>"), "multipart ETags");
+            stored = stored + key + "\n";
+            string xml = "<CompleteMultipartUploadResult/>";
+            return "200 OK\r\nConnection: close\r\nContent-Length: " + string.FromInt(string.Utf8Length(xml)) + "\r\n\r\n" + xml;
+        }
+        Wire.Require(request.Method == "PUT" && request.Hash == SHA && request.Body == "abc", "unexpected write");
+        ValidateMetadata(request, key, SHA);
+        if (key == "interrupted" && mode == "fail")
+            return "403 Forbidden\r\n" + Empty;
+        stored = stored + key + "\n";
+        return "200 OK\r\n" + Empty;
+    }
+
+    private Result<void,string> Accept(int listener, string root, ByteBuffer cert, ByteBuffer key, CancellationToken token) {
+        var accepted = Tcp.Accept(listener, Tcp.DeadlineAfter(60000).deadline, token);
+        if (accepted.outcome != TcpOutcome.Success)
+            return Result<void,string>.Failure("fixture timed out");
+        var opening = Tls.AcceptServerOnly(accepted.handle, cert, key, TlsKeyExchange.Compatible, token);
+        if (!opening.IsSuccess)
+            return Result<void,string>.Failure("fixture TLS " + opening.Error.code);
+        var session = opening.Value;
+        var request = try Wire.Receive(session, token);
+        mode = Wire.Read(root + "/mode", token);
+        events = events + request.Method + " " + request.Target + "\n";
+        try Host.Write(root + "/events", events, token);
+        if (mode == "change-sidecar" && request.Method == "HEAD" && request.Target == "store/package.tar.gz")
+            try Host.Write(root + "/store/store.json.sha256", "bad", token);
+        string reply = Response(request);
+        if (request.Method == "HEAD" && string.StartsWith(request.Target, "wave") &&
+            string.StartsWith(reply, "404")) {
+            pendingUploads = pendingUploads + 1;
+            Wire.Require(pendingUploads <= 3, "object worker limit exceeded");
+        }
+        // Hold a complete wave at the wire. A serialized worker cannot pass this barrier.
+        if (request.Method == "PUT" && string.StartsWith(request.Target, "wave")) {
+            waitingClients.Add(session);
+            if (waitingClients.Count == 3) {
+                pendingUploads = 0;
+                foreach (TlsSession connection in waitingClients)
+                    Wire.Send(connection, reply, token);
+                waitingClients = List<TlsSession>.Empty();
+            }
+        } else {
+            Wire.Send(session, reply, token);
+        }
+        return Result<void,string>.Success();
+    }
+
+    public static Result<void,string> Serve(string root, CancellationToken token) {
+        var cert = try File.ReadBytes(root + "/cert", 65536, token);
+        var key = try File.ReadBytes(root + "/key", 65536, token);
+        var listener = Tcp.Listen(2130706433, 0, Tcp.DeadlineAfter(300000).deadline, token);
+        if (listener.outcome != TcpOutcome.Success)
+            return Result<void,string>.Failure("loopback bind failed");
+        var server = new Peer();
+        try {
+            try Host.Write(root + "/events", "ready\n", token);
+            try Host.Write(root + "/port", string.FromInt(listener.port), token);
+            while (!token.IsCancellationRequested)
+                try server.Accept(listener.handle, root, cert, key, token);
+        } finally {
+            var closed = Tcp.Close(listener.handle);
+        }
+        return Result<void,string>.Cancelled("fixture cancelled");
+    }
+}

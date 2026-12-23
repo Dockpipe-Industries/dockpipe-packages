@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.R2;
+
+import PipeLang.Json;
+import PipeLang.Storage.S3;
+
+public json(snake_case) Record ReceiptHeader {
+    public int Schema;
+    public string Endpoint;
+    public string Bucket;
+    public string Identity;
+    public string Phase;
+}
+
+public json(snake_case) Record ObjectReceipt {
+    public int Size;
+    public string Sha256;
+    public string Verification;
+    public string? Etag;
+    public string? ContentType;
+    public string? CacheControl;
+}
+
+/// <summary>Preserve the schema-1 keyed state consumed by existing release gates.</summary>
+public Class ManifestLedger : IReceiptStore {
+    private ReceiptFile file;
+    private bool checkpointPending = false;
+    private ReceiptHeader header;
+    private List<ObjectSpec> items;
+    private List<VerifiedObject> trusted;
+    private List<string> labels = List<string>.Empty();
+    private List<VerifiedObject> objects = List<VerifiedObject>.Empty();
+
+    public ManifestLedger(string path,
+        string identity,
+        string endpoint,
+        string bucket,
+        List<ObjectSpec> plan,
+        List<VerifiedObject> evidence) {
+        file = new ReceiptFile(path);
+        header = ReceiptHeader(1, endpoint, bucket, identity, "planned");
+        items = plan;
+        trusted = evidence;
+    }
+
+    private static string Text(string? value) {
+        if (value.HasValue)
+            return value.Value;
+        return "";
+    }
+
+    private Result<void,string> Restore(CancellationToken token) {
+        var bytes = try file.Read(token);
+        if (bytes.Length == 0)
+            return Result<void,string>.Success();
+        var limits = new JsonReadLimits { inputBytes = 1048576 };
+        var previous = try ReceiptHeaderJsonCodec.DecodeOwned(bytes, limits, false, token);
+        if (previous.Schema != 1 || previous.Endpoint != header.Endpoint ||
+            previous.Bucket != header.Bucket || previous.Identity != header.Identity)
+            return Result<void,string>.Failure("bulk.state_mismatch");
+        var reader = Json.CreateReader();
+        try {
+            int document = try reader.BeginDocument(limits);
+            try {
+                try reader.AppendDocument(document, bytes);
+                var root = try reader.CompleteDocument(document, token);
+                var map = try reader.FindMember(root, "objects");
+                if (!map.HasValue || try reader.Kind(map.Value) != JsonKind.Object)
+                    return Result<void,string>.Failure("bulk.invalid_state");
+                foreach (ObjectSpec item in items) {
+                    var node = try reader.FindMember(map.Value, item.Key);
+                    if (!node.HasValue)
+                        continue;
+                    var encoded = ByteBuffer.Empty();
+                    var value = Json.CreateValueOutput(reader, 16384);
+                    try {
+                        try value.WriteValue(node.Value, token);
+                        encoded = try value.Finish(token);
+                    } finally {
+                        Json.ReleaseValueOutput(value);
+                    }
+                    var receipt = try ObjectReceiptJsonCodec.DecodeOwned(encoded, limits, true, token);
+                    if (receipt.Size != item.Size || receipt.Sha256 != item.Sha256 ||
+                        Text(receipt.ContentType) != item.ContentType || Text(receipt.CacheControl) != item.CacheControl)
+                        return Result<void,string>.Failure("bulk.receipt_mismatch");
+                    string tag = Text(receipt.Etag);
+                    if (tag == "" || !ObjectPlan.Header(tag))
+                        return Result<void,string>.Failure("bulk.invalid_etag");
+                    if (!string.StartsWith(tag, "\""))
+                        tag = "\"" + tag + "\"";
+                    if (receipt.Verification != "head-etag-and-local-sha256" &&
+                        receipt.Verification != "head-size-and-trusted-full-get-receipt" &&
+                        receipt.Verification != "head-size-and-sha256-metadata")
+                        return Result<void,string>.Failure("bulk.invalid_verification");
+                    labels.Add(receipt.Verification);
+                    objects.Add(VerifiedObject(header.Endpoint, header.Bucket, item.Key, item.Size, item.Sha256, tag));
+                }
+                if (try reader.Count(map.Value) != objects.Count)
+                    return Result<void,string>.Failure("bulk.unknown_receipt");
+            } finally {
+                var removed = reader.CloseDocument(document);
+                if (!removed.IsSuccess)
+                    throw Error(removed.Error);
+            }
+        } finally {
+            Json.ReleaseReader(reader);
+        }
+        header.Phase = previous.Phase;
+        return Result<void,string>.Success();
+    }
+
+    public Result<void,string> Open(CancellationToken token) {
+        try file.Open(token);
+        checkpointPending = false;
+        objects = List<VerifiedObject>.Empty();
+        labels = List<string>.Empty();
+        header.Phase = "planned";
+        var result = Restore(token);
+        if (!result.IsSuccess)
+            try file.Close();
+        return result;
+    }
+
+    public Result<void,string> Close() {
+        return file.Close();
+    }
+
+    private Result<ByteBuffer,string> Encode(CancellationToken token) {
+        var reader = Json.CreateReader();
+        var output = Json.CreateValueOutput(reader, 1048576);
+        try {
+            var writer = new ManifestIdentity(output);
+            try output.BeginObject();
+            try output.Name("schema");
+            try output.WriteInteger(1);
+            try writer.Text("endpoint", header.Endpoint);
+            try writer.Text("bucket", header.Bucket);
+            try writer.Text("identity", header.Identity);
+            try writer.Text("phase", header.Phase);
+            try writer.Text("durability", try Report.Durability(token));
+            try output.Name("objects");
+            try output.BeginObject();
+            for (int index = 0; index < objects.Count; index = index + 1) {
+                var receipt = objects.At(index);
+                try output.Name(receipt.Key);
+                try output.BeginObject();
+                foreach (ObjectSpec item in items) {
+                    if (item.Key == receipt.Key)
+                        try writer.Headers(item);
+                }
+                try output.Name("size");
+                try output.WriteInteger(receipt.Size);
+                try writer.Text("sha256", receipt.Sha256);
+                try writer.Text("verification", labels.At(index));
+                try writer.Text("etag", receipt.ETag);
+                try output.EndObject();
+            }
+            try output.EndObject();
+            try output.EndObject();
+            return output.Finish(token);
+        } finally {
+            Json.ReleaseValueOutput(output);
+            Json.ReleaseReader(reader);
+        }
+    }
+
+    public Result<void,string> Status(CancellationToken token) {
+        var bytes = try Encode(token);
+        return Report.Write(bytes.DecodeUtf8(), token);
+    }
+
+    public Result<void,string> Advance(string phase, CancellationToken token) {
+        header.Phase = phase;
+        return Checkpoint(token);
+    }
+
+    public Result<void,string> Checkpoint(CancellationToken token) {
+        var bytes = try Encode(token);
+        try file.Replace(bytes, token);
+        checkpointPending = false;
+        return Result<void,string>.Success();
+    }
+
+    /// <summary>Reject generation changes even when local file bytes still match.</summary>
+    public Result<void,string> Save(VerifiedObject receipt, CancellationToken token) {
+        if (receipt.Origin != header.Endpoint || receipt.Bucket != header.Bucket)
+            return Result<void,string>.Failure("bulk.wrong_scope");
+        foreach (VerifiedObject previous in objects) {
+            if (receipt.Key == previous.Key) {
+                if (receipt.ETag != previous.ETag || receipt.Size != previous.Size || receipt.Sha256 != previous.Sha256)
+                    return Result<void,string>.Failure("bulk.generation_changed");
+                if (checkpointPending)
+                    return Checkpoint(token);
+                return Result<void,string>.Success();
+            }
+        }
+        string label = "head-etag-and-local-sha256";
+        foreach (VerifiedObject prior in trusted) {
+            if (prior.Key == receipt.Key)
+                label = "head-size-and-trusted-full-get-receipt";
+        }
+        labels.Add(label);
+        objects.Add(receipt);
+        checkpointPending = true;
+        return Checkpoint(token);
+    }
+}

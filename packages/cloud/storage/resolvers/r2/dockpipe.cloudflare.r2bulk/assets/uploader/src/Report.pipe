@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.R2;
+
+import PipeLang.Native;
+
+/// <summary>Write exactly one JSON line without involving a storage client.</summary>
+public Class Report {
+    public static Result<string,string> Durability(CancellationToken token) {
+        var host = Native.Call("host_target", NativePacket(0, ByteBuffer.Empty()), 64, token);
+        if (host.IsCancelled)
+            return Result<string,string>.Cancelled("bulk.cancelled");
+        if (host.IsFailure)
+            return Result<string,string>.Failure("bulk.unknown_target");
+        if (host.Value.bytes.DecodeUtf8() == "windows-x64")
+            return Result<string,string>.Success("file-fsync-and-atomic-replace");
+        return Result<string,string>.Success("file-and-directory-fsync");
+    }
+
+    public static Result<void,string> Write(string json, CancellationToken token) {
+        var line = ByteBuffer.FromUtf8(json + "\n");
+        var written = Native.Call("write_stdout", NativePacket(0, line), 0, token);
+        if (written.IsCancelled)
+            return Result<void,string>.Cancelled("bulk.cancelled");
+        if (written.IsFailure)
+            return Result<void,string>.Failure("bulk.report_failed");
+        return Result<void,string>.Success();
+    }
+}

@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.BulkTests;
+
+import PipeLang.Packages;
+import PipeLang.Storage.S3;
+import PipeLang.Native;
+import PipeLang.Processes;
+import PipeLang.Networking;
+import PipeLang.Tls;
+import PipeServe.Client.Native;
+
+/// <summary>Bounded, loopback-only TLS fixture for the uploader's signed HTTP requests.</summary>
+public Class Wire {
+    public static string Read(string path, CancellationToken token) {
+        var result = Host.Read(path, token);
+        if (!result.IsSuccess)
+            throw Error("cannot read " + path);
+        return result.Value;
+    }
+
+    public static bool Has(string text, string part) {
+        return string.Utf8IndexOf(text, part, 0) >= 0;
+    }
+
+    public static void Require(bool condition, string message) {
+        if (!condition)
+            throw Error(message);
+    }
+
+    public static string Field(string message, string name) {
+        foreach (string raw in Format.Fields(message, "\n")) {
+            string line = raw;
+            int length = string.Utf8Length(raw);
+            if (string.ByteAtOr(raw, length - 1, -1) == 13)
+                line = string.Utf8Slice(raw, 0, length - 1);
+            int index = string.Utf8IndexOf(line, ": ", 0);
+            if (index > 0 && ClientRequestHead.LowerAscii(string.Utf8Slice(line, 0, index)) == name)
+                return string.Utf8Slice(line, index + 2, string.Utf8Length(line) - index - 2);
+        }
+        return "";
+    }
+
+    public static Result<WireRequest,string> Receive(TlsSession session, CancellationToken token) {
+        var bytes = ByteBuffer.Empty();
+        var separator = ByteBuffer.FromUtf8("\r\n\r\n");
+        int end = -1;
+        while (end < 0) {
+            var chunk = Tls.Read(session, 16384, token);
+            if (!chunk.IsSuccess || chunk.Value.Length == 0 || bytes.Length > 16384)
+                return Result<WireRequest,string>.Failure("invalid HTTP header");
+            bytes.Append(chunk.Value);
+            end = bytes.IndexOf(separator, 0);
+        }
+        string head = bytes.Slice(0, end).DecodeUtf8();
+        var line = Format.Fields(Format.Fields(head, "\n").At(0), " ");
+        Require(line.Count == 3 && string.StartsWith(line.At(1), "/bucket/"), "wrong request target");
+        string length = Field(head, "content-length");
+        int size = 0;
+        if (length != "")
+            size = try Storage.Number(length);
+        Require(size <= 8388608, "request exceeds one configured part");
+        var digest = try StreamDigest.Begin(token);
+        var first = bytes.Slice(end + 4, bytes.Length - end - 4);
+        if (first.Length > 0)
+            try digest.Write(first, token);
+        var body = ByteBuffer.Empty();
+        if (size < 4096)
+            body.Append(first);
+        while (digest.length < size) {
+            var chunk = Tls.Read(session, 16384, token);
+            if (!chunk.IsSuccess || chunk.Value.Length == 0)
+                return Result<WireRequest,string>.Failure("incomplete request");
+            try digest.Write(chunk.Value, token);
+            if (size < 4096)
+                body.Append(chunk.Value);
+        }
+        string hash = try digest.Finish(token);
+        Require(digest.length == size && Field(head, "x-amz-content-sha256") == hash, "payload digest");
+        Require(string.StartsWith(Field(head, "authorization"), "AWS4-HMAC-SHA256 Credential=EXAMPLE/"), "missing fixture signature");
+        Require(Field(head, "x-amz-sdk-checksum-algorithm") == "" && Field(head, "x-amz-checksum-crc32") == "", "unexpected automatic checksum");
+        string target = string.Utf8Slice(line.At(1), 8, string.Utf8Length(line.At(1)) - 8);
+        return Result<WireRequest,string>.Success(WireRequest(line.At(0), target, head, body.DecodeUtf8(), hash, size));
+    }
+
+    public static void Send(TlsSession session, string message, CancellationToken token) {
+        var bytes = ByteBuffer.FromUtf8("HTTP/1.1 " + message);
+        int offset = 0;
+        while (offset < bytes.Length) {
+            var sent = Tls.Write(session, bytes.Slice(offset, bytes.Length - offset), token);
+            if (!sent.IsSuccess || sent.Value < 1)
+                throw Error("fixture write failed");
+            offset = offset + sent.Value;
+        }
+        var finished = Tls.Close(session, token);
+        if (!finished.IsSuccess)
+            throw Error("fixture close failed");
+    }
+}
+
+public Record WireRequest {
+    public string Method;
+    public string Target;
+    public string Head;
+    public string Body;
+    public string Hash;
+    public int Size;
+}
