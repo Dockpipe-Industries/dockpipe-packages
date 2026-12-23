@@ -72,7 +72,7 @@ native producer, dependency closure and installed acceptance gates.
 
 ## Explicit immutable-object bulk workflow
 
-The separate `dockpipe.cloudflare.r2bulk` 0.2.2 candidate uses PipeLang.Storage.S3
+The separate `dockpipe.cloudflare.r2bulk` 0.2.4 candidate uses PipeLang.Storage.S3
 and its own loopback test suite. The local consumer workflows use schema 2.
 See [the bulk workflow contract](resolvers/r2/dockpipe.cloudflare.r2bulk/README.md)
 for immutable source/key mappings, bounded workers, durable resume, trusted remote
@@ -83,7 +83,7 @@ compilation do not authorize package publication or invent a released consumer p
 The local `package-r2bulk-release/pipelang.yml` workflow tests installed
 candidates. It has no publish step and advances no catalog or channel pointer.
 
-### Channel signing for the 0.2.2 candidate
+### Channel signing for the 0.2.4 candidate
 
 The [release producer](../../../workflows/package/package-r2bulk-release/README.md)
 binds each signed inventory to its channel through the reviewed public key
@@ -96,7 +96,7 @@ Dockpipe and Dockpipe Packages. Use the verified staging cache in offline mode.
 Acceptance requires both channel dry runs, cross-channel rejection before
 installer execution, and rejection of missing, mismatched or duplicate trust
 roots. Run the [signature contract](../../../workflows/package/package-r2bulk-release/tests/signatures.yml)
-once per channel. Point `R2_BULK_INPUTS_DIR` at its signed 0.2.2 assets and
+once per channel. Point `R2_BULK_INPUTS_DIR` at its signed 0.2.4 assets and
 set `DOCKPIPE_RELEASE_CHANNEL` to `staging` or `production`. Supply the pinned
 native test, producer and verifier as described in the
 [offline acceptance guide](../../../workflows/package/package-r2bulk-release/README.md#offline-acceptance).

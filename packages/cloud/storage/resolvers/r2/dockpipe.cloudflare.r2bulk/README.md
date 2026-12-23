@@ -43,7 +43,7 @@ It reports a planned ledger on a cold read. Windows reports file sync and
 atomic replacement. Unix reports file and directory sync.
 The PipeLang executable passed isolated signed HTTPS transfer on Linux x64,
 Windows 11 x64 and macOS ARM64, including parallel objects and multipart
-completion. The 0.2.2 workflow dispatches the verified bulk binary directly.
+completion. The 0.2.4 workflow dispatches the verified bulk binary directly.
 Both local consumer paths now use the native installation. Keep the old
 schema-1 lock for historical verification only.
 

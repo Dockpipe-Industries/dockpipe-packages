@@ -1,7 +1,7 @@
 schema: 1
 kind: workflow
 name: dockpipe.cloudflare.r2bulk
-version: 0.2.2
+version: 0.2.4
 namespace: dockpipe-cloudflare
 license: Apache-2.0
 platforms: [windows, deb, macos]

@@ -6,7 +6,7 @@ Set `DOCKPIPE_RELEASE_CHANNEL` before preparation and native installation.
 `staging` selects `staging-public.pem` and the target tag suffixed with
 `-staging`. `production` and Dockpipe's `stable` select `production-public.pem`
 and the original target tag. Keep both distinct public keys under
-`release/r2bulk-candidates/0.2.2/` identical across the two repositories.
+`release/r2bulk-candidates/0.2.4/` identical across the two repositories.
 Staging fills a new digest-checked cache from its own tag and installs
 offline using the same immutable lock. Neither channel retries another key.
 The installer must have its signed `SHA256SUMS` and `SHA256SUMS.sig`
@@ -90,6 +90,6 @@ checks the signed installer and lock, and launches the verified publisher.
 Use the workflow YAML directly for local and hosted runs.
 
 The [native preparation workflow](../package-r2bulk-release/prepare-store.yml)
-uses signed 0.2.2 assets. Keep `config.yml` and `pipelang.yml` available for
+uses signed 0.2.4 assets. Keep `config.yml` and `pipelang.yml` available for
 the existing hosted CLI until it can execute the trusted step. Local tests
 use a compatible CLI and a fresh project. Leave `R2_PUBLISH_DRY_RUN=1`.

@@ -53,12 +53,12 @@ jobs:
                 && 'production' || 'staging' }}
           DOCKPIPE_GLOBAL_ROOT: ${{ runner.temp }}/dockpipe-runtime
           VERIFIER_URL: ${{ vars.R2BULK_VERIFIER_URL }}
-          R2BULK_VERIFIER_SHA256: d79f544c398ab4c4f6eca411f4051069b1d4d798b7db9603371ba025def628e4
+          R2BULK_VERIFIER_SHA256: 1e3da421c70aed75ee8271a6da9c8bc6d4731b06ee6c24f2c36e39c5932eae08
         run: |
           set -euo pipefail
           verifier=$(mktemp "$RUNNER_TEMP/r2bulk-verifier.XXXXXXXX")
           if [[ "$DOCKPIPE_RELEASE_CHANNEL" == staging ]]; then
-            version=0.2.2
+            version=0.2.4
             origin="https://packages.staging.dockpipe.com/packages/candidates/dockpipe.cloudflare.r2bulk-v$version-linux-x64-staging"
             lock="release/r2bulk-candidates/$version/linux-x64.lock.json"
             manifest=$(jq -er --arg version "$version" '
