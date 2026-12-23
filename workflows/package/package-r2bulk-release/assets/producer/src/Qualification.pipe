@@ -257,12 +257,13 @@ public Class Qualification {
             installer, project, candidate + "/candidate/cache", "offline", "store", inputs.SdkSha256,
             job.output + "/verified.env", lockPath, inputs.LockSha256], token);
         string installed = project + "/" + Contract.Store + "/workflows/" + Contract.Name;
-        string descriptor = try Host.Read(Producer.Descriptor(source, "package.yml"), token);
+        string packageRoot = source + "/" + Producer.Package;
+        string descriptor = try Host.Read(packageRoot + "/package.yml", token);
         if (string.Utf8IndexOf(descriptor, "\nversion: " + Producer.Version + "\n", 0) < 0)
             return Result<void,string>.Failure("release.source_version");
-        try Match(Producer.Descriptor(source, "config.yml"), installed + "/config.yml", token);
-        try Match(Producer.Descriptor(source, "package.yml"), installed + "/package.yml", token);
-        try Match(Producer.Descriptor(source, "tests/run.yml"), installed + "/tests/run.yml", token);
+        try Match(packageRoot + "/config.yml", installed + "/config.yml", token);
+        try Match(packageRoot + "/package.yml", installed + "/package.yml", token);
+        try Match(packageRoot + "/tests/run.yml", installed + "/tests/run.yml", token);
 
         var bytes = try File.ReadBytes(installed + "/tools.lock.json", 65536, token);
         var tools = try NativeToolsJsonCodec.DecodeOwned(bytes, new JsonReadLimits { inputBytes = 65536 }, true, token);

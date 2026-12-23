@@ -6,8 +6,8 @@ import PipeLang.Native;
 
 /// <summary>Authenticate the consumer subset without running any release asset.</summary>
 public Class Bootstrap {
-    public const string Version = "0.2.2";
-    public const string Pins = "release/r2bulk-candidates/0.2.2";
+    public const string Version = "0.2.4";
+    public const string Pins = "release/r2bulk-candidates/0.2.4";
 
     private static Result<string,string> PublicKey(string path, CancellationToken token) {
         int size = try SystemTools.Size(path, token);

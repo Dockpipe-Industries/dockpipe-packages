@@ -72,15 +72,51 @@ native producer, dependency closure and installed acceptance gates.
 
 ## Explicit immutable-object bulk workflow
 
-The separate `dockpipe.cloudflare.r2bulk` 0.1.1 source candidate owns its own
-manifest-based S3 transfer helper, pinned Python SDK lock and offline contracts.
-It does not replace the published archive helper or change any existing workflow
-identity. See [the bulk workflow contract](resolvers/r2/dockpipe.cloudflare.r2bulk/README.md)
+The separate `dockpipe.cloudflare.r2bulk` 0.2.4 candidate uses PipeLang.Storage.S3
+and its own loopback test suite. The local consumer workflows use schema 2.
+See [the bulk workflow contract](resolvers/r2/dockpipe.cloudflare.r2bulk/README.md)
 for immutable source/key mappings, bounded workers, durable resume, trusted remote
 receipts and completion-marker ordering. Its SHA256/ETag and HEAD checks do not
 claim a full download or reconstruction test. Source validation and local archive
 compilation do not authorize package publication or invent a released consumer pin.
 
-The focused `package-r2bulk-release` producer qualifies and publishes this workflow
-independently, with source provenance and exact artifact checksums. Its immutable
-package release does not advance a catalog or channel pointer.
+The local `package-r2bulk-release/pipelang.yml` workflow tests installed
+candidates. It has no publish step and advances no catalog or channel pointer.
+
+### Channel signing for the 0.2.4 candidate
+
+The [release producer](../../../workflows/package/package-r2bulk-release/README.md)
+binds each signed inventory to its channel through the reviewed public key
+and the release tag in the signed provenance. Staging uses the target tag
+with a `-staging` suffix. Production retains the original tag. The runtime
+calls production `stable`. Both channels retain the same immutable package
+lock. Keep the channel public keys and verifier pins synchronized between
+Dockpipe and Dockpipe Packages. Use the verified staging cache in offline mode.
+
+Acceptance requires both channel dry runs, cross-channel rejection before
+installer execution, and rejection of missing, mismatched or duplicate trust
+roots. Run the [signature contract](../../../workflows/package/package-r2bulk-release/tests/signatures.yml)
+once per channel. Point `R2_BULK_INPUTS_DIR` at its signed 0.2.4 assets and
+set `DOCKPIPE_RELEASE_CHANNEL` to `staging` or `production`. Supply the pinned
+native test, producer and verifier as described in the
+[offline acceptance guide](../../../workflows/package/package-r2bulk-release/README.md#offline-acceptance).
+Rehearse with disposable keys in an isolated checkout. A rehearsal cannot establish access
+to either live signing Environment or qualify a public release.
+
+Local Linux x64 rehearsal on 2026-12-18 used a test Environment adapter
+and separate disposable P-256 keys. Each channel passed 45 cases with no
+skips. Both consumers rejected the opposite channel during preparation
+and installation. The hosted staging paths used local download fixtures.
+No release was published.
+
+On 2026-12-18 the same rehearsal ran on macOS ARM64 and Windows x64 for
+both channels. Each run passed all 45 cases, three dry-run phases and three
+skip phases without provider operations. Before installing either publisher,
+the store and runtime workflows rejected the opposite channel. The official
+pins also rejected both disposable signers. Matching test pins allowed
+offline installation. These checks exercised the installation steps only.
+
+Git for Windows OpenSSL emits CRLF when writing a public PEM. The signer
+converts its derived public PEM to LF before comparing it byte for byte
+with the reviewed pin. The signature contract tests this with a fresh key.
+The reviewed files and signed checksum inventory stay unchanged.

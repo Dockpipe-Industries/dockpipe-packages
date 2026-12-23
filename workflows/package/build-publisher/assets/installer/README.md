@@ -46,19 +46,22 @@ loss of execute permission.
 Both consumer `pipelang.yml` workflows take the installer and SDK pins above.
 Point `DOCKPIPE_INSTALL_CACHE` at the candidate's `cache`, set
 `DOCKPIPE_INSTALL_LOCK` to the candidate's absolute `r2bulk.lock.json` and
-supply its reviewed `DOCKPIPE_INSTALL_LOCK_SHA256`. Omit both lock overrides
-to use the checkout's `release/r2bulk.lock.json`. The default mode is
-`offline`. Set `DOCKPIPE_INSTALL_MODE=online` only for a published release.
-The local 0.2.0 candidate has no public release. Its canonical release URL
-includes the target after the version so each target gets a distinct manifest.
+supply its reviewed `DOCKPIPE_INSTALL_LOCK_SHA256`. Without these overrides,
+the store workflow uses `release/r2bulk-candidates/0.2.4/<target>.lock.json`.
+The Linux runtime workflow uses `release/r2bulk.lock.json`.
+The default mode is `offline`. Set `DOCKPIPE_INSTALL_MODE=online` only for a
+published production release.
+Staging requires the cache prepared from its channel and offline installation.
+The 0.2.4 release URL includes the target after the version so each target gets
+a distinct manifest.
 The schema 1 release keeps its original URL.
 
-For a standalone build run `Installer pack INPUT OUTPUT 0.2.2` with an absent
+For a standalone build run `Installer pack INPUT OUTPUT 0.2.4` with an absent
 output path. Stage `runtime/Publisher.pipe` and `store/Publisher.pipe` under
 the input root. Its `workflows/dockpipe.cloudflare.r2bulk` directory must
 contain `config.yml`, `package.yml`, `sdk-manifest.json` and the four tools
 under `bin` named `bulk`, `runtime`, `store` and `pipelang-data`. Append
-`.exe` on Windows. Include `tests/run.yml` from the 0.2.2 package. Verify the inputs independently before packing. Use
+`.exe` on Windows. Include `tests/run.yml` from the 0.2.4 package. Verify the inputs independently before packing. Use
 absolute physical paths with forward slashes and a separate output per host.
 Each workflow uses the installer and archive for the current host.
 

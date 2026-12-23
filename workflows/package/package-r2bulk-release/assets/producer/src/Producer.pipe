@@ -17,7 +17,7 @@ public json(snake_case) Record ReleasePreview {
 /// <summary>Closed release coordinates for the native candidate on the executing host.</summary>
 public Class Producer {
     public const string Repository = "Dockpipe-Industries/dockpipe-packages";
-    public const string Version = "0.2.2";
+    public const string Version = "0.2.4";
     public string tag;
     public string releaseTarget;
     public string channel = "production";
@@ -27,7 +27,7 @@ public Class Producer {
     public string searchPath = "PATH=/usr/bin:/bin";
     public const string Package = "packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk";
     public const string Workflow = "workflows/package/package-r2bulk-release";
-    public const string Pins = "release/r2bulk-candidates/0.2.2";
+    public const string Pins = "release/r2bulk-candidates/0.2.4";
     public const string LinuxHash = "4d7f00ecf263f782e7c8b50d0063081d4a32a5c6e275d7a32450a89c4e365fa6";
     public const string CliVersion = "0.6.50-staging.cli.shaacbc318f822f";
 
@@ -65,12 +65,6 @@ public Class Producer {
             releaseTarget = host + "-staging";
         }
         tag = Contract.Name + "-v" + Version + "-" + releaseTarget;
-    }
-
-    /// <summary>Keep the native templates out of catalog discovery until activation.
-    /// Both assembly and clean qualification select these exact source bytes.</summary>
-    public static string Descriptor(string root, string member) {
-        return root + "/" + Workflow + "/assets/candidate/" + member + ".in";
     }
 
     private static bool Canonical(string path) {

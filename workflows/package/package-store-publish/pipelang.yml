@@ -1,0 +1,47 @@
+name: package-store-publish
+title: Publish a package store
+catalog_type: workflow
+categories: [publishing]
+description: Verify immutable payloads with the pinned PipeLang uploader, then publish ordered metadata. Starts in dry-run mode.
+platforms: [windows, deb, macos]
+docker_preflight: false
+
+vars:
+  RELEASE_ARTIFACTS_DIR: "release/artifacts"
+  RELEASE_VERSION: ""
+  PACKAGE_RELEASE_SKIP_UPLOAD: "0"
+  R2_BUCKET: "" # Required for uploads: your publication bucket.
+  R2_PREFIX: "packages/"
+  R2_PUBLISH_DRY_RUN: "1"
+  R2_ENDPOINT_URL: ""
+  AWS_ENDPOINT_URL_S3: ""
+  R2_PROFILE: ""
+
+steps:
+  - id: install-publisher
+    kind: host
+    cwd: repo
+    outputs: bootstrap.env
+    scopes:
+      source: repo
+      artifacts: artifacts
+    host_builtin: trusted_executable
+    executable:
+      path_env: R2BULK_VERIFIER_BIN
+      sha256_env: R2BULK_VERIFIER_SHA256
+      args: [install, store]
+    vars:
+      PIPELANG_APPLICATION_STEPS: "33554432"
+  - id: publish
+    kind: host
+    cwd: repo
+    scopes:
+      source: repo
+      artifacts: artifacts
+    host_builtin: trusted_executable
+    executable:
+      path_env: R2BULK_VERIFIER_BIN
+      sha256_env: R2BULK_VERIFIER_SHA256
+      args: [publish, store]
+    vars:
+      PIPELANG_APPLICATION_STEPS: "33554432"

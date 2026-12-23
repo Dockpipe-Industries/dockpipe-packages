@@ -46,6 +46,8 @@ jobs:
         run: |
           python -B -m unittest discover -s packages/vm/guest-tools/tests -p 'test_candidate*.py'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - if: (github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/dev'))
+        uses: Dockpipe-Industries/dockpipe/.github/actions/locked-cli@713a234d6aeb70f39280a7aad7c8d6008c55d990
       - name: Acquire exact locked inputs and qualify native Windows delivery
         shell: pwsh
         env:
@@ -57,6 +59,7 @@ jobs:
           python -B packages/vm/guest-tools/tooling/candidate_ci.py --source "$env:GITHUB_WORKSPACE" --work "$env:RUNNER_TEMP/guest-tools-native"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
         with:
           name: guest-tools-native-candidate
           path: ${{ runner.temp }}/guest-tools-native/candidate/prepared/
