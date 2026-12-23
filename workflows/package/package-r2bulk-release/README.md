@@ -21,10 +21,11 @@ remain required. The locks retain their original GitHub release identity.
 The current release and its clean-checkout and provenance requirements remain
 separate. The local workflow cannot promote the catalog or write to GitHub.
 
-The producer reads the native [candidate descriptors](assets/candidate/)
-while the catalog package still uses its earlier workflow. Candidate assembly
-and clean qualification must use the same three files. The store publisher
-source is part of the same checkout.
+The producer reads [candidate templates](assets/candidate/) while the catalog
+still uses its earlier workflow. The `.in` suffix keeps the templates out of
+package discovery. Assembly drops that suffix when copying into the bundle.
+Clean qualification compares the same three files byte for byte. The store
+publisher source is part of the same checkout.
 
 ## Hosted inputs and offline rehearsal
 
