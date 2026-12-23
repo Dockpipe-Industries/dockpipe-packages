@@ -72,7 +72,7 @@ native producer, dependency closure and installed acceptance gates.
 
 ## Explicit immutable-object bulk workflow
 
-The separate `dockpipe.cloudflare.r2bulk` 0.2.0 candidate uses PipeLang.Storage.S3
+The separate `dockpipe.cloudflare.r2bulk` 0.2.2 candidate uses PipeLang.Storage.S3
 and its own loopback test suite. The local consumer workflows use schema 2.
 See [the bulk workflow contract](resolvers/r2/dockpipe.cloudflare.r2bulk/README.md)
 for immutable source/key mappings, bounded workers, durable resume, trusted remote
@@ -83,21 +83,24 @@ compilation do not authorize package publication or invent a released consumer p
 The local `package-r2bulk-release/pipelang.yml` workflow tests installed
 candidates. It has no publish step and advances no catalog or channel pointer.
 
-### Channel signing for the 0.2.0 candidate
+### Channel signing for the 0.2.2 candidate
 
 The [release producer](../../../workflows/package/package-r2bulk-release/README.md)
 binds each signed inventory to its channel through the reviewed public key
 and the release tag in the signed provenance. Staging uses the target tag
 with a `-staging` suffix. Production retains the original tag. The runtime
 calls production `stable`. Both channels retain the same immutable package
-lock. Keep the public keys, verifier and staging cache helper synchronized
-between Dockpipe and Dockpipe Packages.
+lock. Keep the channel public keys and verifier pins synchronized between
+Dockpipe and Dockpipe Packages. Use the verified staging cache in offline mode.
 
 Acceptance requires both channel dry runs, cross-channel rejection before
 installer execution, and rejection of missing, mismatched or duplicate trust
-roots. Run the [signature contract](../../../workflows/package/package-r2bulk-release/tests/signatures.sh)
-on each signed asset directory with its expected channel. Rehearse with
-disposable keys in an isolated checkout. A rehearsal cannot establish access
+roots. Run the [signature contract](../../../workflows/package/package-r2bulk-release/tests/signatures.yml)
+once per channel. Point `R2_BULK_INPUTS_DIR` at its signed 0.2.2 assets and
+set `DOCKPIPE_RELEASE_CHANNEL` to `staging` or `production`. Supply the pinned
+native test, producer and verifier as described in the
+[offline acceptance guide](../../../workflows/package/package-r2bulk-release/README.md#offline-acceptance).
+Rehearse with disposable keys in an isolated checkout. A rehearsal cannot establish access
 to either live signing Environment or qualify a public release.
 
 Local Linux x64 rehearsal on 2026-12-18 used a test Environment adapter

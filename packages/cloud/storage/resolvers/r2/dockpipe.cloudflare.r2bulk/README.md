@@ -13,6 +13,10 @@ ledger and calculates the normalized identity from absolute source mappings,
 headers, completion flags, destination and trusted evidence. Use the same
 absolute paths and destination when resuming. Earlier experimental list
 ledgers and publisher-internal plan ledgers are distinct. Keep them separate.
+An explicit null ETag and an omitted ETag both require full readback.
+Their schema-1 identities differ, so preserve the original receipt fields on retry.
+See [runtime publication recovery](assets/uploader/RECOVERY.md) for interrupted
+catalog and pointer commits.
 
 The SDK OpenSSL handoff must include the provider checksum operation.
 Object and multipart workers run concurrently in bounded waves. The product
@@ -183,7 +187,9 @@ bounded by workers and part size. These bounds do not claim a measured RSS ceili
 
 `R2_BULK_STAGE=status` prints the durable phase and per-object receipts.
 `preflight`, `transfer` and `verify` can be run separately with the same environment.
-The workflow runs all three in order; a failed stage returns nonzero. The final
+The workflow runs all three in order and returns nonzero on failure.
+With `R2_BULK_SKIP=true`, only the pinned uploader and a valid stage are
+required. The uploader skips before resolving SDK, file or profile bindings. The final
 `verified-head` summary reports object/byte totals and `full_get_performed: false`.
 
 ## Offline qualification

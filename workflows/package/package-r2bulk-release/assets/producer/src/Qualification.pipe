@@ -257,7 +257,7 @@ public Class Qualification {
             installer, project, candidate + "/candidate/cache", "offline", "store", inputs.SdkSha256,
             job.output + "/verified.env", lockPath, inputs.LockSha256], token);
         string installed = project + "/" + Contract.Store + "/workflows/" + Contract.Name;
-        string packageRoot = source + "/" + Producer.Descriptors;
+        string packageRoot = source + "/" + Producer.Package;
         string descriptor = try Host.Read(packageRoot + "/package.yml", token);
         if (string.Utf8IndexOf(descriptor, "\nversion: " + Producer.Version + "\n", 0) < 0)
             return Result<void,string>.Failure("release.source_version");

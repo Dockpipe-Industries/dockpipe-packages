@@ -17,4 +17,3 @@ packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk/*.yml text eol=lf
 release/r2bulk-candidates/*/*-public.pem text eol=lf
 packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk/tests/*.yml text eol=lf
 release/r2bulk.lock.json text eol=lf
-workflows/package/package-r2bulk-release/assets/candidate/**/*.yml text eol=lf

@@ -31,6 +31,20 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertNotIn('if', self.jobs['test'])
         self.assertNotIn('if', self.jobs['test-windows'])
 
+    def test_catalog_channel_uses_the_queue_target_before_the_generated_ref(self):
+        self.assertEqual(self.document['on']['merge_group']['types'], ['checks_requested'])
+        preparation = next(
+            step for step in self.jobs['test']['steps']
+            if 'package-r2bulk-release/prepare-catalog.yml' in step.get('run', '')
+        )
+        channel = ' '.join(preparation['env']['DOCKPIPE_RELEASE_CHANNEL'].split())
+        self.assertEqual(
+            channel,
+            "${{ (github.event.merge_group.base_ref == 'refs/heads/master' || "
+            "(github.event.merge_group.base_ref || github.base_ref || github.ref_name) == 'master') "
+            "&& 'production' || 'staging' }}",
+        )
+
     def test_runner_state_is_scoped_to_runtime_execution_steps(self):
         for name in ['test', 'test-windows']:
             job = self.jobs[name]

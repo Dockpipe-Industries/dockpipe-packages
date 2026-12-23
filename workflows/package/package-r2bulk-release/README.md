@@ -21,10 +21,10 @@ remain required. The locks retain their original GitHub release identity.
 The current release and its clean-checkout and provenance requirements remain
 separate. The local workflow cannot promote the catalog or write to GitHub.
 
-The producer reads the native [candidate descriptors](assets/candidate/)
-while the catalog package still uses its earlier workflow. Candidate assembly
-and clean qualification must use the same three files. The store publisher
-source is part of the same checkout.
+Assembly and clean qualification both read the native package descriptor,
+workflow and test hook from the [bulk package](../../../packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk/).
+After changing the uploader or native tests, rebuild and requalify all targets.
+A prior signed source inventory cannot attest to the changed sources.
 
 ## Hosted inputs and offline rehearsal
 
@@ -38,10 +38,10 @@ For example, Linux stages `hosted/r2bulk-installer`,
 `hosted/r2bulk-tests` and `hosted/linux-x64.inputs.json` alongside
 `candidate/`. The inputs file records the independently checked executable
 digests, SDK inventory digest, source inventory digest and target lock digest.
-Keep the generated 0.2.2 inputs separate from the historical 0.2.1 pins. Review
-the builds and provenance before any later promotion. Never overwrite
-`release/r2bulk-candidates/0.2.1/`. Comparing local source hashes detects
-drift after qualification. It cannot prove how an executable was built.
+Keep generated inputs outside the reviewed pins until the builds and provenance
+have been verified. Preserve the historical 0.2.1 locks. Comparing local
+source hashes detects drift after qualification. It cannot prove how an
+executable was built.
 
 For a signed release, retain the exact manifest and archive in the
 candidate cache. The expected Linux release tag is

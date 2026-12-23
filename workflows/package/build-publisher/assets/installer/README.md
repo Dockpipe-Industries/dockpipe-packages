@@ -46,11 +46,14 @@ loss of execute permission.
 Both consumer `pipelang.yml` workflows take the installer and SDK pins above.
 Point `DOCKPIPE_INSTALL_CACHE` at the candidate's `cache`, set
 `DOCKPIPE_INSTALL_LOCK` to the candidate's absolute `r2bulk.lock.json` and
-supply its reviewed `DOCKPIPE_INSTALL_LOCK_SHA256`. Omit both lock overrides
-to use the checkout's `release/r2bulk.lock.json`. The default mode is
-`offline`. Set `DOCKPIPE_INSTALL_MODE=online` only for a published release.
-The local 0.2.0 candidate has no public release. Its canonical release URL
-includes the target after the version so each target gets a distinct manifest.
+supply its reviewed `DOCKPIPE_INSTALL_LOCK_SHA256`. Without these overrides,
+the store workflow uses `release/r2bulk-candidates/0.2.2/<target>.lock.json`.
+The Linux runtime workflow uses `release/r2bulk.lock.json`.
+The default mode is `offline`. Set `DOCKPIPE_INSTALL_MODE=online` only for a
+published production release.
+Staging requires the cache prepared from its channel and offline installation.
+The 0.2.2 release URL includes the target after the version so each target gets
+a distinct manifest.
 The schema 1 release keeps its original URL.
 
 For a standalone build run `Installer pack INPUT OUTPUT 0.2.2` with an absent
