@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeServe.Client;
+import PipeServe.Client.Native;
+
+/// <summary>Fetch only the locked public release. No proxy, auth, cookies or automatic redirects.</summary>
+public Class PublicRelease {
+    /// <summary>Check the release URL against the permitted download origins.</summary>
+    /// <param name="url">Public release URL to validate.</param>
+    /// <returns>True when the release location is permitted.</returns>
+    public static bool Allowed(string url) {
+        return (string.StartsWith(url, "https://github.com/") ||
+            string.StartsWith(url, "https://release-assets.githubusercontent.com/") ||
+            string.StartsWith(url, "https://objects.githubusercontent.com/")) &&
+            string.Utf8IndexOf(url, "#", 0) < 0 && string.Utf8IndexOf(url, "\\", 0) < 0 &&
+            string.Utf8IndexOf(url, "\n", 0) < 0 && string.Utf8IndexOf(url, "\r", 0) < 0;
+    }
+
+    /// <summary>Download a bounded public release file into the selected path.</summary>
+    /// <param name="project">Project directory containing the release configuration.</param>
+    /// <param name="origin">Request origin including its scheme.</param>
+    /// <param name="path">Filesystem path selected by the caller.</param>
+    /// <param name="limit">Inclusive byte limit.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Fetch(string project,
+        string origin,
+        string path,
+        int limit,
+        CancellationToken token) {
+        string url = origin;
+        string ca = project + "/release/public-ca.pem";
+        if (try SystemTools.Target(token) == "linux-x64")
+            ca = "/etc/ssl/certs/ca-certificates.crt";
+        var roots = try File.ReadBytes(ca, 262144, token);
+        var tls = ClientTlsIdentity(false, roots, ByteBuffer.Empty(), ByteBuffer.Empty());
+
+        for (int hop = 0; hop <= 3; hop = hop + 1) {
+            if (!Allowed(url))
+                return Result<void,string>.Failure("install.invalid_destination");
+
+            int slash = string.Utf8IndexOf(url, "/", 8);
+            string authority = string.Utf8Slice(url, 0, slash);
+            string target = string.Utf8Slice(url, slash, string.Utf8Length(url) - slash);
+            var endpoint = ClientRoute.HttpsEndpoint(authority, 0);
+            int address = try ClientRoute.Resolve(endpoint.ip, token);
+            var request = new ClientRequest { origin = authority, target = target, timeoutMilliseconds = 30000 };
+            request.tls = tls;
+            request.headers.Add(ClientHeader("user-agent", ByteBuffer.FromUtf8("DockPipe-r2bulk-bootstrap")));
+            string partial = path + "." + string.FromInt(hop);
+            var sink = new ReleaseSink();
+            try sink.Create(partial, token);
+
+            var source = new MemoryBodySource(ByteBuffer.Empty());
+            var received = HttpClient.SendResolved(request, address, 0, source, limit, sink, token);
+            var closed = sink.Finish();
+            if (received.IsCancelled)
+                return Result<void,string>.Cancelled("install.cancelled");
+            if (received.IsFailure)
+                return Result<void,string>.Failure(received.Error);
+            if (!closed.IsSuccess)
+                return closed;
+
+            int status = received.Value.status;
+            if (status == 200)
+                return SystemTools.Promote(partial, path, token);
+            if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308)
+                return Result<void,string>.Failure("install.download_denied");
+            url = "";
+
+            foreach (ClientHeader field in received.Value.headers) {
+                if (ClientRequestHead.LowerAscii(field.name) == "location") {
+                    if (url != "" || !ClientRequestHead.ValidHeaderValue(field.value, true))
+                        return Result<void,string>.Failure("install.invalid_redirect");
+                    url = field.value.DecodeUtf8();
+                }
+            }
+        }
+
+        return Result<void,string>.Failure("install.redirect_limit");
+    }
+
+    /// <summary>Reuse a verified cached input or fetch and verify it when online.</summary>
+    /// <param name="project">Project directory containing the release configuration.</param>
+    /// <param name="cache">Local directory for verified downloads.</param>
+    /// <param name="scratch">Private working directory for temporary files.</param>
+    /// <param name="name">Name to look up.</param>
+    /// <param name="url">Public release URL to validate.</param>
+    /// <param name="hash">Expected SHA-256 digest.</param>
+    /// <param name="limit">Inclusive byte limit.</param>
+    /// <param name="offline">Whether network access is prohibited.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    /// <returns>The local path of the verified file.</returns>
+    public static Result<string,string> Obtain(string project,
+        string cache,
+        string scratch,
+        string name,
+        string url,
+        string hash,
+        int limit,
+        bool offline,
+        CancellationToken token) {
+        string target = cache + "/" + name;
+        if (try SystemTools.Size(target, token) == -1) {
+            if (offline)
+                return Result<string,string>.Failure("install.offline_miss");
+
+            string partial = scratch + "/" + name;
+            try Fetch(project, url, partial, limit, token);
+            try SystemTools.Verify(partial, hash, limit, token);
+            try SystemTools.Promote(partial, target, token);
+        }
+
+        try SystemTools.Verify(target, hash, limit, token);
+
+        return Result<string,string>.Success(target);
+    }
+}

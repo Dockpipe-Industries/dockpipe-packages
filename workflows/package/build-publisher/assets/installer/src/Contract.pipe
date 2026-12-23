@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeLang.Processes;
+
+public json(snake_case) Record ReleaseLock {
+    public int Schema;
+    public string Package;
+    public string Version;
+    public string ManifestUrl;
+    public string ManifestSha256;
+    public string ArchiveSha256;
+    public string? RequirementsLockSha256;
+    public string? ToolsLockSha256;
+}
+
+public Record WorkflowEntry {
+    public string Name;
+    public string Version;
+    public string? CatalogType;
+    public List<string>? Categories;
+    public string? Description;
+    public int? SizeBytes;
+    public string? Title;
+    public string Tarball;
+    public string Sha256;
+}
+
+public Record WorkflowCatalog {
+    public List<WorkflowEntry> Workflows;
+}
+
+public json(snake_case) Record ReleaseManifest {
+    public int Schema;
+    public WorkflowCatalog Packages;
+}
+
+public Record StoreSource {
+    public string Kind;
+    public string? Path;
+}
+
+public Record PackageSources {
+    public List<StoreSource> Sources;
+}
+
+public json(snake_case) Record ProjectConfiguration {
+    public PackageSources Packages;
+}
+
+public json(snake_case) Record NativeTools {
+    public int Schema;
+    public string Target;
+    public string SdkSha256;
+    public string BulkSha256;
+    public string DataSha256;
+    public string RuntimeSha256;
+    public string StoreSha256;
+    public string RuntimeSourceSha256;
+    public string StoreSourceSha256;
+}
+
+/// <summary>Only the consumer lock selects the upstream release and target.</summary>
+public Class Contract {
+    public const string Name = "dockpipe.cloudflare.r2bulk";
+    public const string Store = ".toolchains/r2bulk/packages";
+    private const string Releases = "https://github.com/Dockpipe-Industries/dockpipe-packages/releases/download/";
+
+    /// <summary>Derive the release location from its version and platform.</summary>
+    /// <param name="version">Exact candidate version.</param>
+    /// <param name="target">Selected platform or installation destination.</param>
+    public static string Base(string version, string target) {
+        if (target != "")
+            return Releases + Name + "-v" + version + "-" + target + "/";
+        return Releases + Name + "-v" + version + "/";
+    }
+
+    /// <summary>Derive the expected archive name from the release version.</summary>
+    /// <param name="version">Exact candidate version.</param>
+    public static string Tarball(string version) {
+        return "dockpipe-workflow-" + Name + "-" + version + ".tar.gz";
+    }
+
+    /// <summary>Read a bounded release contract file.</summary>
+    /// <param name="path">Filesystem path selected by the caller.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<ReleaseLock,string> Read(string path, CancellationToken token) {
+        var bytes = try File.ReadBytes(path, 65536, token);
+        var limits = new JsonReadLimits { inputBytes = 65536 };
+        var pin = try ReleaseLockJsonCodec.DecodeOwned(bytes, limits, true, token);
+        string target = "";
+        if (pin.Schema == 2)
+            target = try SystemTools.Target(token);
+        var numbers = Format.Fields(pin.Version, ".");
+        if (pin.Package != Name || numbers.Count != 3 ||
+            pin.ManifestUrl != Base(pin.Version, target) + "packages-store-manifest.json" ||
+            !Format.Hash(pin.ManifestSha256) || !Format.Hash(pin.ArchiveSha256))
+            return Result<ReleaseLock,string>.Failure("install.invalid_release_lock");
+
+        foreach (string number in numbers) {
+            int value = try Storage.Number(number);
+            if (string.FromInt(value) != number)
+                return Result<ReleaseLock,string>.Failure("install.invalid_version");
+        }
+        if (pin.Schema == 1 && pin.RequirementsLockSha256.HasValue && !pin.ToolsLockSha256.HasValue &&
+            Format.Hash(pin.RequirementsLockSha256.Value))
+            return Result<ReleaseLock,string>.Success(pin);
+        if (pin.Schema == 2 && pin.ToolsLockSha256.HasValue && !pin.RequirementsLockSha256.HasValue &&
+            Format.Hash(pin.ToolsLockSha256.Value) && pin.Version != "0.1.1")
+            return Result<ReleaseLock,string>.Success(pin);
+        return Result<ReleaseLock,string>.Failure("install.invalid_dependency_lock");
+    }
+
+    /// <summary>Check the installation project before using its release inputs.</summary>
+    /// <param name="root">Root directory for the selected inputs.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> CheckProject(string root, CancellationToken token) {
+        var bytes = try File.ReadBytes(root + "/dockpipe.config.json", 1048576, token);
+        var limits = new JsonReadLimits { inputBytes = 1048576 };
+        var config = try ProjectConfigurationJsonCodec.DecodeOwned(bytes, limits, false, token);
+
+        foreach (StoreSource source in config.Packages.Sources) {
+            if (source.Kind == "store" && source.Path.HasValue && source.Path.Value == Store)
+                return Result<void,string>.Success();
+        }
+
+        return Result<void,string>.Failure("install.undeclared_store");
+    }
+}
+
+public Record InstalledFile {
+    public string Path;
+    public int Bytes;
+    public string Sha256;
+}
+
+public json(snake_case) Record SdkInventory {
+    public string Protocol;
+    public List<InstalledFile> Files;
+}

@@ -1,0 +1,17 @@
+name: qualify-native-publication-bundle
+description: Assemble and test a local PipeLang publisher candidate. Loopback TLS only. No publication.
+platforms: [windows, deb, macos]
+docker_preflight: false
+vault: none
+steps:
+  - id: qualify
+    kind: host
+    cwd: repo
+    scopes: {source: repo, artifacts: artifacts}
+    host_builtin: trusted_executable
+    executable:
+      path_env: R2BULK_PRODUCER_BIN
+      sha256_env: R2BULK_PRODUCER_SHA256
+      args: [candidate]
+    vars:
+      PIPELANG_APPLICATION_STEPS: "33554432"

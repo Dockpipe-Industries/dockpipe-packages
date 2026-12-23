@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Native;
+import PipeLang.Processes;
+
+/// <summary>Use disposable signing keys and copies of previously signed public assets only.</summary>
+public Class SignatureContract {
+    private static Result<string,string> Tool(string binding, string work, CancellationToken token) {
+        string path = try WorkflowHost.Path(binding + "_BIN", "", token);
+        string digest = try WorkflowHost.Value(binding + "_SHA256", "", token);
+        try SystemTools.Executable(path, token);
+
+        string copy = work + "/" + binding + SystemTools.Suffix(try SystemTools.Target(token));
+        try SystemTools.Copy(path, copy, 33554432, token);
+        try SystemTools.Verify(copy, digest, 33554432, token);
+        if (try SystemTools.Target(token) != "windows-x64") {
+            string executable = try ReleaseHost.Execute("chmod", ["700", copy], token);
+        }
+
+        return Result<string,string>.Success(copy);
+    }
+
+    /// <summary>Sign the disposable inventory used for the channel verification test.</summary>
+    private static Result<void,string> Sign(string producer,
+        string root,
+        string key,
+        string expected,
+        CancellationToken token) {
+        Array<string> environment = ["SystemRoot=C:/Windows", "TEMP=" + root, "TMP=" + root];
+        if (key != "")
+            environment = ["SystemRoot=C:/Windows", "TEMP=" + root, "TMP=" + root, "R2BULK_SIGNING_KEY_PEM=" + key];
+        var child = Process.Start(producer, ["sign", root + "/message", root + "/reviewed.pem"], root, environment, 4096, token);
+        if (child.outcome != ManagedProcessOutcome.Started)
+            return Result<void,string>.Failure("signature.launch");
+
+        var result = child;
+        var stopped = child;
+
+        try {
+            result = Process.ReadReady(child.handle, 4096, 30000, token);
+        } finally {
+            stopped = Process.Stop(child.handle, 100, 5000);
+        }
+        if (result.outcome == ManagedProcessOutcome.Cancelled)
+            return Result<void,string>.Cancelled("signature.cancelled");
+        if (result.outcome != ManagedProcessOutcome.Exited || result.stderrTruncated ||
+            stopped.outcome != ManagedProcessOutcome.Stopped || stopped.cleanupError != 0 ||
+            (result.exitCode == 0) != (expected == ""))
+            return Result<void,string>.Failure("signature.unexpected_outcome " + expected);
+        if (expected != "" && string.Utf8IndexOf(result.stderr.DecodeUtf8(), expected, 0) < 0)
+            return Result<void,string>.Failure("signature.unexpected_reason " + expected);
+        return Result<void,string>.Success();
+    }
+
+    private static Result<void,string> Signing(string work, CancellationToken token) {
+        string producer = try Tool("R2BULK_PRODUCER", work, token);
+        string keyPath = work + "/disposable.key";
+        string publicPath = work + "/reviewed.pem";
+        string generated = try ReleaseHost.Execute("openssl", ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", keyPath], token);
+        string exported = try ReleaseHost.Execute("openssl", ["pkey", "-in", keyPath, "-pubout", "-out", publicPath], token);
+        string key = try Host.Read(keyPath, token);
+        string message = work + "/message";
+        try Host.Write(message, "offline signing check\n", token);
+        try Sign(producer, work, key, "", token);
+        try Sign(producer, work, key, "sign.invalid_files", token);
+        try Evidence.VerifySignature(publicPath, message, token);
+        try SystemTools.Promote(message + ".sig", work + "/original.sig", token);
+
+        string other = try ReleaseHost.Execute("openssl", ["ecparam", "-name", "prime256v1", "-genkey", "-noout"], token);
+        try Sign(producer, work, other, "sign.wrong_key", token);
+
+        string curve = try ReleaseHost.Execute("openssl", ["ecparam", "-name", "secp384r1", "-genkey", "-noout"], token);
+        try Sign(producer, work, curve, "sign.invalid_key", token);
+        try Sign(producer, work, "", "sign.invalid_key", token);
+        if (try SystemTools.Size(message + ".sig", token) != -1)
+            return Result<void,string>.Failure("signature.unexpected_output");
+        return Result<void,string>.Success();
+    }
+
+    private static Result<void,string> Check(string program,
+        string root,
+        string channel,
+        bool suite,
+        bool accept,
+        CancellationToken token) {
+        string target = try SystemTools.Target(token);
+        string installer = root + "/r2bulk-installer" + SystemTools.Suffix(target);
+        string lockPath = root + "/" + target + ".lock.json";
+        string sums = root + "/SHA256SUMS";
+        Array<string> args = [root, channel, sums, installer, lockPath];
+        if (suite)
+            args = [root, channel, sums, installer, lockPath, root + "/r2bulk-tests" + SystemTools.Suffix(target)];
+        var result = Process.Run(program, args, root, 30000, 4096, 4096, token);
+        if (result.outcome == ProcessOutcome.Cancelled)
+            return Result<void,string>.Cancelled("signature.cancelled");
+        if (result.outcome != ProcessOutcome.Exited || (result.exitCode == 0) != accept ||
+            result.cleanupError != 0 || result.stderrTruncated || result.stdoutTruncated)
+            return Result<void,string>.Failure("signature.verifier " + channel);
+        return Result<void,string>.Success();
+    }
+
+    /// <summary>Check the expected signature and reject the wrong channel.</summary>
+    private static Result<void,string> Exercise(string repo,
+        string work,
+        string assets,
+        string channel,
+        CancellationToken token) {
+        try Signing(work, token);
+        string tool = try Tool("R2BULK_VERIFIER", work, token);
+        string other = "staging";
+        if (channel == "staging")
+            other = "production";
+        string pins = repo + "/" + Bootstrap.Pins;
+        string publicName = "/" + channel + "-public.pem";
+        string otherName = "/" + other + "-public.pem";
+        try SystemTools.Copy(pins + publicName, work + publicName, 16384, token);
+        try SystemTools.Copy(pins + otherName, work + otherName, 16384, token);
+
+        string target = try SystemTools.Target(token);
+        string suffix = SystemTools.Suffix(target);
+        Array<string> files = ["/SHA256SUMS", "/SHA256SUMS.sig", "/r2bulk-installer" + suffix, "/r2bulk-tests" + suffix,
+            "/" + target + ".inputs.json", "/" + target + ".lock.json"];
+        foreach (string file in files)
+            try SystemTools.Copy(assets + file, work + file, 16777216, token);
+        try Check(tool, work, channel, true, true, token);
+        try Check(tool, work, channel, false, true, token);
+        try Check(tool, work, other, true, false, token);
+        try Check(tool, work, "unknown", true, false, token);
+        try Check(tool, work, "", true, false, token);
+        try Check(tool, work, "stable", true, channel == "production", token);
+
+        foreach (string file in files) {
+            string path = work + file;
+            try SystemTools.Promote(path, work + "/saved", token);
+            try Check(tool, work, channel, true, false, token);
+            if (try SystemTools.Size(work + "/saved", token) < 65520) {
+                var data = try File.ReadBytes(work + "/saved", 65536, token);
+                data.Append(ByteBuffer.FromUtf8("changed"));
+                try File.WriteBytesAtomic(path, data, 65536, token);
+            } else {
+                try Host.Write(path, "changed executable", token);
+            }
+            try Check(tool, work, channel, true, false, token);
+            try SystemTools.Promote(path, path + ".damaged", token);
+            try SystemTools.Promote(work + "/saved", path, token);
+        }
+
+        try Host.Write(work + otherName, try Host.Read(work + publicName, token) + "\n", token);
+        try Check(tool, work, channel, true, false, token);
+        try Host.Write(work + otherName, try Host.Read(pins + otherName, token), token);
+        try SystemTools.Promote(work + publicName, work + "/original.pem", token);
+        try Check(tool, work, channel, true, false, token);
+        try SystemTools.Copy(work + "/reviewed.pem", work + publicName, 16384, token);
+        try Check(tool, work, channel, true, false, token);
+        try Host.Write(work + publicName, try Host.Read(work + "/original.pem", token), token);
+
+        return Check(tool, work, channel, true, true, token);
+    }
+
+    /// <summary>Verify channel-specific signatures and reject incorrect signing identities.</summary>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Run(CancellationToken token) {
+        string repo = try WorkflowHost.Path("DOCKPIPE_STEP_CWD", "", token);
+        string assets = try WorkflowHost.Path("R2_BULK_INPUTS_DIR", "", token);
+        string channel = try WorkflowHost.Value("DOCKPIPE_RELEASE_CHANNEL", "", token);
+        if (channel != "production" && channel != "staging")
+            return Result<void,string>.Failure("signature.channel");
+
+        string output = try WorkflowHost.Path("DOCKPIPE_OUTPUT_ROOT", "", token);
+        try SystemTools.Directory(output, token);
+
+        var directory = try SystemTools.Temporary(output, token);
+        var result = Exercise(repo, directory.Path, assets, channel, token);
+        try SystemTools.Release(directory);
+
+        return result;
+    }
+}

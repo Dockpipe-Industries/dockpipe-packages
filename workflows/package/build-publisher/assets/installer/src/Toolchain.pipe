@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeLang.Processes;
+
+/// <summary>Replace interpreter dependency resolution with an exact target, SDK and executable set.</summary>
+public Class Toolchain {
+    /// <summary>Check the toolchain descriptor against the selected pin.</summary>
+    /// <param name="root">Root directory for the selected inputs.</param>
+    /// <param name="pin">Reviewed toolchain identity.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Descriptor(string root, ReleaseLock pin, CancellationToken token) {
+        string descriptor = try Host.Read(root + "/package.yml", token);
+        int versions = 0;
+        int names = 0;
+
+        foreach (string line in Format.Fields(descriptor, "\n")) {
+            if (string.StartsWith(line, "version:")) {
+                if (line != "version: " + pin.Version)
+                    return Result<void,string>.Failure("install.descriptor_version");
+                versions = versions + 1;
+            }
+            if (string.StartsWith(line, "name:")) {
+                if (line != "name: " + Contract.Name)
+                    return Result<void,string>.Failure("install.descriptor_name");
+                names = names + 1;
+            }
+        }
+        if (versions != 1 || names != 1 || try SystemTools.Size(root + "/config.yml", token) < 1)
+            return Result<void,string>.Failure("install.incomplete_workflow");
+        return Result<void,string>.Success();
+    }
+
+    private static Result<void,string> CheckSdk(string root, NativeTools tools, CancellationToken token) {
+        string manifest = root + "/sdk-manifest.json";
+        try SystemTools.Verify(manifest, tools.SdkSha256, 1048576, token);
+        var bytes = try File.ReadBytes(manifest, 1048576, token);
+        var limits = new JsonReadLimits { inputBytes = 1048576 };
+        var sdk = try SdkInventoryJsonCodec.DecodeOwned(bytes, limits, false, token);
+        int matches = 0;
+
+        foreach (InstalledFile file in sdk.Files) {
+            if (file.Path == "share/pipelang-model/native-application/pipelang-data" + SystemTools.Suffix(tools.Target)) {
+                if (file.Sha256 != tools.DataSha256 || file.Bytes <= 0 || file.Bytes > 16777216)
+                    return Result<void,string>.Failure("install.sdk_data_mismatch");
+                matches = matches + 1;
+            }
+        }
+        if (sdk.Protocol != "pipelang.native-model-sdk.v1" || matches != 1)
+            return Result<void,string>.Failure("install.invalid_sdk_inventory");
+        return Result<void,string>.Success();
+    }
+
+    private static Result<void,string> Executable(string root,
+        string name,
+        string digest,
+        CancellationToken token) {
+        string path = root + "/bin/" + name;
+        try SystemTools.Verify(path, digest, 16777216, token);
+        return SystemTools.Executable(path, token);
+    }
+
+    /// <summary>Verify the compiler, SDK and project bindings before invoking the consumer.</summary>
+    /// <param name="root">Root directory for the selected inputs.</param>
+    /// <param name="pin">Reviewed toolchain identity.</param>
+    /// <param name="sdkHash">Expected digest of the SDK manifest.</param>
+    /// <param name="consumer">Selected toolchain consumer.</param>
+    /// <param name="project">Project directory containing the release configuration.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<string,string> Check(string root,
+        ReleaseLock pin,
+        string sdkHash,
+        string consumer,
+        string project,
+        CancellationToken token) {
+        try Descriptor(root, pin, token);
+        if (pin.Schema == 1) {
+            try SystemTools.Verify(root + "/requirements.lock", pin.RequirementsLockSha256.Value, 1048576, token);
+            if (consumer != "verify")
+                return Result<string,string>.Failure("install.legacy_verification_only");
+            return Result<string,string>.Success("");
+        }
+
+        string lockPath = root + "/tools.lock.json";
+        try SystemTools.Verify(lockPath, pin.ToolsLockSha256.Value, 65536, token);
+
+        var bytes = try File.ReadBytes(lockPath, 65536, token);
+        var limits = new JsonReadLimits { inputBytes = 65536 };
+        var tools = try NativeToolsJsonCodec.DecodeOwned(bytes, limits, true, token);
+        string target = try SystemTools.Target(token);
+        string suffix = SystemTools.Suffix(target);
+        if (tools.Schema != 1 || tools.Target != target || !Format.Hash(sdkHash) || tools.SdkSha256 != sdkHash ||
+            !Format.Hash(tools.RuntimeSourceSha256) || !Format.Hash(tools.StoreSourceSha256))
+            return Result<string,string>.Failure("install.wrong_sdk_or_target");
+        try CheckSdk(root, tools, token);
+        try Executable(root, "bulk" + suffix, tools.BulkSha256, token);
+        try Executable(root, "pipelang-data" + suffix, tools.DataSha256, token);
+        try Executable(root, "runtime" + suffix, tools.RuntimeSha256, token);
+        try Executable(root, "store" + suffix, tools.StoreSha256, token);
+        if (consumer == "verify")
+            return Result<string,string>.Success("");
+
+        string publisher = tools.RuntimeSha256;
+        string source = tools.RuntimeSourceSha256;
+        string workflow = "publish/r2";
+        if (consumer == "store") {
+            publisher = tools.StoreSha256;
+            source = tools.StoreSourceSha256;
+            workflow = "package/package-store-publish";
+        }
+
+        try PublicationDriver.Verify(project + "/workflows/" + workflow + "/assets/publisher/src/Publisher.pipe",
+            source, token);
+        string bin = project + "/" + Contract.Store + "/workflows/" + Contract.Name + "/bin/";
+        string output = "DOCKPIPE_PUBLISHER_BIN=" + bin + consumer + suffix + "\nDOCKPIPE_PUBLISHER_SHA256=" + publisher +
+            "\nDOCKPIPE_PUBLISHER_SOURCE_SHA256=" + source + "\nR2_BULK_BIN=" + bin + "bulk" + suffix + "\nR2_BULK_SHA256=" +
+            tools.BulkSha256 + "\nPIPELANG_DATA_BIN=" + bin + "pipelang-data" + suffix + "\nPIPELANG_DATA_SHA256=" +
+            tools.DataSha256 + "\n";
+        return Result<string,string>.Success(output);
+    }
+}

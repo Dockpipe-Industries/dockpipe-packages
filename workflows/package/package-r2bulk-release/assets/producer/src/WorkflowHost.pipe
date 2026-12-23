@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Native;
+import PipeLang.Processes;
+import PipeLang.Packages;
+
+/// <summary>Read explicit DockPipe step bindings and run verified release executables.</summary>
+public Class WorkflowHost {
+    /// <summary>Resolve the parent directory of a workflow path.</summary>
+    /// <param name="path">Whether the selected value must be a path.</param>
+    /// <returns>The containing directory.</returns>
+    public static string Parent(string path) {
+        int end = string.Utf8Length(path) - 1;
+        while (end > 0 && string.ByteAtOr(path, end, 0) != 47)
+            end = end - 1;
+        return string.Utf8Slice(path, 0, end);
+    }
+
+    /// <summary>Read a workflow setting with optional path validation.</summary>
+    /// <param name="name">Name to look up.</param>
+    /// <param name="fallback">Default when the setting is missing.</param>
+    /// <param name="path">Whether the selected value must be a path.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    /// <returns>The selected setting or a configuration error.</returns>
+    public static Result<string,string> Read(string name,
+        string fallback,
+        int path,
+        CancellationToken token) {
+        var variable = NativePacket(path, ByteBuffer.FromUtf8(name));
+        var value = Native.Call("environment_value", variable, 4096, token);
+        if (value.IsCancelled)
+            return Result<string,string>.Cancelled("workflow.cancelled");
+        if (value.IsFailure)
+            return Result<string,string>.Failure("workflow.invalid_binding " + name);
+        if (value.Value.scalar == 0)
+            return Result<string,string>.Success(fallback);
+        return Result<string,string>.Success(value.Value.bytes.DecodeUtf8());
+    }
+
+    /// <summary>Select an environment value or its fallback.</summary>
+    /// <param name="name">Name to look up.</param>
+    /// <param name="fallback">Default when the setting is missing.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    /// <returns>The selected workflow setting.</returns>
+    public static Result<string,string> Value(string name, string fallback, CancellationToken token) {
+        string value = try Read(name, fallback, 0, token);
+        if (value == "")
+            return Result<string,string>.Success(fallback);
+        return Result<string,string>.Success(value);
+    }
+
+    /// <summary>Select and validate a workflow path.</summary>
+    /// <param name="name">Name to look up.</param>
+    /// <param name="fallback">Default when the setting is missing.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    /// <returns>The validated workflow path.</returns>
+    public static Result<string,string> Path(string name, string fallback, CancellationToken token) {
+        string path = try Read(name, fallback, 1, token);
+        if (path == "")
+            path = fallback;
+        if (!PublicationDriver.Absolute(path) || string.Utf8IndexOf(path, "\n", 0) >= 0 ||
+            string.Utf8IndexOf(path, "\r", 0) >= 0)
+            return Result<string,string>.Failure("workflow.absolute_path_required " + name);
+        return Result<string,string>.Success(path);
+    }
+
+    /// <summary>Emit a workflow status message.</summary>
+    /// <param name="text">Encoded status message.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Print(ByteBuffer text, CancellationToken token) {
+        if (text.Length == 0)
+            return Result<void,string>.Success();
+
+        var output = Native.Call("write_stdout", NativePacket(0, text), 0, token);
+        if (output.IsCancelled)
+            return Result<void,string>.Cancelled("workflow.cancelled");
+        if (!output.IsSuccess)
+            return Result<void,string>.Failure("workflow.report_failed");
+        return Result<void,string>.Success();
+    }
+
+    /// <summary>Verify the tool digest before running it in the selected directory.</summary>
+    /// <param name="path">Path of the verified tool.</param>
+    /// <param name="digest">Expected SHA-256 digest.</param>
+    /// <param name="root">Root directory for the selected inputs.</param>
+    /// <param name="arguments">Argument vector passed without shell expansion.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Execute(string path,
+        string digest,
+        string root,
+        Array<string> arguments,
+        CancellationToken token) {
+        try SystemTools.Executable(path, token);
+        try SystemTools.Verify(path, digest, 33554432, token);
+        var result = Process.Run(path, arguments, root, 86400000, 1048576, 65536, token);
+        if (result.outcome == ProcessOutcome.Cancelled)
+            return Result<void,string>.Cancelled("workflow.cancelled");
+        if (result.outcome != ProcessOutcome.Exited || result.exitCode != 0 || result.cleanupError != 0 ||
+            result.stdoutTruncated || result.stderrTruncated)
+            return Result<void,string>.Failure("workflow.command_failed " + string.FromInt(result.exitCode));
+        return Print(result.stdout, token);
+    }
+}

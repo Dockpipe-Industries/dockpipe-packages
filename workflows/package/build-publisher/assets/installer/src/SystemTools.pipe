@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeLang.Processes;
+import PipeLang.Native;
+
+public Record Scratch {
+    public string Path;
+    public int Ticket;
+}
+
+/// <summary>Only the SDK may create a scratch ticket or promote a new cache entry.</summary>
+public Class SystemTools {
+    private static Result<void,string> Outcome(Result<NativePacket,NativeError> operation, string error) {
+        if (operation.IsCancelled)
+            return Result<void,string>.Cancelled("install.cancelled");
+        if (operation.IsFailure)
+            return Result<void,string>.Failure(error);
+        return Result<void,string>.Success();
+    }
+
+    /// <summary>Select the release target for the current host.</summary>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    /// <returns>The operating system and architecture identifier.</returns>
+    public static Result<string,string> Target(CancellationToken token) {
+        var host = Native.Call("host_target", NativePacket(0, ByteBuffer.Empty()), 64, token);
+        try Outcome(host, "install.unsupported_target");
+        return Result<string,string>.Success(host.Value.bytes.DecodeUtf8());
+    }
+
+    /// <summary>Select the executable suffix for the release platform.</summary>
+    /// <param name="target">Selected platform or installation destination.</param>
+    /// <returns>The executable extension for this platform.</returns>
+    public static string Suffix(string target) {
+        if (target == "windows-x64")
+            return ".exe";
+        return "";
+    }
+
+    /// <summary>Invoke the platform archive utility with the supplied argument vector.</summary>
+    /// <param name="arguments">Argument vector passed without shell expansion.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<string,string> Tar(Array<string> arguments, CancellationToken token) {
+        var program = Native.Call("archive_program", NativePacket(0, ByteBuffer.Empty()), 4096, token);
+        try Outcome(program, "install.archive_tool");
+        string path = program.Value.bytes.DecodeUtf8();
+
+        return Run(path, arguments, token);
+    }
+
+    /// <summary>Run a system executable with bounded output.</summary>
+    /// <param name="path">Filesystem path selected by the caller.</param>
+    /// <param name="arguments">Argument vector passed without shell expansion.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<string,string> Run(string path,
+        Array<string> arguments,
+        CancellationToken token) {
+        var child = Process.Run(path, arguments, PublicationDriver.Root(path), 60000, 1048576, 4096, token);
+        if (child.outcome == ProcessOutcome.Cancelled)
+            return Result<string,string>.Cancelled("install.cancelled");
+        if (child.outcome != ProcessOutcome.Exited || child.exitCode != 0 || child.cleanupError != 0 ||
+            child.stdoutTruncated || child.stderrTruncated || child.stderr.Length != 0)
+            return Result<string,string>.Failure("install.archive_command_failed");
+        return Result<string,string>.Success(child.stdout.DecodeUtf8());
+    }
+
+    /// <summary>Prepare a directory for installation.</summary>
+    /// <param name="path">Filesystem path selected by the caller.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Directory(string path, CancellationToken token) {
+        var result = Native.Call("physical_directory", NativePacket(0, ByteBuffer.FromUtf8(path)), 0, token);
+        return Outcome(result, "install.invalid_directory");
+    }
+
+    /// <summary>Create a fresh directory and reject an existing entry.</summary>
+    /// <param name="path">Filesystem path selected by the caller.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> NewDirectory(string path, CancellationToken token) {
+        var result = Native.Call("physical_directory", NativePacket(1, ByteBuffer.FromUtf8(path)), 0, token);
+        return Outcome(result, "install.existing_output");
+    }
+
+    /// <summary>Allocate a private workspace under the selected parent.</summary>
+    /// <param name="parent">Parent directory for temporary files.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    /// <returns>The allocated workspace path.</returns>
+    public static Result<Scratch,string> Temporary(string parent, CancellationToken token) {
+        var tree = Native.Call("scratch_tree", NativePacket(0, ByteBuffer.FromUtf8(parent)), 4096, token);
+        try Outcome(tree, "install.bad_scratch_path");
+        return Result<Scratch,string>.Success(Scratch(tree.Value.bytes.DecodeUtf8(), tree.Value.scalar));
+    }
+
+    /// <summary>Remove the temporary workspace after its contents are no longer needed.</summary>
+    /// <param name="tree">Temporary tree owned by the installer.</param>
+    public static Result<void,string> Release(Scratch tree) {
+        var result = Native.Call("release_tree", NativePacket(tree.Ticket, ByteBuffer.Empty()), 0, CancellationToken.None);
+        return Outcome(result, "install.cleanup_failed");
+    }
+
+    /// <summary>Return -1 for missing, -2 for a directory, or the size of a regular file.</summary>
+    /// <param name="path">Filesystem path selected by the caller.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    /// <returns>The admitted byte length.</returns>
+    public static Result<int,string> Size(string path, CancellationToken token) {
+        var result = Native.Call("physical_stat", NativePacket(0, ByteBuffer.FromUtf8(path)), 0, token);
+        try Outcome(result, "install.invalid_file");
+        return Result<int,string>.Success(result.Value.scalar);
+    }
+
+    /// <summary>Check the exact digest and size bound before using the file.</summary>
+    /// <param name="path">Filesystem path selected by the caller.</param>
+    /// <param name="hash">Expected SHA-256 digest.</param>
+    /// <param name="limit">Inclusive byte limit.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Verify(string path,
+        string hash,
+        int limit,
+        CancellationToken token) {
+        int size = try Size(path, token);
+        if (size < 1 || size > limit)
+            return Result<void,string>.Failure("install.size_limit");
+        return PublicationDriver.Verify(path, hash, token);
+    }
+
+    /// <summary>Check the selected executable for the current platform.</summary>
+    /// <param name="path">Filesystem path selected by the caller.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Executable(string path, CancellationToken token) {
+        var result = Native.Call("executable_target", NativePacket(0, ByteBuffer.FromUtf8(path)), 0, token);
+        return Outcome(result, "install.wrong_executable_target");
+    }
+
+    /// <summary>Copy a file within the supplied size limit.</summary>
+    /// <param name="source">Source file or directory.</param>
+    /// <param name="target">Destination file path.</param>
+    /// <param name="limit">Inclusive byte limit.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Copy(string source,
+        string target,
+        int limit,
+        CancellationToken token) {
+        var paths = ByteBuffer.FromUtf8(source + "\n" + target);
+        var result = Native.Call("copy_exclusive", NativePacket(limit, paths), 0, token);
+        return Outcome(result, "install.copy_failed");
+    }
+
+    /// <summary>Move the verified staged input to its final path.</summary>
+    /// <param name="source">Source file or directory.</param>
+    /// <param name="target">Final installation path.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Promote(string source, string target, CancellationToken token) {
+        var paths = ByteBuffer.FromUtf8(source + "\n" + target);
+        var result = Native.Call("rename_exclusive", NativePacket(0, paths), 0, token);
+        return Outcome(result, "install.promotion_conflict");
+    }
+
+    /// <summary>Compare the installed bytes with the staged input.</summary>
+    /// <param name="source">Source file or directory.</param>
+    /// <param name="target">File to compare with the source.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Compare(string source, string target, CancellationToken token) {
+        var paths = ByteBuffer.FromUtf8(source + "\n" + target);
+        var result = Native.Call("same_tree", NativePacket(0, paths), 0, token);
+        return Outcome(result, "install.cache_conflict");
+    }
+}

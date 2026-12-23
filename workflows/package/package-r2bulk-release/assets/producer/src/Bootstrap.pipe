@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Native;
+
+/// <summary>Authenticate the consumer subset without running any release asset.</summary>
+public Class Bootstrap {
+    public const string Version = "0.2.2";
+    public const string Pins = "release/r2bulk-candidates/0.2.2";
+
+    private static Result<string,string> PublicKey(string path, CancellationToken token) {
+        int size = try SystemTools.Size(path, token);
+        if (size < 1 || size > 16384)
+            return Result<string,string>.Failure("bootstrap.invalid_key");
+        return ReleaseHost.Execute("openssl", ["pkey", "-pubin", "-in", path, "-pubout"], token);
+    }
+
+    private static Result<void,string> Check(Array<string> args,
+        string scratch,
+        CancellationToken token) {
+        string target = try SystemTools.Target(token);
+        string suffix = SystemTools.Suffix(target);
+        string pins = args.At(0) + "/";
+        string staging = pins + "staging-public.pem";
+        string production = pins + "production-public.pem";
+        string key = production;
+        if (args.At(1) == "staging")
+            key = staging;
+        else if (args.At(1) != "production" && args.At(1) != "stable")
+            return Result<void,string>.Failure("bootstrap.invalid_channel");
+        if (try PublicKey(staging, token) == try PublicKey(production, token))
+            return Result<void,string>.Failure("bootstrap.duplicate_keys");
+
+        string sums = scratch + "/SHA256SUMS";
+        string signature = sums + ".sig";
+        try SystemTools.Copy(args.At(2), sums, 16384, token);
+        try SystemTools.Copy(args.At(2) + ".sig", signature, 72, token);
+        try Evidence.VerifySignature(key, sums, token);
+
+        string inputs = target + ".inputs.json";
+        string lockName = target + ".lock.json";
+        var names = Evidence.VersionedNames(target, suffix, Version);
+        // The last two entries are the inventory itself and its detached signature.
+        int signedCount = names.Count - 2;
+        var lines = Format.Fields(try Host.Read(sums, token), "\n");
+        if (lines.Count != signedCount + 1 || lines.At(signedCount) != "")
+            return Result<void,string>.Failure("bootstrap.invalid_inventory");
+
+        var hashes = List<string>.Empty();
+
+        for (int index = 0; index < signedCount; index = index + 1) {
+            string line = lines.At(index);
+            if (string.Utf8Length(line) < 67)
+                return Result<void,string>.Failure("bootstrap.invalid_line");
+
+            string digest = string.Utf8Slice(line, 0, 64);
+            if (!Format.Hash(digest) || line != digest + "  " + names.At(index))
+                return Result<void,string>.Failure("bootstrap.invalid_line");
+            hashes.Add(digest);
+        }
+
+        try SystemTools.Verify(pins + inputs, hashes.At(1), 65536, token);
+        try SystemTools.Verify(pins + lockName, hashes.At(2), 65536, token);
+        try SystemTools.Verify(args.At(4), hashes.At(2), 65536, token);
+        try SystemTools.Verify(args.At(3), hashes.At(6), 16777216, token);
+        if (args.Count == 6)
+            try SystemTools.Verify(args.At(5), hashes.At(7), 16777216, token);
+        return Result<void,string>.Success();
+    }
+
+    /// <summary>Prepare the local tools needed to verify the release.</summary>
+    /// <param name="args">Ordered command arguments.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count == 2 && args.At(0) == "prepare")
+            return HostedPreparation.Run(args.At(1), token);
+        if (args.Count == 2 && args.At(0) == "channel" &&
+            (args.At(1) == "staging" || args.At(1) == "release" || args.At(1) == "config"))
+            return ChannelLauncher.Run(args.At(1), token);
+        if (args.Count == 2 && args.At(0) == "build" && args.At(1) == "store")
+            return StoreBuild.Run(token);
+        if (args.Count == 2 && (args.At(1) == "runtime" || args.At(1) == "store")) {
+            if (args.At(0) == "channel")
+                return ChannelLauncher.Run(args.At(1), token);
+            if (args.At(0) == "install")
+                return InstallStep.Run(args.At(1), token);
+            if (args.At(0) == "publish")
+                return PublishStep.Run(args.At(1), token);
+        }
+
+        return Verify(args, token);
+    }
+
+    /// <summary>Validate the bootstrap inputs and channel public key.</summary>
+    /// <param name="args">Ordered command arguments.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Verify(Array<string> args, CancellationToken token) {
+        if (args.Count != 5 && args.Count != 6)
+            return Result<void,string>.Failure("bootstrap.invalid_arguments");
+
+        var scratch = Native.Call("temporary_directory", NativePacket(0, ByteBuffer.Empty()), 4096, token);
+        if (scratch.IsCancelled)
+            return Result<void,string>.Cancelled("bootstrap.cancelled");
+        if (scratch.IsFailure)
+            return Result<void,string>.Failure("bootstrap.temporary_directory");
+
+        var result = Check(args, scratch.Value.bytes.DecodeUtf8(), token);
+        var handle = NativePacket(scratch.Value.scalar, ByteBuffer.Empty());
+        var released = Native.Call("release_directory", handle, 0, CancellationToken.None);
+        if (result.IsSuccess && !released.IsSuccess)
+            return Result<void,string>.Failure("bootstrap.cleanup_failed");
+        return result;
+    }
+}

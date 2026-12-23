@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+module DockPipe.Install;
+
+import PipeLang.Packages;
+import PipeLang.Json;
+import PipeLang.Processes;
+
+/// <summary>Build a local candidate from one reviewed set of application and SDK artifacts.</summary>
+public Class Bundle {
+    /// <summary>Assemble the versioned bundle from the admitted release inputs.</summary>
+    /// <param name="inputs">Files selected for the release bundle.</param>
+    /// <param name="output">Destination path.</param>
+    /// <param name="version">Exact candidate version.</param>
+    /// <param name="token">Cancellation requested by the caller.</param>
+    public static Result<void,string> Pack(string inputs,
+        string output,
+        string version,
+        CancellationToken token) {
+        if (!Format.Safe(version) || version == "0.1.1")
+            return Result<void,string>.Failure("install.new_version_required");
+
+        try SystemTools.Directory(inputs, token);
+        try SystemTools.NewDirectory(output, token);
+
+        var scratch = try SystemTools.Temporary(output, token);
+        var built = Build(inputs, scratch.Path, version, token);
+        if (built.IsSuccess) {
+            built = SystemTools.Promote(scratch.Path + "/cache", output + "/cache", token);
+            if (built.IsSuccess)
+                built = SystemTools.Promote(scratch.Path + "/r2bulk.lock.json", output + "/r2bulk.lock.json", token);
+        }
+
+        var cleanup = SystemTools.Release(scratch);
+        if (built.IsSuccess)
+            return cleanup;
+        return built;
+    }
+
+    /// <summary>Build the archive from the admitted inputs.</summary>
+    private static Result<void,string> Build(string inputs,
+        string output,
+        string version,
+        CancellationToken token) {
+        string relative = "/workflows/" + Contract.Name;
+        string root = output + relative;
+        string original = inputs + relative;
+        try SystemTools.Directory(root + "/bin", token);
+        try SystemTools.Directory(root + "/tests", token);
+
+        string target = try SystemTools.Target(token);
+        string suffix = SystemTools.Suffix(target);
+        Array<string> members = ["/tests/run.yml", "/config.yml", "/package.yml", "/sdk-manifest.json",
+            "/bin/bulk" + suffix, "/bin/runtime" + suffix, "/bin/store" + suffix, "/bin/pipelang-data" + suffix];
+        foreach (string member in members)
+            try SystemTools.Copy(original + member, root + member, 16777216, token);
+        string bin = root + "/bin/";
+        string sdk = try PublicationDriver.Digest(root + "/sdk-manifest.json", token);
+        string bulk = try PublicationDriver.Digest(bin + "bulk" + suffix, token);
+        string data = try PublicationDriver.Digest(bin + "pipelang-data" + suffix, token);
+        string runtime = try PublicationDriver.Digest(bin + "runtime" + suffix, token);
+        string store = try PublicationDriver.Digest(bin + "store" + suffix, token);
+        string runtimeSource = try PublicationDriver.Digest(inputs + "/runtime/Publisher.pipe", token);
+        string storeSource = try PublicationDriver.Digest(inputs + "/store/Publisher.pipe", token);
+        var tools = NativeTools(1, target, sdk, bulk, data, runtime, store, runtimeSource, storeSource);
+        var toolBytes = try NativeToolsJsonCodec.EncodeOwned(tools, 65536, false, token);
+        string toolsPath = root + "/tools.lock.json";
+        try File.WriteBytesAtomic(toolsPath, toolBytes, 65536, token);
+
+        string toolsHash = try PublicationDriver.Digest(toolsPath, token);
+        string name = Contract.Tarball(version);
+        string archive = output + "/" + name;
+        string prefix = "workflows/" + Contract.Name + "/";
+        if (target == "linux-x64") {
+            string outputText = try SystemTools.Run("/usr/bin/env", ["-i", "LC_ALL=C", "PATH=/usr/bin:/bin", "/usr/bin/tar",
+                "--format=ustar", "--mode=go-rwx", "--owner=0", "--group=0", "--numeric-owner", "--mtime=@0",
+                "-czf", archive, "-C", output, "--", prefix + "package.yml", prefix + "config.yml",
+                prefix + "tools.lock.json", prefix + "sdk-manifest.json", prefix + "bin/bulk" + suffix,
+                prefix + "bin/pipelang-data" + suffix, prefix + "bin/runtime" + suffix, prefix + "bin/store" + suffix,
+                prefix + "tests/run.yml"], token);
+        } else {
+            string outputText = try SystemTools.Tar(["--format=ustar", "-czf", archive, "-C", output, "--", prefix + "package.yml", prefix + "config.yml",
+                prefix + "tools.lock.json", prefix + "sdk-manifest.json", prefix + "bin/bulk" + suffix,
+                prefix + "bin/pipelang-data" + suffix, prefix + "bin/runtime" + suffix, prefix + "bin/store" + suffix,
+                prefix + "tests/run.yml"], token);
+        }
+
+        string digest = try PublicationDriver.Digest(archive, token);
+        var entries = List<WorkflowEntry>.Empty();
+        entries.Add(WorkflowEntry(Contract.Name, version, "workflow", null, null, null, null, name, digest));
+        var document = ReleaseManifest(1, WorkflowCatalog(entries));
+        var manifestBytes = try ReleaseManifestJsonCodec.EncodeOwned(document, 65536, false, token);
+        string manifest = output + "/packages-store-manifest.json";
+        try File.WriteBytesAtomic(manifest, manifestBytes, 65536, token);
+
+        string manifestHash = try PublicationDriver.Digest(manifest, token);
+        var pin = ReleaseLock(2, Contract.Name, version, Contract.Base(version, target) + "packages-store-manifest.json",
+            manifestHash, digest, null, toolsHash);
+        string checked = try Toolchain.Check(root, pin, sdk, "verify", inputs, token);
+        var lockBytes = try ReleaseLockJsonCodec.EncodeOwned(pin, 65536, false, token);
+        try File.WriteBytesAtomic(output + "/r2bulk.lock.json", lockBytes, 65536, token);
+
+        var confirmed = try Contract.Read(output + "/r2bulk.lock.json", token);
+        string cache = output + "/cache/" + manifestHash;
+        try SystemTools.Directory(cache, token);
+        try SystemTools.Promote(manifest, cache + "/packages-store-manifest.json", token);
+        try SystemTools.Promote(archive, cache + "/" + name, token);
+
+        var proof = try SystemTools.Temporary(output, token);
+        string staged = try Archive.Expand(cache + "/" + name, proof.Path, confirmed, token);
+        string verified = try Toolchain.Check(staged, confirmed, sdk, "verify", inputs, token);
+
+        return Result<void,string>.Success();
+    }
+}
