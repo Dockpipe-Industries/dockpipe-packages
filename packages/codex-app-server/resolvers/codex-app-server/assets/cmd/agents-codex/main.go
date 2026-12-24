@@ -34,6 +34,7 @@ type setupResult struct {
 }
 
 type turnPrompt struct {
+	schema         string
 	fileReferences []string
 	skillIDs       []string
 	review         *appserversupervisor.ReviewTarget
@@ -136,6 +137,7 @@ func run(ctx context.Context, input io.Reader, output *outputStream) outputMessa
 			return terminal("failure", "Codex requires valid inline PNG or JPEG images within the attachment limits.")
 		}
 		prompt.text = request.Prompt
+		prompt.schema = request.schema
 		prompt.images = images
 		if request.hasSkills() {
 			prompt.skillIDs, err = request.selectedSkills(line)
@@ -478,6 +480,8 @@ func (a *adapter) setup(ctx context.Context, prompt turnPrompt) (result setupRes
 		turn, err = a.supervisor.StartDetachedReviewWithClaim(ctx, *reviewParent, a.policy, *prompt.review, beforeWrite)
 	} else if prompt.review != nil {
 		turn, err = a.supervisor.StartReviewWithClaim(ctx, thread, a.policy, *prompt.review, beforeWrite)
+	} else if prompt.schema != "" {
+		turn, err = a.supervisor.StartStructuredPromptWithClaim(ctx, thread, a.policy, prompt.text, prompt.schema, beforeWrite)
 	} else if len(prompt.fileReferences) > 0 {
 		turn, err = a.supervisor.StartFileReferencesTurnWithClaim(ctx, thread, a.policy, prompt.text, prompt.fileReferences, beforeWrite)
 	} else if len(prompt.skillIDs) > 0 {
@@ -689,7 +693,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			idleExpiry = nil
 			disconnect = event.Summary
 			if completed.Type == "" && setup == nil {
-				completed = disconnectedTurn(disconnect, cancelRequested, automaticDenialReason)
+				completed = a.disconnectedTurn(disconnect, cancelRequested, automaticDenialReason)
 			}
 		}
 	}
@@ -734,7 +738,7 @@ func (a *adapter) runTurn(ctx, childCtx context.Context,
 			setup = nil
 			active = result
 			if result.err == nil && disconnect != "" && completed.Type == "" {
-				completed = disconnectedTurn(disconnect, cancelRequested, automaticDenialReason)
+				completed = a.disconnectedTurn(disconnect, cancelRequested, automaticDenialReason)
 			}
 			if result.err == nil && deferred != nil && !cancelRequested && completed.Type == "" && pending == nil {
 				pending = a.control(childCtx, result.turn, *deferred, approval)
@@ -893,6 +897,16 @@ func drainStopHandoff(events <-chan providersession.Event,
 		finishAnswer(err)
 	default:
 	}
+}
+
+func (a *adapter) disconnectedTurn(reason string, cancelRequested bool, automaticDenialReason string) outputMessage {
+	result := disconnectedTurn(reason, cancelRequested, automaticDenialReason)
+	if reason == string(appserversupervisor.DisconnectEventOrdering) && a.supervisor != nil {
+		if detail := a.supervisor.OrderingContext(); detail != "" {
+			result.Text += " Event categories: " + detail + "."
+		}
+	}
+	return result
 }
 
 func disconnectedTurn(reason string, cancelRequested bool, automaticDenialReason string) outputMessage {
