@@ -79,6 +79,7 @@ public Class StackPlan {
             journal.callLimit = settings.callLimit - calls;
             journal.tokenLimit = settings.tokenLimit - usage;
             journal.policy = settings.policy;
+            journal.reviewer.ranked = settings.reviewer.ranked;
             journal.reviewer.provider = settings.reviewer.provider;
             journal.reviewer.transport = settings.reviewer.transport;
             journal.reviewer.assets = settings.reviewer.assets;

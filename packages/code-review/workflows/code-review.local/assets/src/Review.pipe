@@ -78,7 +78,10 @@ public Class Review {
             journal.reviewer.folder = folder;
             journal.policy = "agents-v1-" + provider + "-" + args.At(9);
             journal.context = preview.Pin;
-            if (journal.reviewer.ranked)
+            // Earlier ranked stack receipts could contain full-file reviews.
+            if (journal.reviewer.ranked && stacked)
+                journal.policy = journal.policy + "-ranked-stack-v2";
+            else if (journal.reviewer.ranked)
                 journal.policy = journal.policy + "-ranked-v1";
             if (args.Count >= 13) {
                 if (args.Count == 14) {
