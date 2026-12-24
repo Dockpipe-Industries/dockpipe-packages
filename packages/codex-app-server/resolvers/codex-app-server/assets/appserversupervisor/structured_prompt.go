@@ -20,8 +20,12 @@ func ValidReviewSchema(schema string) bool {
 }
 
 // StartStructuredPromptWithClaim sends a transient schema only on the stable read-only review turn.
-func (s *Supervisor) StartStructuredPromptWithClaim(ctx context.Context, reference LifecycleReference,
-	policy LifecyclePolicy, prompt, schema string, beforeWrite func() error,
+func (s *Supervisor) StartStructuredPromptWithClaim(ctx context.Context,
+	reference LifecycleReference,
+	policy LifecyclePolicy,
+	prompt string,
+	schema string,
+	beforeWrite func() error,
 ) (LifecycleReference, error) {
 	if !s.initialization.StableWire || policy.Sandbox != providerSandboxReadOnly ||
 		!validTransientPrompt(prompt) || !ValidReviewSchema(schema) {
