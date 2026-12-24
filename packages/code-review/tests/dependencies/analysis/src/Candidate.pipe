@@ -1,9 +1,0 @@
-// SPDX-License-Identifier: Apache-2.0
-module PipeLang.Analysis;
-
-/// <summary>Host-normalized provider location and optional symbol name.</summary>
-public Record Candidate {
-    public Location Point;
-    public string Name;
-    public int NameUnits;
-}
