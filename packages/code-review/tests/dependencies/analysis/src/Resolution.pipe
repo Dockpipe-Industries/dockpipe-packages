@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+module PipeLang.Analysis;
+
+/// <summary>Selection status and verified locations for one authorized source.</summary>
+public Record Resolution {
+    public string Status;
+    public List<Location> Items;
+}

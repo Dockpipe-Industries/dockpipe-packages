@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+module PipeLang.Analysis;
+
+import PipeLang.Json;
+
+/// <summary>Provider-independent selection over canonical workspace locations.</summary>
+public Class Analysis {
+    /// <summary>Check workspace-relative paths and nonnegative positions.</summary>
+    public static bool Valid(Location point) {
+        return ValidAfter(point, "");
+    }
+
+    /// <summary>Reuse a previously checked file in this batch. Coordinates belong to each candidate.</summary>
+    private static bool ValidAfter(Location point, string checkedFile) {
+        if (point.Line < 0 || point.Character < 0 || point.File == "")
+            return false;
+        if (point.File == checkedFile)
+            return true;
+        if (string.StartsWith(point.File, "/") || string.Utf8IndexOf(point.File, "\\", 0) >= 0)
+            return false;
+        if (string.ByteAtOr(point.File, 1, -1) == 58 ||
+            string.ByteAtOr(point.File, string.Utf8Length(point.File) - 1, -1) == 47 ||
+            string.Utf8IndexOf(point.File, "//", 0) >= 0)
+            return false;
+
+        // A dot segment can only begin at the start of a path or after a slash.
+        if (!string.StartsWith(point.File, ".") && string.Utf8IndexOf(point.File, "/.", 0) < 0)
+            return true;
+        string path = "/" + point.File + "/";
+        return string.Utf8IndexOf(path, "/../", 0) < 0 && string.Utf8IndexOf(path, "/./", 0) < 0;
+    }
+
+    /// <summary>Keep the first matching occurrence. A duplicate at the limit does not truncate the result.</summary>
+    public static Result<Matches,string> Select(Query request, CancellationToken token) {
+        if (request.Version != 1 || request.Limit < 1 || request.Limit > 100 || request.Items.Count > 32 ||
+            request.Count < 0 || request.Count > request.Limit || string.Utf8Length(request.Seen) > 262144)
+            return Result<Matches,string>.Failure("analysis.invalid_query");
+        var indices = List<int>.Empty();
+        bool truncated = request.Truncated;
+        var history = ByteBuffer.FromUtf8(request.Seen);
+        var newline = ByteBuffer.FromUtf8("\n");
+        var accepted = ByteBuffer.Empty();
+        int rows = 0;
+        bool checkDistinct = false;
+        var distinct = Dictionary<string,bool>.Empty();
+        bool full = false;
+        int cursor = history.IndexOf(newline, 0);
+        string checkedFile = "";
+
+        for (int index = 0; index < request.Items.Count; index = index + 1) {
+            var item = request.Items.At(index);
+            if (request.Symbols && request.Exact != "" && item.Name != request.Exact)
+                continue;
+            if (!ValidAfter(item.Point, checkedFile))
+                continue;
+            checkedFile = item.Point.File;
+            if (request.Symbols && (item.NameUnits < 0 || item.NameUnits > 512)) {
+                truncated = true;
+                continue;
+            }
+            string name = "";
+            int character = item.Point.Character;
+            if (request.Symbols)
+                name = item.Name;
+            if (request.Citations)
+                character = 0;
+            var identity = Identity(item.Point.File, item.Point.Line, character, name);
+            var encoded = try IdentityJsonCodec.EncodeOwned(identity, 8192, false, token);
+            var needle = newline;
+            needle.Append(encoded);
+            needle.Append(newline);
+            if (accepted.IndexOf(needle, 0) >= 0)
+                continue;
+
+            int match = history.IndexOf(needle, 0);
+            // Validate only as far as the first match. A valid continuation
+            // never needs an index, even when every candidate is new.
+            while (cursor >= 0 && (match < 0 || cursor <= match)) {
+                if (token.IsCancellationRequested)
+                    return Result<Matches,string>.Cancelled("json.cancelled");
+                int start = cursor + 1;
+                cursor = history.IndexOf(newline, start);
+                int length = cursor - start;
+                if (length <= 0 || length > 8192)
+                    continue;
+                if (!checkDistinct) {
+                    rows = rows + 1;
+                    if (rows > 100) {
+                        // Only noncanonical histories can have this many
+                        // rows. Recheck the prefix, counting distinct keys.
+                        checkDistinct = true;
+                        cursor = history.IndexOf(newline, 0);
+                    }
+                    continue;
+                }
+                string prior = history.Slice(start, length).DecodeUtf8();
+                if (!distinct.ContainsKey(prior)) {
+                    if (distinct.Count == 100)
+                        return Result<Matches,string>.Failure("analysis.invalid_query");
+                    distinct.Add(prior, true);
+                }
+            }
+            if (match >= 0)
+                continue;
+            if (indices.Count + request.Count == request.Limit) {
+                truncated = true;
+                full = true;
+                break;
+            }
+
+            accepted.Append(needle);
+            indices.Add(index);
+        }
+        if (accepted.Length > 0)
+            history.Append(accepted);
+        return Result<Matches,string>.Success(Matches(indices, truncated, full, history.DecodeUtf8()));
+    }
+
+    /// <summary>Combine definition and reference locations in provider order for a bounded evidence request.</summary>
+    public static Result<Locations,string> Combine(Locations definitions,
+        Locations references,
+        int limit,
+        CancellationToken token) {
+        var candidates = List<Candidate>.Empty();
+        if (limit < 1 || limit > 16 || definitions.Items.Count > limit || references.Items.Count > limit)
+            return Result<Locations,string>.Failure("analysis.over_limit");
+        foreach (Location point in definitions.Items)
+            candidates.Add(Candidate(point, "", 0));
+        foreach (Location point in references.Items)
+            candidates.Add(Candidate(point, "", 0));
+        foreach (Candidate candidate in candidates) {
+            if (!Valid(candidate.Point))
+                return Result<Locations,string>.Failure("analysis.invalid_location");
+        }
+        var selected = try Select(Query(1, limit, false, false, "",
+            definitions.Truncated || references.Truncated, candidates, "", 0), token);
+        var locations = List<Location>.Empty();
+        foreach (int index in selected.Indices)
+            locations.Add(candidates.At(index).Point);
+        return Result<Locations,string>.Success(Locations(locations, selected.Truncated));
+    }
+
+    /// <summary>Reject stale input before resolving any facts against the caller's selected scope.</summary>
+    public static Result<Resolution,string> Resolve(Evidence facts,
+        string root,
+        string pin,
+        List<string> sources,
+        int limit,
+        CancellationToken token) {
+        var empty = List<Location>.Empty();
+        if (facts.Version != 1 || facts.Root != root || facts.Pin != pin || pin == "")
+            return Result<Resolution,string>.Success(Resolution("stale", empty));
+        bool selected = false;
+        foreach (string path in sources) {
+            if (path == facts.Source)
+                selected = true;
+        }
+        if (!selected || !Valid(Location(0, facts.Source, 0)))
+            return Result<Resolution,string>.Success(Resolution("unavailable", empty));
+        var combined = Combine(facts.Definition, facts.References, limit, token);
+        if (combined.IsCancelled)
+            return Result<Resolution,string>.Cancelled("analysis.cancelled");
+        if (combined.IsFailure || combined.Value.Truncated)
+            return Result<Resolution,string>.Success(Resolution("partial", empty));
+        if (facts.Definition.Items.Count == 0)
+            return Result<Resolution,string>.Success(Resolution("unavailable", empty));
+        return Result<Resolution,string>.Success(Resolution("definitions-and-references", combined.Value.Items));
+    }
+}
