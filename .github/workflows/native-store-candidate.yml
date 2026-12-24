@@ -67,8 +67,12 @@ jobs:
         if: matrix.platform == 'windows-amd64'
         shell: pwsh
         run: ./workflows/package/package-native-store-candidate/assets/scripts/prepare_msvc.ps1 -WorkDirectory "$env:RUNNER_TEMP/native-compiler" -AcquisitionFile "$env:GITHUB_WORKSPACE/release/native-compiler/windows-hosted-19.52.json"
+      - name: Reproduce the project CLI for native verification
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: Dockpipe-Industries/dockpipe/.github/actions/locked-cli@713a234d6aeb70f39280a7aad7c8d6008c55d990
       - name: Enter the locked native Dockpipe workflow
         env:
+          DOCKPIPE_NATIVE_CLI: ${{ env.DOCKPIPE_BIN }}
           DOCKPIPE_NATIVE_PLATFORM: ${{ matrix.platform }}
           DOCKPIPE_NATIVE_LOCK: ${{ github.workspace }}/native-inputs/effective-lock.json
           DOCKPIPE_NATIVE_SOURCE_ARCHIVE: ${{ github.workspace }}/native-inputs/source-archive.tar.gz

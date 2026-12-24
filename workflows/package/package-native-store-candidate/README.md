@@ -40,7 +40,11 @@ native build/CTest/installer checks, toolchain lock, ZIP and unchanged delivery
 descriptor. Local development paths or receipts cannot satisfy it.
 The producer reuses the owning `build_windows.py` and materializer contracts.
 
-`bootstrap.py` acquires the locked CLI and enters `config.yml` through Dockpipe.
+Pull requests and dev pushes use the pinned `locked-cli` action to reproduce
+the CLI from the project revision. Bootstrap checks `DOCKPIPE_NATIVE_CLI` against
+the checkout's executable name, size and SHA-256 before entering `config.yml`.
+The producer repeats those checks against the shared source archive. Manual
+runs without that input require the pinned CLI archive.
 The workflow uses native `run:.py`; its CLI therefore must include that public
 primitive. The producer creates a fresh empty task-private runtime store and requires no
 core archive. Its exact released CLI must match both the native profile and the
