@@ -28,3 +28,11 @@ timeout 180 "$stack_suite" turns "$packages" "$work"
 timeout 180 "$stack_suite" stack "$packages" "$work" "$review"
 PIPELANG_APPLICATION_STEPS=1048576 timeout 180 "$suite" context "$work"
 timeout 180 "$stack_suite" stack-budget "$packages" "$work" "$review"
+
+# Only the invented precedence fixtures may execute. Reviewed source is data.
+(
+    cd "$packages/code-review/benchmark/precedence"
+    export GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+    export CGO_ENABLED=0
+    timeout 120 go test -mod=readonly -buildvcs=false -count=1 ./...
+)
