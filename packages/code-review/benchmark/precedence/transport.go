@@ -14,68 +14,6 @@ import (
 	"time"
 )
 
-type Finding struct {
-	Rule             string
-	Line             int
-	Arguments        []any
-	Expected, Actual any
-}
-
-type Review struct {
-	Function string
-	Evidence string
-	Status   string
-	Probes   int
-	Findings []Finding
-}
-
-type inputs struct {
-	Left     string `json:"left"`
-	LeftSet  bool   `json:"left_set"`
-	Right    string `json:"right"`
-	RightSet bool   `json:"right_set"`
-	Fallback string `json:"fallback"`
-}
-
-type assertion struct {
-	Arguments inputs `json:"arguments"`
-	Want      string `json:"want"`
-}
-
-type sourceFacts struct {
-	Name          string      `json:"name"`
-	First         string      `json:"first"`
-	Second        string      `json:"second"`
-	DefaultName   string      `json:"default_name"`
-	Kind          string      `json:"kind"`
-	Nullable      bool        `json:"nullable"`
-	FirstFlag     string      `json:"first_flag"`
-	SecondFlag    string      `json:"second_flag"`
-	Documentation string      `json:"documentation"`
-	Gap           string      `json:"gap"`
-	Literals      []string    `json:"literals"`
-	Examples      []assertion `json:"examples"`
-}
-
-type observation struct {
-	Line  int    `json:"line"`
-	Value string `json:"value"`
-}
-
-type request struct {
-	Source       sourceFacts   `json:"source"`
-	Observations []observation `json:"observations"`
-}
-
-type verdict struct {
-	Status, Evidence string
-	Probes           int
-	Findings         []struct {
-		Index, Line            int
-		Rule, Expected, Actual string
-	}
-}
-
 func invoke(folder, mode string, payload request, output any) error {
 	tool := os.Getenv("REVIEW_PRECEDENCE_BIN")
 	if !filepath.IsAbs(tool) {
