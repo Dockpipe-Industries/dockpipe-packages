@@ -77,7 +77,7 @@ func call(name string, args []any) string {
 
 // Compile only the invented functions. Use the unmutated function as an
 // independent executable reference for every reported counterexample.
-func TestMatrix(t *testing.T) {
+func TestCompiledGoWitnesses(t *testing.T) {
 	var fixtures, checks strings.Builder
 	fixtures.WriteString("package main\nfunc address[T any](value T) *T { return &value }\n")
 	controls, mutants, probes := 0, 0, 0
@@ -100,17 +100,29 @@ func TestMatrix(t *testing.T) {
 						}
 						review := reviews[0]
 						probes += review.Probes
-						// With zero inheritance, both eligible boolean layers are true.
-						equivalent := mutation == "order" && inherit && kind == "bool"
-						if mutation == "" || equivalent {
-							if review.Status != "clean" {
-								t.Fatalf("control: %+v\n%s", review, body)
-							}
+						// Both forms of Go documentation must deliver the same facts
+						// to the shared reviewer, including its witness location.
+						order := "choose prefers cli over file and falls back to base."
+						if reverse {
+							order = "choose uses file first, then cli, then base."
+						}
+						zero := "Explicit zero values are preserved."
+						if inherit {
+							zero = "Zero values are ignored."
+						}
+						_, function, _ := strings.Cut(body, "\n")
+						function = strings.NewReplacer("supplied", "cliSet", "loaded", "filePresent").Replace(function)
+						plain, err := ReviewSource("package sample\n// " + order + " " + zero + "\n" + function)
+						if err != nil || len(plain) != 1 || review.Status != plain[0].Status ||
+							!reflect.DeepEqual(review.Findings, plain[0].Findings) {
+							t.Fatalf("Go comment transport mismatch: %v %v %v", err, review, plain)
+						}
+						if review.Status == "clean" {
 							controls++
 							continue
 						}
 						if review.Status != "flagged" || len(review.Findings) != 1 {
-							t.Fatalf("miss: %s %+v\n%s", mutation, review, body)
+							t.Fatalf("unexpected adapter result: %+v", review)
 						}
 						finding := review.Findings[0]
 						name := fmt.Sprintf("variant%d", mutants)
@@ -146,7 +158,7 @@ func TestMatrix(t *testing.T) {
 	t.Logf("clean controls=%d verified mutants=%d probes=%d", controls, mutants, probes)
 }
 
-func TestPolicyPairs(t *testing.T) {
+func TestGoBranchForms(t *testing.T) {
 	bodies := []string{
 		`func pick(primary, secondary *bool, fallback bool) bool {
             if primary == nil || !*primary {

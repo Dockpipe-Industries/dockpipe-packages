@@ -136,45 +136,6 @@ func TestTableUncertainty(t *testing.T) {
 	expect(t, packageLine+opposite+implementation, pointerTests, "abstain")
 }
 
-func TestBroaderDocs(t *testing.T) {
-	keep := []string{
-		"Pick returns local if non-nil, otherwise remote if non-nil, otherwise base.",
-		"Pick returns the first non-nil value in order: local, remote, then base.",
-		"Pick checks `local` before `remote`, falling back to base. An empty string is a valid override.",
-		"Pick resolves the value. local takes precedence over remote. If neither is set, it returns base. Zero values count as set.",
-		"Pick uses base as the fallback. local overrides remote. Empty strings count as set.",
-		"Pick resolves values in descending order of priority: local, remote, base. A zero value is a valid override.",
-	}
-	ignore := []string{
-		"Pick uses local in preference to remote, with base as the default. Empty strings are skipped.",
-		"Pick uses base as the fallback. local overrides remote. An empty string counts as unset.",
-		"Pick checks local before remote, falling back to base. A zero value counts as unset.",
-	}
-	skipEmpty := strings.Replace(implementation, "local != nil", `local != nil && *local != ""`, 1)
-	skipEmpty = strings.Replace(skipEmpty, "remote != nil", `remote != nil && *remote != ""`, 1)
-	for _, doc := range keep {
-		prefix := packageLine + "// " + doc + "\n"
-		expect(t, prefix+implementation, "", "clean")
-		expect(t, prefix+skipEmpty, "", "flagged")
-	}
-	for _, doc := range ignore {
-		prefix := packageLine + "// " + doc + "\n"
-		expect(t, prefix+skipEmpty, "", "clean")
-		expect(t, prefix+implementation, "", "flagged")
-	}
-	for _, doc := range []string{
-		keep[2] + " Except for inherited settings.",
-		strings.Replace(keep[4], "overrides", "never overrides", 1),
-		strings.Replace(keep[4], "local", "Local", 1),
-		strings.Replace(keep[4], "Empty strings count as set", "False counts as unset", 1),
-		keep[3] + " Empty strings are skipped.",
-		"Pick uses base as the fallback. local overrides remote.",
-		"Pick may prefer local over remote.",
-	} {
-		expect(t, packageLine+"// "+doc+"\n"+implementation, "", "abstain")
-	}
-}
-
 func TestTableCombined(t *testing.T) {
 	standalone := strings.Replace(pointerTests, "if got := Pick(tc.local, tc.remote, tc.base); got != tc.want", "got := Pick(tc.local, tc.remote, tc.base)\n            if got != tc.want", 1)
 	order := "// Pick checks local before remote, falling back to base.\n"

@@ -1,0 +1,102 @@
+module Dockpipe.Review;
+
+/// <summary>Exercise the reviewer without a Go parser, compiler or process.</summary>
+public Class PolicyCases {
+    private static Facts Fixture(string doc, List<Assertion> examples) {
+        return Facts("Pick", "local", "remote", "base", "string", true, "", "", doc, "",
+            List<string>.Empty(), examples);
+    }
+
+    private static Result<void,string> CheckDoc(string doc, bool ignore) {
+        var facts = Fixture(doc, List<Assertion>.Empty());
+        var chosen = try Inference.Choose(facts);
+        if (chosen.IgnoreLeft != ignore || chosen.IgnoreRight != ignore || chosen.Reverse)
+            return Result<void,string>.Failure("precedence.documentation_order");
+        var inputs = List<Inputs>.Empty();
+        inputs.Add(Inputs("", true, "backup", true, "default"));
+        var keep = List<Observation>.Empty();
+        keep.Add(Observation(5, ""));
+        var skip = List<Observation>.Empty();
+        skip.Add(Observation(6, "backup"));
+        var first = Probes.Judge(facts, chosen, inputs, keep);
+        var second = Probes.Judge(facts, chosen, inputs, skip);
+        if (ignore && (first.Status != "flagged" || second.Status != "clean"))
+            return Result<void,string>.Failure("precedence.ignore_empty");
+        if (!ignore && (first.Status != "clean" || second.Status != "flagged"))
+            return Result<void,string>.Failure("precedence.keep_empty");
+        return Result<void,string>.Success();
+    }
+
+    private static Result<void,string> DocumentationCases() {
+        try CheckDoc("Pick returns local if non-nil, otherwise remote if non-nil, otherwise base.", false);
+        try CheckDoc("Pick returns the first non-nil value in order: local, remote, then base.", false);
+        try CheckDoc("Pick checks `local` before `remote`, falling back to base. An empty string is a valid override.", false);
+        try CheckDoc("Pick resolves the value. local takes precedence over remote. If neither is set, it returns base. Zero values count as set.", false);
+        try CheckDoc("Pick uses base as the fallback. local overrides remote. Empty strings count as set.", false);
+        try CheckDoc("Pick resolves values in descending order of priority: local, remote, base. A zero value is a valid override.", false);
+        try CheckDoc("Pick uses local in preference to remote, with base as the default. Empty strings are skipped.", true);
+        try CheckDoc("Pick uses base as the fallback. local overrides remote. An empty string counts as unset.", true);
+        try CheckDoc("Pick checks local before remote, falling back to base. A zero value counts as unset.", true);
+
+        var uncertain = List<string>.Empty();
+        string order = "Pick uses base as the fallback. local overrides remote.";
+        uncertain.Add("");
+        uncertain.Add("Pick prefers local over remote and falls back to base.");
+        uncertain.Add("Pick never prefers local over remote.");
+        uncertain.Add("Pick prefers local over remote and falls back to base. Explicit zero values are preserved. Unless the file is empty.");
+        uncertain.Add("Pick prefers local over other and falls back to base. Explicit zero values are preserved.");
+        uncertain.Add(order + " Empty strings count as set. Except for inherited settings.");
+        uncertain.Add("Pick uses base as the fallback. local never overrides remote. Empty strings count as set.");
+        uncertain.Add("Pick uses base as the fallback. Local overrides remote. Empty strings count as set.");
+        uncertain.Add(order + " False counts as unset.");
+        uncertain.Add(order + " Zero values count as set. Empty strings are skipped.");
+        uncertain.Add(order);
+        uncertain.Add("Pick may prefer local over remote.");
+        foreach (string doc in uncertain) {
+            var decision = Inference.Choose(Fixture(doc, List<Assertion>.Empty()));
+            if (!decision.IsFailure)
+                return Result<void,string>.Failure("precedence.unjustified " + doc);
+        }
+        return Result<void,string>.Success();
+    }
+
+    private static Result<void,string> EvidenceCases() {
+        var examples = List<Assertion>.Empty();
+        examples.Add(Assertion(Inputs("", false, "", false, "base"), "base"));
+        examples.Add(Assertion(Inputs("x", true, "", false, "base"), "x"));
+        examples.Add(Assertion(Inputs("", false, "y", true, "base"), "y"));
+        examples.Add(Assertion(Inputs("x", true, "y", true, "base"), "x"));
+        examples.Add(Assertion(Inputs("", true, "", false, "base"), ""));
+        var missing = Inference.Choose(Fixture("", examples));
+        if (!missing.IsFailure)
+            return Result<void,string>.Failure("precedence.unseen_zero");
+        examples.Add(Assertion(Inputs("", false, "", true, "base"), ""));
+        var facts = Fixture("", examples);
+        var policy = try Inference.Choose(facts);
+        var probes = Probes.Plan(facts, policy);
+        if (probes.Count != 6 || policy.Reverse || policy.IgnoreRight)
+            return Result<void,string>.Failure("precedence.extrapolated");
+        var observations = List<Observation>.Empty();
+        observations.Add(Observation(3, "wrong"));
+        var partial = Probes.Judge(facts, policy, probes, observations);
+        if (partial.Status != "abstain" || partial.Findings.Count != 0)
+            return Result<void,string>.Failure("precedence.truncated");
+        for (int i = 1; i < 5; i = i + 1)
+            observations.Add(Observation(4, examples.At(i).Want));
+        observations.Add(Observation(0, ""));
+        var unknown = Probes.Judge(facts, policy, probes, observations);
+        if (unknown.Status != "abstain" || unknown.Findings.Count != 0 || unknown.Probes != 0)
+            return Result<void,string>.Failure("precedence.partial_witness");
+        examples.Add(Assertion(Inputs("x", true, "y", true, "base"), "y"));
+        var conflict = Inference.Choose(Fixture("", examples));
+        if (!conflict.IsFailure)
+            return Result<void,string>.Failure("precedence.conflict");
+        return Result<void,string>.Success();
+    }
+
+    public static Result<void,string> Run() {
+        try DocumentationCases();
+        try EvidenceCases();
+        return MatrixCases.Run();
+    }
+}

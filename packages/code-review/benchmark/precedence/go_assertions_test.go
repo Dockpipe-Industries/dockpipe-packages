@@ -21,43 +21,6 @@ func expect(t *testing.T, source, tests, status string) Review {
 	return reviews[0]
 }
 
-func TestPlainGoDocs(t *testing.T) {
-	controls, defects := 0, 0
-	for _, kind := range []string{"bool", "int", "string"} {
-		for _, pointer := range []bool{true, false} {
-			for _, inherit := range []bool{true, false} {
-				for _, reverse := range []bool{true, false} {
-					order := "choose prefers cli over file and falls back to base."
-					if reverse {
-						order = "choose uses file first, then cli, then base."
-					}
-					zero := "Explicit zero values are preserved."
-					if inherit {
-						zero = "Zero values are ignored."
-					}
-					for _, mutation := range []string{"", "order", "zero", "fallback", "skip", "presence"} {
-						if pointer && mutation == "presence" {
-							continue
-						}
-						_, body, _ := strings.Cut(resolver(kind, pointer, inherit, reverse, mutation), "\n")
-						body = strings.NewReplacer("supplied", "cliSet", "loaded", "filePresent").Replace(body)
-						source := "package config\n// " + order + "\n// " + zero + "\n" + body
-						status := "flagged"
-						if mutation == "" || mutation == "order" && inherit && kind == "bool" {
-							controls++
-							status = "clean"
-						} else {
-							defects++
-						}
-						expect(t, source, "", status)
-					}
-				}
-			}
-		}
-	}
-	t.Logf("unannotated documentation: %d correct, %d faulty", controls, defects)
-}
-
 const implementation = `func Pick(local, remote *string, base string) string {
     if local != nil {
         return *local
@@ -107,11 +70,7 @@ func TestInferFromExamples(t *testing.T) {
 	expect(t, packageLine+fullDoc+exception, suiteText, "flagged")
 }
 
-func TestAmbiguity(t *testing.T) {
-	for _, doc := range []string{"", orderDoc, "// Pick never prefers local over remote.\n",
-		fullDoc + "// Unless the file is empty.\n", strings.Replace(fullDoc, "remote", "other", 1)} {
-		expect(t, packageLine+doc+implementation, "", "abstain")
-	}
+func TestIncompleteGoAssertions(t *testing.T) {
 	for _, tests := range []string{
 		testOpening + fallbackChecks + zeros + "}",
 		testOpening + fallbackChecks + collision + strings.Split(zeros, "    if Pick(nil")[0] + "}",
@@ -171,4 +130,16 @@ func TestNonNilContract(t *testing.T) {
 	expect(t, packageLine+doc+body, "", "clean")
 	expect(t, packageLine+doc+strings.Replace(body, "flag != nil", "flag != nil && *flag", 1), "", "flagged")
 	expect(t, packageLine+body, "", "abstain")
+}
+
+func TestGoBinaryStringIsNotReplacedInTransit(t *testing.T) {
+	body := strings.Replace(implementation, "local != nil", `local != nil && *local != "\xff"`, 1)
+	expect(t, packageLine+fullDoc+body, "", "abstain")
+}
+
+func TestMissingPolicyIsAnError(t *testing.T) {
+	t.Setenv("REVIEW_PRECEDENCE_BIN", "")
+	if _, err := ReviewSource(packageLine + fullDoc + implementation); err == nil {
+		t.Fatal("missing PipeLang executable accepted")
+	}
 }
