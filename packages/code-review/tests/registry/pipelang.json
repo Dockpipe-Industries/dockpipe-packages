@@ -1,0 +1,1 @@
+{"protocol":"pipelang.packages.v1","registry":"pipelang-production","sdk_sha256":"5bb6f94c92d10bc12252411e6ccb0aee71b81407b487487d28b07effad2e0717","dependencies":["PipeLang.Analysis@0.1.0","PipeLang.Learning@0.1.0"],"publishers":[{"name":"PipeLang.Analysis","publisher":"pipelang"},{"name":"PipeLang.Learning","publisher":"pipelang"}]}
