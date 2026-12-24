@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+module PipeLang.Analysis;
+
+import PipeLang.Json;
+
+/// <summary>Versioned, revision-bound language facts. References alone cannot establish callers or tests.</summary>
+public json(snake_case) Record Evidence {
+    public int Version;
+    public string Root;
+    public string Pin;
+    public string Source;
+    public Locations Definition;
+    public Locations References;
+}
