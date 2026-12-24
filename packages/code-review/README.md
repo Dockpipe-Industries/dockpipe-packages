@@ -24,12 +24,19 @@ Existing journal entries from the previous policy cannot satisfy a new run.
 
 Linux catalog CI runs `tests/ci.sh` before the Dockpipe catalog tests.
 It verifies the pinned Linux x64 toolchain archive, uses LLVM 22 and
-builds from the [pinned source libraries](tests/dependencies/README.md).
+builds against PipeLang.Analysis and PipeLang.Learning 0.1.0 from
+[pipelang-packages](https://github.com/Dockpipe-Industries/pipelang-packages/tree/d056d64975e1808c2d16fba0a0fc7fa9d7c7b43c/packages).
+The script pins the producer commit and archive SHA-256. The build
+checks the package descriptors and the compiler validates source hashes.
 Only verified executable paths and digests go into the next step.
-For offline reproduction, set `REVIEW_TOOLCHAIN_ARCHIVE` to the cached
-ZIP, `RUNNER_TEMP` to a scratch directory, `LLVM_ROOT` to LLVM 22 and
-`GITHUB_ENV` to a fresh environment file. Source that file with automatic
-export enabled before running Dockpipe package tests.
+
+For offline reproduction, set `REVIEW_TOOLCHAIN_ARCHIVE` and
+`REVIEW_LIBRARIES_ARCHIVE` to the cached ZIPs from the URLs in
+[the CI setup](tests/ci.sh). Set `RUNNER_TEMP` to a scratch directory,
+`LLVM_ROOT` to LLVM 22 and `GITHUB_ENV` to a fresh environment file.
+Source that file with automatic export enabled before running Dockpipe
+package tests. To update either dependency, verify the producer revision,
+archive and package descriptors together and repeat the offline suite.
 
 For a manual build with external library mounts, follow the steps below.
 

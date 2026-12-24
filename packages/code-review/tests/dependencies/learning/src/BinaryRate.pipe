@@ -1,7 +1,0 @@
-// SPDX-License-Identifier: Apache-2.0
-module PipeLang.Learning;
-
-public Record BinaryRate {
-    public int Positive;
-    public int Total;
-}
