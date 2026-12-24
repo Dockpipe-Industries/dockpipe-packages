@@ -1,0 +1,61 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+
+public Class StackBudget {
+    private static Result<StackReport,string> Batch(string tool, string root, string plan, string pin,
+        string folder, string peer, string packages, CancellationToken token) {
+        string digest = try Runtime.Hash(peer, token);
+        string adapter = packages + "/code-review/tests/adapter-io.sh";
+        string output = try Replay.Invoke(tool, [root, "HEAD~2", "--stack", plan, pin, folder,
+            peer, adapter, packages, digest, "confirmed-included-batch"], token);
+        return StackReportJsonCodec.DecodeOwned(ByteBuffer.FromUtf8(output),
+            new JsonReadLimits { inputBytes = 65536 }, true, token);
+    }
+
+    public static Result<void,string> Run(string packages, string folder, string tool, CancellationToken token) {
+        string root = folder + "/layers";
+        string plan = folder + "/heads";
+        string codex = folder + "/stack-codex";
+        string claude = folder + "/stack-claude";
+        string created = try Host.Execute("mkdir", ["-m", "700", "--", codex, claude], token);
+        string answer = "{\"findings\":[]}";
+        try Host.Write(codex + "/answer", answer, token);
+        try Host.Write(claude + "/answer", answer, token);
+        for (int i = 0; i < 5; i = i + 1)
+            try Host.Write(root + "/extra" + string.FromInt(i), "new file", token);
+        string output = try Replay.Invoke(tool, [root, "HEAD~2", "--stack", plan, "pin"], token);
+        string pin = Format.Fields(output, "\n").At(0);
+        var first = try Batch(tool, root, plan, pin, codex, "codex", packages, token);
+        if (first.Calls != 8 || !first.Partial || first.Layers.At(2).Calls != 4 ||
+            first.Layers.At(2).Coverage.At(5).Status != "truncated")
+            return Result<void,string>.Failure("review.stack_call_limit");
+        var next = try Batch(tool, root, plan, pin, codex, "codex", packages, token);
+        if (next.Calls != 2 || next.Reused != 8 || next.Partial)
+            return Result<void,string>.Failure("review.stack_resume");
+        var repeat = try Batch(tool, root, plan, pin, codex, "codex", packages, token);
+        if (repeat.Calls != 0 || repeat.Reused != 10 || repeat.RunTokens != 0 || repeat.Partial)
+            return Result<void,string>.Failure("review.stack_repeat");
+        var other = try Batch(tool, root, plan, pin, claude, "claude", packages, token);
+        string compared = try Replay.Invoke(tool, ["compare-stacks", pin, codex + "/stack.json",
+            claude + "/stack.json"], token);
+        var pair = try StackComparisonJsonCodec.DecodeOwned(ByteBuffer.FromUtf8(compared),
+            new JsonReadLimits { inputBytes = 65536 }, true, token);
+        if (!pair.Partial || pair.Layers.Count != 3 || !pair.Layers.At(2).Partial || pair.RunTokens != other.RunTokens)
+            return Result<void,string>.Failure("review.stack_pair");
+        var restricted = new Checkpoint();
+        restricted.reviewer.provider = "codex";
+        restricted.tokenLimit = 16383;
+        var data = new Layer();
+        data.contents.Add("unused");
+        data.originals.Add("");
+        var changes = List<Change>.Empty();
+        var change = Change("file", "file", "id", "pending");
+        changes.Add(change);
+        try restricted.Inspect(change, Snapshot(1, root, "base", "base", "head", true, changes), data, token);
+        if (!restricted.incomplete || restricted.calls != 0 || restricted.rows.At(0).Status != "truncated")
+            return Result<void,string>.Failure("review.stack_token_reservation");
+        return Runtime.Print("PASS shared limit, 8+2 calls, 10 reused, partial second opinion and token reservation", token);
+    }
+}

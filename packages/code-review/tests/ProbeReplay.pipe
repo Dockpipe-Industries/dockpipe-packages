@@ -1,0 +1,59 @@
+module Dockpipe.Review;
+
+import PipeLang.Packages;
+
+/// <summary>Bind automated dispatch to the original provider frames and pinned Git context.</summary>
+public Class ProbeReplay {
+    public static Result<void,string> Route(string folder, Preview preview, string digest,
+        Report report, string receipt, CancellationToken token) {
+        var revision = preview.Comparison;
+        var layer = new Layer();
+        var captured = try layer.Capture(revision.Repository, revision.Base, revision.Parent,
+            revision.Head, false, token);
+        if (captured.Pin != preview.Pin || layer.changes.Count != 1)
+            return Result<void,string>.Failure("benchmark.changed_snapshot");
+
+        var stack = new StackPlan();
+        stack.pin = captured.Pin;
+        stack.previews.Add(captured);
+        stack.sources.Add(layer);
+        var context = new ReviewContext();
+        try context.Load(stack, folder + "/context", digest, token);
+        var row = report.Coverage.At(0);
+        int index = context.Index(captured.Pin, row.Path);
+        if (index < 0 || row.Path != layer.changes.At(0).Path ||
+            row.Identity != layer.changes.At(0).Identity)
+            return Result<void,string>.Failure("benchmark.changed_context");
+
+        var frames = try File.ReadBytes(folder + "/medium/stream", 65536, token);
+        var session = new Session();
+        session.provider = "codex";
+        try session.Receive(frames.DecodeUtf8(), 16384, token);
+        var header = Format.Fields(row.Identity, " ");
+        if (header.Count != 5 || header.At(0) != ":000000" || header.At(4) != "A")
+            return Result<void,string>.Failure("benchmark.expected_addition");
+        string source = try Layer.Content(revision.Repository, row.Path, header.At(1), header.At(3), false, token);
+        var material = ContextMaterial(row.Path, "", Format.Fields(source, "\n"),
+            context.excerpts.At(index), context.entries.At(index).Dependency);
+        string scope = try EvidenceIds.Scope(captured.Pin, digest, row.Path, token);
+        var findings = try Citations.Validate(session.answer, "codex", material, source, scope, token);
+        if (session.tokens != report.RunTokens || findings.Count != row.Findings.Count)
+            return Result<void,string>.Failure("benchmark.changed_response");
+
+        string output = "";
+        for (int i = 0; i < findings.Count; i = i + 1) {
+            var actual = findings.At(i);
+            var saved = row.Findings.At(i);
+            if (!Findings.Same(actual, saved) || actual.Provider != saved.Provider ||
+                actual.Fix != saved.Fix || actual.Severity != saved.Severity ||
+                actual.Confidence != saved.Confidence)
+                return Result<void,string>.Failure("benchmark.changed_claim");
+            if (i > 0)
+                output = output + "\n";
+            output = output + receipt + "\t" + string.FromInt(i) + "\t" + ProbeRouter.Select(actual);
+        }
+        if (findings.Count == 0)
+            output = "clean";
+        return Runtime.Print(output, token);
+    }
+}

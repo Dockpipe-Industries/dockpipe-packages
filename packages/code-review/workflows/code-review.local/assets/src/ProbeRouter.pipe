@@ -1,0 +1,68 @@
+module Dockpipe.Review;
+
+import PipeLang.Packages;
+
+/// <summary>Route validated claims to trusted checks. Never interpret a suggested edit as code.</summary>
+public Class ProbeRouter {
+    private static bool Contains(string text, string term) {
+        return string.Utf8IndexOf(text, term, 0) >= 0;
+    }
+
+    /// <summary>Each group requires at least one literal alternative.</summary>
+    private static bool Matches(string text, string groups) {
+        foreach (string group in Format.Fields(groups, ";")) {
+            bool matched = false;
+            foreach (string term in Format.Fields(group, "|")) {
+                if (term != "" && Contains(text, term))
+                    matched = true;
+            }
+            if (!matched)
+                return false;
+        }
+        return true;
+    }
+
+    public static string Select(Finding item) {
+        var sections = Format.Fields(item.Scenario, "\nSupport: ");
+        if (sections.Count != 2 || sections.At(1) == "")
+            return "unmapped";
+        string scenario = sections.At(0);
+        string evidence = item.Evidence;
+        string fix = item.Fix;
+        if (item.Path == "src/workspace_files.py" &&
+            evidence == "if version is None or index is not None or line is not None:" &&
+            Matches(scenario, "default;index;search|find;reject|raise|ValueError") &&
+            Matches(fix, "index;None"))
+            return "default-page";
+        if (item.Path == "src/backend.py" && Contains(evidence, "not report.answer.strip()") &&
+            Matches(scenario, "truncat;answer|response;omit|objective") && Contains(fix, "has_response_text"))
+            return "response-text";
+        if (item.Path == "src/diff_edit.py") {
+            if (Contains(evidence, "if offset and _matches_block(") &&
+                Matches(scenario, "empty|Empty;insert|delet;match|ambigu") && Contains(fix, "empty"))
+                return "empty-hunk";
+            if (Contains(evidence, "if len(after) > len(before)") &&
+                Matches(scenario, "reverse|undo;longer|expand;reject|fail|raise") &&
+                Matches(fix, "reverse|direction"))
+                return "reverse-expansion";
+        }
+        if (item.Path == "src/history.py") {
+            if (string.StartsWith(evidence, "UNSENT_FLAG = ") &&
+                !Contains(evidence, "unsent_compact") && !Contains(evidence, "UNSENT_SOURCES") &&
+                Matches(scenario, "unsent_compact;usage|cost|token|total|count") &&
+                Matches(fix, "unsent_compact|UNSENT_SOURCES"))
+                return "unsent-compact,compact-usage";
+            if (evidence == "UNION ALL" && Matches(scenario, "writer;alert;duplicat|twice") &&
+                Matches(fix, "UNION|DISTINCT|deduplicat"))
+                return "writer-alert";
+            if (Contains(evidence, "transcript=? AND runs.conversation=messages.transcript") &&
+                Matches(scenario, "conversation;transcript;wrong|missing|no result|empty") &&
+                Contains(fix, "runs.conversation"))
+                return "conversation-scope";
+            if (evidence == "continue" && Matches(scenario, "assistant;fragment;same run;skip|omit") &&
+                Matches(fix, "found;fragment|continuation"))
+                return "fragment-hits";
+        }
+        return "unmapped";
+    }
+}

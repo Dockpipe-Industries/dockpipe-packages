@@ -1,0 +1,113 @@
+module Dockpipe.Review;
+
+import PipeLang.Packages;
+
+public Record ReviewWindow {
+    public int First;
+    public int Anchor;
+    public string Previous;
+    public List<string> Lines;
+    public bool Partial;
+}
+
+/// <summary>Rank novel source lines, then expand around one anchor under a fixed budget.</summary>
+public Class WindowPlanner {
+    private static bool Eligible(string line) {
+        if (string.Utf8Length(line) < 4 || string.Utf8Length(line) > 512)
+            return false;
+        return !string.StartsWith(line, "#") && !string.StartsWith(line, "//") &&
+            !string.StartsWith(line, "*") && !string.StartsWith(line, "/*") &&
+            !string.StartsWith(line, "import ") && !string.StartsWith(line, "package ");
+    }
+
+    private static int End(string text, int offset) {
+        int end = string.Utf8IndexOf(text, "\n", offset);
+        if (end < 0)
+            return string.Utf8Length(text);
+        return end;
+    }
+
+    /// <summary>Read a bounded set of whole lines without materializing the entire file.</summary>
+    private static List<string> Around(string text, int anchor, int radius) {
+        var lines = List<string>.Empty();
+        int offset = 0;
+        int length = string.Utf8Length(text);
+        for (int row = 0; row <= anchor + radius && offset < length; row = row + 1) {
+            int end = End(text, offset);
+            if (row >= anchor - radius)
+                lines.Add(string.Utf8Slice(text, offset, end - offset));
+            offset = end + 1;
+        }
+        return lines;
+    }
+
+    /// <summary>Require new content. Resolve ties by file order and preserve absolute line IDs.</summary>
+    public static Result<ReviewWindow,string> Select(string original,
+        string current,
+        CancellationToken token) {
+        int best = -1;
+        int highest = -2000;
+        int offset = 0;
+        int total = 0;
+        int length = string.Utf8Length(current);
+        while (offset < length) {
+            if (token.IsCancellationRequested)
+                return Result<ReviewWindow,string>.Cancelled("review.cancelled");
+            int end = End(current, offset);
+            if (end - offset <= 512) {
+                string line = Citations.Trim(string.Utf8Slice(current, offset, end - offset));
+                if (Eligible(line)) {
+                    int score = WindowWeights.Score(line);
+                    if (score > highest && (original == "" || string.Utf8IndexOf(original, line, 0) < 0)) {
+                        highest = score;
+                        best = total;
+                    }
+                }
+            }
+            total = total + 1;
+            offset = end + 1;
+        }
+        if (best < 0)
+            return Result<ReviewWindow,string>.Failure("review.no_new_anchor");
+
+        var lines = Around(current, best, 30);
+        int baseLine = best - 30;
+        if (baseLine < 0)
+            baseLine = 0;
+        int first = best - baseLine;
+        int last = first;
+        int remaining = 3328 - string.Utf8Length(lines.At(first)) - 1;
+        for (int radius = 1; radius <= 30; radius = radius + 1) {
+            if (first > 0) {
+                int size = string.Utf8Length(lines.At(first - 1)) + 1;
+                if (size <= remaining) {
+                    first = first - 1;
+                    remaining = remaining - size;
+                }
+            }
+            if (last + 1 < lines.Count) {
+                int size = string.Utf8Length(lines.At(last + 1)) + 1;
+                if (size <= remaining) {
+                    last = last + 1;
+                    remaining = remaining - size;
+                }
+            }
+        }
+        var selection = List<string>.Empty();
+        for (int row = first; row <= last; row = row + 1)
+            selection.Add(lines.At(row));
+
+        string prior = original;
+        bool partial = baseLine + first > 0 || baseLine + last + 1 < total;
+        if (string.Utf8Length(original) > 1536) {
+            partial = true;
+            prior = "";
+            foreach (string line in Around(original, best, 10)) {
+                if (string.Utf8Length(prior) + string.Utf8Length(line) + 1 > 1536)
+                    break;
+                prior = prior + line + "\n";
+            }
+        }
+        return Result<ReviewWindow,string>.Success(ReviewWindow(baseLine + first + 1, best + 1, prior, selection, partial));
+    }
+}

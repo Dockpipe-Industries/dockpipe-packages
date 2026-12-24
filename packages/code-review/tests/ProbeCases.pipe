@@ -1,0 +1,42 @@
+module Dockpipe.Review;
+
+public Class ProbeCases {
+    private static string Route(string path, string evidence, string claim, string fix) {
+        string scenario = claim + "\nSupport: src/history.py:1 unsent_compact usage duplicate writer alerts";
+        return ProbeRouter.Select(Finding(path, 1, "medium", 90, scenario, evidence, fix, "codex"));
+    }
+
+    public static Result<void,string> Run() {
+        string path = "src/history.py";
+        string usage = "unsent_compact is counted in usage";
+        string evidence = "UNSENT_FLAG = old";
+        string fix = "Include unsent_compact.";
+        if (Route(path, evidence, usage, fix) != "unsent-compact,compact-usage" ||
+            Route(path, evidence, "unrelated", fix) != "unmapped" ||
+            Route(path, evidence, usage, "change something else") != "unmapped" ||
+            Route(path, "UNSENT_FLAG = UNSENT_SOURCES", usage, fix) != "unmapped" ||
+            Route("other.py", evidence, usage, fix) != "unmapped" ||
+            Route(path, "UNION ALL", "writer creates duplicate alerts", "Use UNION") != "writer-alert" ||
+            Route(path, "UNION ALL", "writer creates duplicate alerts", "../probe") != "unmapped")
+            return Result<void,string>.Failure("review.probe_scope");
+        if (Route("src/workspace_files.py", "if version is None or index is not None or line is not None:",
+                "default index rejects search", "index=None") != "default-page" ||
+            Route("src/backend.py", "not report.answer.strip()", "truncated answer with omitted objective",
+                "check has_response_text") != "response-text" ||
+            Route("src/diff_edit.py", "if offset and _matches_block(source, start, expected)",
+                "empty insertion matches twice", "guard empty cases") != "empty-hunk" ||
+            Route("src/diff_edit.py", "if len(after) > len(before)",
+                "undo fails for longer replacements", "check direction") != "reverse-expansion" ||
+            Route(path, "transcript=? AND runs.conversation=messages.transcript",
+                "wrong conversation transcript", "filter runs.conversation") != "conversation-scope" ||
+            Route(path, "continue", "skips assistant fragments from same run",
+                "clear found on next fragment") != "fragment-hits")
+            return Result<void,string>.Failure("review.probe_selection");
+
+        if (Route(path, "continue", "skips unrelated matches", "clear found on next fragment") != "unmapped" ||
+            Route(path, evidence, "other\nSupport: " + usage, fix) != "unmapped" ||
+            Route(path, "UNION ALL", "writer creates duplicate alerts", "use unsent_compact") != "unmapped")
+            return Result<void,string>.Failure("review.probe_ambiguity");
+        return Result<void,string>.Success();
+    }
+}

@@ -1,0 +1,53 @@
+module Dockpipe.Review;
+
+import PipeLang.Native;
+import PipeLang.Processes;
+import PipeLang.Packages;
+
+public Class Runtime {
+    /// <summary>Use the system Git with bounded output and a ten second deadline.</summary>
+    public static Result<string,string> Git(string repository,
+        Array<string> arguments,
+        CancellationToken token) {
+        var result = Process.Run("/usr/bin/git", arguments, repository, 10000, 1048576, 4096, token);
+        if (result.outcome == ProcessOutcome.Cancelled)
+            return Result<string,string>.Cancelled("review.cancelled");
+        if (result.outcome != ProcessOutcome.Exited || result.exitCode != 0 ||
+            result.cleanupError != 0 || result.stdoutTruncated)
+            return Result<string,string>.Failure("review.git_failed_or_truncated");
+        return Result<string,string>.Success(result.stdout.DecodeUtf8());
+    }
+
+    public static Result<void,string> Print(string message, CancellationToken token) {
+        var printed = Native.Call("write_stdout", NativePacket(0, ByteBuffer.FromUtf8(message + "\n")), 0, token);
+        if (printed.IsCancelled)
+            return Result<void,string>.Cancelled("review.cancelled");
+        if (!printed.IsSuccess)
+            return Result<void,string>.Failure("review.write");
+        return Result<void,string>.Success();
+    }
+
+    public static Result<string,string> Hash(string value, CancellationToken token) {
+        var empty = ByteBuffer.Empty();
+        var opened = Native.Call("digest_begin", NativePacket(0, empty), 0, token);
+        if (opened.IsCancelled)
+            return Result<string,string>.Cancelled("review.cancelled");
+        if (opened.IsFailure)
+            return Result<string,string>.Failure("review.digest");
+        int handle = opened.Value.scalar;
+        var updated = Native.Call("digest_update", NativePacket(handle, ByteBuffer.FromUtf8(value)), 0, token);
+        var final = Native.Call("digest_finish", NativePacket(handle, empty), 32, CancellationToken.None);
+        if (updated.IsCancelled)
+            return Result<string,string>.Cancelled("review.cancelled");
+        if (updated.IsFailure || final.IsFailure || final.Value.bytes.Length != 32)
+            return Result<string,string>.Failure("review.digest");
+        string alphabet = "0123456789abcdef";
+        string hex = "";
+        foreach (uint32 octet in final.Value.bytes) {
+            int digit = int.FromUInt32(octet);
+            hex = hex + string.Utf8Slice(alphabet, digit / 16, 1) + string.Utf8Slice(alphabet, digit % 16, 1);
+        }
+        return Result<string,string>.Success(hex);
+    }
+
+}

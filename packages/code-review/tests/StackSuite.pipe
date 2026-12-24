@@ -1,0 +1,17 @@
+module Dockpipe.Review;
+
+public Class StackSuite {
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count == 3 && args.At(0) == "turns") {
+            try ReviewTurns.Run(args.At(1), args.At(2), "codex", token);
+            try ReviewTurns.Run(args.At(1), args.At(2), "claude", token);
+            return Opinions.Compare("pin", args.At(2) + "/review-codex/report",
+                args.At(2) + "/review-claude/report", token);
+        }
+        if (args.Count == 4 && args.At(0) == "stack-budget")
+            return StackBudget.Run(args.At(1), args.At(2), args.At(3), token);
+        if (args.Count == 4 && args.At(0) == "stack")
+            return StackCases.Run(args.At(1), args.At(2), args.At(3), token);
+        return Result<void,string>.Failure("review.invalid_suite");
+    }
+}

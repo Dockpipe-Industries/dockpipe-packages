@@ -1,0 +1,217 @@
+module Dockpipe.Review;
+
+import PipeLang.Packages;
+
+/// <summary>Extract small, side-effect-free guard shapes for the offline classifier.</summary>
+public Class LearnedReview {
+    private static bool Contains(string text, string value) {
+        return string.Utf8IndexOf(text, value, 0) >= 0;
+    }
+
+    private static bool Identifier(string text) {
+        int size = string.Utf8Length(text);
+        if (size == 0 || size > 80)
+            return false;
+        for (int i = 0; i < size; i = i + 1) {
+            int c = string.ByteAtOr(text, i, 0);
+            if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 ||
+                (i > 0 && c >= 48 && c <= 57)))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool Integer(string text) {
+        int size = string.Utf8Length(text);
+        if (size == 0 || size > 8 || (size > 1 && string.ByteAtOr(text, 0, 0) == 48))
+            return false;
+        for (int i = 0; i < size; i = i + 1) {
+            int c = string.ByteAtOr(text, i, 0);
+            if (c < 48 || c > 57)
+                return false;
+        }
+        return true;
+    }
+
+    private static string WithoutEnd(string text, string suffix) {
+        int length = string.Utf8Length(text) - string.Utf8Length(suffix);
+        if (length <= 0 || string.Utf8IndexOf(text, suffix, 0) != length)
+            return "";
+        return string.Utf8Slice(text, 0, length);
+    }
+
+    private static string Expression(string line) {
+        string body = WithoutEnd(line, "{");
+        if (body == "")
+            body = WithoutEnd(line, ":");
+        body = Citations.Trim(body);
+        if (!string.StartsWith(body, "if ") && !string.StartsWith(body, "while "))
+            return "";
+        int start = string.Utf8IndexOf(body, " ", 0) + 1;
+        string test = Citations.Trim(string.Utf8Slice(body, start, string.Utf8Length(body) - start));
+        int size = string.Utf8Length(test);
+        if (size > 2 && string.StartsWith(test, "(") && string.ByteAtOr(test, size - 1, 0) == 41)
+            return string.Utf8Slice(test, 1, size - 2);
+        return test;
+    }
+
+    private static string Collection(string bound) {
+        if (string.StartsWith(bound, "len(") && string.Utf8Length(bound) > 5) {
+            string rest = string.Utf8Slice(bound, 4, string.Utf8Length(bound) - 4);
+            return WithoutEnd(rest, ")");
+        }
+        foreach (string suffix in Format.Fields(".length .length() .size() .Count .Length", " ")) {
+            string name = WithoutEnd(bound, suffix);
+            if (name != "")
+                return name;
+        }
+        return "";
+    }
+
+    private static bool IsComparison(string operation) {
+        return operation == "==" || operation == "!=" || operation == "<" ||
+            operation == "<=" || operation == ">" || operation == ">=";
+    }
+
+    /// <summary>Compare canonical unsigned decimals without conversion or overflow.</summary>
+    private static bool Greater(string left, string right) {
+        int length = string.Utf8Length(left);
+        if (length != string.Utf8Length(right))
+            return length > string.Utf8Length(right);
+        for (int i = 0; i < length; i = i + 1) {
+            int a = string.ByteAtOr(left, i, 0);
+            int b = string.ByteAtOr(right, i, 0);
+            if (a != b)
+                return a > b;
+        }
+        return false;
+    }
+
+    private static bool Paired(List<string> words) {
+        if (words.Count != 7 || !Identifier(words.At(0)) || words.At(0) != words.At(4))
+            return false;
+        string join = words.At(3);
+        if (join != "&&" && join != "||" && join != "and" && join != "or")
+            return false;
+        return IsComparison(words.At(1)) && IsComparison(words.At(5)) &&
+            Integer(words.At(2)) && Integer(words.At(6));
+    }
+
+    private static bool Reads(string line, string name, string index) {
+        if (!string.StartsWith(line, "return "))
+            return false;
+        string value = string.Utf8Slice(line, 7, string.Utf8Length(line) - 7);
+        string stripped = WithoutEnd(value, ";");
+        if (stripped != "")
+            value = stripped;
+        return value == name + "[" + index + "]" || value == name + ".get(" + index + ")" ||
+            value == name + ".at(" + index + ")" || value == name + ".charAt(" + index + ")";
+    }
+
+    private static bool Exit(string line) {
+        return line == "return" || line == "return;" || string.StartsWith(line, "return ") ||
+            string.StartsWith(line, "throw ") || string.StartsWith(line, "raise ");
+    }
+
+    private static int NextGuard(string text, int offset) {
+        int branch = string.Utf8IndexOf(text, "if ", offset);
+        int loop = string.Utf8IndexOf(text, "while ", offset);
+        if (branch < 0 || (loop >= 0 && loop < branch))
+            return loop;
+        return branch;
+    }
+
+    private static int End(string text, int offset) {
+        int end = string.Utf8IndexOf(text, "\n", offset);
+        if (end < 0)
+            return string.Utf8Length(text);
+        return end;
+    }
+
+    private static string At(string text, int start) {
+        if (start >= string.Utf8Length(text))
+            return "";
+        int size = End(text, start) - start;
+        if (size > 240)
+            return "";
+        return string.Utf8Slice(text, start, size);
+    }
+
+    /// <summary>Report at most eight novel guard findings, retaining the exact source anchor.
+    /// The model score estimates failure on generated domains, not real-world precision.</summary>
+    public static Result<List<Finding>,string> Inspect(string path,
+        string original,
+        string current,
+        List<Finding> findings,
+        CancellationToken token) {
+        int offset = 0;
+        int number = 0;
+        int length = string.Utf8Length(current);
+        while (offset < length && findings.Count < 8) {
+            if (token.IsCancellationRequested)
+                return Result<List<Finding>,string>.Cancelled("review.cancelled");
+            int guard = NextGuard(current, offset);
+            if (guard < 0)
+                break;
+            int end = End(current, offset);
+            while (end < guard) {
+                offset = end + 1;
+                end = End(current, offset);
+                number = number + 1;
+            }
+            string raw = At(current, offset);
+            offset = end + 1;
+            number = number + 1;
+            string line = Citations.Trim(raw);
+            string condition = Expression(line);
+            if (condition == "")
+                continue;
+            var words = Format.Fields(condition, " ");
+            int score = 0;
+            string scenario = "";
+            string remedy = "";
+            string witness = raw;
+            if (Paired(words)) {
+                bool conjunction = words.At(3) == "&&" || words.At(3) == "and";
+                string first = words.At(1);
+                string second = words.At(5);
+                if (Greater(words.At(2), words.At(6))) {
+                    first = words.At(5);
+                    second = words.At(1);
+                }
+                score = try GuardModel.ConditionScore(first, second, conjunction,
+                    words.At(2) == words.At(6));
+                scenario = "For a stable integer input, this condition always returns the same result.";
+                remedy = "Check the operands and whether both comparisons should be required.";
+            } else if (words.Count == 3 && Identifier(words.At(0)) && offset < length) {
+                string operation = words.At(1);
+                if (operation != "<" && operation != "<=" && operation != ">" && operation != ">=")
+                    continue;
+                string name = Collection(words.At(2));
+                if (!Identifier(name))
+                    continue;
+                string next = Citations.Trim(At(current, offset));
+                bool exits = false;
+                int read = offset;
+                if (!Reads(next, name, words.At(0))) {
+                    if (!Exit(next) || !string.StartsWith(line, "if "))
+                        continue;
+                    read = End(current, offset) + 1;
+                    if (Citations.Trim(At(current, read)) == "}")
+                        read = End(current, read) + 1;
+                    if (!Reads(Citations.Trim(At(current, read)), name, words.At(0)))
+                        continue;
+                    exits = true;
+                }
+                witness = witness + "\n" + string.Utf8Slice(current, offset, End(current, read) - offset);
+                score = try GuardModel.IndexScore(GuardModel.Edge(operation, exits));
+                scenario = "This guard can admit an index outside the collection for the following read.";
+                remedy = "Require the read index to be strictly below the collection length.";
+            }
+            if (score >= 9000 && !Contains(original, witness))
+                findings.Add(Finding(path, number, "medium", score / 100,
+                    scenario, line, remedy, "local-learning"));
+        }
+        return Result<List<Finding>,string>.Success(findings);
+    }
+}

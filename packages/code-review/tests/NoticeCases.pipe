@@ -1,0 +1,63 @@
+module Dockpipe.Review;
+
+public Class NoticeCases {
+    public static Result<void,string> Run(CancellationToken token) {
+        string start = "{\"type\":\"thread\",\"thread\":\"fixture\"}\n";
+        string skills = "{\"type\":\"tool\",\"text\":\"Skills changed · Reopen Skills to refresh\"}\n";
+        string warning = "{\"type\":\"tool\",\"text\":\"Codex configuration warning · Check local settings\"}\n";
+        string exhausted = "{\"type\":\"tool\",\"text\":\"Too many failed attempts\"}\n";
+        string answer = "{\"type\":\"delta\",\"text\":\"answer\"}\n";
+        string usage = "{\"type\":\"usage\",\"run_tokens\":9}\n";
+        string success = "{\"type\":\"done\",\"status\":\"success\"}\n";
+        string failure = "{\"type\":\"done\",\"status\":\"failure\"}\n";
+        string cancelled = "{\"type\":\"done\",\"status\":\"cancelled\"}\n";
+
+        var refreshed = new Session();
+        refreshed.provider = "codex";
+        try refreshed.Receive(start + skills + answer + usage + success, 10, token);
+        if (refreshed.configurationWarning || refreshed.answer != "answer" || refreshed.tokens != 9)
+            return Result<void,string>.Failure("review.refresh_changed_result");
+
+        var warned = new Session();
+        warned.provider = "codex";
+        try warned.Receive(start + warning + skills + answer + usage + success, 10, token);
+        if (!warned.configurationWarning)
+            return Result<void,string>.Failure("review.warning_lost");
+
+        var other = new Session();
+        other.provider = "claude";
+        var wrongProvider = other.Receive(start + skills + answer + usage + success, 10, token);
+        if (!wrongProvider.IsFailure || wrongProvider.Error != "review.unexpected_notice")
+            return Result<void,string>.Failure("review.foreign_notice");
+
+        var failed = new Session();
+        failed.provider = "codex";
+        var terminal = failed.Receive(start + exhausted + failure, 10, token);
+        if (!terminal.IsFailure || terminal.Error != "review.provider_attempts_exhausted")
+            return Result<void,string>.Failure("review.provider_failure_lost");
+
+        var inconsistent = new Session();
+        inconsistent.provider = "codex";
+        var conflict = inconsistent.Receive(start + exhausted + answer + usage + success, 10, token);
+        var interrupted = new Session();
+        interrupted.provider = "codex";
+        var missing = interrupted.Receive(start + exhausted, 10, token);
+        var stopped = new Session();
+        stopped.provider = "codex";
+        var stop = stopped.Receive(start + exhausted + cancelled, 10, token);
+        if (!conflict.IsFailure || !missing.IsFailure || missing.Error != "review.unknown" || !stop.IsCancelled)
+            return Result<void,string>.Failure("review.exhausted_turn_accepted");
+
+        var unknown = new Session();
+        unknown.provider = "codex";
+        string lookalike = "{\"type\":\"tool\",\"text\":\"Skills changed · Reopen Skills to refresh now\"}\n";
+        var tool = unknown.Receive(start + lookalike + success, 10, token);
+        var malformed = new Session();
+        malformed.provider = "codex";
+        string extra = "{\"type\":\"tool\",\"text\":\"Skills changed · Reopen Skills to refresh\",\"run_tokens\":2}\n";
+        var invalid = malformed.Receive(start + extra + success, 10, token);
+        if (!tool.IsFailure || tool.Error != "review.unsupported_event" || !invalid.IsFailure)
+            return Result<void,string>.Failure("review.unrecognized_tool_accepted");
+        return Runtime.Print("PASS Codex skills refresh, configuration warning and failed turn boundaries", token);
+    }
+}

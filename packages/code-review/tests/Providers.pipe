@@ -1,0 +1,50 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+import PipeLang.Processes;
+
+public Class Providers {
+    private static Result<void,string> Exercise(string packages,
+        string root,
+        string resolver,
+        string peer,
+        CancellationToken token) {
+        string folder = root + "/" + peer;
+        var request = Start(1, "start", "Classify issue: build failed", true, folder + "/state", null, null);
+        var bytes = try StartJsonCodec.EncodeOwned(request, 4096, false, token);
+        string file = folder + ".request";
+        try Host.Write(file, bytes.DecodeUtf8() + "\n", token);
+        string program = packages + "/code-review/tests/adapter-io.sh";
+        var process = Process.Run(program, [packages, resolver, peer, folder, file], root, 120000, 65536, 4096, token);
+        if (process.outcome == ProcessOutcome.Cancelled)
+            return Result<void,string>.Cancelled("review.cancelled");
+        if (process.outcome != ProcessOutcome.Exited || process.exitCode != 0 || process.stdoutTruncated ||
+            process.cleanupError != 0)
+            return Result<void,string>.Failure("review.adapter_fixture " + peer);
+        var session = new Session();
+        session.provider = peer;
+        try session.Receive(process.stdout.DecodeUtf8(), 100, token);
+        if (session.answer != "build" || session.tokens <= 0)
+            return Result<void,string>.Failure("review.bad_response " + peer);
+        return Runtime.Print("PASS offline Agents resolver " + peer, token);
+    }
+
+    public static Result<void,string> Run(string packages, string folder, CancellationToken token) {
+        var catalog = List<string>.Empty();
+        catalog.Add("source/git");
+        catalog.Add("model/claude");
+        catalog.Add("model/codex");
+        catalog.Add("ci/first");
+        catalog.Add("ci/second");
+        var single = Selection("git", "", "first", "", "claude", "");
+        var pair = Selection("git", "", "second", "", "codex", "claude");
+        var missing = Selection("git", "", "", "", "unavailable", "");
+        if (Session.Plan(single, catalog, false) != "disabled" || Session.Plan(single, catalog, true) != "single" ||
+            Session.Plan(pair, catalog, true) != "pair" || Session.Plan(missing, catalog, true) != "unavailable")
+            return Result<void,string>.Failure("review.routing");
+        try Exercise(packages, folder, "claude-cli", "claude", token);
+        try Exercise(packages, folder, "codex-app-server", "codex", token);
+        return Result<void,string>.Success();
+    }
+}

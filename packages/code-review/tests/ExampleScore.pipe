@@ -1,0 +1,72 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+
+/// <summary>Score the location only after binding a validated provider receipt to its fixture.</summary>
+public Class ExampleScore {
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count == 3 && args.At(0) == "behavior")
+            return Runtime.Print(Verification.Behavior(args.At(1), args.At(2)), token);
+        bool verify = args.Count == 8 && args.At(1) == "verify";
+        if (!verify && args.Count != 2)
+            return Result<void,string>.Failure("benchmark.expected_case_and_line_or_control");
+        string folder = args.At(0);
+        string expected = args.At(1);
+        var limits = new JsonReadLimits { inputBytes = 1048576 };
+        var previewBytes = try File.ReadBytes(folder + "/preview.json", 1048576, token);
+        var preview = try PreviewJsonCodec.DecodeOwned(previewBytes, limits, true, token);
+        var reportBytes = try File.ReadBytes(folder + "/medium/report.json", 1048576, token);
+        var report = try ReportJsonCodec.DecodeOwned(reportBytes, limits, true, token);
+        var plan = try File.ReadBytes(folder + "/context", 65536, token);
+        string digest = try Runtime.Hash(plan.DecodeUtf8(), token);
+        string prefix = "agents-v1-codex-";
+        string suffix = "-effort-medium-schema-v2-context-v3-" + digest;
+        int offset = string.Utf8Length(prefix) + 64;
+        if (preview.Comparison.Changes.Count != 1 || report.Version != 1 ||
+            report.Pin != preview.Pin || report.Context != preview.Pin ||
+            report.Repository != preview.Comparison.Repository || report.Parent != preview.Comparison.Parent ||
+            !string.StartsWith(report.Policy, prefix) || string.Utf8Length(report.Policy) != offset + string.Utf8Length(suffix) ||
+            string.Utf8IndexOf(report.Policy, suffix, offset) != offset ||
+            report.Calls != 1 || report.Reused != 0 || report.RunTokens < 1 || report.RunTokens > 16384 ||
+            report.Coverage.Count != 1)
+            return Result<void,string>.Failure("benchmark.unbound_receipt");
+        var row = report.Coverage.At(0);
+        var change = preview.Comparison.Changes.At(0);
+        if (row.Path != change.Path || row.Identity != change.Identity)
+            return Result<void,string>.Failure("benchmark.unbound_target");
+        if (report.Partial || row.Status != "reviewed")
+            return Runtime.Print("incomplete", token);
+        string source = try Runtime.Git(report.Repository, ["cat-file", "blob",
+            preview.Comparison.Head + ":" + row.Path], token);
+        string outcome = "miss";
+        if (expected == "control") {
+            outcome = "clean";
+            if (row.Findings.Count != 0)
+                outcome = "flagged-control";
+        }
+        foreach (Finding finding in row.Findings) {
+            if (finding.Provider != "codex" || !Findings.Valid(finding, row.Path, source))
+                return Result<void,string>.Failure("benchmark.invalid_finding");
+            if (string.FromInt(finding.Line) == expected)
+                outcome = "exact-line";
+        }
+        if (!verify && expected == "route") {
+            string hash = try Runtime.Hash(reportBytes.DecodeUtf8(), token);
+            return ProbeReplay.Route(folder, preview, digest, report, hash, token);
+        }
+        if (verify) {
+            string receipt = try Runtime.Hash(reportBytes.DecodeUtf8(), token);
+            if (receipt != args.At(2))
+                return Result<void,string>.Failure("benchmark.changed_receipt");
+            for (int index = 0; index < row.Findings.Count; index = index + 1) {
+                if (string.FromInt(index) == args.At(3)) {
+                    string decision = Verification.Decide(args.At(4), args.At(5), args.At(6), args.At(7));
+                    return Runtime.Print(decision, token);
+                }
+            }
+            return Result<void,string>.Failure("benchmark.unknown_finding");
+        }
+        return Runtime.Print(outcome, token);
+    }
+}

@@ -1,0 +1,22 @@
+module Dockpipe.Review;
+
+/// <summary>IDs are exact, case-sensitive keys within one pinned context and target.</summary>
+public Class EvidenceIds {
+    public static Result<string,string> Scope(string pin, string digest, string path, CancellationToken token) {
+        string hash = try Runtime.Hash("citations-v3:" + pin + ":" + digest + ":" + path, token);
+        return Result<string,string>.Success(string.Utf8Slice(hash, 0, 24));
+    }
+
+    public static string Key(int source, int line) {
+        if (source == 0)
+            return "T" + string.FromInt(line);
+        return "E" + string.FromInt(source) + "." + string.FromInt(line);
+    }
+
+    public static string Render(int source, int first, List<string> lines) {
+        string result = "";
+        for (int i = 0; i < lines.Count; i = i + 1)
+            result = result + Key(source, first + i) + "|" + lines.At(i) + "\n";
+        return result;
+    }
+}

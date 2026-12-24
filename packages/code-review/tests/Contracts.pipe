@@ -1,0 +1,66 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Analysis;
+import PipeLang.Packages;
+
+public Class Contracts {
+    private static Result<string,string> Frame(string kind, string status, int usage, CancellationToken token) {
+        var frame = Event(kind, "fixture", "answer", status, usage);
+        var encoded = try EventJsonCodec.EncodeOwned(frame, 4096, false, token);
+        return Result<string,string>.Success(encoded.DecodeUtf8() + "\n");
+    }
+
+    public static Result<void,string> Run(CancellationToken token) {
+        string failure = "assertion:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        if (Verification.Decide("reproducer", failure, "pass", failure) != "reproduced" ||
+            Verification.Decide("reproducer", "pass", "pass", "pass") != "contradicted" ||
+            Verification.Decide("guard", "pass", failure, "pass") != "regression" ||
+            Verification.Decide("guard", "pass", "pass", "pass") != "unverified" ||
+            Verification.Decide("guard", failure, "pass", failure) != "unverified" ||
+            Verification.Decide("reproducer", failure, "pass", "pass") != "unverified" ||
+            Verification.Decide("reproducer", "error", "pass", "error") != "unverified" ||
+            Verification.Decide("reproducer", "assertion:bad", "pass", "assertion:bad") != "unverified" ||
+            Verification.Decide("reproducer", "pass", "timeout", "pass") != "unverified")
+            return Result<void,string>.Failure("review.unreliable_verification");
+
+        var disconnected = new Session();
+        var blocked = new Session();
+        var cancelled = new Session();
+        var attempted = new Session();
+        var limited = new Session();
+        string started = try Frame("thread", "", 0, token);
+        var unknown = disconnected.Receive(started, 1, token);
+        var interactive = blocked.Receive(started + try Frame("approval", "", 0, token), 1, token);
+        var tool = attempted.Receive(started + try Frame("tool", "", 0, token), 1, token);
+        if (!tool.IsFailure || attempted.configurationWarning)
+            return Result<void,string>.Failure("review.tool_allowed");
+        var stop = cancelled.Receive(started + try Frame("done", "cancelled", 0, token), 1, token);
+        var exhausted = limited.Receive(started + try Frame("usage", "", 2, token), 1, token);
+        if (!unknown.IsFailure || !interactive.IsFailure || !stop.IsCancelled || !exhausted.IsFailure)
+            return Result<void,string>.Failure("review.expected_stop");
+        var findings = Findings.Inspect("file", "return 1 / 0", "return 1 / 0\nreturn 1 / 0\nreturn 1 / 0");
+        var first = findings.At(0);
+        if (findings.Count != 2 || first.Line != 2 || Findings.Same(first, findings.At(1)) ||
+            !Findings.Same(first, first) || Findings.Valid(first, "other", "return 1 / 0") ||
+            Findings.Valid(first, "file", "return 1 / 0") || Findings.Valid(first, "file", "first\nwrong"))
+            return Result<void,string>.Failure("review.anchors");
+        var changes = List<Change>.Empty();
+        changes.Add(Change("file", "file", "digest", "pending"));
+        var preview = Preview("pin", Snapshot(1, "root", "a", "a", "b", false, changes));
+        var locations = List<Location>.Empty();
+        locations.Add(Location(4, "file", 1));
+        var complete = Locations(locations, false);
+        var partial = Locations(locations, true);
+        var valid = try Intelligence.Resolve(Evidence(1, "root", "pin", "file", complete, complete), preview, token);
+        var stale = try Intelligence.Resolve(Evidence(1, "root", "other", "file", complete, complete), preview, token);
+        var limitedFacts = try Intelligence.Resolve(Evidence(1, "root", "pin", "file", complete, partial), preview, token);
+        if (valid.Status != "definitions-and-references" || valid.Items.Count != 1 ||
+            stale.Status != "stale" || limitedFacts.Status != "partial")
+            return Result<void,string>.Failure("review.invalid_context");
+        if (Tracking.Next("open", false, false) != "fixed" || Tracking.Next("fixed", true, false) != "recurring" ||
+            Tracking.Next("open", true, true) != "dismissed")
+            return Result<void,string>.Failure("review.history");
+        return Runtime.Print("PASS unknown, denied tools, cancellation, budget, anchors and shared evidence freshness", token);
+    }
+}

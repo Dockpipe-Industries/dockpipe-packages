@@ -1,0 +1,21 @@
+module Dockpipe.Review;
+
+public Class Suite {
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count == 2 && args.At(0) == "context")
+            return ContextCases.Run(args.At(1), token);
+        if (args.Count == 6 && args.At(0) == "replay")
+            return Replay.Run(args, token);
+        if (args.Count == 4 && args.At(0) == "check") {
+            try Score.KnownAnswer(token);
+            try Contracts.Run(token);
+            try NoticeCases.Run(token);
+            try LearningCases.Run(args, token);
+            try WindowCases.Run(token);
+            try Recovery.Run(args.At(2), token);
+            try Providers.Run(args.At(1), args.At(2), token);
+            return LocalCases.Run(args.At(3), args.At(2), token);
+        }
+        return Result<void,string>.Failure("review.invalid_suite");
+    }
+}

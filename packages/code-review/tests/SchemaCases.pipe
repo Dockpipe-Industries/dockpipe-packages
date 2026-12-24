@@ -1,0 +1,74 @@
+module Dockpipe.Review;
+
+import PipeLang.Packages;
+
+/// <summary>Exercise generation independently of the validator and the online resolver.</summary>
+public Class SchemaCases {
+    private static Result<List<Finding>,string> Resolve(string fields, CancellationToken token) {
+        string source = "if ready and (\n    broken()\n):";
+        var sample = ContextMaterial("shared", "", Format.Fields(source, "\n"), List<Excerpt>.Empty(), "");
+        string response = "{\"scope\":\"fixture\",\"findings\":[{\"path\":\"shared\",\"provider\":\"codex\"," +
+            "\"scenario\":\"Call fails\",\"severity\":\"high\",\"confidence\":95,\"fix\":\"Guard the call\"," +
+            fields + "}]}";
+        return Citations.Validate(response, "codex", sample, source, "fixture", token);
+    }
+
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        try ProbeCases.Run();
+        string target = "\"evidence\":\"T2\",\"support\":\"T1\"";
+        var exact = try Resolve(target + ",\"focus\":\"broken()\"", token);
+        var absent = Resolve(target, token);
+        var moved = Resolve("\"evidence\":\"T1\",\"support\":\"T2\",\"focus\":\"broken()\"", token);
+        if (exact.Count != 1 || exact.At(0).Line != 2 || !absent.IsFailure || !moved.IsFailure ||
+            absent.Error != "review.invalid_focus" || moved.Error != "review.invalid_focus")
+            return Result<void,string>.Failure("review.focus_binding");
+
+        string failure = "assertion:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        if (Verification.Behavior(failure, failure) != "failed" ||
+            Verification.Behavior("pass", "pass") != "pass" ||
+            Verification.Behavior("pass", failure) != "unverified" ||
+            Verification.Behavior("assertion:x", "assertion:x") != "unverified")
+            return Result<void,string>.Failure("review.unstable_behavior");
+
+        if (!Citations.Precise("if broken() and valid:", "broken()") ||
+            !Citations.Precise("result = 雪花", "雪花") ||
+            Citations.Precise("if enabled and (", "broken()") ||
+            Citations.Precise("abcd abcd", "abcd") ||
+            Citations.Precise("aaaaa", "aaaa") ||
+            Citations.Precise("abcd abc", "abc") ||
+            Citations.Precise("abcd abc", "abcd "))
+            return Result<void,string>.Failure("review.focus_span");
+        var roles = Format.Fields("reference,example,contract,caller,example", ",");
+        var selected = try ReviewContext.Prioritize(roles, roles.Count);
+        var missingPrimary = ReviewContext.Prioritize(Format.Fields("example,reference", ","), 2);
+        if (selected.Count != 3 || selected.At(0) != 2 || selected.At(1) != 3 ||
+            selected.At(2) != 1 || !missingPrimary.IsFailure)
+            return Result<void,string>.Failure("review.example_priority");
+        string scope = try EvidenceIds.Scope("pin", "context", "shared", token);
+        var excerpts = List<Excerpt>.Empty();
+        excerpts.Add(Excerpt("caller", 1, "caller", Format.Fields("only in parent\n ", "\n")));
+        var lines = Format.Fields("return 1 / 0\n  x ", "\n");
+        var sample = ContextMaterial("shared", "", lines, excerpts, "advisory");
+        string schema = try ReviewSchema.Build(scope, sample);
+        if (string.Utf8IndexOf(schema, "\"evidence\",\"focus\",\"support\"", 0) < 0 ||
+            string.Utf8IndexOf(schema, "\"enum\":[\"" + scope + "\"]", 0) < 0 ||
+            string.Utf8IndexOf(schema, "\"enum\":[\"T1\"]", 0) < 0 ||
+            string.Utf8IndexOf(schema, "\"enum\":[\"T1\",\"E1.1\"]", 0) < 0 ||
+            string.Utf8IndexOf(schema, "only in parent", 0) >= 0 ||
+            string.Utf8IndexOf(schema, "advisory", 0) >= 0)
+            return Result<void,string>.Failure("review.schema_ids");
+        var insufficient = ContextMaterial("shared", "", lines, List<Excerpt>.Empty(), "");
+        var noPair = ReviewSchema.Build(scope, insufficient);
+        if (!noPair.IsFailure || noPair.Error != "review.no_citable_pair")
+            return Result<void,string>.Failure("review.schema_without_support");
+
+        var many = List<string>.Empty();
+        for (int i = 0; i < 451; i = i + 1)
+            many.Add("valid line");
+        var large = ContextMaterial("shared", "", many, List<Excerpt>.Empty(), "");
+        var oversized = ReviewSchema.Build(scope, large);
+        if (!oversized.IsFailure || oversized.Error != "review.schema_limit")
+            return Result<void,string>.Failure("review.schema_overflow");
+        return Runtime.Print("PASS scoped schema, eligible IDs and limits", token);
+    }
+}

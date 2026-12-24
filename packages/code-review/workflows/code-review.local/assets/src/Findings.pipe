@@ -1,0 +1,67 @@
+module Dockpipe.Review;
+
+import PipeLang.Packages;
+
+public Record Finding {
+    public string Path;
+    public int Line;
+    public string Severity;
+    public int Confidence;
+    public string Scenario;
+    public string Evidence;
+    public string Fix;
+    public string Provider;
+}
+
+public Class Findings {
+    public static bool Valid(Finding item, string path, string text) {
+        if (item.Path != path || item.Line <= 0 || item.Confidence < 0 || item.Confidence > 100 ||
+            item.Scenario == "" || item.Evidence == "" || item.Fix == "" || item.Provider == "")
+            return false;
+        if (item.Severity != "low" && item.Severity != "medium" &&
+            item.Severity != "high" && item.Severity != "critical")
+            return false;
+        int offset = 0;
+        for (int number = 1; number < item.Line; number = number + 1) {
+            int newline = string.Utf8IndexOf(text, "\n", offset);
+            if (newline < 0)
+                return false;
+            offset = newline + 1;
+        }
+        int end = string.Utf8IndexOf(text, "\n", offset);
+        if (end < 0)
+            end = string.Utf8Length(text);
+        int found = string.Utf8IndexOf(text, item.Evidence, offset);
+        return found >= offset && found + string.Utf8Length(item.Evidence) <= end;
+    }
+
+    public static bool Same(Finding first, Finding second) {
+        return first.Path == second.Path && first.Line == second.Line &&
+            first.Scenario == second.Scenario && first.Evidence == second.Evidence;
+    }
+
+    /// <summary>Known-answer offline rule. Subtract inherited occurrences before emitting new anchors.</summary>
+    public static List<Finding> Inspect(string path, string original, string current) {
+        var reports = List<Finding>.Empty();
+        string pattern = "return 1 / 0";
+        if (string.Utf8IndexOf(current, pattern, 0) < 0)
+            return reports;
+        int inherited = 0;
+        foreach (string prior in Format.Fields(original, "\n")) {
+            if (prior == pattern || prior == "    " + pattern)
+                inherited = inherited + 1;
+        }
+        int number = 0;
+        foreach (string line in Format.Fields(current, "\n")) {
+            number = number + 1;
+            if (line == pattern || line == "    " + pattern) {
+                if (inherited > 0)
+                    inherited = inherited - 1;
+                else
+                    reports.Add(Finding(path, number, "high", 100, "Calling the function divides by zero.",
+                        pattern, "Reject a zero divisor or return the intended value.", "fixture"));
+            }
+        }
+        return reports;
+    }
+}
