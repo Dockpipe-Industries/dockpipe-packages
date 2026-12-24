@@ -425,3 +425,5 @@ for each arm of a matched comparison.
 ## Semantic analysis roadmap
 
 See [the Phase 1 resolver map](RESOLVERS.md) for dependencies, language contracts and qualification gates.
+
+The [Go precedence experiment](benchmark/precedence/README.md) is exercised by the offline test hook with Go 1.22 or newer. It does not affect review results.
