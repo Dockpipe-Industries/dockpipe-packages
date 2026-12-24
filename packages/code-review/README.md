@@ -421,3 +421,7 @@ to request that effort explicitly. Without the extra argument the resolver
 retains its default. The effort is part of the checkpoint policy. Never
 change it to retry an unknown outcome. Use a separate approved journal
 for each arm of a matched comparison.
+
+## Semantic analysis roadmap
+
+See [the Phase 1 resolver map](RESOLVERS.md) for dependencies, language contracts and qualification gates.
