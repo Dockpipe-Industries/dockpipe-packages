@@ -23,21 +23,20 @@ python3 -m zipfile -e "$archive" "$REVIEW_TOOLCHAIN"
 chmod 700 "$REVIEW_TOOLCHAIN/link/pipelang-objectc" "$REVIEW_TOOLCHAIN/sdk/bin/"* \
     "$REVIEW_TOOLCHAIN/sdk/share/pipelang-model/native-application/"{pipelang-objectc,pipelang-packages,pipelang-data}
 
-# Both 0.1.0 packages come from the same immutable producer revision.
-revision=d056d64975e1808c2d16fba0a0fc7fa9d7c7b43c
-libraries_sha256=507b3ee96217961f0ca55832501359062f9a065c5b2fc1c76676fce48c5f43bf
-libraries=${REVIEW_LIBRARIES_ARCHIVE:-}
-if [[ -z "$libraries" ]]; then
-    libraries="$work/libraries.zip"
-    curl --disable --proto '=https' --fail --silent --show-error \
-        --max-time 90 --max-filesize 5000000 --output "$libraries" \
-        "https://codeload.github.com/Dockpipe-Industries/pipelang-packages/zip/$revision"
+# The published libraries use a newer package manager than the compiler bundle.
+revision=897107e70cc989539db9467b59b09bbaae5a8f0b
+sdk_hash=a9dcfad48d9e585d2fa734466bc0e10947c01cd8128bdd18602c53fcb544d75f
+sdk_archive=${REVIEW_PACKAGE_SDK_ARCHIVE:-}
+if [[ -z "$sdk_archive" ]]; then
+    sdk_archive="$work/package-sdk.tar.gz"
+    release="https://github.com/Dockpipe-Industries/pipelang/releases/download/sdk-dev-$revision"
+    curl --disable --proto '=https' --proto-redir '=https' --location --fail --silent --show-error \
+        --max-time 120 --max-filesize 67108864 --output "$sdk_archive" \
+        "$release/pipelang-sdk-linux-x64.tar.gz"
 fi
-echo "$libraries_sha256  $libraries" | sha256sum -c -
-python3 -m zipfile -e "$libraries" "$work/libraries"
-packages="$work/libraries/pipelang-packages-$revision/packages"
-export REVIEW_ANALYSIS_ROOT="$packages/PipeLang.Analysis"
-export REVIEW_LEARNING_ROOT="$packages/PipeLang.Learning"
+echo "$sdk_hash  $sdk_archive" | sha256sum -c -
+tar -xzf "$sdk_archive" -C "$work" sdk
+export REVIEW_PACKAGE_SDK="$work/sdk"
 
 "$tests/build.sh" "$output"
 (cd "$output" && sha256sum -c SHA256SUMS)

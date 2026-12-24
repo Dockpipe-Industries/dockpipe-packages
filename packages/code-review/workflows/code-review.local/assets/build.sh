@@ -20,13 +20,9 @@ if [[ -f "$project/src/LearnedReview.pipe" ]]; then
     if [[ ! -f "$stage/src/ContextRanker.pipe" ]]; then
         cp "$project/../../../benchmark/learning/ContextRanker.pipe" "$stage/src/"
     fi
-    learning=428876e9c76d3eef35cd12b4912c1bc280573d75f4387d330728806fb1fe91ef
-    analysis_root=${REVIEW_ANALYSIS_ROOT:-/analysis}
-    learning_root=${REVIEW_LEARNING_ROOT:-/learning}
-    echo "$learning  $learning_root/library.json" | sha256sum -c --status
-    jq --arg hash "$learning" --arg analysis "$analysis_root" --arg learning "$learning_root" '
-        (.libraries[] | select(.root == "/analysis").root) = $analysis
-        | .libraries += [{root:$learning, descriptor:"library.json", sha256:$hash}]
+    references=${REVIEW_PACKAGE_REFERENCES:?Run the package restore before compiling}
+    jq -e --slurpfile restored "$references" '
+        .libraries += $restored[0].libraries
     ' "$project/libraries.json" >"$stage/libraries.json"
     project=$stage
 fi

@@ -22,39 +22,33 @@ Existing journal entries from the previous policy cannot satisfy a new run.
 
 ## Build and test
 
-Linux catalog CI runs `tests/ci.sh` before the Dockpipe catalog tests.
-It verifies the pinned Linux x64 toolchain archive, uses LLVM 22 and
-builds against PipeLang.Analysis and PipeLang.Learning 0.1.0 from
-[pipelang-packages](https://github.com/Dockpipe-Industries/pipelang-packages/tree/d056d64975e1808c2d16fba0a0fc7fa9d7c7b43c/packages).
-The script pins the producer commit and archive SHA-256. The build
-checks the package descriptors and the compiler validates source hashes.
-Only verified executable paths and digests go into the next step.
+Linux catalog CI runs [the build setup](tests/ci.sh) before the Dockpipe
+catalog tests. The reviewer depends on PipeLang.Analysis 0.1.0 and
+PipeLang.Learning 0.1.0 from the production PipeLang registry. Commit the
+[manifest and lock](tests/registry/) together. A dependency update requires
+an explicit package manager selection and review of the publisher,
+metadata and source digests. Ordinary builds run a locked install.
 
-For offline reproduction, set `REVIEW_TOOLCHAIN_ARCHIVE` and
-`REVIEW_LIBRARIES_ARCHIVE` to the cached ZIPs from the URLs in
-[the CI setup](tests/ci.sh). Set `RUNNER_TEMP` to a scratch directory,
-`LLVM_ROOT` to LLVM 22 and `GITHUB_ENV` to a fresh environment file.
-Source that file with automatic export enabled before running Dockpipe
-package tests. To update either dependency, verify the producer revision,
-archive and package descriptors together and repeat the offline suite.
+The two SDKs have different jobs. The package manager from the publisher
+SDK (manifest prefix `5bb6f94c`) verifies the lock and restores the sources.
+The original compiler bundle (`3abfd5ec`) checks the generated references
+and source inventories. Both archives are pinned in the CI setup.
+The compiler uses LLVM 22 and the build requires jq, OpenSSL, curl and
+GNU core utilities. The resulting static binaries run without either SDK.
 
-For a manual build with external library mounts, follow the steps below.
+For an offline repeat, set `REVIEW_PACKAGE_CACHE` to a private absolute
+directory during the first connected build. Reuse that directory with
+`REVIEW_PACKAGE_OFFLINE=1`, `REVIEW_TOOLCHAIN_ARCHIVE` set to the cached
+compiler ZIP and `REVIEW_PACKAGE_SDK_ARCHIVE` set to the cached package
+SDK tarball. Set `RUNNER_TEMP` to scratch space and `GITHUB_ENV` to a
+fresh environment file for local runs of `tests/ci.sh`. Export the recorded
+values before running the package tests. Missing or modified inputs fail
+the build.
 
-Mount the packed PipeLang.Learning 0.1.0 library at /learning read-only.
-The build pins its descriptor and stages the package's ContextRanker source.
-Install jq in the build environment. For a direct confirmed offline run set
-PIPELANG_APPLICATION_STEPS=4194304 for the bounded large-file profile.
-The existing stack launcher keeps its separately bounded allocation.
-
-Use the SDK 0.1.0 artifact matching the manifest SHA-256 in
-[the build entrypoint](workflows/code-review.local/assets/build.sh). Set
-`REVIEW_TOOLCHAIN` to an absolute installed bundle directory containing
-`sdk`, `link` and `platform`. Set `LLVM_ROOT` to LLVM 22 with llc and ld.lld.
-Mount the verified PipeLang.Analysis 0.1.0 distribution directory
-`PipeLang.Analysis` read-only at `/analysis` in the build environment. The compiler
-checks its library.json digest and source inventory against the explicit
-[build references](workflows/code-review.local/assets/libraries.json). The
-static executable needs neither FreeFlight nor the framework files at runtime.
+For a manual build set `REVIEW_PACKAGE_SDK` to the installed package SDK,
+`REVIEW_TOOLCHAIN` to the directory containing `sdk`, `link` and `platform`,
+and `LLVM_ROOT` to the LLVM 22 installation. The bounded large-file profile
+uses `PIPELANG_APPLICATION_STEPS=4194304` for direct offline runs.
 The SDK tools require a compatible build host with glibc 2.38 or newer.
 The resulting static executables run on Linux x64 outside that build host.
 The build verifies the driver and pins the SDK manifest, link SDK and native
