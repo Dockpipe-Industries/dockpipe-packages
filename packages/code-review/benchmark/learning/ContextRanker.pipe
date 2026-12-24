@@ -1,0 +1,53 @@
+module Dockpipe.Review;
+
+import PipeLang.Learning;
+
+/// <summary>Estimate the chance a caller exposes a change in a signed or unsigned edge category.</summary>
+public Class ContextRanker {
+    private BinaryRate preceding = BinaryRate(0, 0);
+    private BinaryRate exact = BinaryRate(0, 0);
+    private BinaryRate near = BinaryRate(0, 0);
+    private BinaryRate interior = BinaryRate(0, 0);
+
+    public static int Distance(int size, int width) {
+        int remainder = size % width;
+        if (remainder > width - remainder)
+            return width - remainder;
+        return remainder;
+    }
+
+    private static string Counts(BinaryRate rate) {
+        return string.FromInt(rate.Positive) + "/" + string.FromInt(rate.Total);
+    }
+
+    public string Snapshot() {
+        return Counts(preceding) + "," + Counts(exact) + "," + Counts(near) + "," + Counts(interior);
+    }
+
+    public Result<void,string> Fit(int distance, bool exposed) {
+        int positive = 0;
+        if (exposed)
+            positive = 1;
+        var row = BinaryRate(positive, 1);
+        if (distance == -1) {
+            preceding = try Rates.Merge(preceding, row);
+        } else if (distance == 0) {
+            exact = try Rates.Merge(exact, row);
+        } else if (distance == 1) {
+            near = try Rates.Merge(near, row);
+        } else {
+            interior = try Rates.Merge(interior, row);
+        }
+        return Result<void,string>.Success();
+    }
+
+    public Result<int,string> Predict(int distance) {
+        if (distance == -1)
+            return Rates.Estimate(preceding);
+        if (distance == 0)
+            return Rates.Estimate(exact);
+        if (distance == 1)
+            return Rates.Estimate(near);
+        return Rates.Estimate(interior);
+    }
+}

@@ -1,0 +1,41 @@
+module Dockpipe.Review;
+
+/// <summary>Interpret a trusted probe on the original, proposed and restored snapshots.</summary>
+public Class Verification {
+    private static bool Assertion(string observation) {
+        if (string.Utf8Length(observation) != 74 || !string.StartsWith(observation, "assertion:"))
+            return false;
+        for (int index = 10; index < 74; index = index + 1) {
+            int digit = string.ByteAtOr(observation, index, -1);
+            if (!(digit >= 48 && digit <= 57) && !(digit >= 97 && digit <= 102))
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>Require agreement across two isolated executions of the same check.</summary>
+    public static string Behavior(string first, string repeated) {
+        if (first != repeated)
+            return "unverified";
+        if (first == "pass")
+            return "pass";
+        if (Assertion(first))
+            return "failed";
+        return "unverified";
+    }
+
+    /// <summary>A passing original contradicts only an exact reproducer, never a general guard.</summary>
+    public static string Decide(string kind, string original, string proposed, string restored) {
+        if (original != restored || (kind != "reproducer" && kind != "guard"))
+            return "unverified";
+        if (original == "pass" && Assertion(proposed))
+            return "regression";
+        if (kind == "reproducer") {
+            if (Assertion(original) && proposed == "pass")
+                return "reproduced";
+            if (original == "pass" && proposed == "pass")
+                return "contradicted";
+        }
+        return "unverified";
+    }
+}

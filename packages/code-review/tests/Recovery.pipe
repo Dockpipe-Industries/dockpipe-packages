@@ -1,0 +1,47 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+
+public Class Recovery {
+    /// <summary>Reopen the same on-disk slot across interruptions and parent changes.</summary>
+    public static Result<void,string> Run(string folder, CancellationToken token) {
+        string file = folder + "/recovery";
+        var changes = List<Change>.Empty();
+        changes.Add(Change("child", "child", "same-patch", "pending"));
+        changes.Add(Change("image", "image", "binary", "binary"));
+        var layer = new Layer();
+        layer.originals.Add("");
+        layer.contents.Add("return 1 / 0");
+        var first = Preview("initial", Snapshot(1, folder, "a", "a", "b", true, changes));
+        var journal = new Checkpoint();
+        string report = try journal.Evaluate(file, first, layer, token);
+        if (journal.calls != 1 || !journal.incomplete || journal.rows.At(1).Status != "binary")
+            return Result<void,string>.Failure("review.binary_coverage");
+        string interrupted = try Host.Execute("unlink", [file], token);
+        var resumed = new Checkpoint();
+        string rebuilt = try resumed.Evaluate(file, first, layer, token);
+        if (resumed.calls != 0 || resumed.reused != 1)
+            return Result<void,string>.Failure("review.duplicate_after_interrupt");
+        var bytes = try File.ReadBytes(file + ".0", 65536, token);
+        var prior = try SlotJsonCodec.DecodeOwned(bytes, new JsonReadLimits { inputBytes = 65536 }, true, token);
+        var ambiguousRow = Slot(prior.Scope, Receipt("child", "same-patch", "unknown", List<Finding>.Empty()));
+        var data = try SlotJsonCodec.EncodeOwned(ambiguousRow, 65536, false, token);
+        try File.WriteBytesAtomic(file + ".0", data, 65536, token);
+        var blocked = new Checkpoint();
+        string result = try blocked.Evaluate(file, first, layer, token);
+        if (blocked.calls != 0 || !blocked.incomplete || blocked.rows.At(0).Status != "unknown")
+            return Result<void,string>.Failure("review.unknown_replayed");
+        var updated = Preview("replacement", Snapshot(1, folder, "a", "changed", "b", true, changes));
+        var rebased = new Checkpoint();
+        string revised = try rebased.Evaluate(file, updated, layer, token);
+        if (rebased.calls != 1 || rebased.reused != 0)
+            return Result<void,string>.Failure("review.parent_not_rechecked");
+        var changed = new Checkpoint();
+        changed.context = "changed-caller";
+        string contextual = try changed.Evaluate(file, updated, layer, token);
+        if (changed.calls != 1)
+            return Result<void,string>.Failure("review.impact_not_rechecked");
+        return Runtime.Print("PASS binary coverage, interrupted resume, unknown outcome, parent and caller changes", token);
+    }
+}

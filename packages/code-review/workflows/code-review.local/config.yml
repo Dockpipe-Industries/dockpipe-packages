@@ -1,0 +1,12 @@
+name: code-review.local
+description: Preview tracked and untracked local changes without sending them.
+docker_preflight: false
+dependencies:
+  host:
+    - id: git
+      command: git
+steps:
+  - id: preview
+    kind: host
+    cwd: repo
+    run: launch.sh

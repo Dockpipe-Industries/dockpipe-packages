@@ -1,0 +1,39 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Analysis;
+
+/// <summary>Bind analysis to the review selection without importing any navigation service.</summary>
+public Class Intelligence {
+    public static Result<Resolution,string> Resolve(Evidence facts, Preview preview, CancellationToken token) {
+        var paths = List<string>.Empty();
+        foreach (Change change in preview.Comparison.Changes)
+            paths.Add(change.Path);
+        return Analysis.Resolve(facts, preview.Comparison.Repository, preview.Pin, paths, 8, token);
+    }
+
+    public static Result<void,string> Attach(string path,
+        Preview preview,
+        Checkpoint journal,
+        CancellationToken token) {
+        var bytes = File.ReadBytes(path, 65536, token);
+        if (bytes.IsCancelled)
+            return Result<void,string>.Cancelled("review.cancelled");
+        // Definitions and references cannot prove complete caller and test coverage.
+        journal.incomplete = true;
+        journal.context = "unavailable:" + preview.Pin;
+        if (bytes.IsFailure)
+            return Result<void,string>.Success();
+        var limits = new JsonReadLimits { inputBytes = 65536 };
+        var facts = EvidenceJsonCodec.DecodeOwned(bytes.Value, limits, true, token);
+        if (facts.IsCancelled)
+            return Result<void,string>.Cancelled("review.cancelled");
+        if (facts.IsFailure)
+            return Result<void,string>.Success();
+        var resolved = try Resolve(facts.Value, preview, token);
+        string digest = try Runtime.Hash(bytes.Value.DecodeUtf8(), token);
+        journal.context = "analysis:" + resolved.Status + ":" + preview.Pin + ":" + digest;
+        journal.locations = resolved.Items;
+        return Result<void,string>.Success();
+    }
+}

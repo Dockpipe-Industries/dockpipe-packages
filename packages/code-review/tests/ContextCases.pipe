@@ -1,0 +1,98 @@
+module Dockpipe.Review;
+
+import PipeLang.Analysis;
+import PipeLang.Json;
+import PipeLang.Packages;
+
+public Class ContextCases {
+    private static Result<List<Finding>,string> Check(ContextMaterial sample, string evidence,
+        string support, string scope, CancellationToken token) {
+        string response = "{\"scope\":\"" + scope + "\",\"findings\":[{\"path\":\"shared\"," +
+            "\"provider\":\"codex\",\"evidence\":\"" + evidence + "\",\"support\":\"" + support + "\"," +
+            "\"focus\":\"1 / 0\",\"scenario\":\"Division by zero\",\"severity\":\"high\",\"confidence\":99,\"fix\":\"Guard divisor\"}]}";
+        return Citations.Validate(response, "codex", sample, "return 1 / 0\n", "fixture", token);
+    }
+
+    public static Result<void,string> Run(string folder, CancellationToken token) {
+        var roles = Format.Fields("reference,reference,caller,contract", ",");
+        var order = try ReviewContext.Prioritize(roles, 4);
+        var mismatch = ReviewContext.Prioritize(roles, 3);
+        var unknown = ReviewContext.Prioritize(Format.Fields("caller,other", ","), 2);
+        var unranked = ReviewContext.Prioritize(Format.Fields("reference", ","), 1);
+        var overflow = ReviewContext.Prioritize(Format.Fields("caller,contract,caller,contract", ","), 4);
+        if (order.Count != 3 || order.At(0) != 2 || order.At(1) != 3 || order.At(2) != 0 ||
+            !mismatch.IsFailure || !unknown.IsFailure || !unranked.IsFailure || !overflow.IsFailure)
+            return Result<void,string>.Failure("review.evidence_priority");
+
+        string start = "{\"type\":\"thread\",\"thread\":\"fixture\"}\n";
+        string delta = "{\"type\":\"delta\",\"text\":\"a\"}\n";
+        string usage = "{\"type\":\"usage\",\"run_tokens\":10}\n";
+        string end = "{\"type\":\"done\",\"status\":\"success\"}\n";
+        string chunks = "";
+        string controls = "";
+        for (int i = 0; i < 154; i = i + 1) {
+            chunks = chunks + delta;
+            if (i < 127)
+                controls = controls + usage;
+        }
+        var streamed = new Session();
+        try streamed.Receive(start + chunks + usage + end, 10, token);
+        var excessive = new Session();
+        var physical = excessive.Receive(start + chunks + chunks + chunks + chunks + end, 10, token);
+        var events = new Session();
+        var logical = events.Receive(start + controls + end, 10, token);
+        var interrupted = new Session();
+        var unexpected = interrupted.Receive(start + chunks + start + end, 10, token);
+        if (string.Utf8Length(streamed.answer) != 154 || streamed.tokens != 10 || !unexpected.IsFailure ||
+            !physical.IsFailure || physical.Error != "review.event_limit" ||
+            !logical.IsFailure || logical.Error != "review.event_limit")
+            return Result<void,string>.Failure("review.fragmented_stream");
+
+        var excerpts = List<Excerpt>.Empty();
+        excerpts.Add(Excerpt("first", 1, "caller", Format.Fields("only in parent\n", "\n")));
+        var lines = Format.Fields("return 1 / 0\n", "\n");
+        var sample = ContextMaterial("shared", "original\n", lines, excerpts, "advisory");
+        string quote = "return 1 / 0";
+        string legacy = "{\"findings\":[{\"path\":\"shared\",\"provider\":\"codex\",\"line\":1," +
+            "\"evidence\":\"return 1 / 0\",\"scenario\":\"division\",\"severity\":\"high\",\"confidence\":99,\"fix\":\"guard\"}]}";
+        var plain = try Reviewer.Validate(legacy, "codex", "shared", quote, token);
+        var unsupported = Citations.Validate(legacy, "codex", sample, quote, "fixture", token);
+        var malformed = Citations.Validate("{\"findings\":[]}]}", "codex", sample, quote, "fixture", token);
+        if (plain.Count != 1 || !unsupported.IsFailure || !malformed.IsFailure)
+            return Result<void,string>.Failure("review.response_schema");
+        string scope = try EvidenceIds.Scope("pin", "context", "shared", token);
+        string same = try EvidenceIds.Scope("pin", "context", "shared", token);
+        string moved = try EvidenceIds.Scope("new", "context", "shared", token);
+        string changed = try EvidenceIds.Scope("pin", "other", "shared", token);
+        string sibling = try EvidenceIds.Scope("pin", "context", "sibling", token);
+        if (string.Utf8Length(scope) != 24 || scope != same || scope == moved ||
+            scope == changed || scope == sibling)
+            return Result<void,string>.Failure("review.citation_scope");
+
+        var valid = try Check(sample, "T1", "E1.1", "fixture", token);
+        var misplaced = Check(sample, "E1.1", "T1", "fixture", token);
+        var missing = Check(sample, "T1", "E2.1", "fixture", token);
+        var invented = Check(sample, "T1", "advisory", "fixture", token);
+        var fragment = Check(sample, "1 / 0", "E1.1", "fixture", token);
+        var prior = ContextMaterial("shared", "  return 1 / 0", lines, sample.Excerpts, "");
+        var inherited = Check(prior, "T1", "E1.1", "fixture", token);
+        var stale = Check(sample, "T1", "E1.1", "other", token);
+        var self = Check(sample, "T1", "T1", "fixture", token);
+        var padded = Check(sample, "T01", "E1.1", "fixture", token);
+        var blank = Check(sample, "T1", "T2", "fixture", token);
+        sample.Excerpts.Add(Excerpt("second", 3, "contract", sample.Excerpts.At(0).Lines));
+        var repeated = try Check(sample, "T1", "E2.3", "fixture", token);
+        sample.Excerpts.Add(Excerpt("third", 8, "reference", Format.Fields(" return 1 / 0 ", "\n")));
+        var duplicate = Check(sample, "T1", "E3.8", "fixture", token);
+        var wrongCase = Check(sample, "t1", "E1.1", "fixture", token);
+        if (!duplicate.IsFailure || !wrongCase.IsFailure)
+            return Result<void,string>.Failure("review.duplicate_or_invalid_key");
+        if (valid.Count != 1 || valid.At(0).Evidence != quote || valid.At(0).Line != 1 ||
+            repeated.At(0).Scenario != "Division by zero\nSupport: second:3 only in parent" ||
+            EvidenceIds.Render(2, 3, sample.Excerpts.At(1).Lines) != "E2.3|only in parent\nE2.4|\n" ||
+            !misplaced.IsFailure || !missing.IsFailure || !invented.IsFailure || !fragment.IsFailure ||
+            !inherited.IsFailure || !self.IsFailure || !stale.IsFailure || !padded.IsFailure || !blank.IsFailure)
+            return Result<void,string>.Failure("review.citation_validation");
+        return Runtime.Print("PASS caller and contract priority, stream limits, scoped IDs and exact citation resolution", token);
+    }
+}

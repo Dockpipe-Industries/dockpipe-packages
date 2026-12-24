@@ -1,0 +1,253 @@
+module Dockpipe.Review;
+
+import PipeLang.Native;
+import PipeLang.Json;
+import PipeLang.Analysis;
+import PipeLang.Packages;
+
+public Record Receipt {
+    public string Path;
+    public string Identity;
+    public string Status;
+    public List<Finding> Findings;
+}
+
+public json(snake_case) Record Report {
+    public int Version;
+    public string Pin;
+    public string Repository;
+    public string Parent;
+    public string Policy;
+    public string Context;
+    public bool Partial;
+    public int Calls;
+    public int Reused;
+    public List<Receipt> Coverage;
+    public List<Location> Locations;
+    public int RunTokens;
+    public string Cost;
+    public bool ConfigurationWarning;
+}
+
+public Class Checkpoint {
+    public List<Location> locations = List<Location>.Empty();
+    public List<Receipt> rows = List<Receipt>.Empty();
+    public int calls = 0;
+    public int reused = 0;
+    public bool incomplete = false;
+    public string context = "diff-only";
+    public string policy = "local-learning-v2";
+    public Reviewer reviewer = new Reviewer();
+    public string activeSlot = "";
+    public string activeScope = "";
+    public int callLimit = 128;
+    public int tokenLimit = 65536;
+    public int remaining = 8388608;
+
+    public Report Summary(Preview preview) {
+        return Report(1, preview.Pin, preview.Comparison.Repository, preview.Comparison.Parent,
+            policy, context, incomplete || rows.Count != preview.Comparison.Changes.Count, calls, reused, rows, locations,
+            reviewer.usage, "unknown", reviewer.configurationWarning);
+    }
+
+    public Result<string,string> Save(string file, Preview preview, CancellationToken token) {
+        var bytes = try ReportJsonCodec.EncodeOwned(Summary(preview), 1048576, false, token);
+        try File.WriteBytesAtomic(file, bytes, 1048576, token);
+        return Result<string,string>.Success(bytes.DecodeUtf8());
+    }
+
+    private void Skip(Change change, string reason) {
+        rows.Add(Receipt(change.Path, change.Identity, reason, List<Finding>.Empty()));
+        incomplete = true;
+    }
+
+    /// <summary>Read the pinned sides and account for every path the fixture cannot inspect.</summary>
+    public Result<void,string> Inspect(Change change,
+        Snapshot comparison,
+        Layer layer,
+        CancellationToken token) {
+        if (reviewer.book.entries.Count > 0 && reviewer.book.Index(context, change.Path) < 0) {
+            Skip(change, "outside-sample");
+            return Result<void,string>.Success();
+        }
+        if (change.Status != "pending") {
+            Skip(change, change.Status);
+            return Result<void,string>.Success();
+        }
+        if (remaining <= 0 || calls >= callLimit || (reviewer.provider != "" &&
+            (calls >= 8 || tokenLimit - reviewer.usage < 16384))) {
+            Skip(change, "truncated");
+            return Result<void,string>.Success();
+        }
+        if (comparison.Local && rows.Count < layer.contents.Count) {
+            string original = layer.originals.At(rows.Count);
+            string content = layer.contents.At(rows.Count);
+            remaining = remaining - string.Utf8Length(original) - string.Utf8Length(content);
+            if (remaining < 0) {
+                Skip(change, "truncated");
+                return Result<void,string>.Success();
+            }
+            return ReviewText(change, original, content, token);
+        }
+        var parts = Format.Fields(change.Identity, " ");
+        if (parts.Count != 5)
+            return Result<void,string>.Failure("review.invalid_header");
+        string root = comparison.Repository;
+        var old = Layer.Content(root, change.Previous, string.Utf8Slice(parts.At(0), 1, 6), parts.At(2), false, token);
+        var current = Layer.Content(root, change.Path, parts.At(1), parts.At(3), comparison.Local, token);
+        if (old.IsCancelled || current.IsCancelled)
+            return Result<void,string>.Cancelled("review.cancelled");
+        if (old.IsFailure || current.IsFailure) {
+            Skip(change, "skipped");
+            return Result<void,string>.Success();
+        }
+        if (comparison.Local) {
+            string actual = try Runtime.Hash(current.Value, token);
+            if (string.Utf8IndexOf(change.Identity, ":" + actual, 0) < 0)
+                return Result<void,string>.Failure("review.stale");
+        }
+        remaining = remaining - string.Utf8Length(old.Value) - string.Utf8Length(current.Value);
+        if (remaining < 0 || string.Utf8Length(old.Value) > 524288 || string.Utf8Length(current.Value) > 524288) {
+            Skip(change, "truncated");
+            return Result<void,string>.Success();
+        }
+        if (string.Utf8IndexOf(old.Value, layer.separator, 0) >= 0 || string.Utf8IndexOf(current.Value, layer.separator, 0) >= 0) {
+            Skip(change, "binary");
+            return Result<void,string>.Success();
+        }
+        return ReviewText(change, old.Value, current.Value, token);
+    }
+
+    private Result<void,string> ReviewText(Change change, string original, string content,
+        CancellationToken token) {
+        var findings = List<Finding>.Empty();
+        string status = "reviewed";
+        if (reviewer.provider == "") {
+            findings = Findings.Inspect(change.Path, original, content);
+            findings = try LearnedReview.Inspect(change.Path, original, content, findings, token);
+        } else {
+            if (reviewer.ranked) {
+                var window = WindowPlanner.Select(original, content, token);
+                if (window.IsCancelled)
+                    return Result<void,string>.Cancelled("review.cancelled");
+                if (window.IsFailure) {
+                    Skip(change, "no-new-anchor");
+                    return Result<void,string>.Success();
+                }
+                int citable = 0;
+                foreach (string sourceLine in window.Value.Lines) {
+                    if (string.Utf8Length(Citations.Trim(sourceLine)) >= 4)
+                        citable = citable + 1;
+                }
+                if (citable < 2) {
+                    Skip(change, "insufficient-evidence");
+                    return Result<void,string>.Success();
+                }
+                reviewer.first = window.Value.First;
+                reviewer.windowBefore = window.Value.Previous;
+                reviewer.selected = window.Value.Lines;
+                if (window.Value.Partial) {
+                    status = "sampled";
+                    incomplete = true;
+                }
+                if (reviewer.previewOnly) {
+                    reviewer.packet = activeSlot + ".request.jsonl";
+                    reviewer.pin = context;
+                    var preview = try reviewer.Ask(change.Path, original, content, token);
+                    Skip(change, "planned");
+                    return Result<void,string>.Success();
+                }
+            } else if (string.Utf8Length(original) + string.Utf8Length(content) > 6144) {
+                Skip(change, "truncated");
+                return Result<void,string>.Success();
+            }
+            // An interrupted dispatch must never be retried automatically.
+            var unconfirmed = Receipt(change.Path, change.Identity, "unknown", List<Finding>.Empty());
+            var bytes = try SlotJsonCodec.EncodeOwned(Slot(activeScope, unconfirmed), 65536, false, token);
+            try File.WriteBytesAtomic(activeSlot, bytes, 65536, token);
+            reviewer.pin = context;
+            findings = try reviewer.Ask(change.Path, original, content, token);
+            if (reviewer.invalidEvidence) {
+                calls = calls + 1;
+                Skip(change, "invalid-evidence");
+                return Result<void,string>.Success();
+            }
+        }
+        foreach (Finding item in findings) {
+            if (!Findings.Valid(item, change.Path, content))
+                return Result<void,string>.Failure("review.invalid_finding");
+        }
+        rows.Add(Receipt(change.Path, change.Identity, status, findings));
+        calls = calls + 1;
+        return Result<void,string>.Success();
+    }
+
+    private string CleanKey(string scope, Change change) {
+        return scope + ":" + string.FromInt(string.Utf8Length(change.Path)) + ":" + change.Path + change.Identity;
+    }
+
+    private Result<bool,string> Restore(string file,
+        string scope,
+        Change change,
+        CancellationToken token) {
+        var present = Native.Call("file_present", NativePacket(0, ByteBuffer.FromUtf8(file)), 0, token);
+        if (present.IsCancelled)
+            return Result<bool,string>.Cancelled("review.cancelled");
+        if (present.IsFailure)
+            return Result<bool,string>.Failure("review.state_unavailable");
+        if (present.Value.scalar == 0)
+            return Result<bool,string>.Success(false);
+        var data = try File.ReadBytes(file, 65536, token);
+        var clear = Receipt(change.Path, change.Identity, "reviewed", List<Finding>.Empty());
+        if (CleanKey(scope, change) == data.DecodeUtf8()) {
+            rows.Add(clear);
+            reused = reused + 1;
+            return Result<bool,string>.Success(true);
+        }
+        if (!string.StartsWith(data.DecodeUtf8(), "{"))
+            return Result<bool,string>.Success(false);
+        var prior = try SlotJsonCodec.DecodeOwned(data, new JsonReadLimits { inputBytes = 65536 }, true, token);
+        if (prior.Scope != scope || prior.Row.Path != change.Path || prior.Row.Identity != change.Identity)
+            return Result<bool,string>.Success(false);
+        if (prior.Row.Status == "unknown" || prior.Row.Status == "invalid-evidence") {
+            rows.Add(prior.Row);
+            incomplete = true;
+            return Result<bool,string>.Success(true);
+        }
+        if (prior.Row.Status == "sampled")
+            incomplete = true;
+        else if (prior.Row.Status != "reviewed")
+            return Result<bool,string>.Success(false);
+        rows.Add(prior.Row);
+        reused = reused + 1;
+        return Result<bool,string>.Success(true);
+    }
+
+    public Result<string,string> Evaluate(string file, Preview preview, Layer layer, CancellationToken token) {
+        string root = preview.Comparison.Repository;
+        string scope = string.FromInt(string.Utf8Length(root)) + ":" + root + preview.Comparison.Parent + ":" + policy + ":" + context;
+        foreach (Change change in preview.Comparison.Changes) {
+            string slot = file + "." + string.FromInt(rows.Count);
+            bool found = try Restore(slot, scope, change, token);
+            if (!found) {
+                activeSlot = slot;
+                activeScope = scope;
+                try Inspect(change, preview.Comparison, layer, token);
+                var row = rows.At(rows.Count - 1);
+                if (row.Status == "reviewed" && row.Findings.Count == 0) {
+                    try Host.Write(slot, CleanKey(scope, change), token);
+                } else {
+                    var data = try SlotJsonCodec.EncodeOwned(Slot(scope, row), 65536, false, token);
+                    try File.WriteBytesAtomic(slot, data, 65536, token);
+                }
+            }
+        }
+        try Tracking.Update(file + ".events", preview, rows, token);
+        return Save(file, preview, token);
+    }
+}
+
+public json(snake_case) Record Slot {
+    public string Scope;
+    public Receipt Row;
+}
