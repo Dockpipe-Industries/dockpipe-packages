@@ -6,6 +6,9 @@ destination=${1:?Select an existing absolute output directory}
 [[ "$destination" == /* && -d "$destination" ]]
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+"$tests/restore.sh" "$work/restore"
+export REVIEW_PACKAGE_REFERENCES="$work/restore/.pipelang/references.json"
+
 "$assets/build.sh" "$destination/review"
 cp -R "$assets/." "$work/"
 cp "$tests/../benchmark/learning/ContextRanker.pipe" "$work/src/"
