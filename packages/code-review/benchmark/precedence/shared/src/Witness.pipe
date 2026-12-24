@@ -1,0 +1,9 @@
+module Dockpipe.Review;
+
+public Record Witness {
+    public int Index;
+    public int Line;
+    public string Rule;
+    public string Expected;
+    public string Actual;
+}

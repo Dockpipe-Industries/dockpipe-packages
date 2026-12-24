@@ -1,0 +1,6 @@
+module Dockpipe.Review;
+
+public Record Resolution {
+    public string Value;
+    public string Rule;
+}
