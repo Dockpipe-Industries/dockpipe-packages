@@ -26,43 +26,6 @@ const (
 	dispatchStopDeadline    = 3 * time.Second
 )
 
-type setupResult struct {
-	turn      appserversupervisor.LifecycleReference
-	attempted bool
-	err       error
-	claim     *dispatchClaim
-}
-
-type turnPrompt struct {
-	schema         string
-	fileReferences []string
-	skillIDs       []string
-	review         *appserversupervisor.ReviewTarget
-	text           string
-	images         appserversupervisor.InlineImages
-}
-
-type adapter struct {
-	compact         bool
-	review          bool
-	questionForms   bool
-	start           promptDispatch
-	supervisor      *appserversupervisor.Supervisor
-	policy          appserversupervisor.LifecyclePolicy
-	output          *outputStream
-	claim           idleClaim
-	reservation     *idleReservation
-	forkReservation *idleReservation
-	forkReleaseErr  error
-	forkPoint       string
-	forkParent      string
-	forkAttempt     string
-	state           string
-	thread          string
-	model           string
-	reasoning       string
-}
-
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
