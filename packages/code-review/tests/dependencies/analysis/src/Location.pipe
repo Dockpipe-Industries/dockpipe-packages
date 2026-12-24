@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+module PipeLang.Analysis;
+
+/// <summary>Zero-based UTF-16 position relative to a caller-authorized root.</summary>
+public Record Location {
+    public int Character;
+    public string File;
+    public int Line;
+}
