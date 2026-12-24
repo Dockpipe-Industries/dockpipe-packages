@@ -40,6 +40,12 @@ Dockpipe, packages and PipeLang. Preserve behavior and public contracts through
 bounded, independently verified replacements. This extraction does not implement
 that rewrite. See [direction](docs/agents/cpp-direction.md).
 
+## Type organization
+
+Put each named record, class, struct, enum, or interface in its own file.
+Name the file after the type using the language's file naming conventions.
+Apply this rule to authored package code, tests, and fixtures, including PipeLang.
+
 ## Parameter wrapping and method documentation
 
 - When a method or function declaration wraps, keep the first parameter on the
