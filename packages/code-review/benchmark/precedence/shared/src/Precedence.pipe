@@ -1,0 +1,32 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+
+public Class Precedence {
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count == 1 && args.At(0) == "check")
+            return PolicyCases.Run();
+        if (args.Count != 3)
+            return Result<void,string>.Failure("precedence.arguments");
+        var bytes = try File.ReadBytes(args.At(1), 1048576, token);
+        var request = try RequestJsonCodec.DecodeOwned(bytes, new JsonReadLimits { inputBytes = 1048576 }, true, token);
+        var choice = Inference.Choose(request.Source);
+        var probes = List<Inputs>.Empty();
+        if (choice.IsSuccess)
+            probes = Probes.Plan(request.Source, choice.Value);
+        if (args.At(0) == "plan") {
+            var schedule = try ScheduleJsonCodec.EncodeOwned(Schedule(probes), 1048576, false, token);
+            return File.WriteBytesAtomic(args.At(2), schedule, 1048576, token);
+        }
+        if (args.At(0) != "judge")
+            return Result<void,string>.Failure("precedence.mode");
+        var verdict = Probes.Abstain("unknown");
+        if (choice.IsFailure)
+            verdict = Probes.Abstain(choice.Error);
+        else
+            verdict = Probes.Judge(request.Source, choice.Value, probes, request.Observations);
+        var data = try VerdictJsonCodec.EncodeOwned(verdict, 1048576, false, token);
+        return File.WriteBytesAtomic(args.At(2), data, 1048576, token);
+    }
+}

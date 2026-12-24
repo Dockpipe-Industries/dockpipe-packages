@@ -1,0 +1,106 @@
+module Dockpipe.Review;
+
+/// <summary>Independent synthetic implementations. The production resolver
+/// is never used to manufacture the observed value.</summary>
+public Class MatrixCases {
+    private static string Mutate(Inputs row, string zero, bool inherit, bool reverse, string change) {
+        string high = row.Left;
+        string low = row.Right;
+        bool highSet = row.LeftSet;
+        bool lowSet = row.RightSet;
+        if (reverse) {
+            high = row.Right;
+            low = row.Left;
+            highSet = row.RightSet;
+            lowSet = row.LeftSet;
+        }
+        if (change == "presence" && high != zero)
+            highSet = true;
+        bool skipHighZero = inherit;
+        if (change == "zero")
+            skipHighZero = !inherit;
+        bool useHigh = highSet && (high != zero || !skipHighZero);
+        bool useLow = lowSet && (low != zero || !inherit);
+        if (change == "order" && useLow)
+            return low;
+        if (useHigh)
+            return high;
+        if (useLow && change != "skip")
+            return low;
+        if (change == "fallback")
+            return zero;
+        return row.Fallback;
+    }
+
+    private static Result<int,string> Exercise(string kind, bool nullable, bool inherit, bool reverse) {
+        string order = "choose prefers cli over file and falls back to base.";
+        if (reverse)
+            order = "choose uses file first, then cli, then base.";
+        string clause = " Explicit zero values are preserved.";
+        if (inherit)
+            clause = " Zero values are ignored.";
+        var facts = Facts("choose", "cli", "file", "base", kind, nullable, "cliSet", "filePresent",
+            order + clause, "", List<string>.Empty(), List<Assertion>.Empty());
+        var policy = try Inference.Choose(facts);
+        var probes = Probes.Plan(facts, policy);
+        int size = 4;
+        if (kind == "bool")
+            size = 2;
+        int options = size * 2;
+        if (nullable)
+            options = size + 1;
+        if (probes.Count != options * options * size)
+            return Result<int,string>.Failure("precedence.domain_size");
+        var variants = List<string>.Empty();
+        variants.Add("control");
+        variants.Add("order");
+        variants.Add("zero");
+        variants.Add("skip");
+        variants.Add("fallback");
+        if (!nullable)
+            variants.Add("presence");
+        string zero = "";
+        if (kind == "bool")
+            zero = "false";
+        if (kind == "int")
+            zero = "0";
+        int failures = 0;
+        foreach (string change in variants) {
+            var observed = List<Observation>.Empty();
+            foreach (Inputs row in probes)
+                observed.Add(Observation(7, Mutate(row, zero, inherit, reverse, change)));
+            var verdict = Probes.Judge(facts, policy, probes, observed);
+            bool equivalent = change == "order" && kind == "bool" && inherit;
+            if (change == "control" || equivalent) {
+                if (verdict.Status != "clean" || verdict.Findings.Count != 0)
+                    return Result<int,string>.Failure("precedence.false_positive " + change);
+            } else {
+                if (verdict.Status != "flagged" || verdict.Findings.Count != 1)
+                    return Result<int,string>.Failure("precedence.missed " + change);
+                var finding = verdict.Findings.At(0);
+                if (finding.Line != 7 || finding.Actual == finding.Expected ||
+                    observed.At(finding.Index).Value != finding.Actual)
+                    return Result<int,string>.Failure("precedence.invalid_witness");
+                failures = failures + 1;
+            }
+        }
+        return Result<int,string>.Success(failures);
+    }
+
+    public static Result<void,string> Run() {
+        var kinds = List<string>.Empty();
+        kinds.Add("bool");
+        kinds.Add("string");
+        kinds.Add("int");
+        int defects = 0;
+        foreach (string kind in kinds) {
+            for (int i = 0; i < 8; i = i + 1) {
+                int detected = try Exercise(kind, i >= 4, (i / 2) % 2 == 1, i % 2 == 1);
+                defects = defects + detected;
+            }
+        }
+        if (defects != 104)
+            return Result<void,string>.Failure("precedence.matrix_size");
+        return Result<void,string>.Success();
+    }
+}

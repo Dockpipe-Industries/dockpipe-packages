@@ -1,0 +1,94 @@
+module Dockpipe.Review;
+
+/// <summary>Only complete statements can establish a contract. Preserve identifier case.</summary>
+public Class Documentation {
+    private static bool ZeroClause(string clause, string kind, bool ignore) {
+        if (ignore) {
+            if (clause == "Zero values are ignored" || clause == "A zero value counts as unset" ||
+                clause == "Zero values mean unset")
+                return true;
+            if (kind == "bool")
+                return clause == "False counts as unset";
+            return kind == "string" && (clause == "Empty strings are skipped" ||
+                clause == "An empty string counts as unset");
+        }
+        if (clause == "Explicit zero values are preserved" || clause == "A zero value is a valid override" ||
+            clause == "Zero values count as set")
+            return true;
+        if (kind == "bool")
+            return clause == "An explicit false counts as set";
+        return kind == "string" && (clause == "An empty string is a valid override" ||
+            clause == "Empty strings count as set");
+    }
+
+    private static string Unquote(string text, string name) {
+        string quoted = "`" + name + "`";
+        int offset = 0;
+        string result = "";
+        int found = string.Utf8IndexOf(text, quoted, offset);
+        while (found >= 0) {
+            result = result + string.Utf8Slice(text, offset, found - offset) + name;
+            offset = found + string.Utf8Length(quoted);
+            found = string.Utf8IndexOf(text, quoted, offset);
+        }
+        return result + string.Utf8Slice(text, offset, string.Utf8Length(text) - offset);
+    }
+
+    public static string Normalize(Facts facts) {
+        string text = Unquote(facts.Documentation, facts.Name);
+        text = Unquote(text, facts.First);
+        text = Unquote(text, facts.Second);
+        text = Unquote(text, facts.DefaultName);
+        int size = string.Utf8Length(text);
+        if (size > 0 && string.ByteAtOr(text, size - 1, 0) == 46)
+            return string.Utf8Slice(text, 0, size - 1);
+        return text;
+    }
+
+    public static bool Accepts(Facts facts, string text, Policy policy) {
+        if (text == "")
+            return facts.Documentation == "";
+        string high = facts.First;
+        string low = facts.Second;
+        if (policy.Reverse) {
+            high = facts.Second;
+            low = facts.First;
+        }
+        string last = facts.DefaultName;
+        bool uniform = policy.IgnoreLeft == policy.IgnoreRight;
+        string mode = "keep";
+        if (policy.IgnoreLeft)
+            mode = "inherit";
+        if (uniform && text == "precedence: " + high + " > " + low + "; zero=" + mode)
+            return true;
+        string prefix = facts.Name + " ";
+        if (string.Utf8IndexOf(text, prefix, 0) != 0)
+            return false;
+        int start = string.Utf8Length(prefix);
+        string body = string.Utf8Slice(text, start, string.Utf8Length(text) - start);
+        if (facts.Nullable && uniform && !policy.IgnoreLeft &&
+            (body == "returns the first non-nil value from " + high + " and " + low + ", or " + last + " if both are nil" ||
+             body == "returns " + high + " if non-nil, otherwise " + low + " if non-nil, otherwise " + last ||
+             body == "returns the first non-nil value in order: " + high + ", " + low + ", then " + last))
+            return true;
+
+        var orders = List<string>.Empty();
+        orders.Add("prefers " + high + " over " + low + " and falls back to " + last);
+        orders.Add("uses " + high + " first, then " + low + ", then " + last);
+        orders.Add("checks " + high + " before " + low + ", falling back to " + last);
+        orders.Add("uses " + high + " in preference to " + low + ", with " + last + " as the default");
+        orders.Add("resolves values in descending order of priority: " + high + ", " + low + ", " + last);
+        orders.Add("resolves the value. " + high + " takes precedence over " + low + ". If neither is set, it returns " + last);
+        orders.Add("uses " + last + " as the fallback. " + high + " overrides " + low);
+        foreach (string order in orders) {
+            if (body == order)
+                return true;
+            if (uniform && string.Utf8IndexOf(body, order + ". ", 0) == 0) {
+                int begin = string.Utf8Length(order) + 2;
+                return ZeroClause(string.Utf8Slice(body, begin, string.Utf8Length(body) - begin),
+                    facts.Kind, policy.IgnoreLeft);
+            }
+        }
+        return false;
+    }
+}

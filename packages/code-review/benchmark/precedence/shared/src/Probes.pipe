@@ -1,0 +1,80 @@
+module Dockpipe.Review;
+
+public Class Probes {
+    private static List<string> Domain(Facts facts) {
+        var values = List<string>.Empty();
+        values.Add(Inference.Zero(facts.Kind));
+        if (facts.Kind == "string") {
+            values.Add("blue");
+            values.Add("green");
+            values.Add(" ");
+        } else if (facts.Kind == "int") {
+            values.Add("1");
+            values.Add("-1");
+            values.Add("2");
+        } else {
+            values.Add("true");
+        }
+        int limit = values.Count + 4;
+        foreach (string literal in facts.Literals) {
+            bool seen = false;
+            foreach (string existing in values) {
+                if (existing == literal)
+                    seen = true;
+            }
+            if (!seen && values.Count < limit && string.Utf8Length(literal) <= 128)
+                values.Add(literal);
+        }
+        return values;
+    }
+
+    public static List<Inputs> Plan(Facts facts, Policy policy) {
+        var probes = List<Inputs>.Empty();
+        foreach (Assertion example in facts.Examples)
+            probes.Add(example.Arguments);
+        var alternate = Policy(policy.Reverse, !policy.IgnoreLeft, !policy.IgnoreRight);
+        if (Documentation.Accepts(facts, Documentation.Normalize(facts), alternate))
+            return probes;
+
+        var values = Domain(facts);
+        var options = List<string>.Empty();
+        var present = List<bool>.Empty();
+        foreach (string value in values) {
+            options.Add(value);
+            present.Add(true);
+            if (!facts.Nullable || value == values.At(0)) {
+                options.Add(value);
+                present.Add(false);
+            }
+        }
+        for (int left = 0; left < options.Count; left = left + 1) {
+            for (int right = 0; right < options.Count; right = right + 1) {
+                foreach (string fallback in values)
+                    probes.Add(Inputs(options.At(left), present.At(left), options.At(right), present.At(right), fallback));
+            }
+        }
+        return probes;
+    }
+
+    public static Verdict Abstain(string reason) {
+        return Verdict("abstain", reason, 0, List<Witness>.Empty());
+    }
+
+    public static Verdict Judge(Facts facts, Policy policy, List<Inputs> probes, List<Observation> observations) {
+        if (observations.Count != probes.Count || probes.Count == 0)
+            return Abstain("incomplete observations");
+        var findings = List<Witness>.Empty();
+        string status = "clean";
+        for (int i = 0; i < probes.Count; i = i + 1) {
+            var actual = observations.At(i);
+            if (actual.Line <= 0)
+                return Abstain("unsupported operation");
+            var expected = Inference.Resolve(policy, probes.At(i), Inference.Zero(facts.Kind));
+            if (expected.Value != actual.Value && findings.Count == 0) {
+                status = "flagged";
+                findings.Add(Witness(i, actual.Line, expected.Rule, expected.Value, actual.Value));
+            }
+        }
+        return Verdict(status, Inference.Explain(facts, policy), probes.Count, findings);
+    }
+}
