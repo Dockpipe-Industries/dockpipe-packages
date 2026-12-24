@@ -130,11 +130,3 @@ public Class Review {
         return Runtime.Print(result.Value, token);
     }
 }
-
-public json(snake_case) Record Metrics {
-    public int Calls;
-    public int Reused;
-    public int Changed;
-    public bool Partial;
-    public string Pin;
-}

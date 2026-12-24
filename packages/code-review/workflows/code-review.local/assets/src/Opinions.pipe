@@ -3,21 +3,6 @@ module Dockpipe.Review;
 import PipeLang.Json;
 import PipeLang.Packages;
 
-public json(snake_case) Record Comparison {
-    public string Pin;
-    public bool Partial;
-    public List<Finding> Findings;
-    public int RunTokens;
-    public string Cost;
-}
-
-public json(snake_case) Record StackComparison {
-    public string Pin;
-    public bool Partial;
-    public int RunTokens;
-    public List<Comparison> Layers;
-}
-
 public Class Opinions {
     private static Result<Report,string> Read(string file, CancellationToken token) {
         var bytes = try File.ReadBytes(file, 1048576, token);

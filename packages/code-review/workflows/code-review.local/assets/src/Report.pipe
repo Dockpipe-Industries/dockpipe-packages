@@ -1,0 +1,21 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Analysis;
+
+public json(snake_case) Record Report {
+    public int Version;
+    public string Pin;
+    public string Repository;
+    public string Parent;
+    public string Policy;
+    public string Context;
+    public bool Partial;
+    public int Calls;
+    public int Reused;
+    public List<Receipt> Coverage;
+    public List<Location> Locations;
+    public int RunTokens;
+    public string Cost;
+    public bool ConfigurationWarning;
+}

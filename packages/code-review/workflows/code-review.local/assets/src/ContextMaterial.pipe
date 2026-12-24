@@ -1,0 +1,9 @@
+module Dockpipe.Review;
+
+public Record ContextMaterial {
+    public string Path;
+    public string Before;
+    public List<string> After;
+    public List<Excerpt> Excerpts;
+    public string UnverifiedDependency;
+}

@@ -4,26 +4,6 @@ import PipeLang.Analysis;
 import PipeLang.Json;
 import PipeLang.Packages;
 
-public Record ContextEntry {
-    public Evidence Facts;
-    public string Dependency;
-}
-
-public Record Excerpt {
-    public string Path;
-    public int Start;
-    public string Role;
-    public List<string> Lines;
-}
-
-public Record ContextMaterial {
-    public string Path;
-    public string Before;
-    public List<string> After;
-    public List<Excerpt> Excerpts;
-    public string UnverifiedDependency;
-}
-
 public Class ReviewContext {
     public string planDigest = "";
     public string? reasoning = null;

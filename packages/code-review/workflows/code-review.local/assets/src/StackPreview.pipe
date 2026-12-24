@@ -1,0 +1,8 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+
+public json(snake_case) Record StackPreview {
+    public string Pin;
+    public List<Preview> Layers;
+}

@@ -2,17 +2,6 @@ module Dockpipe.Review;
 
 import PipeLang.Packages;
 
-public Record Finding {
-    public string Path;
-    public int Line;
-    public string Severity;
-    public int Confidence;
-    public string Scenario;
-    public string Evidence;
-    public string Fix;
-    public string Provider;
-}
-
 public Class Findings {
     public static bool Valid(Finding item, string path, string text) {
         if (item.Path != path || item.Line <= 0 || item.Confidence < 0 || item.Confidence > 100 ||

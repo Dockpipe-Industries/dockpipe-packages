@@ -1,0 +1,11 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+
+public json(snake_case) Record Event {
+    public string Type;
+    public string? Thread;
+    public string? Text;
+    public string? Status;
+    public int? RunTokens;
+}
