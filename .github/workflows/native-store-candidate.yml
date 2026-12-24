@@ -14,7 +14,7 @@ permissions:
   contents: read
 concurrency:
   group: native-catalog-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   inputs:
     runs-on: ubuntu-24.04

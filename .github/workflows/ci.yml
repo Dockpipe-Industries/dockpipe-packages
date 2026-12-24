@@ -22,6 +22,10 @@ on:
     branches: [master, staging, dev]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-ci-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
