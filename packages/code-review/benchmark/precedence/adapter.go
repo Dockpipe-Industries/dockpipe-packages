@@ -39,10 +39,20 @@ func goZero(t types.Type) (any, bool) {
 	return nil, false
 }
 
+// ReviewSource checks a self-contained Go file without imports or test evidence.
+// Set REVIEW_PRECEDENCE_BIN to the absolute path of the PipeLang reviewer.
+// Insufficient evidence yields a review with status "abstain". Invalid input
+// or a failed reviewer invocation returns an error.
 func ReviewSource(source string) ([]Review, error) {
 	return ReviewWithTests(source, "")
 }
 
+// ReviewWithTests checks a self-contained Go file without imports and an
+// optional same-package test file that may import only testing. It never
+// executes the supplied code. REVIEW_PRECEDENCE_BIN must point to the
+// absolute path of the PipeLang reviewer. Ambiguous or insufficient evidence
+// yields status "abstain" for the function. Parse, type-check and reviewer
+// failures return an error.
 func ReviewWithTests(source, tests string) ([]Review, error) {
 	files := token.NewFileSet()
 	file, err := parser.ParseFile(files, "resolver.go", source, parser.ParseComments)
