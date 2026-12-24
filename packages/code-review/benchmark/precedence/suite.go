@@ -13,19 +13,11 @@ import (
 	"unicode/utf8"
 )
 
-type testSuite struct {
-	file *ast.File
-	info types.Info
-	pkg  *types.Package
-}
-
 // Load only the installed standard library's testing package. Never run
 // reviewed code or resolve third-party dependencies.
 var testingPackage = sync.OnceValues(func() (*types.Package, error) {
 	return importer.Default().Import("testing")
 })
-
-type localImporter struct{}
 
 func (localImporter) Import(path string) (*types.Package, error) {
 	if path != "testing" {

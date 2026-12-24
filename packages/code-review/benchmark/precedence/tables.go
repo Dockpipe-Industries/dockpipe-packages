@@ -6,12 +6,6 @@ import (
 	"go/types"
 )
 
-type tableFields struct {
-	suite    *testSuite
-	variable types.Object
-	values   map[string]any
-}
-
 func (f *tableFields) lookup(expr ast.Expr) (any, bool) {
 	selector, ok := expr.(*ast.SelectorExpr)
 	if !ok || f == nil {
@@ -23,11 +17,6 @@ func (f *tableFields) lookup(expr ast.Expr) (any, bool) {
 	}
 	value, ok := f.values[selector.Sel.Name]
 	return value, ok
-}
-
-type address struct {
-	name  string
-	value any
 }
 
 func (s *testSuite) table(loop *ast.RangeStmt, tables map[types.Object]*ast.CompositeLit, env map[string]any, param, target types.Object, params *types.Tuple, zero any) ([]example, bool) {

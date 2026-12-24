@@ -11,10 +11,6 @@ import (
 	"testing"
 )
 
-type layer struct {
-	name, value, available string
-}
-
 func resolver(kind string, pointer, inherit, reverse bool, mutation string) string {
 	zero := map[string]string{"bool": "false", "string": `""`, "int": "0"}[kind]
 	args := fmt.Sprintf("cli %s, supplied bool, file %s, loaded bool, base %s", kind, kind, kind)

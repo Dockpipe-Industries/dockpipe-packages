@@ -12,21 +12,6 @@ import (
 	"unicode/utf8"
 )
 
-type reference struct {
-	index int
-	value any
-}
-
-type sample struct {
-	value any
-	set   bool
-}
-
-type example struct {
-	left, right    sample
-	fallback, want any
-}
-
 func goZero(t types.Type) (any, bool) {
 	switch t {
 	case types.Typ[types.Bool]:
