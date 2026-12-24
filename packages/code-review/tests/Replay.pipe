@@ -4,18 +4,6 @@ import PipeLang.Processes;
 import PipeLang.Packages;
 import PipeLang.Json;
 
-public Record Revision {
-    public string Repository;
-    public int Layer;
-    public string Parent;
-    public string Head;
-}
-
-public json(snake_case) Record Inputs {
-    public int Version;
-    public List<Revision> Layers;
-}
-
 public Class Replay {
     public static Result<string,string> Invoke(string tool, Array<string> args, CancellationToken token) {
         var result = Process.Run(tool, args, "/", 60000, 1048576, 4096, token);

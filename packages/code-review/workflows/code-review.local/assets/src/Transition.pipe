@@ -1,0 +1,10 @@
+module Dockpipe.Review;
+
+public Record Transition {
+    public string Pin;
+    public string Path;
+    public int Line;
+    public string Scenario;
+    public string Evidence;
+    public string Status;
+}

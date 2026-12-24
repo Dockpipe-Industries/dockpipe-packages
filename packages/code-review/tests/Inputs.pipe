@@ -1,0 +1,8 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+
+public json(snake_case) Record Inputs {
+    public int Version;
+    public List<Revision> Layers;
+}

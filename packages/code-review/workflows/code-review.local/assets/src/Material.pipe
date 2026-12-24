@@ -1,0 +1,9 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+
+public json(snake_case) Record Material {
+    public string Path;
+    public string Before;
+    public string After;
+}
