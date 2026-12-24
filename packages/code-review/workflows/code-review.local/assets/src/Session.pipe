@@ -3,33 +3,6 @@ module Dockpipe.Review;
 import PipeLang.Json;
 import PipeLang.Packages;
 
-public json(snake_case) Record Start {
-    public int V;
-    public string Op;
-    public string Prompt;
-    public bool ReadOnly;
-    public string StateDir;
-    public string? Reasoning;
-    public string? OutputSchema;
-}
-
-public json(snake_case) Record Event {
-    public string Type;
-    public string? Thread;
-    public string? Text;
-    public string? Status;
-    public int? RunTokens;
-}
-
-public Record Selection {
-    public string Source;
-    public string Story;
-    public string Ci;
-    public string Runner;
-    public string Lead;
-    public string Second;
-}
-
 public Class Session {
     public string provider = "";
     public bool configurationWarning = false;

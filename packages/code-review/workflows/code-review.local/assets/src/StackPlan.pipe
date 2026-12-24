@@ -3,26 +3,6 @@ module Dockpipe.Review;
 import PipeLang.Json;
 import PipeLang.Packages;
 
-public json(snake_case) Record StackInput {
-    public int Version;
-    public List<string> Heads;
-}
-
-public json(snake_case) Record StackPreview {
-    public string Pin;
-    public List<Preview> Layers;
-}
-
-public json(snake_case) Record StackReport {
-    public int Version;
-    public string Pin;
-    public bool Partial;
-    public int Calls;
-    public int Reused;
-    public int RunTokens;
-    public List<Report> Layers;
-}
-
 public Class StackPlan {
     public List<Preview> previews = List<Preview>.Empty();
     public List<Layer> sources = List<Layer>.Empty();

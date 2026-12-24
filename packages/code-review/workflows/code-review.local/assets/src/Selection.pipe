@@ -1,0 +1,10 @@
+module Dockpipe.Review;
+
+public Record Selection {
+    public string Source;
+    public string Story;
+    public string Ci;
+    public string Runner;
+    public string Lead;
+    public string Second;
+}

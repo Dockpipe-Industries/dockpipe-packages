@@ -1,0 +1,13 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+
+public json(snake_case) Record StackReport {
+    public int Version;
+    public string Pin;
+    public bool Partial;
+    public int Calls;
+    public int Reused;
+    public int RunTokens;
+    public List<Report> Layers;
+}
