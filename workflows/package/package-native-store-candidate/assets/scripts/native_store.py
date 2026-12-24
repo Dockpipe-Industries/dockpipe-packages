@@ -313,6 +313,19 @@ def validate_cli_source_pin(source, profile, target):
         raise ValueError('Native CLI version differs from the owning public source lock')
     if any(artifact.get(key) != profile['inputs']['cli'][key] for key in ('url', 'sha256', 'size_bytes')):
         raise ValueError('Native CLI archive differs from the owning public source lock')
+    return artifact
+
+
+def verified_cli(source, profile, target, binary):
+    """Check a reproduced executable against the source lock before running it."""
+    artifact = validate_cli_source_pin(source, profile, target)
+    expected_name = 'dockpipe.exe' if target.startswith('windows-') else 'dockpipe'
+    if (not binary.is_absolute() or binary.is_symlink() or not binary.is_file()
+            or binary.name != expected_name or artifact.get('executable') != expected_name
+            or binary.stat().st_size != artifact.get('executable_size_bytes')
+            or sha256(binary) != artifact.get('executable_sha256')):
+        raise ValueError('Reproduced native CLI differs from the owning executable lock')
+    return binary
 
 
 def combine(stores, owned, target, destination, previous):
@@ -402,7 +415,10 @@ def build(lock_path, target, cache, work, output, fetch=False):
     output.mkdir(parents=True)
     global_root = prepare_runtime_root(work)
     inputs = {}
+    reproduced = os.environ.get('DOCKPIPE_NATIVE_CLI')
     for role, asset in profile['inputs'].items():
+        if role == 'cli' and reproduced:
+            continue
         inputs[role] = extract(asset, acquire(asset, cache, fetch), work / role)
     validate_guest_release(read_json(inputs['guest_release_manifest']), profile)
     recipe_environment = {}
@@ -416,8 +432,13 @@ def build(lock_path, target, cache, work, output, fetch=False):
             inputs['toolchain'], cache, fetch, acquire, recipe_environment or dict(os.environ))
         inputs.update(produced)
     source = inputs['source']
-    cli = inputs['cli'] / ('dockpipe.exe' if target.startswith('windows-') else 'dockpipe')
-    cli.chmod(0o755)
+    if reproduced:
+        cli = verified_cli(source, profile, target, Path(reproduced))
+    else:
+        validate_cli_source_pin(source, profile, target)
+        cli = inputs['cli'] / ('dockpipe.exe' if target.startswith('windows-') else 'dockpipe')
+        cli.chmod(0o755)
+
     environment = dict(os.environ)
     for key in list(environment):
         if key.startswith(('DOCKPIPE_', 'DYLD_', 'LD_LIBRARY_')):
@@ -438,7 +459,6 @@ def build(lock_path, target, cache, work, output, fetch=False):
     shutil.copyfile(inputs['go_sdk_archive'], sdk / 'sdk.tar.gz')
     shutil.copyfile(inputs['go_sdk_manifest'], sdk / 'sdk.json')
     dependencies = read_json(source / 'release/dependencies.lock.json')
-    validate_cli_source_pin(source, profile, target)
     pin = dependencies['dockpipe_go_sdk']
     if sha256(sdk / 'sdk.tar.gz') != pin['archive_sha256'] or sha256(sdk / 'sdk.json') != pin['manifest_sha256']:
         raise ValueError('Go SDK acquisition differs from the catalog public dependency lock')

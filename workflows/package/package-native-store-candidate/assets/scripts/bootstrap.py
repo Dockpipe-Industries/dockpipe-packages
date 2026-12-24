@@ -22,19 +22,23 @@ if __name__ == '__main__':
     cached_source = cache / source_pin['sha256']
     if not cached_source.exists():
         shutil.copyfile(source_archive, cached_source)
-    root = location('DOCKPIPE_NATIVE_WORK').with_name('native-cli-bootstrap')
-    root.mkdir(exist_ok=False)
-    asset = profile['inputs']['cli']
-    cached = native_store.acquire(asset, location('DOCKPIPE_NATIVE_CACHE'),
-                                  os.environ.get('DOCKPIPE_NATIVE_FETCH') == '1')
-    installed = native_store.extract(asset, cached, root / 'cli')
-    binary = installed / ('dockpipe.exe' if target.startswith('windows-') else 'dockpipe')
-    if binary.is_symlink() or not binary.is_file():
-        raise ValueError('Locked bootstrap archive lacks the native CLI')
-    binary.chmod(0o755)
+    repository = Path(__file__).resolve().parents[5]
+    if os.environ.get('DOCKPIPE_NATIVE_CLI'):
+        binary = native_store.verified_cli(repository, profile, target, location('DOCKPIPE_NATIVE_CLI'))
+    else:
+        root = location('DOCKPIPE_NATIVE_WORK').with_name('native-cli-bootstrap')
+        root.mkdir(exist_ok=False)
+        asset = profile['inputs']['cli']
+        cached = native_store.acquire(asset, location('DOCKPIPE_NATIVE_CACHE'),
+                                      os.environ.get('DOCKPIPE_NATIVE_FETCH') == '1')
+        installed = native_store.extract(asset, cached, root / 'cli')
+        binary = installed / ('dockpipe.exe' if target.startswith('windows-') else 'dockpipe')
+        if binary.is_symlink() or not binary.is_file():
+            raise ValueError('Locked bootstrap archive lacks the native CLI')
+        binary.chmod(0o755)
+
     environment = dict(os.environ, DOCKPIPE_BIN=str(binary),
                        DOCKPIPE_HOST_PYTHON_BIN=os.path.abspath(os.sys.executable))
-    repository = Path(__file__).resolve().parents[5]
     workflow = Path(__file__).resolve().parents[2] / 'config.yml'
     subprocess.run([str(binary), '--no-compile-deps', '--no-vault', '--no-op-inject',
                     '--workdir', str(repository), '--workflow-file', str(workflow)],

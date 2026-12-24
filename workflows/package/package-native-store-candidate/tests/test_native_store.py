@@ -211,6 +211,38 @@ class NativeStoreTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             native_store.prepare_runtime_root(work)
 
+    def test_native_profiles_match_the_project_cli_lock(self):
+        repository = SCRIPTS.parents[4]
+        template = native_store.read_json(repository / 'release/native-store.lock.json')
+        for target, profile in template['profiles'].items():
+            with self.subTest(target=target):
+                native_store.validate_cli_source_pin(repository, profile, target)
+
+    def test_reproduced_cli_requires_exact_executable_bytes(self):
+        profile = self.lock()['profiles']['linux-amd64']
+        binary = self.root / 'dockpipe'
+        binary.write_bytes(b'locked')
+        artifact = dict(profile['inputs']['cli'])
+        artifact.update(
+            executable=binary.name,
+            executable_size_bytes=binary.stat().st_size,
+            executable_sha256=native_store.sha256(binary),
+        )
+        runtime = {
+            'version': profile['cli_version'],
+            'artifacts': {'linux/amd64': artifact},
+        }
+        config = {'dockpipe_version': runtime['version']}
+        (self.root / 'dockpipe.config.json').write_text(json.dumps(config))
+        (self.root / 'dockpipe.lock.json').write_text(json.dumps({'schema': 1, 'dockpipe': runtime}))
+
+        verified = native_store.verified_cli(self.root, profile, 'linux-amd64', binary)
+        self.assertEqual(verified, binary)
+
+        binary.write_bytes(b'edited')
+        with self.assertRaisesRegex(ValueError, 'executable lock'):
+            native_store.verified_cli(self.root, profile, 'linux-amd64', binary)
+
     def test_cli_archive_must_match_owning_source_pin(self):
         profile = self.lock()['profiles']['linux-amd64']
         (self.root / 'dockpipe.config.json').write_text(json.dumps({'dockpipe_version': profile['cli_version']}))
