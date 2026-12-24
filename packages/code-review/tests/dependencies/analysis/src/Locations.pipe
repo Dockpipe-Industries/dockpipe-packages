@@ -1,8 +1,0 @@
-// SPDX-License-Identifier: Apache-2.0
-module PipeLang.Analysis;
-
-/// <summary>Bounded provider results retain the distinction between empty and incomplete.</summary>
-public Record Locations {
-    public List<Location> Items;
-    public bool Truncated;
-}

@@ -1,5 +1,0 @@
-PipeLang.Analysis
-
-The location selection behavior was ported from FreeFlight workers/lsp/locations.mjs
-at 2a6f745cc64e96f2948fba40d9ab4692ec23d057, licensed under Apache-2.0.
-The result is an independent PipeLang library and a bounded command-line binding.
