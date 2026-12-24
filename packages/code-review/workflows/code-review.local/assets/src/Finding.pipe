@@ -1,0 +1,12 @@
+module Dockpipe.Review;
+
+public Record Finding {
+    public string Path;
+    public int Line;
+    public string Severity;
+    public int Confidence;
+    public string Scenario;
+    public string Evidence;
+    public string Fix;
+    public string Provider;
+}

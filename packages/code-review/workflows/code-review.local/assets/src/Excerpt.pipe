@@ -1,0 +1,8 @@
+module Dockpipe.Review;
+
+public Record Excerpt {
+    public string Path;
+    public int Start;
+    public string Role;
+    public List<string> Lines;
+}

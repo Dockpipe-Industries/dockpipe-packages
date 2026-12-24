@@ -3,24 +3,6 @@ module Dockpipe.Review;
 import PipeLang.Json;
 import PipeLang.Packages;
 
-public Record Claim {
-    public string Path;
-    public string Provider;
-    public int? Line;
-    public string Evidence;
-    public string? Support;
-    public string? Focus;
-    public string Scenario;
-    public string Severity;
-    public int Confidence;
-    public string Fix;
-}
-
-public json(snake_case) Record Verdict {
-    public List<Claim> Findings;
-    public string? Scope;
-}
-
 public Class Citations {
     private static bool Space(int value) {
         return value == 32 || value == 9 || value == 13;

@@ -1,0 +1,11 @@
+module Dockpipe.Review;
+
+public Record ReviewMetrics {
+    public int Precision;
+    public int Recall;
+    public int Duplicates;
+    public int Stale;
+    public int Coverage;
+    public int Disputed;
+    public bool Passed;
+}

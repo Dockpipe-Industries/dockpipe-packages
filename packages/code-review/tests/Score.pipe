@@ -3,32 +3,6 @@ module Dockpipe.Review;
 import PipeLang.Json;
 import PipeLang.Packages;
 
-public json(snake_case) Record Labels {
-    public int Version;
-    public List<string> Confirmed;
-    public List<string> Dismissed;
-    public List<string> Disputed;
-    public List<string> Fixed;
-}
-
-public Record Thresholds {
-    public int Precision;
-    public int Recall;
-    public int Duplicates;
-    public int Stale;
-    public int Coverage;
-}
-
-public Record ReviewMetrics {
-    public int Precision;
-    public int Recall;
-    public int Duplicates;
-    public int Stale;
-    public int Coverage;
-    public int Disputed;
-    public bool Passed;
-}
-
 /// <summary>Offline adjudication in basis points. Only human issue identifiers enter the scorer.</summary>
 public Class Score {
     private static bool Has(List<string> values, string key) {

@@ -1,0 +1,8 @@
+module Dockpipe.Review;
+
+import PipeLang.Analysis;
+
+public Record ContextEntry {
+    public Evidence Facts;
+    public string Dependency;
+}

@@ -4,12 +4,6 @@ import PipeLang.Json;
 import PipeLang.Packages;
 import PipeLang.Processes;
 
-public json(snake_case) Record Material {
-    public string Path;
-    public string Before;
-    public string After;
-}
-
 public Class Reviewer {
     public ReviewContext book = new ReviewContext();
     public string pin = "";

@@ -1,0 +1,13 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+
+public json(snake_case) Record Start {
+    public int V;
+    public string Op;
+    public string Prompt;
+    public bool ReadOnly;
+    public string StateDir;
+    public string? Reasoning;
+    public string? OutputSchema;
+}

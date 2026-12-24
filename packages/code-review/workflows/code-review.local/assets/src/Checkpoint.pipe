@@ -5,30 +5,6 @@ import PipeLang.Json;
 import PipeLang.Analysis;
 import PipeLang.Packages;
 
-public Record Receipt {
-    public string Path;
-    public string Identity;
-    public string Status;
-    public List<Finding> Findings;
-}
-
-public json(snake_case) Record Report {
-    public int Version;
-    public string Pin;
-    public string Repository;
-    public string Parent;
-    public string Policy;
-    public string Context;
-    public bool Partial;
-    public int Calls;
-    public int Reused;
-    public List<Receipt> Coverage;
-    public List<Location> Locations;
-    public int RunTokens;
-    public string Cost;
-    public bool ConfigurationWarning;
-}
-
 public Class Checkpoint {
     public List<Location> locations = List<Location>.Empty();
     public List<Receipt> rows = List<Receipt>.Empty();
@@ -245,9 +221,4 @@ public Class Checkpoint {
         try Tracking.Update(file + ".events", preview, rows, token);
         return Save(file, preview, token);
     }
-}
-
-public json(snake_case) Record Slot {
-    public string Scope;
-    public Receipt Row;
 }
