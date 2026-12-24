@@ -24,6 +24,10 @@ def reply(provider, thread, resumed, prompt, **settings):
     temporary.write_text(json.dumps(request), encoding="utf-8")
     temporary.rename(directory / (name + ".json"))
 
+    if os.environ.get("DELEGATION_REPLY_FILE"):
+        response = Path(os.environ["DELEGATION_REPLY_FILE"]).read_text(encoding="utf-8")
+        return {"text": response, "failed": False}
+
     if os.environ.get("FIXTURE_CLASSIFICATION") == "1":
         phase = "priority" if resumed else "classification"
         return {
@@ -383,6 +387,7 @@ def codex():
                 "apps", "goals", "hooks", "in_app_browser", "memories", "multi_agent",
                 "multi_agent_v2", "plugins", "remote_plugin", "skill_env_var_dependency_prompt",
                 "skill_mcp_dependency_install",
+                "shell_tool", "unified_exec", "shell_snapshot",
             )
             result = {"config": {
                 "approval_policy": "never", "sandbox_mode": "read-only",
@@ -410,7 +415,8 @@ def codex():
                     excludeSlashTmp=True, excludeTmpdirEnvVar=True,
                 )
             result = {
-                "thread": {"id": thread, "cwd": params["cwd"], "status": {"type": "idle"}},
+                "thread": {"id": thread, "cwd": params["cwd"], "status": {"type": "idle"},
+                           "ephemeral": params.get("ephemeral", False)},
                 "cwd": params["cwd"], "approvalPolicy": params["approvalPolicy"],
                 "approvalsReviewer": params.get("approvalsReviewer"), "sandbox": sandbox,
                 "model": params["model"], "modelProvider": params["modelProvider"],

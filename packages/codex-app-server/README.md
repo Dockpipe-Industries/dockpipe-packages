@@ -259,6 +259,27 @@ can leave the native thread in a system error state, preventing reuse.
 The CLI can replay a context estimate after compaction. The adapter
 excludes these estimates from model usage receipts.
 
+An isolated prompt-only review may include `output_schema` as a JSON string
+on a fresh read-only `start` request. The caller must enable both
+`DOCKPIPE_AGENTS_PROMPT_ONLY=1` and `DOCKPIPE_REVIEW_EPHEMERAL=1`. The
+request can include the prompt, reasoning effort and state directory.
+The resolver accepts up to 12,288 bytes of JSON with an object root and
+`additionalProperties` set to false. It passes the decoded object as
+`outputSchema` on the stable App Server `turn/start`. The schema stays
+out of ordinary conversations, native review operations and recovery
+records. The consumer must validate the actual response independently.
+
+During a structured prompt turn, a response message may start while one
+reasoning item remains open. Both items need distinct IDs on the same
+thread and turn. They may finish in either order. The resolver requires
+both completions before accepting success. Reasoning progress contributes
+no answer text. Other overlapping starts remain invalid.
+
+If the resolver rejects a notification for ordering, its unknown outcome
+can include the notification and active item categories. These names come
+from a fixed list. No message content or item IDs enter that diagnostic.
+An unknown outcome does not authorize replay of the request.
+
 For a native review, send `read_only: true` and exactly one `review` object
 on the start line. The required `prompt` describes the request in local
 history. Only the structured target is sent to `review/start`. Codex runs

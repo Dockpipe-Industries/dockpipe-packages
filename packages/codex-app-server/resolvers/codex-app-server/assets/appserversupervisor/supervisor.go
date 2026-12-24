@@ -153,10 +153,15 @@ func (l HostLauncher) Start(ctx context.Context) (Child, error) {
 		args = append(args, "--strict-config", "-c", `sandbox_workspace_write.exclude_slash_tmp=true`, "-c", `sandbox_workspace_write.exclude_tmpdir_env_var=true`)
 	}
 	if l.ReadOnly || l.inspectionOnly {
-		disabledFeatures = readOnlyDisabledFeatures
+		disabledFeatures = readOnlyFeatures()
 		args = append(args, readOnlyLaunchOptions...)
 		if l.ReadOnly && !l.inspectionOnly {
 			args = append(args, "-c", `mcp_servers={}`, "-c", `plugins={}`)
+			restricted, err := restrictPromptServers(args)
+			if err != nil {
+				return nil, err
+			}
+			args = restricted
 		}
 	}
 	for _, feature := range disabledFeatures {
@@ -277,6 +282,7 @@ type Supervisor struct {
 	recoveryEvidence       string
 	lifecycle              lifecycleState
 	lastNotification       string
+	orderingContext        string
 	configurationWarning   noticeState
 	skillsChanged          noticeState
 	remoteStatus           remoteStatusNotice

@@ -130,7 +130,33 @@ func (s *Supervisor) rejectedNativeDelegation(method string, raw json.RawMessage
 	return s.started && s.initialized && s.state != providersession.StateDisconnected && s.validActiveTurn(params)
 }
 
+// OrderingContext contains only fixed protocol categories, never payloads or IDs.
+func (s *Supervisor) OrderingContext() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.orderingContext
+}
+
 func (s *Supervisor) handleNotificationContext(ctx context.Context, method string, raw json.RawMessage) DisconnectReason {
+	reason := s.applyNotification(ctx, method, raw)
+	if reason == DisconnectEventOrdering {
+		s.mu.Lock()
+		if s.orderingContext == "" {
+			active := "none"
+			if s.lifecycle.itemID != "" {
+				active = itemClass(s.lifecycle.itemType)
+			}
+			if s.lifecycle.pendingReasoning != "" {
+				active += "+reasoning"
+			}
+			s.orderingContext = notificationClass(method) + "/" + s.lastNotification + " active=" + active
+		}
+		s.mu.Unlock()
+	}
+	return reason
+}
+
+func (s *Supervisor) applyNotification(ctx context.Context, method string, raw json.RawMessage) DisconnectReason {
 	if ctx.Err() != nil {
 		return DisconnectRequestDeadline
 	}
@@ -452,8 +478,17 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		// active. A new item can retire that draft, but never an active tool.
 		replacesReviewDraft := s.lifecycle.review == reviewEntered && s.lifecycle.itemType == "agentMessage" &&
 			params.Item.ID != s.lifecycle.itemID
-		if s.lifecycle.itemID != "" && !replacesReviewDraft {
+		if s.lifecycle.pendingReasoning != "" {
 			return DisconnectEventOrdering
+		}
+		if s.lifecycle.itemID != "" && !replacesReviewDraft {
+			// A structured response can open while the preceding reasoning
+			// item is closing. Keep both IDs bound until their own completions.
+			if !s.lifecycle.structuredReview || s.lifecycle.itemType != "reasoning" ||
+				params.Item.Type != "agentMessage" || params.Item.ID == s.lifecycle.itemID {
+				return DisconnectEventOrdering
+			}
+			s.lifecycle.pendingReasoning = s.lifecycle.itemID
 		}
 		// The native mode entry can precede turn/started for a review.
 		if params.Item.Type != reviewEnterItem {
@@ -497,6 +532,17 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		}
 		summary, correlation = "item_progress", s.eventCorrelation(s.lifecycle.turnID, s.lifecycle.itemID)
 	case "item/completed":
+		if id := s.lifecycle.pendingReasoning; id != "" && params.Item.ID == id {
+			if !s.validActiveTurn(params) {
+				return DisconnectCorrelationMismatch
+			}
+			if params.Item.Type != "reasoning" || !validItemCompleted("reasoning", params.Item.Status, true) {
+				return DisconnectUnsupportedLifecycle
+			}
+			s.lifecycle.pendingReasoning = ""
+			summary, correlation = "item_completed", s.eventCorrelation(s.lifecycle.turnID, id)
+			break
+		}
 		if !s.validActiveItem(params) {
 			return eventMismatch(params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID || params.Item.ID != s.lifecycle.itemID)
 		}
@@ -588,6 +634,19 @@ func (s *Supervisor) handleNotificationContext(ctx context.Context, method strin
 		}
 		summary, correlation = "item_progress", s.eventCorrelation(s.lifecycle.turnID, s.lifecycle.itemID)
 	case "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress", "item/plan/delta":
+		if id := s.lifecycle.pendingReasoning; id != "" && params.ItemID == id {
+			if !s.validActiveTurn(params) {
+				return DisconnectCorrelationMismatch
+			}
+			switch method {
+			case "item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded":
+				// Correlate the progress event without retaining its content.
+			default:
+				return DisconnectUnsupportedEvent
+			}
+			summary, correlation = "item_progress", s.eventCorrelation(s.lifecycle.turnID, id)
+			break
+		}
 		if !s.validDelta(params) {
 			return eventMismatch(params.ThreadID != s.lifecycle.threadID || params.TurnID != s.lifecycle.turnID || params.ItemID != s.lifecycle.itemID)
 		}

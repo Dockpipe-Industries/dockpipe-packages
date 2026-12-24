@@ -288,7 +288,7 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 	if (s.lifecycle.manualCompaction == compactionPending && status == "completed") ||
 		(!s.lifecycle.turnNotified && status == "completed") ||
 		(status == "completed" && s.lifecycle.review != noReview && s.lifecycle.review != reviewExited) ||
-		(s.lifecycle.itemID != "" && !failedCompaction && (s.lifecycle.cancellation == nil || status != "interrupted")) {
+		((s.lifecycle.itemID != "" || s.lifecycle.pendingReasoning != "") && !failedCompaction && (s.lifecycle.cancellation == nil || status != "interrupted")) {
 		return providersession.Event{}, DisconnectEventOrdering
 	}
 	turnID := s.lifecycle.turnID

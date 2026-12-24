@@ -139,6 +139,8 @@ type lifecycleState struct {
 	active                 bool
 	steerable              bool
 	threadNotified         bool
+	structuredReview       bool
+	pendingReasoning       string
 	turnNotified           bool
 	threadStatus           string
 	warningNotified        bool
@@ -436,6 +438,13 @@ func (s *Supervisor) StartThreadForAttachments(ctx context.Context, policy Lifec
 	if s.initialization.StableWire {
 		params = policy.stableThreadParams()
 	}
+	ephemeral := ephemeralReviewRequested()
+	if ephemeral {
+		if !promptOnlyReview() || !s.initialization.StableWire || policy.Sandbox != providerSandboxReadOnly {
+			return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
+		}
+		params["ephemeral"] = true
+	}
 	applied := make(chan struct{})
 	defer close(applied)
 	result, err := s.lifecycleRequestOrdered(ctx, client, "thread/start", params, applied)
@@ -445,6 +454,9 @@ func (s *Supervisor) StartThreadForAttachments(ctx context.Context, policy Lifec
 		}
 		s.fail(client.failureReason())
 		return LifecycleReference{}, ErrLifecycleUnavailable
+	}
+	if ephemeral && !confirmedEphemeral(result) {
+		return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
 	}
 	threadID, reason := projectThread(result)
 	if s.initialization.StableWire && reason == "" {
@@ -680,6 +692,7 @@ func (s *Supervisor) waitForIdlePublicationLocked(ctx context.Context) bool {
 }
 
 type turnStartInput struct {
+	outputSchema   json.RawMessage
 	fileReferences []string
 	items          []any
 	hasImage       bool
@@ -796,6 +809,9 @@ func (s *Supervisor) dispatchTurn(ctx context.Context, client *protocolClient, t
 		}
 		params["threadId"] = threadID
 		params["input"] = input.items
+		if input.outputSchema != nil {
+			params["outputSchema"] = input.outputSchema
+		}
 	}
 	applied := make(chan struct{})
 	defer func() { close(applied) }()
@@ -878,6 +894,8 @@ func (s *Supervisor) dispatchTurn(ctx context.Context, client *protocolClient, t
 	s.completedTurnText = ""
 	s.completedTurnTextRef = providersession.Correlation{}
 	s.lifecycle.turnID, s.lifecycle.itemID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.startPending = turnID, "", true, steerable, false
+	s.lifecycle.structuredReview = s.initialization.StableWire && input.outputSchema != nil
+	s.lifecycle.pendingReasoning = ""
 	s.lifecycle.turnNotified, s.lifecycle.warningNotified, s.lifecycle.errorCount, s.lifecycle.tokenTotal = false, false, 0, 0
 	s.lifecycle.lastErrorLabel = ""
 	s.lifecycle.autoReviews = nil

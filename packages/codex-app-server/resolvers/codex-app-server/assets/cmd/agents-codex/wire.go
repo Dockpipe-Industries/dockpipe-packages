@@ -27,6 +27,8 @@ var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 var skillIdentifier = regexp.MustCompile(`^skill-[0-9a-f]{64}$`)
 
 type inputMessage struct {
+	OutputSchema   json.RawMessage `json:"output_schema,omitempty"`
+	schema         string
 	goalChange     *appserversupervisor.ThreadGoalChange
 	skillSetting   *appserversupervisor.SkillSettingRequest
 	SkillID        json.RawMessage `json:"skill_id,omitempty"`
@@ -72,6 +74,23 @@ func decodeMessage(line []byte) (inputMessage, error) {
 	}
 	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
 		return message, errors.New("invalid input frame")
+	}
+	if message.OutputSchema != nil {
+		fields, err := uniqueRequestFields(line)
+		if err != nil || fields["output_schema"] == nil || message.Operation != "start" || !message.ReadOnly {
+			return inputMessage{}, errRequestFields
+		}
+		for key := range fields {
+			switch key {
+			case "v", "op", "prompt", "read_only", "state_dir", "reasoning", "output_schema":
+			default:
+				return inputMessage{}, errRequestFields
+			}
+		}
+		if json.Unmarshal(message.OutputSchema, &message.schema) != nil ||
+			!appserversupervisor.ValidReviewSchema(message.schema) {
+			return inputMessage{}, errRequestFields
+		}
 	}
 	return message, nil
 }
