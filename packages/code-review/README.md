@@ -22,6 +22,17 @@ Existing journal entries from the previous policy cannot satisfy a new run.
 
 ## Build and test
 
+Linux catalog CI runs `tests/ci.sh` before the Dockpipe catalog tests.
+It verifies the pinned Linux x64 toolchain archive, uses LLVM 22 and
+builds from the [pinned source libraries](tests/dependencies/README.md).
+Only verified executable paths and digests go into the next step.
+For offline reproduction, set `REVIEW_TOOLCHAIN_ARCHIVE` to the cached
+ZIP, `RUNNER_TEMP` to a scratch directory, `LLVM_ROOT` to LLVM 22 and
+`GITHUB_ENV` to a fresh environment file. Source that file with automatic
+export enabled before running Dockpipe package tests.
+
+For a manual build with external library mounts, follow the steps below.
+
 Mount the packed PipeLang.Learning 0.1.0 library at /learning read-only.
 The build pins its descriptor and stages the package's ContextRanker source.
 Install jq in the build environment. For a direct confirmed offline run set
