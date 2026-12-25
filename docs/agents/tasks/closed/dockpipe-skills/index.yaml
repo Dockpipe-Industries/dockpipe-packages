@@ -1,0 +1,14 @@
+schema: 1
+id: PKG-005
+topic: Migrate eight assistant skills and verify Dockpipe workflow guidance
+entrypoint: overview.md
+dispatch:
+  readiness: complete
+  ownership: closed
+routes:
+  orientation:
+    read:
+    - overview.md
+documents:
+- path: overview.md
+  role: scope and verification

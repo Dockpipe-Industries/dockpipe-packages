@@ -8,12 +8,15 @@ routes:
     read:
     - AGENTS.md
     skills:
-    - dorkpipe-pr-stacks
+    - dockpipe-pr-stacks
   orientation:
     read:
     - AGENTS.md
     - docs/agents/ownership.md
   package_change:
+    skills:
+    - dockpipe-package-authoring
+    - dockpipe-yaml-workflows
     read:
     - AGENTS.md
     - docs/agents/ownership.md

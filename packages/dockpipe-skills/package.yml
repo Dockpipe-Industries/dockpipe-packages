@@ -1,0 +1,10 @@
+schema: 1
+kind: package
+name: dockpipe-skills
+version: 0.1.0
+title: Dockpipe assistant skills
+license: Apache-2.0
+repository: https://github.com/Dockpipe-Industries/dockpipe-packages
+description: Export portable assistant skills for Dockpipe projects.
+test:
+  script: tests/run.sh
