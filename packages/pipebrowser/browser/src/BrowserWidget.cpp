@@ -1027,6 +1027,10 @@ void BrowserWidget::selectTab(int index)
         emit activeViewAboutToChange(m_view);
     m_pages->setCurrentIndex(index);
     m_view = next;
+
+    if (changed && m_suspendInactivePages)
+        setBackgroundSuspended(m_backgroundSuspended);
+
     if (const auto session = m_tabSessions.value(next)) {
         m_session = session;
         m_profile = session->profile;

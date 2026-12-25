@@ -552,6 +552,34 @@ class BrowserTest : public QObject
     Q_OBJECT
 
 private slots:
+    void tabSelectionRestoresAudioOnlyWhenResumed()
+    {
+        BrowserWidget browser;
+        auto *tabs = browser.findChild<QTabBar *>("browserTabs");
+        auto *newTab = browser.findChild<QPushButton *>("browserNewTab");
+        auto *first = browser.activeView();
+        QVERIFY(tabs && newTab && first);
+
+        newTab->click();
+        auto *second = browser.activeView();
+        QVERIFY(second && second != first);
+
+        browser.setBackgroundSuspended(true);
+        tabs->setCurrentIndex(0);
+        QVERIFY(first->page()->isAudioMuted());
+        QVERIFY(second->page()->isAudioMuted());
+
+        browser.setBackgroundSuspended(false);
+        QVERIFY(!first->page()->isAudioMuted());
+        QVERIFY(second->page()->isAudioMuted());
+
+        tabs->setCurrentIndex(1);
+        QCOMPARE(browser.activeView(), second);
+        QVERIFY(!second->page()->isAudioMuted());
+        QVERIFY(first->page()->isAudioMuted());
+        QCOMPARE(second->page()->lifecycleState(), QWebEnginePage::LifecycleState::Active);
+    }
+
     void managingExtensionsDoesNotInstallCurrentListing()
     {
         BrowserWidget browser;
