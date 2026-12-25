@@ -1,0 +1,13 @@
+schema: 1
+kind: package
+name: pipebrowser
+version: 0.2.0
+title: PipeBrowser
+author: Dockpipe
+license: Apache-2.0
+repository: https://github.com/Dockpipe-Industries/dockpipe-packages
+platforms: [deb, macos, windows]
+description: Independent Qt WebEngine browser SDK, native and Flatpak producers, and installed-consumer qualification.
+tags: [browser, sdk, qt]
+test:
+  script: tests/run.sh

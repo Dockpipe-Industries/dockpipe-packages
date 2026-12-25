@@ -1,0 +1,12 @@
+PipeBrowser
+
+The browser source originates in Dockpipe and Spatial-Web, licensed under
+the Apache License 2.0 (LICENSE).
+https://github.com/Dockpipe-Industries/dockpipe
+https://github.com/Dockpipe-Industries/Spatial-Web
+
+See extraction-provenance.json for the source revision and file hashes.
+
+Qt, Qt WebEngine and Chromium runtime redistribution retains its own licensing
+and attribution obligations. This source package does not redistribute those
+runtime binaries or change their terms.
