@@ -1,0 +1,62 @@
+module Dockpipe.Review;
+
+import PipeLang.Processes;
+import PipeLang.Packages;
+import PipeLang.Json;
+
+public Class Replay {
+    public static Result<string,string> Invoke(string tool, Array<string> args, CancellationToken token) {
+        var result = Process.Run(tool, args, "/", 60000, 1048576, 4096, token);
+        if (result.outcome == ProcessOutcome.Cancelled)
+            return Result<string,string>.Cancelled("review.cancelled");
+        if (result.outcome != ProcessOutcome.Exited || result.exitCode != 0 ||
+            result.stdoutTruncated || result.cleanupError != 0)
+            return Result<string,string>.Failure("review.child_failed " + result.stderr.DecodeUtf8());
+        return Result<string,string>.Success(result.stdout.DecodeUtf8());
+    }
+
+    private static Result<Metrics,string> Measure(string tool,
+        string root,
+        Revision revision,
+        string pin,
+        string folder,
+        CancellationToken token) {
+        string output = try Invoke(tool, [root, revision.Parent, revision.Parent, revision.Head,
+            pin, folder, "metrics"], token);
+        var limits = new JsonReadLimits { inputBytes = 4096 };
+        return MetricsJsonCodec.DecodeOwned(ByteBuffer.FromUtf8(output), limits, true, token);
+    }
+
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        var data = try File.ReadBytes(args.At(2), 65536, token);
+        var inputs = try InputsJsonCodec.DecodeOwned(data, new JsonReadLimits { inputBytes = 65536 }, true, token);
+        if (inputs.Version != 1 || inputs.Layers.Count != 16)
+            return Result<void,string>.Failure("review.invalid_inputs");
+        int total = 0;
+        int reused = 0;
+        foreach (Revision revision in inputs.Layers) {
+            string root = args.At(3);
+            if (revision.Repository == "dockpipe")
+                root = args.At(4);
+            else if (revision.Repository != "dockpipe-packages")
+                return Result<void,string>.Failure("review.unknown_repository");
+            string name = string.FromInt(revision.Layer);
+            string folder = args.At(5) + "/" + name;
+            string created = try Host.Execute("mkdir", ["-m", "700", "--", folder], token);
+            string tool = args.At(1);
+            string output = try Invoke(tool, [root, revision.Parent, revision.Parent, revision.Head, "pin"], token);
+            string pin = Format.Fields(output, "\n").At(0);
+            var first = try Measure(tool, root, revision, pin, folder, token);
+            var second = try Measure(tool, root, revision, pin, folder, token);
+            if (first.Pin != pin || second.Pin != pin || first.Partial || second.Partial ||
+                second.Calls != 0 || first.Calls != second.Reused || first.Calls != first.Changed)
+                return Result<void,string>.Failure("review.replay_mismatch " + name);
+            total = total + first.Calls;
+            reused = reused + second.Reused;
+            try Runtime.Print("PASS layer " + name + " changed " + string.FromInt(first.Changed), token);
+        }
+        if (total != 507 || reused != total)
+            return Result<void,string>.Failure("review.coverage_regression");
+        return Runtime.Print("PASS 16 layers, 507 reviewed, 507 reused", token);
+    }
+}

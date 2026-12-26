@@ -1,0 +1,9 @@
+module Dockpipe.Review;
+
+public Record Thresholds {
+    public int Precision;
+    public int Recall;
+    public int Duplicates;
+    public int Stale;
+    public int Coverage;
+}

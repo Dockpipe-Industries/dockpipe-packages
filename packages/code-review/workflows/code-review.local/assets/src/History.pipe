@@ -1,0 +1,9 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+
+public json(snake_case) Record History {
+    public int Version;
+    public string Repository;
+    public List<Transition> Events;
+}

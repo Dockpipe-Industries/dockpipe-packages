@@ -1,0 +1,116 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+
+public Class Opinions {
+    private static Result<Report,string> Read(string file, CancellationToken token) {
+        var bytes = try File.ReadBytes(file, 1048576, token);
+        var limits = new JsonReadLimits { inputBytes = 1048576 };
+        return ReportJsonCodec.DecodeOwned(bytes, limits, true, token);
+    }
+
+    private static bool Valid(Report report, string pin, string peer) {
+        if (report.Version != 1 || report.Pin != pin || report.Context != pin ||
+            !string.StartsWith(report.Policy, "agents-v1-" + peer + "-") ||
+            report.Coverage.Count > 1024 || report.RunTokens < 0 || report.RunTokens > 65536)
+            return false;
+        foreach (Receipt row in report.Coverage) {
+            if (row.Findings.Count > 8)
+                return false;
+            foreach (Finding item in row.Findings) {
+                if (item.Provider != peer || item.Path != row.Path)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool Agrees(Finding item, List<Finding> candidates) {
+        foreach (Finding other in candidates) {
+            if (Findings.Same(item, other) && item.Fix == other.Fix &&
+                item.Severity == other.Severity && item.Confidence == other.Confidence)
+                return true;
+        }
+        return false;
+    }
+
+    public static List<Finding> Combine(List<Finding> codex, List<Finding> claude) {
+        var combined = List<Finding>.Empty();
+        foreach (Finding item in codex) {
+            if (Agrees(item, claude))
+                combined.Add(Finding(item.Path, item.Line, item.Severity, item.Confidence,
+                    item.Scenario, item.Evidence, item.Fix, "codex+claude"));
+            else
+                combined.Add(item);
+        }
+        foreach (Finding item in claude) {
+            if (!Agrees(item, codex))
+                combined.Add(item);
+        }
+        return combined;
+    }
+
+    private static Result<Comparison,string> Pair(string pin, Report first, Report other) {
+        if (!Valid(first, pin, "codex") || !Valid(other, pin, "claude") ||
+            first.Parent != other.Parent || first.Repository != other.Repository ||
+            first.Coverage.Count != other.Coverage.Count)
+            return Result<Comparison,string>.Failure("review.unmatched_opinion");
+        bool partial = first.Partial || other.Partial;
+        var findings = List<Finding>.Empty();
+        for (int i = 0; i < first.Coverage.Count; i = i + 1) {
+            var a = first.Coverage.At(i);
+            var b = other.Coverage.At(i);
+            if (a.Identity != b.Identity || a.Path != b.Path)
+                return Result<Comparison,string>.Failure("review.different_inputs");
+            partial = partial || a.Status != "reviewed" || b.Status != "reviewed";
+            foreach (Finding item in Combine(a.Findings, b.Findings))
+                findings.Add(item);
+        }
+        return Result<Comparison,string>.Success(Comparison(pin, partial, findings,
+            first.RunTokens + other.RunTokens, "unknown"));
+    }
+
+    public static Result<void,string> Compare(string pin, string lead, string second, CancellationToken token) {
+        var first = try Read(lead, token);
+        var other = try Read(second, token);
+        var comparison = try Pair(pin, first, other);
+        var encoded = try ComparisonJsonCodec.EncodeOwned(comparison, 1048576, false, token);
+        return Runtime.Print(encoded.DecodeUtf8(), token);
+    }
+
+    private static Result<StackReport,string> ReadStack(string file, string pin, CancellationToken token) {
+        var data = try File.ReadBytes(file, 1048576, token);
+        var limits = new JsonReadLimits { inputBytes = 1048576 };
+        var stack = try StackReportJsonCodec.DecodeOwned(data, limits, true, token);
+        if (stack.Version != 1 || stack.Pin != pin || stack.Layers.Count == 0 || stack.Layers.Count > 16)
+            return Result<StackReport,string>.Failure("review.unmatched_stack");
+        string identity = "review-stack-v1";
+        foreach (Report layer in stack.Layers)
+            identity = identity + ":" + layer.Pin;
+        string actual = try Runtime.Hash(identity, token);
+        if (actual != pin)
+            return Result<StackReport,string>.Failure("review.different_stack_order");
+        return Result<StackReport,string>.Success(stack);
+    }
+
+    public static Result<void,string> CompareStacks(string pin, string lead, string second, CancellationToken token) {
+        var first = try ReadStack(lead, pin, token);
+        var other = try ReadStack(second, pin, token);
+        if (first.Layers.Count != other.Layers.Count)
+            return Result<void,string>.Failure("review.different_stack_size");
+        var layers = List<Comparison>.Empty();
+        bool partial = first.Partial || other.Partial;
+        int usage = 0;
+        for (int i = 0; i < first.Layers.Count; i = i + 1) {
+            var layer = first.Layers.At(i);
+            var comparison = try Pair(layer.Pin, layer, other.Layers.At(i));
+            partial = partial || comparison.Partial;
+            usage = usage + comparison.RunTokens;
+            layers.Add(comparison);
+        }
+        var combined = StackComparison(pin, partial, usage, layers);
+        var encoded = try StackComparisonJsonCodec.EncodeOwned(combined, 1048576, false, token);
+        return Runtime.Print(encoded.DecodeUtf8(), token);
+    }
+}

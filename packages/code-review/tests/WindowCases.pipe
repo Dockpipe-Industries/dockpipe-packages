@@ -1,0 +1,25 @@
+module Dockpipe.Review;
+
+import PipeLang.Packages;
+
+/// <summary>Confirm that compact prompts and validation share the same absolute source lines.</summary>
+public Class WindowCases {
+    public static Result<void,string> Run(CancellationToken token) {
+        string before = "";
+        for (int i = 0; i < 90; i = i + 1)
+            before = before + "    value = len(items) + 1\n";
+        string current = before + "    return values[0]\n    return fallback\n";
+        var view = try WindowPlanner.Select(before, current, token);
+        if (view.Anchor != 91 || view.First <= 1 || !view.Partial || view.Lines.Count > 61 ||
+            string.Utf8Length(view.Previous) > 1536)
+            return Result<void,string>.Failure("review.window_bounds");
+        var material = ContextMaterial("file", before, view.Lines, List<Excerpt>.Empty(), "");
+        string schema = try ReviewSchema.BuildAt("scope", material, view.First);
+        if (string.Utf8IndexOf(schema, "\"T91\"", 0) < 0 || string.Utf8IndexOf(schema, "\"T1\"", 0) >= 0)
+            return Result<void,string>.Failure("review.window_ids");
+        var unchanged = WindowPlanner.Select(before, before, token);
+        if (!unchanged.IsFailure)
+            return Result<void,string>.Failure("review.window_inherited");
+        return Result<void,string>.Success();
+    }
+}

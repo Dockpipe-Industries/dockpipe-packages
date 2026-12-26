@@ -39,7 +39,7 @@ jobs:
       - name: Install catalog test prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ripgrep jq openssl
+          sudo apt-get install -y --no-install-recommends ripgrep jq openssl llvm-22 lld-22
       - name: Verify locked installation integrity
         run: python3 -m unittest discover -s tooling -p test_*.py
       - name: Install the locked Dockpipe version
@@ -97,6 +97,10 @@ jobs:
           export R2BULK_VERIFIER_BIN="$verifier"
           "$DOCKPIPE_BIN" --no-vault --no-op-inject --no-compile-deps \
             --workflow-file workflows/package/package-r2bulk-release/prepare-catalog.yml --
+      - name: Build pinned reviewer executables for the catalog
+        env:
+          LLVM_ROOT: /usr/lib/llvm-22
+        run: packages/code-review/tests/ci.sh
       - name: Build and test through Dockpipe
         env:
           DOCKPIPE_GLOBAL_ROOT: ${{ runner.temp }}/dockpipe-runtime

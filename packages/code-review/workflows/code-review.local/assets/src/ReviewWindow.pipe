@@ -1,0 +1,9 @@
+module Dockpipe.Review;
+
+public Record ReviewWindow {
+    public int First;
+    public int Anchor;
+    public string Previous;
+    public List<string> Lines;
+    public bool Partial;
+}

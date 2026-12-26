@@ -1,0 +1,73 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+
+/// <summary>Offline adjudication in basis points. Only human issue identifiers enter the scorer.</summary>
+public Class Score {
+    private static bool Has(List<string> values, string key) {
+        foreach (string item in values) {
+            if (item == key)
+                return true;
+        }
+        return false;
+    }
+
+    public static Result<ReviewMetrics,string> Measure(Labels labels,
+        List<string> reports,
+        int reviewed,
+        int total,
+        Thresholds agreed) {
+        if (labels.Version != 1 || labels.Confirmed.Count == 0 || reviewed < 0 ||
+            total <= 0 || reviewed > total || total > 100000 || reports.Count > 10000)
+            return Result<ReviewMetrics,string>.Failure("score.insufficient_evidence");
+        int hits = 0;
+        int stale = 0;
+        int disputed = 0;
+        var seen = List<string>.Empty();
+        foreach (string key in reports) {
+            int categories = 0;
+            if (Has(labels.Confirmed, key))
+                categories = categories + 1;
+            if (Has(labels.Disputed, key))
+                categories = categories + 1;
+            if (Has(labels.Dismissed, key))
+                categories = categories + 1;
+            if (Has(labels.Fixed, key))
+                categories = categories + 1;
+            if (categories != 1)
+                return Result<ReviewMetrics,string>.Failure("score.unadjudicated");
+            if (Has(labels.Disputed, key)) {
+                disputed = disputed + 1;
+            } else if (!Has(seen, key)) {
+                seen.Add(key);
+                if (Has(labels.Confirmed, key))
+                    hits = hits + 1;
+                if (Has(labels.Fixed, key))
+                    stale = stale + 1;
+            }
+        }
+        if (seen.Count == 0)
+            return Result<ReviewMetrics,string>.Failure("score.empty");
+        int eligible = reports.Count - disputed;
+        int precision = hits * 10000 / seen.Count;
+        int recall = hits * 10000 / labels.Confirmed.Count;
+        int duplicates = (eligible - seen.Count) * 10000 / eligible;
+        int staleRate = stale * 10000 / seen.Count;
+        int coverage = reviewed * 10000 / total;
+        bool passed = precision >= agreed.Precision && recall >= agreed.Recall &&
+            duplicates <= agreed.Duplicates && staleRate <= agreed.Stale && coverage >= agreed.Coverage;
+        return Result<ReviewMetrics,string>.Success(ReviewMetrics(precision, recall, duplicates, staleRate, coverage, disputed, passed));
+    }
+
+    public static Result<void,string> KnownAnswer(CancellationToken token) {
+        var labels = Labels(1, Format.Fields("a,b", ","), Format.Fields("c", ","),
+            Format.Fields("d", ","), Format.Fields("e", ","));
+        var thresholds = Thresholds(8000, 8000, 1000, 1000, 9000);
+        var result = try Measure(labels, Format.Fields("a,a,c,d,e", ","), 3, 4, thresholds);
+        if (result.Precision != 3333 || result.Recall != 5000 || result.Duplicates != 2500 ||
+            result.Stale != 3333 || result.Coverage != 7500 || result.Passed || result.Disputed != 1)
+            return Result<void,string>.Failure("score.invalid_result");
+        return Runtime.Print("PASS blinded scoring known answer", token);
+    }
+}

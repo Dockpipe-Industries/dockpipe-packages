@@ -1,0 +1,84 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+
+public Class StackPlan {
+    public List<Preview> previews = List<Preview>.Empty();
+    public List<Layer> sources = List<Layer>.Empty();
+    public string pin = "";
+    public int changes = 0;
+
+    /// <summary>Resolve every head before dispatch. Only the final layer may read the worktree.</summary>
+    public Result<void,string> Capture(string root, string baseRef, string file, CancellationToken token) {
+        var bytes = try File.ReadBytes(file, 16384, token);
+        var limits = new JsonReadLimits { inputBytes = 16384 };
+        var plan = try StackInputJsonCodec.DecodeOwned(bytes, limits, true, token);
+        if (plan.Version != 1 || plan.Heads.Count == 0 || plan.Heads.Count > 16)
+            return Result<void,string>.Failure("review.invalid_stack");
+        string parent = baseRef;
+        string baseCommit = baseRef;
+        string identity = "review-stack-v1";
+        foreach (string reference in plan.Heads) {
+            bool local = reference == "local";
+            string head = reference;
+            if (local) {
+                if (previews.Count + 1 != plan.Heads.Count)
+                    return Result<void,string>.Failure("review.local_must_be_last");
+                head = "HEAD";
+            }
+            var layer = new Layer();
+            var preview = try layer.Capture(root, baseCommit, parent, head, local, token);
+            var captured = preview.Comparison;
+            if ((previews.Count == 0 && captured.Parent != captured.Base) ||
+                (local && captured.Head != captured.Parent) || (!local && captured.Head == captured.Parent))
+                return Result<void,string>.Failure("review.invalid_stack_parent");
+            changes = changes + captured.Changes.Count;
+            if (changes > 1024)
+                return Result<void,string>.Failure("review.stack_inventory_limit");
+            previews.Add(preview);
+            sources.Add(layer);
+            identity = identity + ":" + preview.Pin;
+            baseCommit = captured.Base;
+            parent = captured.Head;
+        }
+        pin = try Runtime.Hash(identity, token);
+        return Result<void,string>.Success();
+    }
+
+    public Result<string,string> Evaluate(string folder, Checkpoint settings, CancellationToken token) {
+        var reports = List<Report>.Empty();
+        int calls = 0;
+        int reused = 0;
+        int usage = 0;
+        bool partial = false;
+        for (int i = 0; i < previews.Count; i = i + 1) {
+            var preview = previews.At(i);
+            var journal = new Checkpoint();
+            journal.remaining = settings.remaining;
+            journal.callLimit = settings.callLimit - calls;
+            journal.tokenLimit = settings.tokenLimit - usage;
+            journal.policy = settings.policy;
+            journal.reviewer.ranked = settings.reviewer.ranked;
+            journal.reviewer.provider = settings.reviewer.provider;
+            journal.reviewer.transport = settings.reviewer.transport;
+            journal.reviewer.assets = settings.reviewer.assets;
+            journal.reviewer.folder = folder;
+            journal.reviewer.book = settings.reviewer.book;
+            if (journal.reviewer.provider != "")
+                journal.context = preview.Pin;
+            string path = folder + "/layer-" + string.FromInt(i + 1) + ".json";
+            string receipt = try journal.Evaluate(path, preview, sources.At(i), token);
+            reports.Add(journal.Summary(preview));
+            calls = calls + journal.calls;
+            reused = reused + journal.reused;
+            usage = usage + journal.reviewer.usage;
+            settings.remaining = journal.remaining;
+            partial = partial || journal.incomplete;
+        }
+        var report = StackReport(1, pin, partial, calls, reused, usage, reports);
+        var encoded = try StackReportJsonCodec.EncodeOwned(report, 1048576, false, token);
+        try File.WriteBytesAtomic(folder + "/stack.json", encoded, 1048576, token);
+        return Result<string,string>.Success(encoded.DecodeUtf8());
+    }
+}

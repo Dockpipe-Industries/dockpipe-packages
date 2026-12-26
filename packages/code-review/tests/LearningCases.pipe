@@ -1,0 +1,41 @@
+module Dockpipe.Review;
+
+/// <summary>Offline learned findings must reach the report with the right anchor.</summary>
+public Class LearningCases {
+    private static Result<void,string> Check(string path,
+        string original,
+        string source,
+        int expectedLine,
+        CancellationToken token) {
+        var findings = try LearnedReview.Inspect(path, original, source, List<Finding>.Empty(), token);
+        if (expectedLine == 0 && findings.Count == 0)
+            return Result<void,string>.Success();
+        if (expectedLine == 0 || findings.Count != 1)
+            return Result<void,string>.Failure("review.learning_count");
+        var item = findings.At(0);
+        if (item.Line != expectedLine || item.Provider != "local-learning" ||
+            !Findings.Valid(item, path, source))
+            return Result<void,string>.Failure("review.learning_anchor");
+        return Result<void,string>.Success();
+    }
+
+    /// <summary>Exercise the two prediction paths, safe alternatives and inherited suppression.</summary>
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        string guard = "def choose(items, i):\n    if i <= len(items):\n        return items[i]\n";
+        try Check("choose.py", "", guard, 2, token);
+        try Check("choose.py", guard, guard, 0, token);
+        try Check("choose.py", "", "if i < len(items):\n    return items[i]\n", 0, token);
+        try Check("choose.go", "", "if i < len(items) {\n    return items[i]\n}\n", 0, token);
+        try Check("Choice.java", "", "if (i > items.size()) {\n    return null;\n}\nreturn items.get(i);\n", 1, token);
+        try Check("mode.cpp", "", "if (mode == 5 && mode == 9) {\n    return false;\n}", 1, token);
+        try Check("mode.js", "", "if (mode != 5 || mode != 9) {\n    return false;\n}", 1, token);
+        try Check("mode.js", "", "if (mode == 5 || mode == 9) {\n    return false;\n}", 0, token);
+        try Check("mode.py", "", "if mode == 4 and level == 6:\n    return False\n", 0, token);
+        try Check("range.py", "", "if hours > 100 and hours <= 9:\n    return 1\n", 1, token);
+        try Check("range.go", "", "if count < 420 || count >= 419 {\n    return 1\n}", 1, token);
+        try Check("Range.java", "", "if (n >= 500 && n <= 500) {\n    return 1;\n}", 0, token);
+        try Check("range.cpp", "", "if (n < 19 && n > 9) {\n    return 1;\n}", 0, token);
+        try Check("range.js", "", "if (n < 50 || n > 50) {\n    return 1;\n}", 0, token);
+        return Runtime.Print("PASS local guard learning and inherited suppression", token);
+    }
+}

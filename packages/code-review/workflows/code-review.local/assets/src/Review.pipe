@@ -1,0 +1,132 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Native;
+import PipeLang.Packages;
+
+public Class Review {
+    private static Result<string,string> Evaluate(StackPlan plan, Checkpoint journal, string folder,
+        bool stacked, CancellationToken token) {
+        if (stacked)
+            return plan.Evaluate(folder, journal, token);
+        return journal.Evaluate(folder + "/report.json", plan.previews.At(0), plan.sources.At(0), token);
+    }
+
+    public static Result<void,string> Run(Array<string> args, CancellationToken token) {
+        if (args.Count == 4 && args.At(0) == "compare-stacks")
+            return Opinions.CompareStacks(args.At(1), args.At(2), args.At(3), token);
+        if (args.Count == 4 && args.At(0) == "compare-opinions")
+            return Opinions.Compare(args.At(1), args.At(2), args.At(3), token);
+        if (args.Count < 4 || (args.Count > 7 && args.Count != 11 && args.Count != 13 && args.Count != 14))
+            return Result<void,string>.Failure("review.expected_root_base_parent_head_optional_pin_and_journal");
+        bool stacked = args.At(2) == "--stack";
+        var plan = new StackPlan();
+        if (stacked) {
+            if (args.Count == 7)
+                return Result<void,string>.Failure("review.invalid_stack_mode");
+            try plan.Capture(args.At(0), args.At(1), args.At(3), token);
+        } else {
+            var layer = new Layer();
+            bool local = args.At(3) == "local";
+            string head = args.At(3);
+            if (local)
+                head = "HEAD";
+            var single = try layer.Capture(args.At(0), args.At(1), args.At(2), head, local, token);
+            plan.previews.Add(single);
+            plan.sources.Add(layer);
+            plan.pin = single.Pin;
+            plan.changes = single.Comparison.Changes.Count;
+        }
+        var preview = plan.previews.At(0);
+        if (args.Count == 5 && args.At(4) == "pin")
+            return Runtime.Print(plan.pin, token);
+        if (args.Count == 5)
+            return Result<void,string>.Failure("review.invalid_mode");
+        if (args.Count == 4) {
+            if (stacked) {
+                var captured = StackPreview(plan.pin, plan.previews);
+                var encoded = try StackPreviewJsonCodec.EncodeOwned(captured, 1048576, false, token);
+                return Runtime.Print(encoded.DecodeUtf8(), token);
+            }
+            var bytes = try PreviewJsonCodec.EncodeOwned(preview, 1048576, false, token);
+            return Runtime.Print(bytes.DecodeUtf8(), token);
+        }
+        if (plan.pin != args.At(4))
+            return Result<void,string>.Failure("review.stale_preview");
+        string folder = args.At(5);
+        string canonical = try Host.Execute("realpath", ["-e", "--", folder], token);
+        if (canonical != folder + "\n" || folder == args.At(0) || string.StartsWith(folder, args.At(0) + "/"))
+            return Result<void,string>.Failure("review.select_private_external_journal");
+        var journal = new Checkpoint();
+        if (args.Count >= 11) {
+            string provider = args.At(6);
+            string confirmation = "confirmed-included";
+            if (stacked || plan.changes > 1)
+                confirmation = "confirmed-included-batch";
+            if (provider == "codex" && args.Count == 11 && args.At(10) == confirmation + "-ranked") {
+                journal.reviewer.ranked = true;
+                confirmation = confirmation + "-ranked";
+            }
+            if ((provider != "codex" && provider != "claude") || args.At(10) != confirmation ||
+                !string.StartsWith(args.At(7), "/") || !string.StartsWith(args.At(8), "/") ||
+                string.Utf8Length(args.At(9)) != 64 || plan.changes == 0)
+                return Result<void,string>.Failure("review.expected_included_resolver_and_scope");
+            journal.callLimit = 8;
+            journal.reviewer.provider = provider;
+            journal.reviewer.transport = args.At(7);
+            journal.reviewer.assets = args.At(8);
+            journal.reviewer.folder = folder;
+            journal.policy = "agents-v1-" + provider + "-" + args.At(9);
+            journal.context = preview.Pin;
+            // Earlier ranked stack receipts could contain full-file reviews.
+            if (journal.reviewer.ranked && stacked)
+                journal.policy = journal.policy + "-ranked-stack-v2";
+            else if (journal.reviewer.ranked)
+                journal.policy = journal.policy + "-ranked-v1";
+            if (args.Count >= 13) {
+                if (args.Count == 14) {
+                    string effort = args.At(13);
+                    if (provider != "codex" || (effort != "medium" && effort != "high"))
+                        return Result<void,string>.Failure("review.invalid_reasoning");
+                    journal.reviewer.book.reasoning = effort;
+                    journal.policy = journal.policy + "-effort-" + effort;
+                }
+                try journal.reviewer.book.Load(plan, args.At(11), args.At(12), token);
+                if (provider == "codex")
+                    journal.policy = journal.policy + "-schema-v2";
+                journal.policy = journal.policy + "-context-v3-" + args.At(12);
+            }
+        }
+        if (args.Count == 7 && args.At(6) == "ranked-preview") {
+            journal.reviewer.ranked = true;
+            journal.reviewer.previewOnly = true;
+            journal.reviewer.folder = folder;
+            journal.reviewer.provider = "codex";
+            journal.context = preview.Pin;
+            journal.policy = "ranked-preview-v1";
+        } else if (args.Count == 7 && args.At(6) != "metrics")
+            try Intelligence.Attach(args.At(6), preview, journal, token);
+        var path = ByteBuffer.FromUtf8(folder + "/active.lock");
+        var lease = Native.Call("exclusive_lock", NativePacket(0, path), 0, token);
+        if (lease.IsCancelled)
+            return Result<void,string>.Cancelled("review.cancelled");
+        if (!lease.IsSuccess)
+            return Result<void,string>.Failure("review.busy");
+        var result = Evaluate(plan, journal, folder, stacked, token);
+        var handle = NativePacket(lease.Value.scalar, ByteBuffer.Empty());
+        var closed = Native.Call("release_lock", handle, 0, CancellationToken.None);
+        if (!closed.IsSuccess)
+            return Result<void,string>.Failure("review.unlock");
+        if (result.IsCancelled)
+            return Result<void,string>.Cancelled("review.cancelled");
+        if (result.IsFailure)
+            return Result<void,string>.Failure(result.Error);
+        if (args.Count == 7 && args.At(6) == "metrics") {
+            var metrics = Metrics(journal.calls, journal.reused, journal.rows.Count, journal.incomplete,
+                preview.Pin);
+            var data = try MetricsJsonCodec.EncodeOwned(metrics, 4096, false, token);
+            return Runtime.Print(data.DecodeUtf8(), token);
+        }
+        return Runtime.Print(result.Value, token);
+    }
+}

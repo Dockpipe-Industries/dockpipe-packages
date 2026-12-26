@@ -1,0 +1,94 @@
+module Dockpipe.Review;
+
+import PipeLang.Learning;
+import PipeLang.Packages;
+
+/// <summary>Fit smoothed error frequencies for simple comparison and branch shapes.</summary>
+public Class GuardModel {
+    private static bool Compare(int left, string operation, int right) {
+        if (operation == "<")
+            return left < right;
+        if (operation == "<=")
+            return left <= right;
+        if (operation == ">")
+            return left > right;
+        if (operation == ">=")
+            return left >= right;
+        if (operation == "==")
+            return left == right;
+        return left != right;
+    }
+
+    private static Result<BinaryRate,string> Observe(BinaryRate counts, bool failed) {
+        int label = 0;
+        if (failed)
+            label = 1;
+        return Rates.Merge(counts, BinaryRate(label, 1));
+    }
+
+    /// <summary>Fit the existing edge ranker on disjoint integer examples.
+    /// For each size, vary strictness and which side exits. A trial fails when
+    /// the branch admits an invalid position from the three edge probes.</summary>
+    public static Result<int,string> IndexScore(int edge) {
+        var ranker = new ContextRanker();
+        for (int size = 1; size <= 24; size = size + 1) {
+            foreach (string operation in Format.Fields("< <= > >=", " ")) {
+                for (int branch = 0; branch < 2; branch = branch + 1) {
+                    bool exits = branch == 1;
+                    bool failed = false;
+                    for (int offset = -1; offset <= 1; offset = offset + 1) {
+                        int position = size + offset;
+                        bool reads = Compare(position, operation, size) != exits;
+                        if (reads && position >= size)
+                            failed = true;
+                    }
+                    try ranker.Fit(Edge(operation, exits), failed);
+                }
+            }
+        }
+        return ranker.Predict(edge);
+    }
+
+    /// <summary>Encode the guard as its accepted edge relative to the upper bound.
+    /// The two reversed intervals use separate buckets for strict and inclusive reads.</summary>
+    public static int Edge(string operation, bool exits) {
+        if ((!exits && operation == "<") || (exits && operation == ">="))
+            return -1;
+        if ((!exits && operation == "<=") || (exits && operation == ">"))
+            return 0;
+        if ((!exits && operation == ">") || (exits && operation == "<="))
+            return 1;
+        return 2;
+    }
+
+    /// <summary>Estimate how often a repeated comparison produces a constant condition.
+    /// Vary both the example values and the input to each predicate.</summary>
+    public static Result<int,string> ConditionScore(string first,
+        string second,
+        bool conjunction,
+        bool equalValues) {
+        var counts = BinaryRate(0, 0);
+        for (int seed = 0; seed < 24; seed = seed + 1) {
+            int other = seed;
+            if (!equalValues)
+                // Keep a witness between distinct bounds. An adjacent training
+                // pair would otherwise make a narrow interval look impossible.
+                other = seed + 2 + seed % 5;
+            bool yes = false;
+            bool no = false;
+            for (int value = seed - 1; value <= other + 1; value = value + 1) {
+                bool left = Compare(value, first, seed);
+                bool right = Compare(value, second, other);
+                bool outcome = left || right;
+                if (conjunction)
+                    outcome = left && right;
+                if (outcome)
+                    yes = true;
+                else
+                    no = true;
+            }
+            counts = try Observe(counts, !yes || !no);
+        }
+        return Rates.Estimate(counts);
+    }
+}

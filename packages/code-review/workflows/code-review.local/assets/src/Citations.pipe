@@ -1,0 +1,114 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+
+public Class Citations {
+    private static bool Space(int value) {
+        return value == 32 || value == 9 || value == 13;
+    }
+
+    public static string Trim(string text) {
+        int begin = 0;
+        int end = string.Utf8Length(text);
+        while (begin < end && Space(string.ByteAtOr(text, begin, -1)))
+            begin = begin + 1;
+        while (begin < end && Space(string.ByteAtOr(text, end - 1, -1)))
+            end = end - 1;
+        return string.Utf8Slice(text, begin, end - begin);
+    }
+
+    /// <summary>Require a unique literal span on the cited line. Never search neighboring lines.</summary>
+    public static bool Precise(string evidence, string focus) {
+        int size = string.Utf8Length(focus);
+        if (size < 4 || size > 128 || Trim(focus) != focus)
+            return false;
+        int start = string.Utf8IndexOf(evidence, focus, 0);
+        if (start < 0)
+            return false;
+        // Advance one scalar to detect overlapping matches without splitting UTF-8.
+        int next = start + 1;
+        int value = string.ByteAtOr(evidence, next, -1);
+        while (value >= 128 && value < 192) {
+            next = next + 1;
+            value = string.ByteAtOr(evidence, next, -1);
+        }
+        return string.Utf8IndexOf(evidence, focus, next) < 0;
+    }
+
+    public static Result<List<Finding>,string> Validate(string answer, string provider,
+        ContextMaterial material, string current, string scope, CancellationToken token) {
+        return ValidateAt(answer, provider, material, current, scope, 1, token);
+    }
+
+    /// <summary>Resolve IDs only within the disclosed window, then verify against the full source.</summary>
+    public static Result<List<Finding>,string> ValidateAt(string answer,
+        string provider,
+        ContextMaterial material,
+        string current,
+        string scope,
+        int first,
+        CancellationToken token) {
+        var limits = new JsonReadLimits { inputBytes = 32768 };
+        var claims = try VerdictJsonCodec.DecodeOwned(ByteBuffer.FromUtf8(answer), limits, true, token);
+        if (scope == "" || !claims.Scope.HasValue || claims.Scope.Value != scope)
+            return Result<List<Finding>,string>.Failure("review.invalid_scope");
+        if (claims.Findings.Count > 8)
+            return Result<List<Finding>,string>.Failure("review.finding_limit");
+        var accepted = List<Finding>.Empty();
+
+        foreach (Claim claim in claims.Findings) {
+            if (claim.Path != material.Path || claim.Provider != provider || claim.Line.HasValue ||
+                !claim.Support.HasValue || claim.Evidence == claim.Support.Value)
+                return Result<List<Finding>,string>.Failure("review.invalid_anchor");
+            int line = 0;
+            string evidence = "";
+            string location = "";
+            string support = "";
+            for (int i = 0; i <= material.Excerpts.Count; i = i + 1) {
+                var source = Excerpt(material.Path, first, "", material.After);
+                if (i > 0)
+                    source = material.Excerpts.At(i - 1);
+                for (int j = 0; j < source.Lines.Count; j = j + 1) {
+                    int number = source.Start + j;
+                    string key = EvidenceIds.Key(i, number);
+                    if (i == 0 && key == claim.Evidence) {
+                        line = number;
+                        evidence = Trim(source.Lines.At(j));
+                    }
+                    if (key == claim.Support.Value) {
+                        support = Trim(source.Lines.At(j));
+                        location = source.Path + ":" + string.FromInt(number);
+                    }
+                }
+            }
+            if (line == 0 || string.Utf8Length(evidence) < 4 || string.Utf8Length(support) < 4 ||
+                evidence == support)
+                return Result<List<Finding>,string>.Failure("review.invalid_reference");
+            if (provider == "codex") {
+                if (!claim.Focus.HasValue || !Precise(evidence, claim.Focus.Value))
+                    return Result<List<Finding>,string>.Failure("review.invalid_focus");
+            } else if (claim.Focus.HasValue) {
+                return Result<List<Finding>,string>.Failure("review.unexpected_focus");
+            }
+            int offset = 0;
+            while (offset < string.Utf8Length(material.Before)) {
+                int end = string.Utf8IndexOf(material.Before, "\n", offset);
+                if (end < 0)
+                    end = string.Utf8Length(material.Before);
+                if (Trim(string.Utf8Slice(material.Before, offset, end - offset)) == evidence)
+                    return Result<List<Finding>,string>.Failure("review.inherited_anchor");
+                offset = end + 1;
+            }
+            string scenario = claim.Scenario + "\nSupport: " + location + " " + support;
+            var finding = Finding(material.Path, line, claim.Severity, claim.Confidence,
+                scenario, evidence, claim.Fix, provider);
+            if (Trim(claim.Scenario) == "" || Trim(claim.Fix) == "" ||
+                string.Utf8IndexOf(claim.Scenario, "\nSupport: ", 0) >= 0 ||
+                !Findings.Valid(finding, material.Path, current))
+                return Result<List<Finding>,string>.Failure("review.invalid_finding");
+            accepted.Add(finding);
+        }
+        return Result<List<Finding>,string>.Success(accepted);
+    }
+}

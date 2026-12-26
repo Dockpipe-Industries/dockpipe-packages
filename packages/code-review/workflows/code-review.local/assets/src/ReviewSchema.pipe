@@ -1,0 +1,56 @@
+module Dockpipe.Review;
+
+/// <summary>Constrain a Codex response to visible IDs. Citations independently validates the result.</summary>
+public Class ReviewSchema {
+    private static string Choice(string ids, string key) {
+        if (ids == "")
+            return "\"" + key + "\"";
+        return ids + ",\"" + key + "\"";
+    }
+
+    public static Result<string,string> Build(string scope, ContextMaterial material) {
+        return BuildAt(scope, material, 1);
+    }
+
+    /// <summary>Restrict the response schema to the absolute IDs visible in a selected window.</summary>
+    public static Result<string,string> BuildAt(string scope, ContextMaterial material, int first) {
+        string targets = "";
+        string support = "";
+        int count = 0;
+        for (int source = 0; source <= material.Excerpts.Count; source = source + 1) {
+            var excerpt = Excerpt(material.Path, first, "", material.After);
+            if (source > 0)
+                excerpt = material.Excerpts.At(source - 1);
+            for (int i = 0; i < excerpt.Lines.Count; i = i + 1) {
+                if (string.Utf8Length(Citations.Trim(excerpt.Lines.At(i))) >= 4) {
+                    count = count + 1;
+                    if (count > 450)
+                        return Result<string,string>.Failure("review.schema_limit");
+                    string key = EvidenceIds.Key(source, excerpt.Start + i);
+                    support = Choice(support, key);
+                    if (source == 0)
+                        targets = Choice(targets, key);
+                }
+            }
+        }
+        if (targets == "" || count < 2)
+            return Result<string,string>.Failure("review.no_citable_pair");
+
+        string schema = "{\"type\":\"object\",\"additionalProperties\":false," +
+            "\"required\":[\"scope\",\"findings\"],\"properties\":{" +
+            "\"scope\":{\"type\":\"string\",\"enum\":[\"" + scope + "\"]}," +
+            "\"findings\":{\"type\":\"array\",\"maxItems\":8,\"items\":{" +
+            "\"type\":\"object\",\"additionalProperties\":false," +
+            "\"required\":[\"path\",\"provider\",\"evidence\",\"focus\",\"support\",\"scenario\",\"severity\",\"confidence\",\"fix\"]," +
+            "\"properties\":{\"path\":{\"type\":\"string\"}," +
+            "\"provider\":{\"type\":\"string\",\"enum\":[\"codex\"]}," +
+            "\"evidence\":{\"type\":\"string\",\"enum\":[" + targets + "]}," +
+            "\"focus\":{\"type\":\"string\"}," +
+            "\"support\":{\"type\":\"string\",\"enum\":[" + support + "]}," +
+            "\"scenario\":{\"type\":\"string\"}," +
+            "\"severity\":{\"type\":\"string\",\"enum\":[\"low\",\"medium\",\"high\",\"critical\"]}," +
+            "\"confidence\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}," +
+            "\"fix\":{\"type\":\"string\"}}}}}}";
+        return Result<string,string>.Success(schema);
+    }
+}

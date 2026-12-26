@@ -1,0 +1,135 @@
+module Dockpipe.Review;
+
+import PipeLang.Analysis;
+import PipeLang.Json;
+import PipeLang.Packages;
+
+public Class ReviewContext {
+    public string planDigest = "";
+    public string? reasoning = null;
+    public List<ContextEntry> entries = List<ContextEntry>.Empty();
+    public List<List<Excerpt>> excerpts = List<List<Excerpt>>.Empty();
+
+    public int Index(string pin, string path) {
+        for (int i = 0; i < entries.Count; i = i + 1) {
+            var facts = entries.At(i).Facts;
+            if (facts.Pin == pin && facts.Source == path)
+                return i;
+        }
+        return -1;
+    }
+
+    private static Result<Excerpt,string> ReadExcerpt(Snapshot comparison, string separator,
+        Location point, CancellationToken token) {
+        string root = comparison.Repository;
+        string head = comparison.Head;
+        if (point.Character != 0 || string.Utf8IndexOf(point.File, separator, 0) >= 0)
+            return Result<Excerpt,string>.Failure("review.invalid_location");
+        string mode = try Runtime.Git(root, ["ls-tree", "--full-tree", head, "--", ":(literal)" + point.File], token);
+        if (!string.StartsWith(mode, "100644 blob ") && !string.StartsWith(mode, "100755 blob "))
+            return Result<Excerpt,string>.Failure("review.invalid_blob");
+        string text = try Runtime.Git(root, ["cat-file", "blob", head + ":" + point.File], token);
+        if (string.Utf8Length(text) > 65536 || string.Utf8IndexOf(text, separator, 0) >= 0)
+            return Result<Excerpt,string>.Failure("review.invalid_text");
+        var lines = Format.Fields(text, "\n");
+        if (point.Line >= lines.Count || (point.Line == lines.Count - 1 && lines.At(point.Line) == ""))
+            return Result<Excerpt,string>.Failure("review.invalid_line");
+        int first = point.Line - 8;
+        if (first < 0)
+            first = 0;
+        var selected = List<string>.Empty();
+        for (int i = first; i < lines.Count && i <= point.Line + 8; i = i + 1)
+            selected.Add(lines.At(i));
+        return Result<Excerpt,string>.Success(Excerpt(point.File, first + 1, "", selected));
+    }
+
+    /// <summary>Roles come from the approved plan in Analysis order. Reserve slots for both kinds of primary evidence.</summary>
+    public static Result<List<int>,string> Prioritize(List<string> roles, int count) {
+        if (roles.Count != count || count < 1 || count > 8)
+            return Result<List<int>,string>.Failure("review.role_count");
+        var selected = List<int>.Empty();
+        for (int i = 0; i < count; i = i + 1) {
+            string role = roles.At(i);
+            if (role == "caller" || role == "contract")
+                selected.Add(i);
+            else if (role != "reference" && role != "example")
+                return Result<List<int>,string>.Failure("review.context_role");
+        }
+        if (selected.Count == 0 || selected.Count > 3)
+            return Result<List<int>,string>.Failure("review.primary_scope");
+        // Prefer an observed usage example to a generic reference. Preserve Analysis order on ties.
+        foreach (string secondary in Format.Fields("example,reference", ",")) {
+            for (int i = 0; i < count && selected.Count < 3; i = i + 1) {
+                if (roles.At(i) == secondary)
+                    selected.Add(i);
+            }
+        }
+        return Result<List<int>,string>.Success(selected);
+    }
+
+    /// <summary>Resolve the entire approved sample before the first provider dispatch.</summary>
+    public Result<void,string> Load(StackPlan stack, string file, string digest, CancellationToken token) {
+        var bytes = try File.ReadBytes(file, 65536, token);
+        string actual = try Runtime.Hash(bytes.DecodeUtf8(), token);
+        if (actual != digest)
+            return Result<void,string>.Failure("review.context_digest");
+        var limits = new JsonReadLimits { inputBytes = 65536 };
+        planDigest = actual;
+        var rows = Format.Fields(bytes.DecodeUtf8(), "\n");
+        bool ranked = rows.At(0) == "review-context-v2 " + stack.pin;
+        if (rows.Count < 2 || rows.Count > 9 || (!ranked && rows.At(0) != "review-context-v1 " + stack.pin))
+            return Result<void,string>.Failure("review.context_plan");
+        for (int row = 1; row < rows.Count; row = row + 1) {
+            var parts = Format.Fields(rows.At(row), "\t");
+            if (parts.Count > 129 || string.Utf8Length(rows.At(row)) - string.Utf8Length(parts.At(0)) > 3072)
+                return Result<void,string>.Failure("review.dependency_limit");
+            string dependency = "";
+            if (ranked && parts.Count != 2)
+                return Result<void,string>.Failure("review.expected_roles");
+            for (int i = 1; !ranked && i < parts.Count; i = i + 1)
+                dependency = dependency + parts.At(i) + "\n";
+            var data = ByteBuffer.FromUtf8(parts.At(0));
+            var facts = try EvidenceJsonCodec.DecodeOwned(data, limits, true, token);
+            var entry = ContextEntry(facts, dependency);
+            int index = -1;
+            for (int i = 0; i < stack.previews.Count; i = i + 1) {
+                if (stack.previews.At(i).Pin == facts.Pin)
+                    index = i;
+            }
+            if (index < 0 || Index(facts.Pin, facts.Source) >= 0 || string.Utf8Length(entry.Dependency) > 3072)
+                return Result<void,string>.Failure("review.context_entry");
+            var preview = stack.previews.At(index);
+            var resolved = try Intelligence.Resolve(facts, preview, token);
+            if (preview.Comparison.Local || resolved.Status != "definitions-and-references" ||
+                resolved.Items.Count < 1 || (!ranked && resolved.Items.Count > 3))
+                return Result<void,string>.Failure("review.context_scope");
+            var selected = List<Excerpt>.Empty();
+            int size = string.Utf8Length(entry.Dependency);
+            var order = List<int>.Empty();
+            var roles = List<string>.Empty();
+            for (int i = 0; i < resolved.Items.Count; i = i + 1) {
+                if (resolved.Items.At(i).File == facts.Source)
+                    return Result<void,string>.Failure("review.self_reference");
+                order.Add(i);
+            }
+            if (ranked) {
+                roles = Format.Fields(parts.At(1), ",");
+                order = try Prioritize(roles, resolved.Items.Count);
+            }
+            foreach (int position in order) {
+                var point = resolved.Items.At(position);
+                var excerpt = try ReadExcerpt(preview.Comparison, stack.sources.At(index).separator, point, token);
+                foreach (string line in excerpt.Lines)
+                    size = size + string.Utf8Length(line) + 1;
+                if (size > 5120)
+                    return Result<void,string>.Failure("review.excerpt_limit");
+                if (ranked)
+                    excerpt = Excerpt(excerpt.Path, excerpt.Start, roles.At(position), excerpt.Lines);
+                selected.Add(excerpt);
+            }
+            entries.Add(entry);
+            excerpts.Add(selected);
+        }
+        return Result<void,string>.Success();
+    }
+}

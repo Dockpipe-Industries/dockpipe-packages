@@ -1,0 +1,13 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+
+public json(snake_case) Record Snapshot {
+    public int Version;
+    public string Repository;
+    public string Base;
+    public string Parent;
+    public string Head;
+    public bool Local;
+    public List<Change> Changes;
+}

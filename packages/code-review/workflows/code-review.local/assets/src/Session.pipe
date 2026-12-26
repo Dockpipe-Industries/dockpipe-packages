@@ -1,0 +1,107 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+
+public Class Session {
+    public string provider = "";
+    public bool configurationWarning = false;
+    public string answer = "";
+    public int tokens = 0;
+    public string threadId = "";
+
+    public static bool Available(string role, string selected, List<string> catalog) {
+        foreach (string candidate in catalog) {
+            if (candidate == role + "/" + selected)
+                return true;
+        }
+        return false;
+    }
+
+    public static string Plan(Selection choice, List<string> catalog, bool enabled) {
+        if (!enabled)
+            return "disabled";
+        if (!Available("source", choice.Source, catalog) ||
+            !Available("model", choice.Lead, catalog) ||
+            (choice.Second != "" && (choice.Lead == choice.Second || !Available("model", choice.Second, catalog))))
+            return "unavailable";
+        if ((choice.Ci != "" && !Available("ci", choice.Ci, catalog)) ||
+            (choice.Story != "" && !Available("story", choice.Story, catalog)) ||
+            (choice.Runner != "" && !Available("runner", choice.Runner, catalog)))
+            return "partial";
+        if (choice.Second != "")
+            return "pair";
+        return "single";
+    }
+
+    /// <summary>Only confirmed read-only sessions may return text. Never answer interactive requests.</summary>
+    public Result<void,string> Receive(string stream, int budget, CancellationToken token) {
+        if (string.Utf8Length(stream) > 65536)
+            return Result<void,string>.Failure("review.response_size");
+        var lines = Format.Fields(stream, "\n");
+        // Cap physical frames independently of contiguous streamed text.
+        if (lines.Count > 513)
+            return Result<void,string>.Failure("review.event_limit");
+        int frames = 0;
+        int events = 0;
+        bool streaming = false;
+        bool finished = false;
+        bool attemptsExhausted = false;
+        foreach (string line in lines) {
+            if (line != "") {
+                var limits = new JsonReadLimits { inputBytes = 65536 };
+                var frame = try EventJsonCodec.DecodeOwned(ByteBuffer.FromUtf8(line), limits, false, token);
+                frames = frames + 1;
+                if (!streaming || frame.Type != "delta")
+                    events = events + 1;
+                if (frames > 512 || events > 128)
+                    return Result<void,string>.Failure("review.event_limit");
+                streaming = frame.Type == "delta";
+                if (finished)
+                    return Result<void,string>.Failure("review.after_terminal");
+                if (frame.Type == "thread" && frame.Thread.HasValue && threadId == "") {
+                    threadId = frame.Thread.Value;
+                } else if (frame.Type == "tool" && frame.Text.HasValue && threadId != "") {
+                    string notice = frame.Text.Value;
+                    if (notice != "Skills changed · Reopen Skills to refresh" &&
+                        notice != "Codex configuration warning · Check local settings" &&
+                        notice != "Too many failed attempts")
+                        return Result<void,string>.Failure("review.unsupported_event");
+                    if (provider != "codex" || frame.Thread.HasValue || frame.Status.HasValue || frame.RunTokens.HasValue)
+                        return Result<void,string>.Failure("review.unexpected_notice");
+
+                    // A skills refresh carries no settings change and cannot clear a prior warning.
+                    if (notice == "Codex configuration warning · Check local settings")
+                        configurationWarning = true;
+                    else if (notice == "Too many failed attempts")
+                        attemptsExhausted = true;
+                } else if (frame.Type == "delta" && threadId != "" && frame.Text.HasValue) {
+                    answer = answer + frame.Text.Value;
+                    if (string.Utf8Length(answer) > 32768)
+                        return Result<void,string>.Failure("review.response_size");
+                } else if (frame.Type == "usage" && frame.RunTokens.HasValue) {
+                    if (frame.RunTokens.Value < tokens)
+                        return Result<void,string>.Failure("review.decreasing_usage");
+                    tokens = frame.RunTokens.Value;
+                    if (tokens > budget || tokens < 0)
+                        return Result<void,string>.Failure("review.token_limit");
+                } else if (frame.Type == "done" && frame.Status.HasValue) {
+                    if (frame.Status.Value == "cancelled")
+                        return Result<void,string>.Cancelled("review.cancelled");
+                    if (threadId == "" || (frame.Thread.HasValue && frame.Thread.Value != threadId))
+                        return Result<void,string>.Failure("review.unconfirmed");
+                    if (attemptsExhausted && frame.Status.Value == "failure")
+                        return Result<void,string>.Failure("review.provider_attempts_exhausted");
+                    if (attemptsExhausted || frame.Status.Value != "success")
+                        return Result<void,string>.Failure("review.unconfirmed");
+                    finished = true;
+                } else {
+                    return Result<void,string>.Failure("review.unsupported_event");
+                }
+            }
+        }
+        if (!finished)
+            return Result<void,string>.Failure("review.unknown");
+        return Result<void,string>.Success();
+    }
+}

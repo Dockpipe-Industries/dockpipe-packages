@@ -1,0 +1,126 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+
+public Class StackCases {
+    private static Result<void,string> Commit(string root, string message, CancellationToken token) {
+        string added = try Runtime.Git(root, ["add", "-A"], token);
+        string saved = try Runtime.Git(root, ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+            "-c", "core.hooksPath=/dev/null", "commit", "-qm", message], token);
+        return Result<void,string>.Success();
+    }
+
+    private static Result<StackReport,string> Decode(string output, CancellationToken token) {
+        return StackReportJsonCodec.DecodeOwned(ByteBuffer.FromUtf8(output),
+            new JsonReadLimits { inputBytes = 65536 }, true, token);
+    }
+
+    /// <summary>Require ranked evidence filtering on the parent and windowing on the local layer.</summary>
+    private static Result<void,string> Ranked(string packages,
+        string folder,
+        string tool,
+        CancellationToken token) {
+        string root = folder + "/ranked-layers";
+        string file = folder + "/ranked-heads";
+        string journal = folder + "/ranked-journal";
+        string created = try Host.Execute("mkdir", ["-m", "700", "--", journal], token);
+        string initialized = try Host.Execute("git", ["init", "-q", "--", root], token);
+        try Host.Write(root + "/small", "original line\n", token);
+        try Commit(root, "base", token);
+        try Host.Write(root + "/small", "one new line\n", token);
+        try Commit(root, "parent", token);
+
+        // One oversized line keeps the file above 6 KiB without adding more anchors.
+        string padding = "abcdefghijklmnopqrstuvwxyz";
+        for (int i = 0; i < 8; i = i + 1)
+            padding = padding + padding;
+        string content = "return values[0]\nreturn fallback\n" + padding;
+        try Host.Write(root + "/large", content, token);
+        var heads = List<string>.Empty();
+        heads.Add("HEAD");
+        heads.Add("local");
+        var plan = try StackInputJsonCodec.EncodeOwned(StackInput(1, heads), 4096, false, token);
+        try Host.Write(file, plan.DecodeUtf8(), token);
+
+        string output = try Replay.Invoke(tool, [root, "HEAD~1", "--stack", file], token);
+        var preview = try StackPreviewJsonCodec.DecodeOwned(ByteBuffer.FromUtf8(output),
+            new JsonReadLimits { inputBytes = 65536 }, true, token);
+        string scope = try EvidenceIds.Scope(preview.Layers.At(1).Pin, "ranked-v1", "large", token);
+        var answer = try VerdictJsonCodec.EncodeOwned(Verdict(List<Claim>.Empty(), scope), 4096, false, token);
+        try Host.Write(journal + "/answer", answer.DecodeUtf8(), token);
+        string digest = try Runtime.Hash("fixture", token);
+        string adapter = packages + "/code-review/tests/adapter-io.sh";
+        var report = try Decode(try Replay.Invoke(tool, [root, "HEAD~1", "--stack", file, preview.Pin,
+            journal, "codex", adapter, packages, digest, "confirmed-included-batch-ranked"], token), token);
+        if (!report.Partial || report.Calls != 1 || report.Layers.At(0).Calls != 0 ||
+            report.Layers.At(0).Coverage.At(0).Status != "insufficient-evidence" ||
+            report.Layers.At(1).Coverage.At(0).Status != "sampled")
+            return Result<void,string>.Failure("review.stack_ranked_window");
+        return Result<void,string>.Success();
+    }
+
+    public static Result<void,string> Run(string packages, string folder, string tool, CancellationToken token) {
+        string root = folder + "/layers";
+        string file = folder + "/heads";
+        string journal = folder + "/offline";
+        string provider = folder + "/provider";
+        string created = try Host.Execute("mkdir", ["-m", "700", "--", journal, provider], token);
+        string initialized = try Host.Execute("git", ["init", "-q", "--", root], token);
+        try Host.Write(root + "/shared", "original\n", token);
+        try Commit(root, "base", token);
+        try Host.Write(root + "/shared", "return 1 / 0\n", token);
+        try Host.Write(root + "/first", "only in parent\n", token);
+        try Commit(root, "first", token);
+        try Host.Write(root + "/shared", "return 1 / 0\nchild\n", token);
+        try Host.Write(root + "/second", "child only\n", token);
+        try Commit(root, "second", token);
+        try Host.Write(root + "/dirty", "new\n", token);
+        var heads = List<string>.Empty();
+        heads.Add("HEAD~1");
+        heads.Add("HEAD");
+        heads.Add("local");
+        var bytes = try StackInputJsonCodec.EncodeOwned(StackInput(1, heads), 4096, false, token);
+        try Host.Write(file, bytes.DecodeUtf8(), token);
+        string before = try Runtime.Git(root, ["--no-optional-locks", "status", "--porcelain"], token);
+        string output = try Replay.Invoke(tool, [root, "HEAD~2", "--stack", file], token);
+        var preview = try StackPreviewJsonCodec.DecodeOwned(ByteBuffer.FromUtf8(output),
+            new JsonReadLimits { inputBytes = 65536 }, true, token);
+        if (preview.Layers.Count != 3 || preview.Layers.At(0).Comparison.Changes.Count != 2 ||
+            preview.Layers.At(1).Comparison.Parent != preview.Layers.At(0).Comparison.Head ||
+            preview.Layers.At(1).Comparison.Changes.Count != 2 || !preview.Layers.At(2).Comparison.Local)
+            return Result<void,string>.Failure("review.parent_chain");
+        string pin = preview.Pin;
+        var initial = try Decode(try Replay.Invoke(tool, [root, "HEAD~2", "--stack", file, pin, journal], token), token);
+        if (initial.Partial || initial.Calls != 5 || initial.Layers.At(0).Coverage.At(1).Findings.Count != 1 ||
+            initial.Layers.At(1).Coverage.At(1).Findings.Count != 0)
+            return Result<void,string>.Failure("review.inherited_change");
+        var repeat = try Decode(try Replay.Invoke(tool, [root, "HEAD~2", "--stack", file, pin, journal], token), token);
+        if (repeat.Calls != 0 || repeat.Reused != 5)
+            return Result<void,string>.Failure("review.repeat_stack");
+        string adapter = packages + "/code-review/tests/adapter-io.sh";
+        string digest = try Runtime.Hash("fixture", token);
+        string clean = "{\"findings\":[]}";
+        try Host.Write(provider + "/answer", clean, token);
+        var denied = Replay.Invoke(tool, [root, "HEAD~2", "--stack", file, pin, provider, "claude",
+            adapter, packages, digest, "confirmed-included"], token);
+        if (!denied.IsFailure)
+            return Result<void,string>.Failure("review.unapproved_batch");
+        var reviewed = try Decode(try Replay.Invoke(tool, [root, "HEAD~2", "--stack", file, pin, provider,
+            "claude", adapter, packages, digest, "confirmed-included-batch"], token), token);
+        if (reviewed.Partial || reviewed.Calls != 5 || reviewed.RunTokens <= 0 ||
+            reviewed.RunTokens != reviewed.Layers.At(0).RunTokens + reviewed.Layers.At(1).RunTokens +
+                reviewed.Layers.At(2).RunTokens)
+            return Result<void,string>.Failure("review.stack_usage");
+        string after = try Runtime.Git(root, ["--no-optional-locks", "status", "--porcelain"], token);
+        if (before != after)
+            return Result<void,string>.Failure("review.checkout_changed");
+        try Host.Write(root + "/dirty", "changed\n", token);
+        var stale = Replay.Invoke(tool, [root, "HEAD~2", "--stack", file, pin, journal], token);
+        var wrong = Replay.Invoke(tool, [root, "HEAD", "--stack", file], token);
+        if (!stale.IsFailure || !wrong.IsFailure)
+            return Result<void,string>.Failure("review.stale_stack");
+        try Ranked(packages, folder, tool, token);
+        return Runtime.Print("PASS ranked windows, three layers, five files, overlap, provider usage, consent, stale pin and reuse", token);
+    }
+}
