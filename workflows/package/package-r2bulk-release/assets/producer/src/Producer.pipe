@@ -28,8 +28,8 @@ public Class Producer {
     public const string Package = "packages/cloud/storage/resolvers/r2/dockpipe.cloudflare.r2bulk";
     public const string Workflow = "workflows/package/package-r2bulk-release";
     public const string Pins = "release/r2bulk-candidates/0.2.4";
-    public const string LinuxHash = "4d7f00ecf263f782e7c8b50d0063081d4a32a5c6e275d7a32450a89c4e365fa6";
-    public const string CliVersion = "0.6.50-staging.cli.shaacbc318f822f";
+    public const string LinuxHash = "ce8bd0810de37bd84c5281e4323c98736fc171bb54cc4194cc6b4ed48bf55bbb";
+    public const string CliVersion = "0.6.50-staging.cli.sha4730e06bd454";
 
     public string root;
     public string revision;
@@ -47,9 +47,9 @@ public Class Producer {
         suffix = SystemTools.Suffix(host);
         cliHash = LinuxHash;
         if (host == "macos-arm64")
-            cliHash = "3c8bd98662db1e4ef143677ce4b4fc530af5f5222500d0e94d444bdf44770adc";
+            cliHash = "4a5a2b072f16543a1abdc9ab4a38da9f5c9b5724c304e9027023cd7f5411719a";
         if (host == "windows-x64") {
-            cliHash = "84c1935f987e132f499a7f3ff86a9ab4bea72430e76be53b45c55f499a369223";
+            cliHash = "ddac535dd839a48f97caaf73c99fbfabbf2a67db59140a1bf2f3616f60d74e11";
             searchPath = "PATH=/ucrt64/bin:/usr/bin:/bin:/c/Windows/System32";
         }
         root = args.At(1);
