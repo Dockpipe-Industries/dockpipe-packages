@@ -18,6 +18,7 @@ Pipeon source currently requires repository access.
 | [codex-app-server](packages/codex-app-server) | Standalone Codex App Server chat resolver |
 | [cloud](packages/cloud) | Cloud storage, registry and publication workflows |
 | [Cockpit (external)](docs/migration/cockpit-retirement.md) | Independently owned SpatialPipe package; consume its pinned published runtime |
+| [dockpipe-skills](packages/dockpipe-skills/README.md) | Portable assistant skills and local export workflow |
 | [ide](packages/ide) | Editor and development-container integrations |
 | [native-sdk](packages/native-sdk) | Product/native SDK packaging support |
 | [pipelang](packages/pipelang/README.md) | Standalone language-command workflows |

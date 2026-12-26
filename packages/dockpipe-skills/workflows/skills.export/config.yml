@@ -1,0 +1,11 @@
+name: skills.export
+namespace: dockpipe-skills
+description: List Dockpipe skills or copy them into a new directory.
+docker_preflight: false
+vault: none
+vars:
+  DOCKPIPE_SKILLS_OUTPUT: ""
+steps:
+  - id: export
+    kind: host
+    run: assets/scripts/export.sh
