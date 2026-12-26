@@ -1,0 +1,132 @@
+name: Browser SDK binary candidate matrix
+on:
+  pull_request:
+    paths:
+      - packages/pipebrowser/**
+      - .github/workflows/browser-sdk.yml
+      - dockpipe.lock.json
+      - dockpipe.config.json
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish this complete qualified matrix as an immutable prerelease candidate
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-browser-sdk-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  platforms:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - name: Select native SDK platforms
+        id: select
+        shell: bash
+        env:
+          # Publishing from dev produces a complete staging candidate.
+          INCLUDE_INTEL: >-
+            ${{ github.base_ref == 'staging' || github.base_ref == 'master' ||
+            github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/master' ||
+            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && inputs.publish) }}
+        run: |
+          set -euo pipefail
+          matrix=$(jq -cn '
+            [
+              {"runner": "ubuntu-22.04", "platform": "linux-amd64", "host": "linux", "architecture": "linux_gcc_64", "kit": "gcc_64", "python": "python3"},
+              {"runner": "ubuntu-24.04-arm", "platform": "linux-arm64", "host": "linux_arm64", "architecture": "linux_gcc_arm64", "kit": "gcc_arm64", "python": "python3"},
+              {"runner": "macos-26-intel", "platform": "darwin-amd64", "host": "mac", "architecture": "clang_64", "kit": "macos", "python": "python3"},
+              {"runner": "macos-26", "platform": "darwin-arm64", "host": "mac", "architecture": "clang_64", "kit": "macos", "python": "python3"},
+              {"runner": "windows-2025", "platform": "windows-amd64", "host": "windows", "architecture": "win64_msvc2022_64", "kit": "msvc2022_64", "python": "python"}
+            ] | {include: map(select(.platform != "darwin-amd64" or env.INCLUDE_INTEL == "true"))}
+          ')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: platforms
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install public Linux prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          audio_package=libasound2
+          if [[ "${{ matrix.platform }}" == linux-arm64 ]]; then audio_package=libasound2t64; fi
+          sudo apt-get install -y build-essential cmake ninja-build python3-venv libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb-cursor0 libnss3 libopus0 libminizip1 "$audio_package"
+      - name: Verify locked CLI from source for review
+        if: github.event_name == 'pull_request'
+        uses: Dockpipe-Industries/dockpipe/.github/actions/locked-cli@713a234d6aeb70f39280a7aad7c8d6008c55d990
+      - name: Verify locked CLI archive for dispatch
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: ${{ matrix.python }} tooling/bootstrap_dockpipe.py --output "$RUNNER_TEMP/dockpipe"
+      - name: Install pinned Qt kit
+        shell: bash
+        run: |
+          ${{ matrix.python }} -m venv "$RUNNER_TEMP/aqt"
+          if [[ "$RUNNER_OS" == Windows ]]; then aqt_python="$RUNNER_TEMP/aqt/Scripts/python.exe"; else aqt_python="$RUNNER_TEMP/aqt/bin/python"; fi
+          "$aqt_python" -m pip install --disable-pip-version-check aqtinstall==3.3.0
+          "$aqt_python" -m aqt install-qt '${{ matrix.host }}' desktop 6.10.3 '${{ matrix.architecture }}' --outputdir "$RUNNER_TEMP/Qt" --modules qtwebengine qtwebchannel qtpositioning qtimageformats
+          qt_root="$RUNNER_TEMP/Qt/6.10.3/${{ matrix.kit }}"
+          echo "$qt_root/bin" >> "$GITHUB_PATH"
+          echo "CMAKE_PREFIX_PATH=$qt_root" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$qt_root/lib" >> "$GITHUB_ENV"
+          echo "DYLD_FRAMEWORK_PATH=$qt_root/lib" >> "$GITHUB_ENV"
+      - name: Validate publication guards
+        shell: bash
+        run: ${{ matrix.python }} -B -m unittest discover -s packages/pipebrowser/release/tests -v
+      - name: Build, test, install and qualify the relocated Browser-only binary SDK
+        shell: bash
+        env:
+          PIPEBROWSER_PLATFORM: ${{ matrix.platform }}
+          PIPEBROWSER_PYTHON: ${{ matrix.python }}
+          PIPEBROWSER_CANDIDATE_OUTPUT: ${{ runner.temp }}/browser-sdk
+        run: |
+          "$DOCKPIPE_BIN" --workflow-file packages/pipebrowser/workflows/check/config.yml
+          "$DOCKPIPE_BIN" --workflow-file packages/pipebrowser/workflows/test/config.yml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-sdk-${{ matrix.platform }}
+          path: ${{ runner.temp }}/browser-sdk/
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/dev'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: browser-sdk-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/browser-sdk
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/browser-sdk/*.tar.gz
+            ${{ runner.temp }}/browser-sdk/*.release.json
+            ${{ runner.temp }}/browser-sdk/*.files.json
+      - name: Publish exact immutable Browser SDK matrix and read back tag/assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B packages/pipebrowser/release/publish-browser-sdk.py --directory "$RUNNER_TEMP/browser-sdk"

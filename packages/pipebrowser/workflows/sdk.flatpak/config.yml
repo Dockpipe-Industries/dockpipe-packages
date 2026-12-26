@@ -1,0 +1,11 @@
+name: pipebrowser.sdk.flatpak
+description: Qualify the exact official Flatpak Browser SDK
+docker_preflight: false
+steps:
+  - id: execute
+    kind: host
+    cwd: repo
+    scopes:
+      source: repo
+      artifacts: artifacts
+    run: assets/run.sh
