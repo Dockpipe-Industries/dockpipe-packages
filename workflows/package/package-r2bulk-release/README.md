@@ -138,7 +138,7 @@ the installer sources and producer into a private build project.
 
 Use a clean checkout at the reviewed 40-character `R2BULK_SOURCE_COMMIT`.
 Set `DOCKPIPE_BIN` to the exact executable extracted from dockpipe.lock.json
-for the current host, version `0.6.50-staging.cli.shaacbc318f822f`.
+for the current host, version `0.6.50-staging.cli.sha4730e06bd454`.
 The producer verifies its SHA-256 and version. Windows requires Git for
 Windows with Git Bash and OpenSSL under `C:/Program Files/Git`, Windows
 PowerShell and short absolute drive paths with forward slashes. On macOS
@@ -326,7 +326,7 @@ native package test hook. Missing inputs must fail qualification.
 
 The [candidate](pipelang.yml) passed qualification on Linux x64, M6 macOS arm64 and Windows x64. The Windows binaries were cross-compiled on Linux and tested on Windows using a short isolated workspace. Both channels passed 45 tests and both publisher dry runs per paired host. The initial vault rehearsal used signed 0.2.1 tooling against localhost.
 
-The local producer pins CLI candidate 0.6.50-staging.cli.shaacbc318f822f from commit acbc318f822f863294b1fbce362a44c18e995f65. Supply the matching archive and signed 0.2.2 assets offline. Catalog preparation uses the signed suite for smoke testing. Preserve hosted pins until release provenance and published artifacts are available.
+The local producer pins CLI candidate 0.6.50-staging.cli.sha4730e06bd454 from commit 4730e06bd45405ec415c719231bfb06fec9d0b34. Supply the matching archive and signed 0.2.2 assets offline. Catalog preparation uses the signed suite for smoke testing. Preserve hosted pins until release provenance and published artifacts are available.
 
 ### Current signature tests
 
