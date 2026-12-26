@@ -56,4 +56,5 @@ record_binary() {
     record_binary review REVIEW_BIN REVIEW_SHA256
     record_binary suite REVIEW_SUITE REVIEW_SUITE_SHA256
     record_binary stack-suite REVIEW_STACK_SUITE REVIEW_STACK_SUITE_SHA256
+    record_binary precedence REVIEW_PRECEDENCE_BIN REVIEW_PRECEDENCE_SHA256
 } >> "${GITHUB_ENV:?}"

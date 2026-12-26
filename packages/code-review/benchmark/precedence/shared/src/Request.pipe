@@ -1,0 +1,8 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+
+public json(snake_case) Record Request {
+    public Facts Source;
+    public List<Observation> Observations;
+}

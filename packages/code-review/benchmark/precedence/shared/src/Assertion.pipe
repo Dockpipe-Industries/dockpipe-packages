@@ -1,0 +1,6 @@
+module Dockpipe.Review;
+
+public Record Assertion {
+    public Inputs Arguments;
+    public string Want;
+}

@@ -1,0 +1,10 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+
+public json(snake_case) Record Verdict {
+    public string Status;
+    public string Evidence;
+    public int Probes;
+    public List<Witness> Findings;
+}

@@ -1,0 +1,100 @@
+module Dockpipe.Review;
+
+public Class Inference {
+    public static string Zero(string kind) {
+        if (kind == "bool")
+            return "false";
+        if (kind == "int")
+            return "0";
+        return "";
+    }
+
+    public static Resolution Resolve(Policy policy, Inputs row, string zero) {
+        bool left = row.LeftSet && (!policy.IgnoreLeft || row.Left != zero);
+        bool right = row.RightSet && (!policy.IgnoreRight || row.Right != zero);
+        if (!left && !right)
+            return Resolution(row.Fallback, "fallback");
+        bool useLeft = left && (!right || !policy.Reverse);
+        string value = row.Right;
+        if (useLeft)
+            value = row.Left;
+        if (value == zero)
+            return Resolution(value, "explicit-zero");
+        if (useLeft != policy.Reverse)
+            return Resolution(value, "higher-layer");
+        return Resolution(value, "lower-layer");
+    }
+
+    private static bool Covered(List<Assertion> examples, string zero) {
+        bool first = false;
+        bool second = false;
+        bool neither = false;
+        bool collision = false;
+        foreach (Assertion example in examples) {
+            var row = example.Arguments;
+            if (row.LeftSet && row.RightSet)
+                collision = collision || row.Left != row.Right;
+            else if (row.LeftSet)
+                first = first || (row.Left != zero && row.Left != row.Fallback);
+            else if (row.RightSet)
+                second = second || (row.Right != zero && row.Right != row.Fallback);
+            else
+                neither = neither || row.Fallback != zero;
+        }
+        return first && second && neither && collision;
+    }
+
+    private static bool Paired(string name, string flag) {
+        return flag == name + "Set" || flag == name + "Present" || flag == name + "OK";
+    }
+
+    public static Result<Policy,string> Choose(Facts facts) {
+        if (facts.Gap != "")
+            return Result<Policy,string>.Failure(facts.Gap);
+        if (facts.Kind != "bool" && facts.Kind != "int" && facts.Kind != "string")
+            return Result<Policy,string>.Failure("unsupported scalar");
+        string text = Documentation.Normalize(facts);
+        if (!facts.Nullable && string.Utf8IndexOf(text, "precedence: ", 0) != 0 &&
+            (!Paired(facts.First, facts.FirstFlag) || !Paired(facts.Second, facts.SecondFlag)))
+            return Result<Policy,string>.Failure("ambiguous presence flags");
+        string zero = Zero(facts.Kind);
+        if (text == "" && !Covered(facts.Examples, zero))
+            return Result<Policy,string>.Failure("missing layer or fallback evidence");
+
+        var candidates = List<Policy>.Empty();
+        for (int i = 0; i < 8; i = i + 1) {
+            var candidate = Policy(i >= 4, (i / 2) % 2 == 1, i % 2 == 1);
+            bool valid = Documentation.Accepts(facts, text, candidate);
+            foreach (Assertion example in facts.Examples) {
+                var result = Resolve(candidate, example.Arguments, zero);
+                if (result.Value != example.Want)
+                    valid = false;
+            }
+            if (valid)
+                candidates.Add(candidate);
+        }
+        if (candidates.Count != 1)
+            return Result<Policy,string>.Failure(string.FromInt(candidates.Count) + " compatible policies");
+        var chosen = candidates.At(0);
+        if (chosen.IgnoreLeft != chosen.IgnoreRight)
+            return Result<Policy,string>.Failure("mixed zero policy");
+        return Result<Policy,string>.Success(chosen);
+    }
+
+    public static string Explain(Facts facts, Policy policy) {
+        string basis = "tests";
+        if (facts.Documentation != "") {
+            basis = "documentation";
+            if (facts.Examples.Count > 0)
+                basis = basis + " and tests";
+        }
+        string order = facts.First + " before " + facts.Second;
+        if (policy.Reverse)
+            order = facts.Second + " before " + facts.First;
+        string ignore = "false";
+        if (policy.IgnoreLeft)
+            ignore = "true";
+        return basis + " (" + string.FromInt(facts.Examples.Count) + " assertions): " +
+            order + " then " + facts.DefaultName + ", ignore zero=" + ignore;
+    }
+}

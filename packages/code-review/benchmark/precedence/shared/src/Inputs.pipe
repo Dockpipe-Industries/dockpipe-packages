@@ -1,0 +1,10 @@
+module Dockpipe.Review;
+
+/// <summary>Canonical scalar values retain the distinction between missing and zero.</summary>
+public Record Inputs {
+    public string Left;
+    public bool LeftSet;
+    public string Right;
+    public bool RightSet;
+    public string Fallback;
+}

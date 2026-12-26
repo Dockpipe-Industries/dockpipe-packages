@@ -62,6 +62,8 @@ packages/code-review/tests/build.sh "$output"
 (cd "$output" && sha256sum -c SHA256SUMS)
 export REVIEW_BIN="$output/review" REVIEW_SUITE="$output/suite"
 export REVIEW_STACK_SUITE="$output/stack-suite"
+export REVIEW_PRECEDENCE_BIN="$output/precedence"
+export REVIEW_PRECEDENCE_SHA256=$(awk '$2=="precedence"{print $1}' "$output/SHA256SUMS")
 export REVIEW_STACK_SUITE_SHA256=$(awk '$2=="stack-suite"{print $1}' "$output/SHA256SUMS")
 export REVIEW_SHA256=$(awk '$2=="review"{print $1}' "$output/SHA256SUMS")
 export REVIEW_SUITE_SHA256=$(awk '$2=="suite"{print $1}' "$output/SHA256SUMS")
@@ -71,8 +73,8 @@ export REVIEW_SUITE_SHA256=$(awk '$2=="suite"{print $1}' "$output/SHA256SUMS")
 ```
 
 Keep the generated digests with the trusted build receipts. The test build
-adds the test sources only to a temporary project. All test logic, fixture
-assertions and scoring are PipeLang. Bash launches tools, checks digests and
+adds the test sources only to a temporary project. Shared review rules and scoring run in PipeLang.
+Go adapter tests also compile invented Go fixtures. Bash launches tools, checks digests and
 keeps the adapter input pipe open. The offline adapter tests require the
 existing Agents CLI peer, Python 3 and Go for the existing resolver packages.
 The default preview has no provider dependency.
@@ -437,3 +439,5 @@ for each arm of a matched comparison.
 ## Semantic analysis roadmap
 
 See [the Phase 1 resolver map](RESOLVERS.md) for dependencies, language contracts and qualification gates.
+
+The [Go precedence experiment](benchmark/precedence/README.md) is exercised by the offline test hook with Go 1.22 or newer. It does not affect review results.

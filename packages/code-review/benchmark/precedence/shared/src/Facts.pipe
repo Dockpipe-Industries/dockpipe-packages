@@ -1,0 +1,16 @@
+module Dockpipe.Review;
+
+public Record Facts {
+    public string Name;
+    public string First;
+    public string Second;
+    public string DefaultName;
+    public string Kind;
+    public bool Nullable;
+    public string FirstFlag;
+    public string SecondFlag;
+    public string Documentation;
+    public string Gap;
+    public List<string> Literals;
+    public List<Assertion> Examples;
+}
