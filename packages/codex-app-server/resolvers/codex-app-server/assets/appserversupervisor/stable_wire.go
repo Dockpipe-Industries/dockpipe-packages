@@ -67,7 +67,7 @@ func (s *Supervisor) checkReadOnlyConfig(ctx context.Context, workspace string, 
 	if review != nil && !matchesDetachedReviewConfig(result, *review) {
 		return errors.New("Codex did not confirm detached review settings")
 	}
-	for _, feature := range readOnlyDisabledFeatures {
+	for _, feature := range readOnlyFeatures() {
 		if enabled, found := response.Config.Features[feature]; !found || enabled == nil || *enabled {
 			return errors.New("Codex did not confirm that external features are disabled")
 		}

@@ -8,47 +8,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
 	"dockpipe.packages/codex-app-server/providersession"
 )
-
-// LifecyclePolicy is the caller's exact native-turn policy for every lifecycle
-// operation. Model and reasoning must match the already selected effective
-// policy; the remaining provider-private values must match a retained mapping.
-// It deliberately has no full-access, shell, fallback, or network-enabled
-// mode. AutoReview is an explicit caller assertion that must match the one
-// retained native automatic-review mapping; it never changes sandbox policy.
-type LifecyclePolicy struct {
-	Workspace        string
-	WritableRoots    []string
-	Sandbox          string
-	NetworkEnabled   bool
-	ApprovalPolicy   string
-	Reviewer         string
-	Model            string
-	ReasoningEffort  string
-	ModelProvider    string
-	FullAccess       bool
-	AllowShell       bool
-	AutoReview       bool
-	FallbackModel    string
-	FallbackProvider string
-}
-
-// LifecycleReference is the narrow package-facing result of a lifecycle
-// operation. Provider thread and turn identifiers are represented only by
-// the neutral SessionRef and Correlation fields.
-type LifecycleReference struct {
-	Session     providersession.SessionRef
-	Correlation providersession.Correlation
-}
-
-// InputReference is an opaque, bounded reference. CAS-05 never accepts or
-// retains prompt text; a later adapter is responsible for resolving a ref.
-type InputReference string
 
 const maxTransientPromptBytes = 256 * 1024
 
@@ -57,13 +21,6 @@ var (
 	ErrLifecycleRejected    = errors.New("app server lifecycle request was rejected")
 	identifierPattern       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 )
-
-// lifecycleGate serializes operations that change provider lifecycle state.
-// Context-aware callers can leave the queue without interrupting its owner.
-type lifecycleGate struct {
-	regular   lifecycleSlot
-	interrupt lifecycleSlot
-}
 
 func (g *lifecycleGate) Lock() {
 	g.LockContext(context.Background())
@@ -85,11 +42,6 @@ func (g *lifecycleGate) Unlock() {
 	g.regular.Unlock()
 }
 
-type lifecycleSlot struct {
-	once sync.Once
-	held chan struct{}
-}
-
 func (g *lifecycleSlot) LockContext(ctx context.Context) bool {
 	g.once.Do(func() {
 		g.held = make(chan struct{}, 1)
@@ -108,60 +60,6 @@ func (g *lifecycleSlot) LockContext(ctx context.Context) bool {
 
 func (g *lifecycleSlot) Unlock() {
 	<-g.held
-}
-
-type lifecycleState struct {
-	threadID               string
-	lastFinishedTurn       string
-	goalProgressTurn       string
-	goalProgressStatus     string
-	compactionNoticeTurn   string
-	restoredUsageTurn      string
-	restoredEstimate       uint64
-	manualCompaction       compactionStage
-	compactionWait         *compactionWait
-	copiedUsageTurns       map[string]bool
-	turnID                 string
-	itemID                 string
-	itemType               string
-	mcpServer              string
-	mcpTool                string
-	itemChanges            []providerFileChange
-	idlePublishing         chan struct{}
-	deferredIdle           bool
-	earlyNotifications     []earlyNotification
-	earlyNotificationBytes int
-	itemStreamed           bool
-	commandProcess         string
-	commandWaiting         bool
-	commandEndedWithCR     bool
-	commandReported        bool
-	active                 bool
-	steerable              bool
-	threadNotified         bool
-	turnNotified           bool
-	threadStatus           string
-	warningNotified        bool
-	modelBuffering         bool
-	modelVerificationShown bool
-	autoReviews            map[string]autoReviewState
-	errorCount             uint8
-	lastErrorLabel         string
-	tokenTotal             uint64
-	policyKey              [sha256.Size]byte
-	selectedPolicyKey      [sha256.Size]byte
-	declaredRoots          map[string]bool
-	pending                *pendingRequest
-	cancellation           *pendingCancellation
-	withdrawnQuestionID    *uint64
-	requestCounter         uint64
-	startPending           bool
-	review                 reviewStage
-	detachedParent         string
-	reviewInterruptID      string
-	reviewInterruptReady   chan struct{}
-	readOnly               bool
-	readOnlyWorkspace      string
 }
 
 func (p LifecyclePolicy) validate() error {
@@ -209,11 +107,6 @@ func (p LifecyclePolicy) params() map[string]any {
 func (p LifecyclePolicy) key() [sha256.Size]byte {
 	values := append([]string{p.Workspace, p.Sandbox, p.ApprovalPolicy, p.Reviewer, p.Model, p.ReasoningEffort, p.ModelProvider}, p.WritableRoots...)
 	return sha256.Sum256([]byte(strings.Join(values, "\x00")))
-}
-
-type resolvedLifecyclePolicy struct {
-	policy LifecyclePolicy
-	key    [sha256.Size]byte
 }
 
 // resolveLifecyclePolicy revalidates every pinned CAS-14 catalog and the exact
@@ -436,6 +329,13 @@ func (s *Supervisor) StartThreadForAttachments(ctx context.Context, policy Lifec
 	if s.initialization.StableWire {
 		params = policy.stableThreadParams()
 	}
+	ephemeral := ephemeralReviewRequested()
+	if ephemeral {
+		if !promptOnlyReview() || !s.initialization.StableWire || policy.Sandbox != providerSandboxReadOnly {
+			return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
+		}
+		params["ephemeral"] = true
+	}
 	applied := make(chan struct{})
 	defer close(applied)
 	result, err := s.lifecycleRequestOrdered(ctx, client, "thread/start", params, applied)
@@ -445,6 +345,9 @@ func (s *Supervisor) StartThreadForAttachments(ctx context.Context, policy Lifec
 		}
 		s.fail(client.failureReason())
 		return LifecycleReference{}, ErrLifecycleUnavailable
+	}
+	if ephemeral && !confirmedEphemeral(result) {
+		return LifecycleReference{}, s.rejectLifecycle(DisconnectPolicyMismatch)
 	}
 	threadID, reason := projectThread(result)
 	if s.initialization.StableWire && reason == "" {
@@ -604,18 +507,6 @@ func (s *Supervisor) StartPromptTurnWithClaim(ctx context.Context,
 	return s.StartPromptInputTurnWithClaim(ctx, reference, policy, PromptInput{Text: prompt}, beforeWrite)
 }
 
-// PromptInput is transient user input and is never written to adapter stores.
-type PromptInput struct {
-	Text  string
-	Image InlineImage
-}
-
-type nativePromptInputItem struct {
-	Type string `json:"type"`
-	Text string `json:"text,omitempty"`
-	URL  string `json:"url,omitempty"`
-}
-
 // StartPromptInputTurnWithClaim dispatches a bounded text prompt and optional
 // image under the same policy and pre-write claim as a text-only turn.
 func (s *Supervisor) StartPromptInputTurnWithClaim(ctx context.Context,
@@ -677,16 +568,6 @@ func (s *Supervisor) waitForIdlePublicationLocked(ctx context.Context) bool {
 		}
 	}
 	return ctx.Err() == nil
-}
-
-type turnStartInput struct {
-	fileReferences []string
-	items          []any
-	hasImage       bool
-	review         *ReviewTarget
-	compact        bool
-	detached       bool
-	skillIDs       []string
 }
 
 // startTurn shares the ordered transport, claim, and correlation boundaries
@@ -796,6 +677,9 @@ func (s *Supervisor) dispatchTurn(ctx context.Context, client *protocolClient, t
 		}
 		params["threadId"] = threadID
 		params["input"] = input.items
+		if input.outputSchema != nil {
+			params["outputSchema"] = input.outputSchema
+		}
 	}
 	applied := make(chan struct{})
 	defer func() { close(applied) }()
@@ -878,6 +762,8 @@ func (s *Supervisor) dispatchTurn(ctx context.Context, client *protocolClient, t
 	s.completedTurnText = ""
 	s.completedTurnTextRef = providersession.Correlation{}
 	s.lifecycle.turnID, s.lifecycle.itemID, s.lifecycle.active, s.lifecycle.steerable, s.lifecycle.startPending = turnID, "", true, steerable, false
+	s.lifecycle.structuredReview = s.initialization.StableWire && input.outputSchema != nil
+	s.lifecycle.pendingReasoning = ""
 	s.lifecycle.turnNotified, s.lifecycle.warningNotified, s.lifecycle.errorCount, s.lifecycle.tokenTotal = false, false, 0, 0
 	s.lifecycle.lastErrorLabel = ""
 	s.lifecycle.autoReviews = nil
@@ -1071,21 +957,6 @@ func (s *Supervisor) lifecycleRequestOrdered(parent context.Context,
 	return client.requestOrdered(ctx, method, params, applied, beforeWrite...)
 }
 
-type threadResponse struct {
-	Thread struct {
-		ID string `json:"id"`
-	} `json:"thread"`
-}
-type turnResponse struct {
-	Thread struct {
-		ID string `json:"id"`
-	} `json:"thread"`
-	Turn struct {
-		ID     string          `json:"id"`
-		Status json.RawMessage `json:"status"`
-	} `json:"turn"`
-}
-
 func projectThread(result json.RawMessage) (string, DisconnectReason) {
 	if containsModelReroute(result) {
 		return "", DisconnectModelRerouted
@@ -1124,9 +995,6 @@ func inProgressTurnStatus(raw json.RawMessage) bool {
 }
 
 func containsModelReroute(raw json.RawMessage) bool {
-	type rerouteMetadata struct {
-		Rerouted bool `json:"modelRerouted"`
-	}
 	var metadata struct {
 		rerouteMetadata
 		Thread rerouteMetadata `json:"thread"`

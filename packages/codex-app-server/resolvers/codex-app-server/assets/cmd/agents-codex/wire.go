@@ -8,8 +8,6 @@ import (
 	"io"
 	"regexp"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -26,40 +24,6 @@ var identifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
 var skillIdentifier = regexp.MustCompile(`^skill-[0-9a-f]{64}$`)
 
-type inputMessage struct {
-	goalChange     *appserversupervisor.ThreadGoalChange
-	skillSetting   *appserversupervisor.SkillSettingRequest
-	SkillID        json.RawMessage `json:"skill_id,omitempty"`
-	SkillIDs       json.RawMessage `json:"skill_ids,omitempty"`
-	FileReference  json.RawMessage `json:"file_reference,omitempty"`
-	FileReferences json.RawMessage `json:"file_references,omitempty"`
-	Review         json.RawMessage `json:"review,omitempty"`
-	Version        int             `json:"v"`
-	Operation      string          `json:"op"`
-	Section        string          `json:"section"`
-	Prompt         string          `json:"prompt"`
-	Image          json.RawMessage `json:"image,omitempty"`
-	Images         json.RawMessage `json:"images,omitempty"`
-	Model          string          `json:"model"`
-	Reasoning      string          `json:"reasoning"`
-	Thread         string          `json:"thread"`
-	ForkPoint      json.RawMessage `json:"fork_point,omitempty"`
-	ForkThread     json.RawMessage `json:"fork_thread,omitempty"`
-	ForkAttempt    json.RawMessage `json:"fork_attempt,omitempty"`
-	Search         json.RawMessage `json:"search,omitempty"`
-	Cursor         json.RawMessage `json:"cursor,omitempty"`
-	ReadOnly       bool            `json:"read_only"`
-	QuestionForms  bool            `json:"question_forms,omitempty"`
-	Answers        json.RawMessage `json:"answers,omitempty"`
-	TerminalOutput bool            `json:"terminal_output,omitempty"`
-	RateLimitAlert bool            `json:"rate_limit_alert,omitempty"`
-	StateDir       string          `json:"state_dir"`
-	ID             string          `json:"id"`
-	Text           *string         `json:"text,omitempty"`
-	Choice         *string         `json:"choice,omitempty"`
-	Allow          *bool           `json:"allow"`
-}
-
 func decodeMessage(line []byte) (inputMessage, error) {
 	var message inputMessage
 	if len(line) == 0 || !utf8.Valid(line) {
@@ -72,6 +36,23 @@ func decodeMessage(line []byte) (inputMessage, error) {
 	}
 	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
 		return message, errors.New("invalid input frame")
+	}
+	if message.OutputSchema != nil {
+		fields, err := uniqueRequestFields(line)
+		if err != nil || fields["output_schema"] == nil || message.Operation != "start" || !message.ReadOnly {
+			return inputMessage{}, errRequestFields
+		}
+		for key := range fields {
+			switch key {
+			case "v", "op", "prompt", "read_only", "state_dir", "reasoning", "output_schema":
+			default:
+				return inputMessage{}, errRequestFields
+			}
+		}
+		if json.Unmarshal(message.OutputSchema, &message.schema) != nil ||
+			!appserversupervisor.ValidReviewSchema(message.schema) {
+			return inputMessage{}, errRequestFields
+		}
 	}
 	return message, nil
 }
@@ -232,27 +213,6 @@ func scanInputLine(data []byte, atEOF bool) (int, []byte, error) {
 	return 0, nil, nil
 }
 
-type outputMessage struct {
-	ApprovalKind        string            `json:"approval_kind,omitempty"`
-	DenialEndsTurn      bool              `json:"denial_ends_turn,omitempty"`
-	Type                string            `json:"type"`
-	Thread              string            `json:"thread,omitempty"`
-	Text                string            `json:"text,omitempty"`
-	ID                  string            `json:"id,omitempty"`
-	Input               *uint64           `json:"input,omitempty"`
-	Output              *uint64           `json:"output,omitempty"`
-	CachedInput         *uint64           `json:"cached_input,omitempty"`
-	ReasoningOutput     *uint64           `json:"reasoning_output,omitempty"`
-	RunTokens           *uint64           `json:"run_tokens,omitempty"`
-	ContextWindow       *uint64           `json:"context_window,omitempty"`
-	Status              string            `json:"status,omitempty"`
-	Efforts             []string          `json:"efforts,omitempty"`
-	NextCursor          string            `json:"next_cursor,omitempty"`
-	Fields              []questionField   `json:"fields,omitempty"`
-	Options             *[]questionOption `json:"options,omitempty"`
-	unconfirmedShutdown bool
-}
-
 const (
 	maxOutputQueue       = 64
 	maxOutputLineBytes   = 256 * 1024
@@ -260,18 +220,6 @@ const (
 	maxJSONEscapeBytes   = 6
 	outputWriteDeadline  = 2 * time.Second
 )
-
-type outputStream struct {
-	mutex         sync.Mutex
-	queue         chan outputMessage
-	drained       chan struct{}
-	stalled       chan struct{}
-	stop          func()
-	streamed      bool
-	terminalBytes int
-	closed        bool
-	failed        atomic.Bool
-}
 
 func newOutputStream(writer io.Writer, stop func()) *outputStream {
 	stream := &outputStream{
