@@ -21,6 +21,33 @@ point and the Go integration tests. Use the same verified absolute binary
 path for direct adapter tests. Missing tools and failed transport are
 errors. There is no Go policy fallback.
 
+## Standalone targets
+
+The policy operates on canonical Go scalar strings. It validates the kind
+once, retains its zero in the policy and tests presence separately using
+`IEquatable<T>`. The same source and independent matrix build for Linux x64,
+Windows x64 and Windows ARM64. Only Linux x64 runs in the catalog hook.
+
+For Windows cross-builds on Linux, set `REVIEW_TOOLCHAIN` to a writable
+bundle containing the pinned Linux x64 SDK under `sdk/`. Use LLVM 22
+(`LLVM_ROOT`) and the LLVM-MinGW UCRT toolchain (`LLVM_MINGW_ROOT`).
+Download the matching Windows tarballs from the [same SDK release](https://github.com/Dockpipe-Industries/pipelang/releases/tag/sdk-dev-609e5fa16998c6a57675cdeb1cd05e7b8aab96f6).
+Run from the catalog root with `archives` and `output` set to absolute directories.
+
+```bash
+for target in windows-x64 windows-arm64; do
+    packages/code-review/tests/stage-precedence-windows.sh "$target" "$archives/pipelang-sdk-$target.tar.gz"
+    packages/code-review/tests/build-precedence.sh "$output/$target.exe" "$target"
+done
+```
+
+Stage each target once per bundle. Staging verifies the archive and assembles
+the target runtime and system libraries. The build rejects a different link
+manifest or platform provider. Keep the generated PDB with its binary.
+Run the executable with `check` and `PIPELANG_APPLICATION_STEPS=4194304`
+on the target before claiming execution coverage. Cross-linking alone
+does not exercise the adapter or Windows filesystem behavior.
+
 ## Go adapter
 
 ReviewSource accepts a self-contained Go file. ReviewWithTests also accepts

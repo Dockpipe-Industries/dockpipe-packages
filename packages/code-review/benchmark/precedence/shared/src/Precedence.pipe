@@ -4,29 +4,42 @@ import PipeLang.Json;
 import PipeLang.Packages;
 
 public Class Precedence {
+    private static Result<void,string> WritePlan(string path, List<Inputs> probes, CancellationToken token) {
+        var schedule = try ScheduleJsonCodec.EncodeOwned(Schedule(probes), 1048576, false, token);
+        return File.WriteBytesAtomic(path, schedule, 1048576, token);
+    }
+
+    private static Result<void,string> WriteVerdict(string path, Verdict verdict, CancellationToken token) {
+        var data = try VerdictJsonCodec.EncodeOwned(verdict, 1048576, false, token);
+        return File.WriteBytesAtomic(path, data, 1048576, token);
+    }
+
+    /// <summary>Run the contract suite or write one bounded plan or verdict.</summary>
     public static Result<void,string> Run(Array<string> args, CancellationToken token) {
         if (args.Count == 1 && args.At(0) == "check")
             return PolicyCases.Run();
         if (args.Count != 3)
             return Result<void,string>.Failure("precedence.arguments");
+        string mode = args.At(0);
+        if (mode != "plan" && mode != "judge")
+            return Result<void,string>.Failure("precedence.mode");
+
         var bytes = try File.ReadBytes(args.At(1), 1048576, token);
         var request = try RequestJsonCodec.DecodeOwned(bytes, new JsonReadLimits { inputBytes = 1048576 }, true, token);
-        var choice = Inference.Choose(request.Source);
-        var probes = List<Inputs>.Empty();
-        if (choice.IsSuccess)
-            probes = Probes.Plan(request.Source, choice.Value);
-        if (args.At(0) == "plan") {
-            var schedule = try ScheduleJsonCodec.EncodeOwned(Schedule(probes), 1048576, false, token);
-            return File.WriteBytesAtomic(args.At(2), schedule, 1048576, token);
+        string output = args.At(2);
+        switch (Inference.Choose(request.Source)) {
+            case Success(policy):
+                var probes = Probes.Plan(request.Source, policy);
+                if (mode == "plan")
+                    return WritePlan(output, probes, token);
+                var verdict = Probes.Judge(request.Source, policy, probes, request.Observations);
+                return WriteVerdict(output, verdict, token);
+            case Failure(reason):
+                if (mode == "plan")
+                    return WritePlan(output, List<Inputs>.Empty(), token);
+                return WriteVerdict(output, Probes.Abstain(reason), token);
+            case Cancelled(reason):
+                return Result<void,string>.Cancelled(reason);
         }
-        if (args.At(0) != "judge")
-            return Result<void,string>.Failure("precedence.mode");
-        var verdict = Probes.Abstain("unknown");
-        if (choice.IsFailure)
-            verdict = Probes.Abstain(choice.Error);
-        else
-            verdict = Probes.Judge(request.Source, choice.Value, probes, request.Observations);
-        var data = try VerdictJsonCodec.EncodeOwned(verdict, 1048576, false, token);
-        return File.WriteBytesAtomic(args.At(2), data, 1048576, token);
     }
 }

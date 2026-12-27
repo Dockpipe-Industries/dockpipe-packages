@@ -22,18 +22,19 @@ public Class Documentation {
     }
 
     private static string Unquote(string text, string name) {
-        string quoted = "`" + name + "`";
+        string quoted = "`${name}`";
         int offset = 0;
         string result = "";
         int found = string.Utf8IndexOf(text, quoted, offset);
         while (found >= 0) {
-            result = result + string.Utf8Slice(text, offset, found - offset) + name;
+            result = "${result}${string.Utf8Slice(text, offset, found - offset)}${name}";
             offset = found + string.Utf8Length(quoted);
             found = string.Utf8IndexOf(text, quoted, offset);
         }
-        return result + string.Utf8Slice(text, offset, string.Utf8Length(text) - offset);
+        return "${result}${string.Utf8Slice(text, offset, string.Utf8Length(text) - offset)}";
     }
 
+    /// <summary>Remove identifier backticks and a single terminal period.</summary>
     public static string Normalize(Facts facts) {
         string text = Unquote(facts.Documentation, facts.Name);
         text = Unquote(text, facts.First);
@@ -45,6 +46,7 @@ public Class Documentation {
         return text;
     }
 
+    /// <summary>Match the complete normalized text against one candidate policy.</summary>
     public static bool Accepts(Facts facts, string text, Policy policy) {
         if (text == "")
             return facts.Documentation == "";
@@ -59,31 +61,31 @@ public Class Documentation {
         string mode = "keep";
         if (policy.IgnoreLeft)
             mode = "inherit";
-        if (uniform && text == "precedence: " + high + " > " + low + "; zero=" + mode)
+        if (uniform && text == "precedence: ${high} > ${low}; zero=${mode}")
             return true;
-        string prefix = facts.Name + " ";
+        string prefix = "${facts.Name} ";
         if (string.Utf8IndexOf(text, prefix, 0) != 0)
             return false;
         int start = string.Utf8Length(prefix);
         string body = string.Utf8Slice(text, start, string.Utf8Length(text) - start);
         if (facts.Nullable && uniform && !policy.IgnoreLeft &&
-            (body == "returns the first non-nil value from " + high + " and " + low + ", or " + last + " if both are nil" ||
-             body == "returns " + high + " if non-nil, otherwise " + low + " if non-nil, otherwise " + last ||
-             body == "returns the first non-nil value in order: " + high + ", " + low + ", then " + last))
+            (body == "returns the first non-nil value from ${high} and ${low}, or ${last} if both are nil" ||
+             body == "returns ${high} if non-nil, otherwise ${low} if non-nil, otherwise ${last}" ||
+             body == "returns the first non-nil value in order: ${high}, ${low}, then ${last}"))
             return true;
 
         var orders = List<string>.Empty();
-        orders.Add("prefers " + high + " over " + low + " and falls back to " + last);
-        orders.Add("uses " + high + " first, then " + low + ", then " + last);
-        orders.Add("checks " + high + " before " + low + ", falling back to " + last);
-        orders.Add("uses " + high + " in preference to " + low + ", with " + last + " as the default");
-        orders.Add("resolves values in descending order of priority: " + high + ", " + low + ", " + last);
-        orders.Add("resolves the value. " + high + " takes precedence over " + low + ". If neither is set, it returns " + last);
-        orders.Add("uses " + last + " as the fallback. " + high + " overrides " + low);
+        orders.Add("prefers ${high} over ${low} and falls back to ${last}");
+        orders.Add("uses ${high} first, then ${low}, then ${last}");
+        orders.Add("checks ${high} before ${low}, falling back to ${last}");
+        orders.Add("uses ${high} in preference to ${low}, with ${last} as the default");
+        orders.Add("resolves values in descending order of priority: ${high}, ${low}, ${last}");
+        orders.Add("resolves the value. ${high} takes precedence over ${low}. If neither is set, it returns ${last}");
+        orders.Add("uses ${last} as the fallback. ${high} overrides ${low}");
         foreach (string order in orders) {
             if (body == order)
                 return true;
-            if (uniform && string.Utf8IndexOf(body, order + ". ", 0) == 0) {
+            if (uniform && string.Utf8IndexOf(body, "${order}. ", 0) == 0) {
                 int begin = string.Utf8Length(order) + 2;
                 return ZeroClause(string.Utf8Slice(body, begin, string.Utf8Length(body) - begin),
                     facts.Kind, policy.IgnoreLeft);

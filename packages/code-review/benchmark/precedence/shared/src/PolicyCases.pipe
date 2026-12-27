@@ -94,7 +94,25 @@ public Class PolicyCases {
         return Result<void,string>.Success();
     }
 
+    private static Result<void,string> ScalarCases() {
+        if (Inference.Overrides<bool>(false, true, false, false) ||
+            Inference.Overrides<int>(true, 0, 0, true) ||
+            !Inference.Overrides<int>(true, 0, 0, false) ||
+            !Inference.Overrides<bool>(true, false, false, false) ||
+            !Inference.Overrides<string>(true, "0", "", true))
+            return Result<void,string>.Failure("precedence.scalar_presence");
+
+        var unsupported = Facts("Pick", "local", "remote", "base", "float", true, "", "",
+            "precedence: local > remote; zero=keep", "", List<string>.Empty(), List<Assertion>.Empty());
+        var choice = Inference.Choose(unsupported);
+        if (!choice.IsFailure || choice.Error != "unsupported scalar")
+            return Result<void,string>.Failure("precedence.unsupported_scalar");
+        return Result<void,string>.Success();
+    }
+
+    /// <summary>Verify scalar semantics, evidence boundaries and independent mutations.</summary>
     public static Result<void,string> Run() {
+        try ScalarCases();
         try DocumentationCases();
         try EvidenceCases();
         return MatrixCases.Run();

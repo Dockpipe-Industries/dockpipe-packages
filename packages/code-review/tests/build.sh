@@ -18,11 +18,6 @@ cp "$tests"/*.pipe "$work/src/"
 "$work/build.sh" "$destination/example-score" ExampleScore
 "$work/build.sh" "$work/schema-cases" SchemaCases
 PIPELANG_APPLICATION_STEPS=1048576 timeout 15 "$work/schema-cases"
-# Compile the standalone policy suite independently of the Go adapter.
-mkdir "$work/precedence"
-cp "$assets/build.sh" "$assets/budget.json" "$work/precedence/"
-cp -R "$tests/../benchmark/precedence/shared/src" "$work/precedence/"
-jq '.libraries |= map(select(.sdk_library))' "$assets/libraries.json" > "$work/precedence/libraries.json"
-"$work/precedence/build.sh" "$destination/precedence" Precedence
+"$tests/build-precedence.sh" "$destination/precedence"
 cd "$destination"
 sha256sum review suite stack-suite example-score precedence > SHA256SUMS
