@@ -16,9 +16,8 @@ dependencies:
         macos: brew install bash
     - id: wrangler
       command: wrangler
-      description: Required for the default Cloudflare R2 upload path.
+      description: Required for the default Cloudflare R2 upload path. On Windows, provision Wrangler on PATH for the running account and verify wrangler --version. Node.js alone is insufficient.
       install:
-        windows: winget install OpenJS.NodeJS.LTS
         deb: sudo apt-get update && sudo apt-get install -y npm && sudo npm install -g wrangler
         macos: npm install --global wrangler
 
