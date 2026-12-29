@@ -27,7 +27,7 @@ func TestDebianDependencyInstaller(t *testing.T) {
 		t.Fatal("cloudflared must declare a Debian installer")
 	}
 
-	for _, failure := range []string{"", "download", "key", "update"} {
+	for _, failure := range []string{"", "architecture", "manager", "download", "key", "update"} {
 		t.Run("failure="+failure, func(t *testing.T) {
 			root := t.TempDir()
 			bin := filepath.Join(root, "bin")
@@ -67,6 +67,7 @@ printf 'test-signing-key' > "$output"
 set -eu
 printf '%s\n' "$*" >> "$TEST_ROOT/calls"
 case "$*" in
+  'apt-get --version') [ "$TEST_FAILURE" != manager ] ;;
   'install -d -m 0755 /usr/share/keyrings') ;;
   'install -m 0644 '*'/usr/share/keyrings/cloudflare-main.gpg')
     [ "$TEST_FAILURE" != key ] || exit 1
@@ -90,6 +91,10 @@ case "$*" in
 esac
 `,
 			}
+			if failure == "architecture" {
+				fixtures["dpkg"] = "#!/bin/sh\necho 'bad architecture'\n"
+			}
+
 			for name, contents := range fixtures {
 				if err := os.WriteFile(filepath.Join(bin, name), []byte(contents), 0o700); err != nil {
 					t.Fatal(err)
@@ -106,6 +111,19 @@ esac
 			if (installedErr == nil) != (failure == "") {
 				t.Fatal("package install must follow successful key and repository setup")
 			}
+			if failure == "architecture" || failure == "manager" {
+				calls, readErr := os.ReadFile(filepath.Join(root, "calls"))
+				if readErr != nil && !os.IsNotExist(readErr) {
+					t.Fatal(readErr)
+				}
+				if strings.TrimSpace(string(calls)) != "" && strings.TrimSpace(string(calls)) != "apt-get --version" {
+					t.Fatalf("installer continued after failed preflight: %s", calls)
+				}
+				if !strings.Contains(string(output), "architecture") && !strings.Contains(string(output), "APT access") {
+					t.Fatalf("missing preflight diagnostic: %s", output)
+				}
+			}
+
 			if failure == "download" || failure == "key" {
 				if _, err := os.Stat(filepath.Join(root, "source")); !os.IsNotExist(err) {
 					t.Fatal("repository published despite signing key failure")
