@@ -30,7 +30,7 @@ jobs:
         run: python -B workflows/package/package-native-store-candidate/assets/scripts/source_overlay.py prepare --lock release/source-overlay.lock.json --output source-inputs
       - name: Compile through released Dockpipe and verify real consumer closure
         run: python -B workflows/package/package-native-store-candidate/assets/scripts/source_overlay.py build --lock source-inputs/effective-lock.json --cache '${{ runner.temp }}/source-cache' --work '${{ runner.temp }}/source-work' --output source-output --fetch
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         if: github.repository == 'Dockpipe-Industries/dockpipe-packages' && github.event_name == 'push' && github.ref == 'refs/heads/dev'
         with:
           subject-path: |
