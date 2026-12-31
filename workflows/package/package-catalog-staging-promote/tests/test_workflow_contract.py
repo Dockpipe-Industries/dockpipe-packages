@@ -13,8 +13,9 @@ class WorkflowContractTest(unittest.TestCase):
     def test_registered_workflow_keeps_all_normal_source_events(self):
         events = self.document['on']
         self.assertEqual(events['push']['branches'], ['master', 'staging', 'dev'])
+        # Stacked review checks do not extend the protected promotion triggers.
         self.assertEqual(events['pull_request']['branches'], [
-            'master', 'staging', 'dev', 'codex/reviewer-go-precedence',
+            'master', 'staging', 'dev', 'codex/reviewer-go-precedence', 'codex/sdk-publish-dry-run',
         ])
         self.assertEqual(events['workflow_dispatch']['inputs']['catalog_promotion_execute']['default'], 'false')
         self.assertEqual(self.document['permissions'], {'contents': 'read'})
