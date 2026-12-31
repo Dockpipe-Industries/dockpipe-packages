@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "ecosystem": "swiftpm",
+  "action": "create",
+  "version": "1.0.0",
+  "previous": "",
+  "description": "Collect test results and evidence with the TestPipe SDK.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/Dockpipe-Industries/testpipe",
+  "scope": "",
+  "archive_url": "",
+  "archive_sha256": "",
+  "archive_sha512": "",
+  "name": "TestPipe",
+  "source": "sdk/swift",
+  "files": [
+    "Package.swift",
+    "CTestPipe/module.modulemap",
+    "CTestPipe/shim.h",
+    "TestPipe/Report.swift"
+  ]
+}

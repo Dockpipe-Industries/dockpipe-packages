@@ -1,0 +1,10 @@
+schema: 1
+kind: workflow
+name: pypi.create
+namespace: pypi-package
+version: 0.1.0
+title: PyPI first release
+description: Prepare PyPI metadata for a first release.
+license: Apache-2.0
+platforms: [deb]
+depends: [prepare]

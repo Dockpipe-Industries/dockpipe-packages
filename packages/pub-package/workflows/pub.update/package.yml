@@ -1,0 +1,10 @@
+schema: 1
+kind: workflow
+name: pub.update
+namespace: pub-package
+version: 0.1.0
+title: pub.dev release update
+description: Prepare pub.dev metadata for a version update.
+license: Apache-2.0
+platforms: [deb]
+depends: [prepare]

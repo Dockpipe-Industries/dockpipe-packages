@@ -1,99 +1,72 @@
-# SDK release dry run
+# Offline SDK release preparation
 
-`sdk-publish` creates local NuGet and npm candidates and checks that each can
-be installed. **Dry run is the only mode.** The workflow has no credential
-inputs, upload commands, signing, tagging or release steps. A successful check
-does not grant publication approval.
+Use Linux x64 with the [PipeLang publishing libraries](https://github.com/Dockpipe-Industries/pipelang-packages/pull/21).
+Build the driver from a reviewed revision using its standalone CI job, or
+extract its verified Linux artifact. Set PUBLISHING_BIN to the absolute
+executable and PUBLISHING_SHA256 to its independently trusted lowercase
+SHA-256. The checksum inside the artifact alone cannot establish trust.
+Use the packages from this same catalog revision. No registry installation
+of an unpublished library is required.
 
-## Try a release
-
-Use a Linux host with Bash, Python 3.10+ and a trusted toolchain on `PATH`.
-NuGet requires the .NET 8 SDK and its installed reference packs. For npm
-targets, install Node, npm and every selected package manager in advance.
-Use standalone Yarn Classic and pnpm executables when selecting those clients.
-Corepack downloads are disabled. Use the repository's pinned absolute
-`DOCKPIPE_BIN`.
-
-Put a [schema 1 manifest](schemas/sdk-release-v1.schema.json) in the project's
-source root as `sdk-release.json`. The [TestPipe example](examples/testpipe.json)
-expects the C# sources, a built TypeScript distribution and its installed
-dependencies. Prepare those trusted inputs separately. Keep each selected SDK
-source under the project root.
-
-From this catalog checkout, set `SDK_ROOT` to the absolute project root.
-Compile the workflow into that project's local store, then run it there.
+Install sdk-publish and the desired maintainer packages together. Run from
+the product root with a project-relative manifest. Supply trusted tools
+via PUBLISHING_TOOLS (defaults to PATH), SDK_NATIVE_PREFIX for native headers
+and libraries, and PIPELANG_BIN for unsigned PipeLang packaging. These host
+steps execute local tools and consumer code. Use isolated offline workers
+with no credentials. DockPipe host steps do not enforce container networking.
 
 ```sh
-"$DOCKPIPE_BIN" package compile workflows --workdir "$SDK_ROOT" \
-  --from "$PWD/packages/sdk-publish" --force
-(
-  cd "$SDK_ROOT"
-  "$DOCKPIPE_BIN" --no-vault --no-op-inject --no-compile-deps \
-    --package sdk-publish --workflow dry-run --
-)
+"$DOCKPIPE_BIN" --no-vault --no-op-inject --workflow dry-run --var SDK_RELEASE_MANIFEST=sdk-release.json --
+"$DOCKPIPE_BIN" --no-vault --no-op-inject --workflow registry-check --var SDK_RELEASE_MANIFEST=registries.json --
+"$DOCKPIPE_BIN" --no-vault --no-op-inject --workflow nuget.create --var PUBLISHING_MANIFEST=nuget.json --
 ```
 
-Use `--var SDK_RELEASE_MANIFEST=release/candidate.json` before the final
-`--` for another source-relative manifest. Paths within the manifest always
-start at the source root. The command prints the path to `report.json`
-under a fresh workflow artifact directory. A failed check leaves no candidate
-bundle for that run.
+Copy [an example](examples) into the product checkout. The TestPipe examples
+use its SDK branch, including sdk/csharp/TestPipe. Use [schema 1](schemas)
+for a release, maintainer request or publisher inventory. Select create with
+empty previous, or update with the prior stable version and a strictly newer
+target. The workflow name must match the request. For example, change action
+to update, previous to 1.0.0 and version to 1.0.1 before running nuget.update.
+Never reuse release versions. Validate ownership and history separately.
 
-## What gets checked
+Inspect the printed release directory only on success. Review plan.json,
+review.json and generated metadata before taking any manual steps.
+Dry runs write report.json with archive names, sizes, SHA-256, checks,
+destinations and links to readiness reports. Registry checks produce
+registry-review.json. The inventory records operator-supplied expectations
+and observations. Refresh them before relying on any finding. The driver
+does not authenticate, query accounts, upload files or push tags.
 
-One stable `major.minor.patch` version applies to all targets. Select 1–16
-unique package identities and up to 128 explicit files per target. Each input
-must be a nonempty regular file no larger than 16 MiB. The workflow rejects
-links, traversal, duplicate fields, unknown targets and undeclared settings.
-The report records the version, names, intended registry labels, successful
-install clients, filenames, byte counts, SHA-256 hashes and private flags.
-It always records `mode: dry-run` and `published: false`.
+## TestPipe coverage
 
-| Target | Local candidate | Offline installation check |
-| --- | --- | --- |
-| `nuget` | A `.nupkg` for net8.0 compiled from the selected C# files | Restore the exact version from a temporary local feed, build a consumer and compare its DLL bytes with the archive |
-| `npm` | A single `.tgz` for JS and TypeScript consumers | Install the same archive with each selected client and compare its metadata and selected files byte for byte |
+* testpipe.json covers DockPipe.TestPipe using .NET 8 and @dockpipe/testpipe
+  with npm, Yarn and pnpm. TestPipe.dll and the TestPipe namespace remain
+  unchanged. Central NuGet trust requires the Dockpipe-Industries/dockpipe
+  release job. A TestPipe workflow alone cannot use it. npm bootstrap,
+  private metadata and repository alignment need review.
+* full.json adds Git, Swift 5.7+, Composer with PHP 8.1+ and FFI, LuaRocks
+  with Lua 5.4, R with build tools, Python, RubyGems and Bash. The SwiftPM
+  and Composer bundles contain root manifests and local 1.0.0 tags. Clone
+  each bundle to a fresh bare repository and resolve the exact version from
+  a clean client. Provide include and lib from the native SDK for Swift.
+  Enable FFI and require vendor/autoload.php for PHP. The proposed
+  dockpipe/testpipe-sdk vendor needs confirmation. No remote tags are made.
+* Install the matching native runtime separately. Lua, R and Bash currently
+  need the Python bridge and native library. R checks omit the PDF manual.
+  Review named maintainer requirements before CRAN submission. LuaRocks
+  upload authority is outstanding. Pending PyPI and RubyGems publishers
+  still require matching workflows and environments.
+* language.json packs an unsigned PipeLang SDK separately. Split large
+  manifests if the compiler's evaluation budget is exceeded.
+* Cargo, Go, Maven, Pub, Conan and Vcpkg workflows prepare metadata or
+  upstream proposals. They do not produce aggregate install receipts.
+  Check the Cargo publish flag, Go module tag, Maven signing authority,
+  Dart source availability and C++ archive hashes before proceeding.
 
-**NuGet** uses an isolated generated SDK project with nullable annotations,
-implicit usings and unsafe code enabled. Select top-level `.cs` files.
-Upstream project targets, external package references and native libraries are
-excluded. Use `name` for the NuGet ID and optional `scope` for the assembly and
-root namespace. Without a scope they default to the package name. The example
-restores `DockPipe.TestPipe` from the local feed and checks `TestPipe.dll`.
-The intended destination is `nuget.org`.
+## Repeat the checks
 
-**npm** requires ESM `package.json` metadata with a matching name and version,
-an `exports.import` path and optionally `exports.types`. Select the corresponding
-`.js` and `.d.ts` files under `dist/`. The packer preserves `private`, engines
-and direct dependency declarations, omits scripts and rejects `publishConfig`.
-The intended destination is `registry.npmjs.org`. A private candidate remains
-private. Yarn and pnpm consume the npm archive. Set `consumers` to `["npm"]`
-or add `"yarn"` and `"pnpm"` as needed.
-
-Exact direct dependency versions must already exist in local `node_modules`.
-Only dependencies without further required or peer dependencies are supported.
-Optional platform binaries are omitted for the install check. Yarn Classic
-resolves optional packages even when installation is disabled, so the Yarn
-check strips optional dependencies from disposable dependency metadata.
-The original dependency tree and SDK archive stay unchanged.
-
-The workflow runs only local pack, restore, build and install commands with
-fresh configuration, isolated caches, a two-minute per-command limit, offline
-JS clients and disabled lifecycle scripts. Use trusted tools and reviewed
-inputs. Run native runtime and application tests separately with the required
-runtime libraries. Other registries, prerelease versions, signed artifacts,
-Windows and macOS hosts are outside this version's qualification.
-
-## Validation
-
-Run the package hook from the catalog root. It requires .NET 8 and npm.
-To include both alternate clients, set `SDK_TEST_NPM_CLIENTS=npm,yarn,pnpm`
-in the environment.
-
-```sh
-"$DOCKPIPE_BIN" package test --workdir "$PWD" --only sdk-publish
-```
-
-The hook builds a separate arithmetic fixture, tests offline installs and
-checks that delivery switches, live commands, malformed releases, package
-scripts and mismatched inputs cannot change the release path.
+Compare create and update results with direct Publishing.Driver calls for
+each package. Run full.json and language.json and rehash each artifact.
+An incorrect driver digest, unknown publish field, missing source, duplicate
+target, invalid version or mismatched workflow must fail without a release.
+The trusted driver CI exercises manifest rejection and unsigned packaging.

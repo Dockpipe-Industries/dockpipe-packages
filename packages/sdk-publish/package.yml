@@ -1,13 +1,11 @@
 schema: 1
 kind: package
 name: sdk-publish
-version: 0.1.0
-title: SDK release dry run
+version: 0.2.0
+title: Offline SDK release preparation
 author: Dockpipe
 license: Apache-2.0
 repository: https://github.com/Dockpipe-Industries/dockpipe-packages
 platforms: [deb]
-description: Build local NuGet and npm packages, check offline installs and report intended destinations without publishing.
-tags: [sdk, release, nuget, npm]
-test:
-  script: tests/run.sh
+description: Prepare local SDK candidates with a checksum-pinned Publishing.Driver executable.
+tags: [sdk, release, packaging, pipelang]

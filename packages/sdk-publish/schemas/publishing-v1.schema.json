@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": 1
+    },
+    "ecosystem": {
+      "enum": [
+        "bash",
+        "cargo",
+        "composer",
+        "conan",
+        "cran",
+        "go",
+        "luarocks",
+        "maven",
+        "npm",
+        "nuget",
+        "pipelang",
+        "pub",
+        "pypi",
+        "rubygems",
+        "swiftpm",
+        "vcpkg"
+      ]
+    },
+    "action": {
+      "enum": [
+        "create",
+        "update"
+      ]
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "previous": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    },
+    "license": {
+      "type": "string"
+    },
+    "repository": {
+      "type": "string"
+    },
+    "scope": {
+      "type": "string"
+    },
+    "archive_url": {
+      "type": "string"
+    },
+    "archive_sha256": {
+      "type": "string"
+    },
+    "archive_sha512": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "source": {
+      "type": "string"
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "ecosystem",
+    "action",
+    "version",
+    "previous",
+    "description",
+    "license",
+    "repository",
+    "scope",
+    "archive_url",
+    "archive_sha256",
+    "archive_sha512",
+    "name",
+    "source",
+    "files"
+  ]
+}

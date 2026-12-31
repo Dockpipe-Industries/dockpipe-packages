@@ -1,0 +1,11 @@
+schema: 1
+kind: package
+name: go-package
+version: 0.1.0
+title: Go modules release preparation
+author: Dockpipe
+license: Apache-2.0
+repository: https://github.com/Dockpipe-Industries/dockpipe-packages
+platforms: [deb]
+description: Prepare first releases and updates for Go modules through sdk-publish.
+tags: [sdk, go, release]

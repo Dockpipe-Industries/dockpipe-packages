@@ -1,0 +1,10 @@
+schema: 1
+kind: workflow
+name: swiftpm.update
+namespace: swiftpm-package
+version: 0.1.0
+title: Swift Package Manager release update
+description: Prepare Swift Package Manager metadata for a version update.
+license: Apache-2.0
+platforms: [deb]
+depends: [prepare]

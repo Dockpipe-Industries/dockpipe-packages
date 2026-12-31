@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "ecosystem": "maven",
+  "action": "create",
+  "version": "1.0.0",
+  "previous": "",
+  "description": "TestPipe reporting SDK",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/Dockpipe-Industries/testpipe",
+  "scope": "com.dockpipe",
+  "archive_url": "",
+  "archive_sha256": "",
+  "archive_sha512": "",
+  "source": "sdk/java",
+  "name": "testpipe-sdk",
+  "files": []
+}

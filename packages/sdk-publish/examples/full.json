@@ -1,0 +1,237 @@
+{
+  "schema": 1,
+  "version": "1.0.0",
+  "targets": [
+    {
+      "kind": "nuget",
+      "name": "DockPipe.TestPipe",
+      "source": "sdk/csharp/TestPipe",
+      "files": [
+        "Native.cs",
+        "Outcome.cs",
+        "Report.cs",
+        "ReportHandle.cs",
+        "TestPipeException.cs"
+      ],
+      "repository": "https://github.com/Dockpipe-Industries/testpipe",
+      "publisher": {
+        "ecosystem": "nuget",
+        "identity": "DockPipe.TestPipe",
+        "status": "active",
+        "owner": "dockpipe",
+        "pattern": "DockPipe.*",
+        "repository": "https://github.com/Dockpipe-Industries/dockpipe",
+        "workflow": "publish-nuget.yml",
+        "environment": "release",
+        "workflow_seen": false,
+        "environment_seen": true,
+        "requirement": "New packages and versions use the central DockPipe GitHub Actions job and short-lived trust. A TestPipe-only publish job does not match. No permanent API key."
+      },
+      "scope": "TestPipe"
+    },
+    {
+      "kind": "npm",
+      "name": "@dockpipe/testpipe",
+      "source": "sdk/typescript",
+      "files": [
+        "dist/index.js",
+        "dist/index.d.ts"
+      ],
+      "consumers": [
+        "npm",
+        "yarn",
+        "pnpm"
+      ],
+      "repository": "https://github.com/Dockpipe-Industries/testpipe",
+      "publisher": {
+        "ecosystem": "npm",
+        "identity": "@dockpipe/testpipe",
+        "status": "proposed",
+        "owner": "@dockpipe",
+        "pattern": "@dockpipe/*",
+        "repository": "https://github.com/Dockpipe-Industries/testpipe",
+        "workflow": "",
+        "environment": "",
+        "workflow_seen": false,
+        "environment_seen": false,
+        "requirement": "Package and publisher are unconfigured. Bootstrap the first release, then bind per-package OIDC to a GitHub-hosted job. Yarn and pnpm use the same npm tarball."
+      }
+    },
+    {
+      "kind": "swiftpm",
+      "name": "TestPipe",
+      "source": "sdk/swift",
+      "files": [
+        "Package.swift",
+        "CTestPipe/module.modulemap",
+        "CTestPipe/shim.h",
+        "TestPipe/Report.swift"
+      ],
+      "repository": "https://github.com/Dockpipe-Industries/testpipe",
+      "license": "Apache-2.0",
+      "description": "Collect test results and evidence with the TestPipe SDK.",
+      "publisher": {
+        "ecosystem": "swiftpm",
+        "identity": "TestPipe",
+        "status": "git",
+        "owner": "",
+        "pattern": "",
+        "repository": "",
+        "workflow": "",
+        "environment": "",
+        "workflow_seen": false,
+        "environment_seen": false,
+        "requirement": "Dedicated Git root with Package.swift, full semantic version tag and an external native SDK."
+      }
+    },
+    {
+      "kind": "composer",
+      "name": "dockpipe/testpipe-sdk",
+      "source": "sdk/php",
+      "files": [
+        "Report.php",
+        "TestPipeException.php"
+      ],
+      "scope": "TestPipe",
+      "repository": "https://github.com/Dockpipe-Industries/testpipe",
+      "license": "Apache-2.0",
+      "description": "Collect test results and evidence with the TestPipe SDK.",
+      "publisher": {
+        "ecosystem": "composer",
+        "identity": "dockpipe/testpipe-sdk",
+        "status": "proposed",
+        "owner": "dockpipe",
+        "pattern": "",
+        "repository": "",
+        "workflow": "",
+        "environment": "",
+        "workflow_seen": false,
+        "environment_seen": false,
+        "requirement": "Vendor unclaimed. Register the dedicated Git tree with root composer.json."
+      }
+    },
+    {
+      "kind": "cran",
+      "name": "testpipe",
+      "source": "sdk/r",
+      "files": [
+        "testpipe.R"
+      ],
+      "scope": "testpipe_report",
+      "repository": "https://github.com/Dockpipe-Industries/testpipe",
+      "license": "Apache-2.0",
+      "description": "Collect test results and evidence with the TestPipe SDK.",
+      "publisher": {
+        "ecosystem": "cran",
+        "identity": "testpipe",
+        "status": "manual",
+        "owner": "",
+        "pattern": "",
+        "repository": "",
+        "workflow": "",
+        "environment": "",
+        "workflow_seen": false,
+        "environment_seen": false,
+        "requirement": "A named human maintainer must submit. Review Python and native dependencies before CRAN checks."
+      }
+    },
+    {
+      "kind": "luarocks",
+      "name": "testpipe",
+      "source": "sdk/lua",
+      "files": [
+        "testpipe.lua"
+      ],
+      "scope": "sdk/lua",
+      "repository": "https://github.com/Dockpipe-Industries/testpipe",
+      "license": "Apache-2.0",
+      "description": "Collect test results and evidence with the TestPipe SDK.",
+      "publisher": {
+        "ecosystem": "luarocks",
+        "identity": "testpipe",
+        "status": "account-only",
+        "owner": "",
+        "pattern": "",
+        "repository": "",
+        "workflow": "",
+        "environment": "",
+        "workflow_seen": false,
+        "environment_seen": false,
+        "requirement": "No upload key configured. Requires the Python bridge and native library."
+      }
+    },
+    {
+      "kind": "pypi",
+      "name": "testpipe-sdk",
+      "source": "sdk/python",
+      "files": [
+        "testpipe.py",
+        "testpipe_native.py"
+      ],
+      "scope": "",
+      "repository": "https://github.com/Dockpipe-Industries/testpipe",
+      "license": "Apache-2.0",
+      "description": "Collect test results and evidence with the TestPipe SDK.",
+      "publisher": {
+        "ecosystem": "pypi",
+        "identity": "testpipe-sdk",
+        "status": "pending",
+        "owner": "",
+        "pattern": "",
+        "repository": "https://github.com/Dockpipe-Industries/testpipe",
+        "workflow": "publish-pypi.yml",
+        "environment": "release",
+        "workflow_seen": false,
+        "environment_seen": false,
+        "requirement": "Confirm trusted publishing on the first eligible release."
+      }
+    },
+    {
+      "kind": "rubygems",
+      "name": "testpipe-sdk",
+      "source": "sdk/ruby",
+      "files": [
+        "testpipe.rb"
+      ],
+      "scope": "",
+      "repository": "https://github.com/Dockpipe-Industries/testpipe",
+      "license": "Apache-2.0",
+      "description": "Collect test results and evidence with the TestPipe SDK.",
+      "publisher": {
+        "ecosystem": "rubygems",
+        "identity": "testpipe-sdk",
+        "status": "pending",
+        "owner": "",
+        "pattern": "",
+        "repository": "https://github.com/Dockpipe-Industries/testpipe",
+        "workflow": "publish-rubygems.yml",
+        "environment": "release",
+        "workflow_seen": false,
+        "environment_seen": false,
+        "requirement": "Confirm trusted publishing on the first eligible release."
+      }
+    },
+    {
+      "kind": "bash",
+      "name": "testpipe",
+      "source": "sdk/shell",
+      "files": [
+        "testpipe.sh"
+      ],
+      "repository": "https://github.com/Dockpipe-Industries/testpipe",
+      "publisher": {
+        "ecosystem": "bash",
+        "identity": "testpipe",
+        "status": "artifact",
+        "owner": "",
+        "pattern": "",
+        "repository": "",
+        "workflow": "",
+        "environment": "",
+        "workflow_seen": false,
+        "environment_seen": false,
+        "requirement": "Attach a reviewed shell archive separately. Consumers need the Python bridge and native library."
+      }
+    }
+  ]
+}

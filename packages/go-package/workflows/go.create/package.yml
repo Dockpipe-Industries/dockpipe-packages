@@ -1,0 +1,10 @@
+schema: 1
+kind: workflow
+name: go.create
+namespace: go-package
+version: 0.1.0
+title: Go modules first release
+description: Prepare Go modules metadata for a first release.
+license: Apache-2.0
+platforms: [deb]
+depends: [prepare]

@@ -1,0 +1,10 @@
+schema: 1
+kind: workflow
+name: nuget.create
+namespace: nuget-package
+version: 0.1.0
+title: NuGet first release
+description: Prepare NuGet metadata for a first release.
+license: Apache-2.0
+platforms: [deb]
+depends: [prepare]

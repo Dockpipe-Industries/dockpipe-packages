@@ -5,7 +5,6 @@
     {
       "kind": "nuget",
       "name": "DockPipe.TestPipe",
-      "scope": "TestPipe",
       "source": "sdk/csharp/TestPipe",
       "files": [
         "Native.cs",
@@ -13,14 +12,50 @@
         "Report.cs",
         "ReportHandle.cs",
         "TestPipeException.cs"
-      ]
+      ],
+      "repository": "https://github.com/Dockpipe-Industries/testpipe",
+      "publisher": {
+        "ecosystem": "nuget",
+        "identity": "DockPipe.TestPipe",
+        "status": "active",
+        "owner": "dockpipe",
+        "pattern": "DockPipe.*",
+        "repository": "https://github.com/Dockpipe-Industries/dockpipe",
+        "workflow": "publish-nuget.yml",
+        "environment": "release",
+        "workflow_seen": false,
+        "environment_seen": true,
+        "requirement": "New packages and versions use the central DockPipe GitHub Actions job and short-lived trust. A TestPipe-only publish job does not match. No permanent API key."
+      },
+      "scope": "TestPipe"
     },
     {
       "kind": "npm",
       "name": "@dockpipe/testpipe",
       "source": "sdk/typescript",
-      "files": ["dist/index.js", "dist/index.d.ts"],
-      "consumers": ["npm", "yarn", "pnpm"]
+      "files": [
+        "dist/index.js",
+        "dist/index.d.ts"
+      ],
+      "consumers": [
+        "npm",
+        "yarn",
+        "pnpm"
+      ],
+      "repository": "https://github.com/Dockpipe-Industries/testpipe",
+      "publisher": {
+        "ecosystem": "npm",
+        "identity": "@dockpipe/testpipe",
+        "status": "proposed",
+        "owner": "@dockpipe",
+        "pattern": "@dockpipe/*",
+        "repository": "https://github.com/Dockpipe-Industries/testpipe",
+        "workflow": "",
+        "environment": "",
+        "workflow_seen": false,
+        "environment_seen": false,
+        "requirement": "Package and publisher are unconfigured. Bootstrap the first release, then bind per-package OIDC to a GitHub-hosted job. Yarn and pnpm use the same npm tarball."
+      }
     }
   ]
 }

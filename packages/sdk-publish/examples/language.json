@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "version": "1.0.0",
+  "targets": [
+    {
+      "kind": "pipelang",
+      "name": "TestPipe.Sdk",
+      "source": "sdk/pipelang",
+      "files": [
+        "CampaignPolicy.pipe",
+        "Report.pipe",
+        "Thermal.pipe"
+      ],
+      "scope": "pipelang",
+      "repository": "https://github.com/Dockpipe-Industries/testpipe",
+      "license": "Apache-2.0",
+      "description": "Collect test results and evidence with the TestPipe SDK.",
+      "publisher": {
+        "ecosystem": "pipelang",
+        "identity": "TestPipe.Sdk",
+        "status": "local-only",
+        "owner": "",
+        "pattern": "",
+        "repository": "",
+        "workflow": "",
+        "environment": "",
+        "workflow_seen": false,
+        "environment_seen": false,
+        "requirement": "Unsigned source package. Registration and signing require the authorized publisher."
+      }
+    }
+  ]
+}

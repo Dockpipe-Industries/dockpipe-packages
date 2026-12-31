@@ -1,0 +1,14 @@
+name: pub.update
+namespace: pub-package
+description: Prepare pub.dev metadata for a version update.
+docker_preflight: false
+vault: none
+vars:
+  PUBLISHING_MANIFEST: publishing.json
+steps:
+  - id: prepare
+    workflow: prepare
+    package: sdk-publish
+    vars:
+      PUBLISHING_ACTION: update
+      PUBLISHING_ECOSYSTEM: pub

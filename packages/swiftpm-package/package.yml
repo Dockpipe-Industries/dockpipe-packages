@@ -1,0 +1,11 @@
+schema: 1
+kind: package
+name: swiftpm-package
+version: 0.1.0
+title: Swift Package Manager release preparation
+author: Dockpipe
+license: Apache-2.0
+repository: https://github.com/Dockpipe-Industries/dockpipe-packages
+platforms: [deb]
+description: Prepare first releases and updates for Swift Package Manager through sdk-publish.
+tags: [sdk, swiftpm, release]

@@ -1,0 +1,10 @@
+schema: 1
+kind: workflow
+name: vcpkg.create
+namespace: vcpkg-package
+version: 0.1.0
+title: vcpkg first release
+description: Prepare vcpkg metadata for a first release.
+license: Apache-2.0
+platforms: [deb]
+depends: [prepare]

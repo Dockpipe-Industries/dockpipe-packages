@@ -1,0 +1,10 @@
+schema: 1
+kind: workflow
+name: cran.create
+namespace: cran-package
+version: 0.1.0
+title: CRAN first release
+description: Prepare CRAN metadata for a first release.
+license: Apache-2.0
+platforms: [deb]
+depends: [prepare]

@@ -1,0 +1,10 @@
+schema: 1
+kind: workflow
+name: pipelang.create
+namespace: pipelang-package
+version: 0.1.0
+title: PipeLang first release
+description: Prepare PipeLang metadata for a first release.
+license: Apache-2.0
+platforms: [deb]
+depends: [prepare]

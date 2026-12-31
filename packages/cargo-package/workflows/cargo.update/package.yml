@@ -1,0 +1,10 @@
+schema: 1
+kind: workflow
+name: cargo.update
+namespace: cargo-package
+version: 0.1.0
+title: crates.io release update
+description: Prepare crates.io metadata for a version update.
+license: Apache-2.0
+platforms: [deb]
+depends: [prepare]
