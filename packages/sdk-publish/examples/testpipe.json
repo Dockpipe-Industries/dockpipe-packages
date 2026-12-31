@@ -4,7 +4,8 @@
   "targets": [
     {
       "kind": "nuget",
-      "name": "TestPipe",
+      "name": "DockPipe.TestPipe",
+      "scope": "TestPipe",
       "source": "sdk/csharp/TestPipe",
       "files": [
         "Native.cs",

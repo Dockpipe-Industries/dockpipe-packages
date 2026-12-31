@@ -57,8 +57,10 @@ It always records `mode: dry-run` and `published: false`.
 **NuGet** uses an isolated generated SDK project with nullable annotations,
 implicit usings and unsafe code enabled. Select top-level `.cs` files.
 Upstream project targets, external package references and native libraries are
-excluded. The package name sets the assembly ID. The intended destination is
-`nuget.org`.
+excluded. Use `name` for the NuGet ID and optional `scope` for the assembly and
+root namespace. Without a scope they default to the package name. The example
+restores `DockPipe.TestPipe` from the local feed and checks `TestPipe.dll`.
+The intended destination is `nuget.org`.
 
 **npm** requires ESM `package.json` metadata with a matching name and version,
 an `exports.import` path and optionally `exports.types`. Select the corresponding

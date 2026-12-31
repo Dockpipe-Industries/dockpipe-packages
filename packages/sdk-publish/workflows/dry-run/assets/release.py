@@ -20,6 +20,7 @@ class Target:
     source: Path
     files: tuple[str, ...]
     consumers: tuple[str, ...]
+    scope: str = ""
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,12 @@ def parse_target(root: Path, item: dict) -> Target:
     fields = {"kind", "name", "source", "files"}
     if kind == "npm":
         fields.add("consumers")
+    scope = ""
+    if kind == "nuget" and "scope" in item:
+        fields.add("scope")
+        scope = item["scope"]
+        require(isinstance(scope, str) and len(scope) <= 100 and re.fullmatch(NUGET_NAME, scope),
+                "invalid assembly name")
     require(set(item) == fields, "unexpected or missing target fields")
 
     name = item["name"]
@@ -119,7 +126,7 @@ def parse_target(root: Path, item: dict) -> Target:
         path = source_path(directory, filename)
         require(path.is_file() and 0 < path.stat().st_size <= MAX_FILE,
                 f"missing, empty or oversized file: {filename}")
-    return Target(kind, name, directory, files, consumers)
+    return Target(kind, name, directory, files, consumers, scope)
 
 
 def read_release(root: Path, manifest: str) -> Release:

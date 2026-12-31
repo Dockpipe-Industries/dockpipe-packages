@@ -95,7 +95,10 @@ class DryRunTests(unittest.TestCase):
                 path.parent.mkdir(exist_ok=True)
                 path.write_text("fixture")
         self.manifest = example
-        self.assertEqual(len(self.load().targets), 2)
+        targets = self.load().targets
+        self.assertEqual(len(targets), 2)
+        self.assertEqual(targets[0].name, "DockPipe.TestPipe")
+        self.assertEqual(targets[0].scope, "TestPipe")
 
     def test_rejects_malformed_release(self):
         for field, value in (("schema", True), ("schema", 2), ("version", "01.2.3"),
@@ -187,6 +190,7 @@ class DryRunTests(unittest.TestCase):
         self.manifest["targets"].append({
             "kind": "nuget",
             "name": "Fixture.Arithmetic",
+            "scope": "Arithmetic",
             "source": "library",
             "files": ["Arithmetic.cs"],
         })

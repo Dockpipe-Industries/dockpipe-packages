@@ -10,7 +10,7 @@ from local_tools import run
 from release import Target, require
 
 
-def project(directory: Path, name: str, version: str, consumer: bool) -> None:
+def project(directory: Path, name: str, version: str, consumer: bool, assembly: str = "") -> None:
     """Generate inert project metadata. Never open an upstream MSBuild project."""
     directory.mkdir()
     root = xml.Element("Project", Sdk="Microsoft.NET.Sdk")
@@ -19,13 +19,15 @@ def project(directory: Path, name: str, version: str, consumer: bool) -> None:
     xml.SubElement(properties, "NuGetAudit").text = "false"
     xml.SubElement(properties, "UseSharedCompilation").text = "false"
     if consumer:
+        xml.SubElement(properties, "PackageId").text = f"{name}.LocalConsumer"
         xml.SubElement(properties, "OutputType").text = "Exe"
         references = xml.SubElement(root, "ItemGroup")
         xml.SubElement(references, "PackageReference", Include=name, Version=f"[{version}]")
         (directory / "Program.cs").write_text("return 0;\n", encoding="utf-8")
     else:
         xml.SubElement(properties, "PackageId").text = name
-        xml.SubElement(properties, "AssemblyName").text = name
+        xml.SubElement(properties, "AssemblyName").text = assembly or name
+        xml.SubElement(properties, "RootNamespace").text = assembly or name
         xml.SubElement(properties, "Version").text = version
         xml.SubElement(properties, "ImplicitUsings").text = "enable"
         xml.SubElement(properties, "Nullable").text = "enable"
@@ -44,7 +46,8 @@ def package(target: Target, version: str, work: Path, output: Path) -> Path:
     (work / "global.json").write_text(json.dumps(sdk), encoding="utf-8")
 
     source = work / "library"
-    project(source, target.name, version, consumer=False)
+    assembly_name = target.scope or target.name
+    project(source, target.name, version, consumer=False, assembly=assembly_name)
     for filename in target.files:
         shutil.copyfile(target.source / filename, source / filename)
 
@@ -55,7 +58,7 @@ def package(target: Target, version: str, work: Path, output: Path) -> Path:
 
     archive = feed / f"{target.name}.{version}.nupkg"
     with zipfile.ZipFile(archive) as package_file:
-        assembly = package_file.read(f"lib/net8.0/{target.name}.dll")
+        assembly = package_file.read(f"lib/net8.0/{assembly_name}.dll")
         metadata = xml.fromstring(package_file.read(f"{target.name}.nuspec"))
         require(metadata.findtext(".//{*}id") == target.name, "wrong NuGet package name")
         require(metadata.findtext(".//{*}version") == version, "wrong NuGet package version")
@@ -64,6 +67,6 @@ def package(target: Target, version: str, work: Path, output: Path) -> Path:
     project(consumer, target.name, version, consumer=True)
     run(consumer, "dotnet", "restore", "--configfile", str(config), "--source", str(feed))
     run(consumer, "dotnet", "build", "--no-restore", "-c", "Release")
-    installed = consumer / "bin" / "Release" / "net8.0" / f"{target.name}.dll"
+    installed = consumer / "bin" / "Release" / "net8.0" / f"{assembly_name}.dll"
     require(installed.read_bytes() == assembly, "NuGet consumer received different bytes")
     return shutil.copyfile(archive, output / archive.name)
