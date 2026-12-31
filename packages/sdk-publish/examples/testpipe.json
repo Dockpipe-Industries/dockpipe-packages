@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "version": "1.0.0",
+  "targets": [
+    {
+      "kind": "nuget",
+      "name": "TestPipe",
+      "source": "sdk/csharp/TestPipe",
+      "files": [
+        "Native.cs",
+        "Outcome.cs",
+        "Report.cs",
+        "ReportHandle.cs",
+        "TestPipeException.cs"
+      ]
+    },
+    {
+      "kind": "npm",
+      "name": "@dockpipe/testpipe",
+      "source": "sdk/typescript",
+      "files": ["dist/index.js", "dist/index.d.ts"],
+      "consumers": ["npm", "yarn", "pnpm"]
+    }
+  ]
+}
