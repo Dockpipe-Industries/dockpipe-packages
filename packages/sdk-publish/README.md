@@ -32,7 +32,9 @@ Never reuse release versions. Validate ownership and history separately.
 Inspect the printed release directory only on success. Review plan.json,
 review.json and generated metadata before taking any manual steps.
 Dry runs write report.json with archive names, sizes, SHA-256, checks,
-destinations and links to readiness reports. Registry checks produce
+destinations and links to readiness reports. Resolve each filename and readiness path
+relative to report.json. Each target has its own directory so identical archive
+names can coexist. Registry checks produce
 registry-review.json. The inventory records operator-supplied expectations
 and observations. Refresh them before relying on any finding. The driver
 does not authenticate, query accounts, upload files or push tags.
