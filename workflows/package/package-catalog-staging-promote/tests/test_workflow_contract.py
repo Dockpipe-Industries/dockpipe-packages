@@ -13,7 +13,10 @@ class WorkflowContractTest(unittest.TestCase):
     def test_registered_workflow_keeps_all_normal_source_events(self):
         events = self.document['on']
         self.assertEqual(events['push']['branches'], ['master', 'staging', 'dev'])
-        self.assertEqual(events['pull_request']['branches'], ['master', 'staging', 'dev'])
+        # The stacked SDK follow-up runs source checks only. Promotion remains limited to protected pushes.
+        self.assertEqual(events['pull_request']['branches'], [
+            'master', 'staging', 'dev', 'codex/sdk-publish-dry-run',
+        ])
         self.assertEqual(events['workflow_dispatch']['inputs']['catalog_promotion_execute']['default'], 'false')
         self.assertEqual(self.document['permissions'], {'contents': 'read'})
 
