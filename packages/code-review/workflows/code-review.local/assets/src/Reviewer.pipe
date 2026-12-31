@@ -101,7 +101,7 @@ public Class Reviewer {
                 source = source + 1;
                 if (excerpt.Role != "")
                     evidence = evidence + excerpt.Role + " ";
-                evidence = evidence + excerpt.Path + ":" + string.FromInt(excerpt.Start) + "\n";
+                evidence = evidence + "${excerpt.Path}:${excerpt.Start}\n";
                 evidence = evidence + EvidenceIds.Render(source, excerpt.Start, excerpt.Lines);
             }
             if (sample.UnverifiedDependency != "")

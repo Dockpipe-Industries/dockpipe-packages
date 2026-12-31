@@ -31,8 +31,8 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
 PY
 
 # Use the same SDK for locked restore and native compilation.
-revision=609e5fa16998c6a57675cdeb1cd05e7b8aab96f6
-sdk_hash=9059677cb30ede3c180b3a18ef467e9816daef6b5724dfa1c589d9d5b6c9df83
+revision=e2f4dab806f4719befc6824474fece38a6eab48f
+sdk_hash=0afa97f5bc4b04890132fe71079a6a14b351cfa72b6e38a19e65fc047df22b95
 sdk_archive=${REVIEW_PACKAGE_SDK_ARCHIVE:-}
 if [[ -z "$sdk_archive" ]]; then
     sdk_archive="$work/package-sdk.tar.gz"

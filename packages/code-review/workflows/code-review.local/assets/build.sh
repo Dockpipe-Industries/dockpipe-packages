@@ -6,27 +6,27 @@ bundle=${REVIEW_TOOLCHAIN:?Set REVIEW_TOOLCHAIN to the installed SDK, link and p
 sdk="$bundle/sdk"
 llvm=${LLVM_ROOT:?Set LLVM_ROOT to LLVM 22}
 manifest="$sdk/share/pipelang-model/sdk-manifest.json"
-digest=fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b
+digest=561ec5a3b45c45a5b3ec007fa98cd0e20b575df21002d12e236c550dec6593d3
 echo "$digest  $manifest" | sha256sum -c --status
-echo "163e3faad524298d4b3c68398c5d9427bd278f0c7385f889723bddf84de198e7  $sdk/bin/pipelang" | sha256sum -c --status
+echo "8b7e847700faf8e890fb41609aa57034a05b74a8d76f1fbdee031810e5484cf2  $sdk/bin/pipelang" | sha256sum -c --status
 
 target=${3:-linux-x64}
 case "$entry/$target" in
     */linux-x64)
         link="$bundle/link"
         provider="$bundle/platform/host.json"
-        link_digest=ca6c217980e110d89cf37111435cef4601253c7fc0ceb4148142d79586ba4aed
+        link_digest=cf091a540aaa8fa319096a8a7ba6bb3e53426d9357327ca7d7856daf3e19fd94
         provider_digest=54ebd6e125d6c207a06e0f478f2ed823a85caf8197822eaf5260b6a69d34c592
         ;;
     Precedence/windows-x64|Precedence/windows-arm64)
         link="$bundle/$target"
         provider="$link/sdk/share/pipelang-model/native-application/platform.json"
         if [[ "$target" == windows-x64 ]]; then
-            link_digest=d8800153260dc5bc0dbb24e61c43eac3639ff3f0aac539e7fec977fec7867512
-            provider_digest=69a91c9159cb2b46b99c7ed55b3f58d01b3d03995db993b104dafd649245f2cd
+            link_digest=f1fc7efee6312410660a00d5a50d47feb3d0bc6015b4847eb091b1025f43a92e
+            provider_digest=6b944fef34c715637305ed4e8c04d9afd4c9b828b4db2808ccad13210216d058
         else
-            link_digest=f9d3b233f31d67165dc060c6d527efa5683853cc63055d82a29a369f3ccbff40
-            provider_digest=b0c81e7450d86473cfc8a7b551008ef05ac7f1599ec71ef7010771ba26c24f57
+            link_digest=99524d6599c9542e58cdf27b4a01e0539d2f06572850aee0d3acf3d80276c6d0
+            provider_digest=87ed72333c1d097ce13132f1bdbab8319cba9f56dddeb2113c4251f7f40dad8c
         fi
         ;;
     *)
@@ -46,9 +46,7 @@ if [[ -f "$project/src/LearnedReview.pipe" ]]; then
         cp "$project/../../../benchmark/learning/ContextRanker.pipe" "$stage/src/"
     fi
     references=${REVIEW_PACKAGE_REFERENCES:?Run the package restore before compiling}
-    jq -e --slurpfile restored "$references" '
-        .libraries += $restored[0].libraries
-    ' "$project/libraries.json" >"$stage/libraries.json"
+    cp "$references" "$stage/libraries.json"
     project=$stage
 fi
 

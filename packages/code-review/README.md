@@ -28,9 +28,12 @@ PipeLang.Learning 0.1.0 from the production PipeLang registry. Commit the
 [manifest and lock](tests/registry/) together. A dependency update requires
 an explicit package manager selection and review of the publisher,
 metadata and source digests. Ordinary builds run a locked install.
+The project explicitly selects all five SDK imports. Regenerate pipelang.host.json
+with pipelang package bind-host on the verified Linux SDK in a fresh copy of
+tests/registry with an empty src directory. Verify the original lock is unchanged.
 
-The [PipeLang SDK at 609e5fa](https://github.com/Dockpipe-Industries/pipelang/releases/tag/sdk-dev-609e5fa16998c6a57675cdeb1cd05e7b8aab96f6)
-(manifest prefix `fba28b04`) owns locked restore, compilation and the application
+The [PipeLang SDK at e2f4dab](https://github.com/Dockpipe-Industries/pipelang/releases/tag/sdk-dev-e2f4dab806f4719befc6824474fece38a6eab48f)
+(manifest prefix `561ec5a3`) owns locked restore, compilation and the application
 runtime. The Linux bootstrap ZIP supplies static system libraries and host
 operations including the digest provider. CI checks both archives, regenerates
 the link manifest with the SDK runtime and checks its pinned digest at build time.

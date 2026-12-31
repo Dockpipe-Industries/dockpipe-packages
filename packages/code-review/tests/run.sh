@@ -28,9 +28,9 @@ export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=
 export GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 LC_ALL=C
 PIPELANG_APPLICATION_STEPS=4194304 timeout 180 "$suite" check "$packages" "$work" "$review"
 timeout 180 "$stack_suite" turns "$packages" "$work"
-timeout 180 "$stack_suite" stack "$packages" "$work" "$review"
+PIPELANG_APPLICATION_STEPS=1048576 timeout 180 "$stack_suite" stack "$packages" "$work" "$review"
 PIPELANG_APPLICATION_STEPS=1048576 timeout 180 "$suite" context "$work"
-timeout 180 "$stack_suite" stack-budget "$packages" "$work" "$review"
+PIPELANG_APPLICATION_STEPS=1048576 timeout 180 "$stack_suite" stack-budget "$packages" "$work" "$review"
 
 # Only the invented precedence fixtures may execute. Reviewed source is data.
 (

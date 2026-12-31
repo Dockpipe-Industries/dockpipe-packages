@@ -78,7 +78,7 @@ public Class Citations {
                     }
                     if (key == claim.Support.Value) {
                         support = Trim(source.Lines.At(j));
-                        location = source.Path + ":" + string.FromInt(number);
+                        location = "${source.Path}:${number}";
                     }
                 }
             }

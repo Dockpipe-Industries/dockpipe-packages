@@ -67,7 +67,7 @@ public Class StackPlan {
             journal.reviewer.book = settings.reviewer.book;
             if (journal.reviewer.provider != "")
                 journal.context = preview.Pin;
-            string path = folder + "/layer-" + string.FromInt(i + 1) + ".json";
+            string path = "${folder}/layer-${i + 1}.json";
             string receipt = try journal.Evaluate(path, preview, sources.At(i), token);
             reports.Add(journal.Summary(preview));
             calls = calls + journal.calls;

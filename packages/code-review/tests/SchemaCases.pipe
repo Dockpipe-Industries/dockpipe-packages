@@ -4,6 +4,18 @@ import PipeLang.Packages;
 
 /// <summary>Exercise generation independently of the validator and the online resolver.</summary>
 public Class SchemaCases {
+    /// <summary>Cancellation and success must never satisfy a negative contract case.</summary>
+    private static bool FailedWith<T>(Result<T,string> result, string expected) {
+        switch (result) {
+            case Failure(reason):
+                return reason == expected;
+            case Cancelled:
+                return false;
+            case Success:
+                return false;
+        }
+    }
+
     private static Result<List<Finding>,string> Resolve(string fields, CancellationToken token) {
         string source = "if ready and (\n    broken()\n):";
         var sample = ContextMaterial("shared", "", Format.Fields(source, "\n"), List<Excerpt>.Empty(), "");
@@ -19,8 +31,9 @@ public Class SchemaCases {
         var exact = try Resolve(target + ",\"focus\":\"broken()\"", token);
         var absent = Resolve(target, token);
         var moved = Resolve("\"evidence\":\"T1\",\"support\":\"T2\",\"focus\":\"broken()\"", token);
-        if (exact.Count != 1 || exact.At(0).Line != 2 || !absent.IsFailure || !moved.IsFailure ||
-            absent.Error != "review.invalid_focus" || moved.Error != "review.invalid_focus")
+        if (exact.Count != 1 || exact.At(0).Line != 2 ||
+            !FailedWith<List<Finding>>(absent, "review.invalid_focus") ||
+            !FailedWith<List<Finding>>(moved, "review.invalid_focus"))
             return Result<void,string>.Failure("review.focus_binding");
 
         string failure = "assertion:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -62,7 +75,7 @@ public Class SchemaCases {
             return Result<void,string>.Failure("review.schema_escape");
         var insufficient = ContextMaterial("shared", "", lines, List<Excerpt>.Empty(), "");
         var noPair = ReviewSchema.Build(scope, insufficient, token);
-        if (!noPair.IsFailure || noPair.Error != "review.no_citable_pair")
+        if (!FailedWith<string>(noPair, "review.no_citable_pair"))
             return Result<void,string>.Failure("review.schema_without_support");
 
         var many = List<string>.Empty();
@@ -70,7 +83,7 @@ public Class SchemaCases {
             many.Add("valid line");
         var large = ContextMaterial("shared", "", many, List<Excerpt>.Empty(), "");
         var oversized = ReviewSchema.Build(scope, large, token);
-        if (!oversized.IsFailure || oversized.Error != "review.schema_limit")
+        if (!FailedWith<string>(oversized, "review.schema_limit"))
             return Result<void,string>.Failure("review.schema_overflow");
         return Runtime.Print("PASS scoped schema, eligible IDs and limits", token);
     }

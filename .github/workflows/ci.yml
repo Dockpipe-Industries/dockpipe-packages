@@ -19,7 +19,7 @@ on:
   merge_group:
     types: [checks_requested]
   pull_request:
-    branches: [master, staging, dev]
+    branches: [master, staging, dev, codex/reviewer-go-precedence]
 permissions:
   contents: read
 concurrency:

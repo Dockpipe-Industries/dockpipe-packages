@@ -3,23 +3,23 @@
   "libraries": [
     {
       "sdk_library": "PipeLang.Core",
-      "sdk_manifest_sha256": "fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b"
+      "sdk_manifest_sha256": "561ec5a3b45c45a5b3ec007fa98cd0e20b575df21002d12e236c550dec6593d3"
     },
     {
       "sdk_library": "PipeLang.Json",
-      "sdk_manifest_sha256": "fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b"
+      "sdk_manifest_sha256": "561ec5a3b45c45a5b3ec007fa98cd0e20b575df21002d12e236c550dec6593d3"
     },
     {
       "sdk_library": "PipeLang.Processes",
-      "sdk_manifest_sha256": "fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b"
+      "sdk_manifest_sha256": "561ec5a3b45c45a5b3ec007fa98cd0e20b575df21002d12e236c550dec6593d3"
     },
     {
       "sdk_library": "PipeLang.Packages",
-      "sdk_manifest_sha256": "fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b"
+      "sdk_manifest_sha256": "561ec5a3b45c45a5b3ec007fa98cd0e20b575df21002d12e236c550dec6593d3"
     },
     {
       "sdk_library": "PipeLang.Native",
-      "sdk_manifest_sha256": "fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b"
+      "sdk_manifest_sha256": "561ec5a3b45c45a5b3ec007fa98cd0e20b575df21002d12e236c550dec6593d3"
     }
   ]
 }
