@@ -4,11 +4,21 @@ import PipeLang.Json;
 import PipeLang.Packages;
 
 public Class Precedence {
+    /// <summary>
+    /// Encode the probe schedule as JSON and atomically replace the caller's output file at path.
+    /// Return cancellation if requested or a failure if encoding fails, the JSON exceeds
+    /// 1 MiB, or the file cannot be written.
+    /// </summary>
     private static Result<void,string> WritePlan(string path, List<Inputs> probes, CancellationToken token) {
         var schedule = try ScheduleJsonCodec.EncodeOwned(Schedule(probes), 1048576, false, token);
         return File.WriteBytesAtomic(path, schedule, 1048576, token);
     }
 
+    /// <summary>
+    /// Encode the review verdict as JSON and atomically replace the caller's output file at path.
+    /// Return cancellation if requested or a failure if encoding fails, the JSON exceeds
+    /// 1 MiB, or the file cannot be written.
+    /// </summary>
     private static Result<void,string> WriteVerdict(string path, Verdict verdict, CancellationToken token) {
         var data = try VerdictJsonCodec.EncodeOwned(verdict, 1048576, false, token);
         return File.WriteBytesAtomic(path, data, 1048576, token);
