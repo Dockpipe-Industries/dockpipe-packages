@@ -19,6 +19,7 @@ var testingPackage = sync.OnceValues(func() (*types.Package, error) {
 	return importer.Default().Import("testing")
 })
 
+// Import permits only the installed testing package and returns any load error.
 func (localImporter) Import(path string) (*types.Package, error) {
 	if path != "testing" {
 		return nil, fmt.Errorf("unsupported import %q", path)
@@ -26,6 +27,10 @@ func (localImporter) Import(path string) (*types.Package, error) {
 	return testingPackage()
 }
 
+// parseSuite parses tests and type-checks them with src in the same file set.
+// Empty tests return a nil suite and no error. Syntax errors, imports other
+// than testing, type errors and package declarations that shadow nil, true
+// or false prevent the suite from being used.
 func parseSuite(files *token.FileSet, src *ast.File, tests string) (*testSuite, error) {
 	if tests == "" {
 		return nil, nil
@@ -52,6 +57,8 @@ func parseSuite(files *token.FileSet, src *ast.File, tests string) (*testSuite, 
 	return suite, nil
 }
 
+// examples collects evidence for the named function. A nil suite supplies
+// no evidence. A false result means callers cannot rely on a partial sample.
 func (s *testSuite) examples(name string, params *types.Tuple, zero any) ([]example, bool) {
 	if s == nil {
 		return nil, true
@@ -121,6 +128,8 @@ func (s *testSuite) examples(name string, params *types.Tuple, zero any) ([]exam
 	return rows, remaining == 0
 }
 
+// assertion matches a supported test guard against the target function.
+// It returns false when the call or expected value cannot be established.
 func (s *testSuite) assertion(stmt ast.Stmt, param, target types.Object, env map[string]any, fields *tableFields) (*ast.CallExpr, any, bool) {
 	guard, ok := stmt.(*ast.IfStmt)
 	if !ok || guard.Else != nil || len(guard.Body.List) != 1 {
@@ -189,6 +198,8 @@ func (s *testSuite) assertion(stmt ast.Stmt, param, target types.Object, env map
 	return call, want, ok
 }
 
+// readExample decodes a call and its expected result. It rejects unsupported
+// arguments, including aliased pointer inputs, instead of guessing their values.
 func readExample(call *ast.CallExpr, want any, params *types.Tuple, env map[string]any, zero any) (example, bool) {
 	args := call.Args
 	if len(args) == 3 {

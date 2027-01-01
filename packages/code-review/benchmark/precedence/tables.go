@@ -6,6 +6,7 @@ import (
 	"go/types"
 )
 
+// lookup accepts only fields selected from the current range variable.
 func (f *tableFields) lookup(expr ast.Expr) (any, bool) {
 	selector, ok := expr.(*ast.SelectorExpr)
 	if !ok || f == nil {
@@ -19,6 +20,8 @@ func (f *tableFields) lookup(expr ast.Expr) (any, bool) {
 	return value, ok
 }
 
+// table extracts cases from a range loop. An unsupported row or assertion
+// invalidates the table so that callers cannot infer policy from a subset.
 func (s *testSuite) table(loop *ast.RangeStmt, tables map[types.Object]*ast.CompositeLit, env map[string]any, param, target types.Object, params *types.Tuple, zero any) ([]example, bool) {
 	key, k := loop.Key.(*ast.Ident)
 	variable, v := loop.Value.(*ast.Ident)
@@ -76,6 +79,8 @@ func (s *testSuite) table(loop *ast.RangeStmt, tables map[types.Object]*ast.Comp
 	return rows, true
 }
 
+// subtest identifies the supported testing callback and its test parameter.
+// It returns false if the callback cannot be tied to the enclosing test.
 func (s *testSuite) subtest(stmt *ast.ExprStmt, param, variable types.Object) ([]ast.Stmt, types.Object, bool) {
 	call, ok := stmt.X.(*ast.CallExpr)
 	if !ok || len(call.Args) != 2 {
@@ -105,6 +110,8 @@ func (s *testSuite) subtest(stmt *ast.ExprStmt, param, variable types.Object) ([
 	return callback.Body.List, signature.Params().At(0), true
 }
 
+// decodeFields maps a literal row to its schema and returns false when
+// the field assignments or their values cannot be resolved.
 func decodeFields(row *ast.CompositeLit, schema *types.Struct, env map[string]any) (map[string]any, bool) {
 	values := map[string]any{}
 	for i := 0; i < schema.NumFields(); i++ {
@@ -150,6 +157,8 @@ func decodeFields(row *ast.CompositeLit, schema *types.Struct, env map[string]an
 	return values, true
 }
 
+// example reconstructs one resolver call from a table row and rejects
+// unsupported arguments.
 func (f *tableFields) example(call *ast.CallExpr, want, zero any) (example, bool) {
 	args := make([]any, len(call.Args))
 	for i, expr := range call.Args {

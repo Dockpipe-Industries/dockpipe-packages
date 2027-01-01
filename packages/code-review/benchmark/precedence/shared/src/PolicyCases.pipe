@@ -7,6 +7,9 @@ public Class PolicyCases {
             List<string>.Empty(), examples);
     }
 
+    /// <summary>
+    /// Fail if the inferred order or empty-string policy disagrees with the supplied example.
+    /// </summary>
     private static Result<void,string> CheckDoc(string doc, bool ignore) {
         var facts = Fixture(doc, List<Assertion>.Empty());
         var chosen = try Inference.Choose(facts);
@@ -27,6 +30,9 @@ public Class PolicyCases {
         return Result<void,string>.Success();
     }
 
+    /// <summary>
+    /// Check documented policies and reject unsupported inferences, returning the first failure.
+    /// </summary>
     private static Result<void,string> DocumentationCases() {
         try CheckDoc("Pick returns local if non-nil, otherwise remote if non-nil, otherwise base.", false);
         try CheckDoc("Pick returns the first non-nil value in order: local, remote, then base.", false);
@@ -60,6 +66,9 @@ public Class PolicyCases {
         return Result<void,string>.Success();
     }
 
+    /// <summary>
+    /// Return a failure if incomplete or contradictory evidence yields an unjustified verdict.
+    /// </summary>
     private static Result<void,string> EvidenceCases() {
         var examples = List<Assertion>.Empty();
         examples.Add(Assertion(Inputs("", false, "", false, "base"), "base"));
@@ -94,6 +103,9 @@ public Class PolicyCases {
         return Result<void,string>.Success();
     }
 
+    /// <summary>
+    /// Check scalar presence and fail if an unsupported scalar is accepted.
+    /// </summary>
     private static Result<void,string> ScalarCases() {
         if (Inference.Overrides<bool>(false, true, false, false) ||
             Inference.Overrides<int>(true, 0, 0, true) ||

@@ -32,6 +32,10 @@ public Class MatrixCases {
         return row.Fallback;
     }
 
+    /// <summary>
+    /// Count detected defects for one combination of type, presence, zero handling
+    /// and source order. Propagate policy failures and reject incorrect verdicts or witnesses.
+    /// </summary>
     private static Result<int,string> Exercise(string kind, bool nullable, bool inherit, bool reverse) {
         string order = "choose prefers cli over file and falls back to base.";
         if (reverse)
@@ -87,6 +91,11 @@ public Class MatrixCases {
         return Result<int,string>.Success(failures);
     }
 
+    /// <summary>
+    /// Check boolean, string and integer resolvers across all eight combinations
+    /// of presence, zero handling and source order. Return the first policy or case
+    /// failure. Success requires exactly 104 detected defects across the matrix.
+    /// </summary>
     public static Result<void,string> Run() {
         var kinds = List<string>.Empty();
         kinds.Add("bool");

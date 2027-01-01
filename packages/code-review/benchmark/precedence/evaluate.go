@@ -48,6 +48,8 @@ func execute(statements []ast.Stmt, env map[string]any) (any, token.Pos, bool) {
 	return nil, 0, true
 }
 
+// evaluate interprets a supported expression using the local bindings.
+// A false result means the expression could not be evaluated.
 func evaluate(expression ast.Expr, env map[string]any) (any, bool) {
 	switch node := expression.(type) {
 	case *ast.Ident:

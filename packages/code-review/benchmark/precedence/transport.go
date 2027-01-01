@@ -44,6 +44,8 @@ func invoke(folder, mode string, payload request, output any) error {
 	return json.Unmarshal(data, output)
 }
 
+// scalar decodes a wire value and returns an error for an unknown kind
+// or an invalid integer or boolean.
 func scalar(kind, value string) (any, error) {
 	switch kind {
 	case "int":
@@ -56,6 +58,8 @@ func scalar(kind, value string) (any, error) {
 	return nil, fmt.Errorf("unsupported scalar %q", kind)
 }
 
+// arguments reconstructs a pointer or explicit-presence call from a probe.
+// It returns the first scalar conversion error without a partial argument list.
 func (row inputs) arguments(facts sourceFacts) ([]any, error) {
 	left, err := scalar(facts.Kind, row.Left)
 	if err != nil {

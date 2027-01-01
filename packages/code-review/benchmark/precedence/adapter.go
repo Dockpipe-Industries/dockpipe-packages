@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 )
 
+// goZero returns the zero value and whether the scalar type is supported.
 func goZero(t types.Type) (any, bool) {
 	switch t {
 	case types.Typ[types.Bool]:
@@ -75,6 +76,8 @@ func ReviewWithTests(source, tests string) ([]Review, error) {
 	return reviews, nil
 }
 
+// extract describes the resolver and its evidence for the policy engine.
+// A nonempty Gap explains why the engine should abstain.
 func extract(fn *ast.FuncDecl, sig *types.Signature, suite *testSuite) sourceFacts {
 	facts := sourceFacts{
 		Name:          fn.Name.Name,
