@@ -6,9 +6,15 @@ bundle=${REVIEW_TOOLCHAIN:?Set REVIEW_TOOLCHAIN to the installed SDK, link and p
 sdk="$bundle/sdk"
 llvm=${LLVM_ROOT:?Set LLVM_ROOT to LLVM 22}
 manifest="$sdk/share/pipelang-model/sdk-manifest.json"
-digest=3abfd5ec3a96145e245d62c98d9bb0ec9569c58605ff6b3036b94057431b7ad1
+digest=fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b
 echo "$digest  $manifest" | sha256sum -c --status
-echo "8fe7b52a30b163e2398e267dac556083c9a923a0aeb4f7ae11604d2e9176449a  $sdk/bin/pipelang" | sha256sum -c --status
+echo "163e3faad524298d4b3c68398c5d9427bd278f0c7385f889723bddf84de198e7  $sdk/bin/pipelang" | sha256sum -c --status
+
+target=linux-x64
+link="$bundle/link"
+provider="$bundle/platform/host.json"
+link_digest=ca6c217980e110d89cf37111435cef4601253c7fc0ceb4148142d79586ba4aed
+provider_digest=54ebd6e125d6c207a06e0f478f2ed823a85caf8197822eaf5260b6a69d34c592
 
 # The offline reviewer uses the same training code as the learning experiment.
 # Staging keeps generated library references and copied sources outside the package.
@@ -32,8 +38,7 @@ fi
     --project-root "$project" --project-entry "$entry.pipe" --entry "Dockpipe.Review.$entry.Run" \
     --source-libraries "$project/libraries.json" \
     --sdk-prefix "$sdk" --sdk-manifest "$manifest" --sdk-manifest-sha256 "$digest" \
-    --target linux-x64 --profile release --llc "$llvm/bin/llc" --linker "$llvm/bin/ld.lld" \
-    --link-sdk "$bundle/link" --link-sdk-sha256 2aabc40fa506908e7ea23c19f19c4b49ddbcd6bb71786d71374be94c3aad906b \
-    --native-dependencies "$bundle/platform/host.json" \
-    --native-dependencies-sha256 54ebd6e125d6c207a06e0f478f2ed823a85caf8197822eaf5260b6a69d34c592 \
+    --target "$target" --profile release --llc "$llvm/bin/llc" --linker "$llvm/bin/ld.lld" \
+    --link-sdk "$link" --link-sdk-sha256 "$link_digest" \
+    --native-dependencies "$provider" --native-dependencies-sha256 "$provider_digest" \
     --output "${1:?Select a native output path}"

@@ -19,13 +19,20 @@ if [[ -z "$archive" ]]; then
 fi
 echo "$pin  $archive" | sha256sum -c -
 export REVIEW_TOOLCHAIN="$work/toolchain"
-python3 -m zipfile -e "$archive" "$REVIEW_TOOLCHAIN"
-chmod 700 "$REVIEW_TOOLCHAIN/link/pipelang-objectc" "$REVIEW_TOOLCHAIN/sdk/bin/"* \
-    "$REVIEW_TOOLCHAIN/sdk/share/pipelang-model/native-application/"{pipelang-objectc,pipelang-packages,pipelang-data}
+mkdir "$REVIEW_TOOLCHAIN"
+python3 - "$archive" "$REVIEW_TOOLCHAIN" <<'PY'
+import sys
+import zipfile
 
-# The published libraries use a newer package manager than the compiler bundle.
-revision=897107e70cc989539db9467b59b09bbaae5a8f0b
-sdk_hash=a9dcfad48d9e585d2fa734466bc0e10947c01cd8128bdd18602c53fcb544d75f
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    for name in archive.namelist():
+        if name.startswith(("link/", "platform/")):
+            archive.extract(name, sys.argv[2])
+PY
+
+# Use the same SDK for locked restore and native compilation.
+revision=609e5fa16998c6a57675cdeb1cd05e7b8aab96f6
+sdk_hash=9059677cb30ede3c180b3a18ef467e9816daef6b5724dfa1c589d9d5b6c9df83
 sdk_archive=${REVIEW_PACKAGE_SDK_ARCHIVE:-}
 if [[ -z "$sdk_archive" ]]; then
     sdk_archive="$work/package-sdk.tar.gz"
@@ -35,8 +42,16 @@ if [[ -z "$sdk_archive" ]]; then
         "$release/pipelang-sdk-linux-x64.tar.gz"
 fi
 echo "$sdk_hash  $sdk_archive" | sha256sum -c -
-tar -xzf "$sdk_archive" -C "$work" sdk
-export REVIEW_PACKAGE_SDK="$work/sdk"
+tar -xzf "$sdk_archive" -C "$REVIEW_TOOLCHAIN" sdk
+export REVIEW_PACKAGE_SDK="$REVIEW_TOOLCHAIN/sdk"
+runtime="$REVIEW_PACKAGE_SDK/share/pipelang-model/native-application"
+link="$REVIEW_TOOLCHAIN/link"
+chmod 700 "$link/pipelang-objectc"
+cp "$runtime/pipelang-objectc" "$runtime/libpipelang_native_app_runtime.a" "$link/"
+"$REVIEW_PACKAGE_SDK/bin/pipelang-sdk-tool" manifest --prefix "$link" --manifest "$link/link-sdk.json" \
+    --roots pipelang-objectc libpipelang_native_app_runtime.a crt1.o crti.o crtbeginT.o crtend.o crtn.o \
+    libstdc++.a libgcc.a libgcc_eh.a libc.a libm.a
+sha256sum "$link/link-sdk.json" | cut -d " " -f 1 > "$link/link-sdk.sha256"
 
 "$tests/build.sh" "$output"
 (cd "$output" && sha256sum -c SHA256SUMS)

@@ -29,24 +29,25 @@ PipeLang.Learning 0.1.0 from the production PipeLang registry. Commit the
 an explicit package manager selection and review of the publisher,
 metadata and source digests. Ordinary builds run a locked install.
 
-The two SDKs have different jobs. The package manager from the publisher
-SDK (manifest prefix `5bb6f94c`) verifies the lock and restores the sources.
-The original compiler bundle (`3abfd5ec`) checks the generated references
-and source inventories. Both archives are pinned in the CI setup.
+The [PipeLang SDK at 609e5fa](https://github.com/Dockpipe-Industries/pipelang/releases/tag/sdk-dev-609e5fa16998c6a57675cdeb1cd05e7b8aab96f6)
+(manifest prefix `fba28b04`) owns locked restore, compilation and the application
+runtime. The Linux bootstrap ZIP supplies static system libraries and host
+operations including the digest provider. CI checks both archives, regenerates
+the link manifest with the SDK runtime and checks its pinned digest at build time.
 The compiler uses LLVM 22 and the build requires jq, OpenSSL, curl and
 GNU core utilities. The resulting static binaries run without either SDK.
 
 For an offline repeat, set `REVIEW_PACKAGE_CACHE` to a private absolute
 directory during the first connected build. Reuse that directory with
 `REVIEW_PACKAGE_OFFLINE=1`, `REVIEW_TOOLCHAIN_ARCHIVE` set to the cached
-compiler ZIP and `REVIEW_PACKAGE_SDK_ARCHIVE` set to the cached package
+bootstrap ZIP and `REVIEW_PACKAGE_SDK_ARCHIVE` set to the cached Linux x64
 SDK tarball. Set `RUNNER_TEMP` to scratch space and `GITHUB_ENV` to a
 fresh environment file for local runs of `tests/ci.sh`. Export the recorded
 values before running the package tests. Missing or modified inputs fail
 the build.
 
-For a manual build set `REVIEW_PACKAGE_SDK` to the installed package SDK,
-`REVIEW_TOOLCHAIN` to the directory containing `sdk`, `link` and `platform`,
+For a manual build set `REVIEW_TOOLCHAIN` to the prepared directory containing
+`sdk`, `link` and `platform`, `REVIEW_PACKAGE_SDK` to `$REVIEW_TOOLCHAIN/sdk`,
 and `LLVM_ROOT` to the LLVM 22 installation. The bounded large-file profile
 uses `PIPELANG_APPLICATION_STEPS=4194304` for direct offline runs.
 The SDK tools require a compatible build host with glibc 2.38 or newer.

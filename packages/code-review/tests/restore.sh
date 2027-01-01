@@ -8,7 +8,7 @@ tests=$(cd "$(dirname "$0")" && pwd)
 work=${1:?Select a private restore directory}
 sdk=${REVIEW_PACKAGE_SDK:?Set REVIEW_PACKAGE_SDK to the installed package SDK}
 manifest="$sdk/share/pipelang-model/sdk-manifest.json"
-digest=5bb6f94c92d10bc12252411e6ccb0aee71b81407b487487d28b07effad2e0717
+digest=fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b
 echo "$digest  $manifest" | sha256sum -c -
 "$sdk/bin/pipelang-sdk-tool" verify --prefix "$sdk" --manifest "$manifest" --sha256 "$digest"
 
