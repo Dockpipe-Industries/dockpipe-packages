@@ -139,6 +139,12 @@ class DryRunTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     npm.metadata(target, "1.2.3")
 
+    def test_rejects_package_local_import_mappings(self):
+        self.metadata["imports"] = {"#answer": "./dist/index.js"}
+        self.write_metadata()
+        with self.assertRaisesRegex(ValueError, "imports"):
+            npm.metadata(self.load().targets[0], "1.2.3")
+
     def test_cli_rejects_delivery_switch(self):
         self.load()
         invocation = [

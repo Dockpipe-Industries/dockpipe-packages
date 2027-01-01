@@ -6,9 +6,30 @@ import re
 import shutil
 import tarfile
 from pathlib import Path
+from typing import TypedDict
 
 from local_tools import run
 from release import NPM_NAME, VERSION, Target, read_json, require, source_path
+
+
+class PnpmSettings(TypedDict):
+    """Pin the consumer's transitive packages to local archives."""
+
+    overrides: dict[str, str]
+
+
+class ManagerSettings(TypedDict, total=False):
+    """Optional Yarn resolutions or pnpm settings for the selected client."""
+
+    resolutions: dict[str, str]
+    pnpm: PnpmSettings
+
+
+class ConsumerManifest(ManagerSettings):
+    """Required fields for an isolated, non-publishable consumer."""
+
+    private: bool
+    dependencies: dict[str, str]
 
 
 def exact_dependencies(values: dict) -> None:
@@ -31,6 +52,7 @@ def metadata(target: Target, version: str) -> dict:
                                              "optionalDependencies", "bundledDependencies",
                                              "bundleDependencies")),
             "unsupported npm delivery or dependency configuration")
+    require("imports" not in data, "package-local npm imports are unsupported")
     exports = data.get("exports")
     require(isinstance(exports, dict) and set(exports) in ({"import"}, {"import", "types"}),
             "expected import and optional types exports")
@@ -122,7 +144,7 @@ def install(manager: str,
         dependencies[name] = f"file:../{path.relative_to(work)}"
 
     packages = {target.name: f"file:../{archive.relative_to(work)}", **dependencies}
-    settings = {"private": True, "dependencies": packages}
+    settings: ConsumerManifest = {"private": True, "dependencies": packages}
     if manager == "yarn":
         settings["resolutions"] = dependencies
         flags = ["--non-interactive", "--no-lockfile", "--ignore-optional"]
