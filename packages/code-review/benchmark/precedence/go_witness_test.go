@@ -11,6 +11,8 @@ import (
 	"testing"
 )
 
+// resolver generates a synthetic Go resolver with the requested presence
+// representation, zero policy, source order and optional defect.
 func resolver(kind string, pointer, inherit, reverse bool, mutation string) string {
 	zero := map[string]string{"bool": "false", "string": `""`, "int": "0"}[kind]
 	args := fmt.Sprintf("cli %s, supplied bool, file %s, loaded bool, base %s", kind, kind, kind)
@@ -53,6 +55,7 @@ func resolver(kind string, pointer, inherit, reverse bool, mutation string) stri
 	return header + body.String() + "return " + fallback + "\n}\n"
 }
 
+// literal renders a witness argument as Go source, preserving nil and pointer values.
 func literal(value any) string {
 	if ref, ok := value.(reference); ok {
 		return fmt.Sprintf("address(%#v)", ref.value)
@@ -63,6 +66,7 @@ func literal(value any) string {
 	return fmt.Sprintf("%#v", value)
 }
 
+// call builds an invocation of a generated resolver from its witness arguments.
 func call(name string, args []any) string {
 	var literals []string
 	for _, arg := range args {

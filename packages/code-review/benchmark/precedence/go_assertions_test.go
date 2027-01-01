@@ -5,6 +5,10 @@ import (
 	"testing"
 )
 
+// expect returns the single review of annotation-free source with the requested
+// status. It stops the test on a precedence annotation, admission or transport
+// error, unexpected review count or status, or an abstention that retained
+// probes or findings. An error never counts as an abstention.
 func expect(t *testing.T, source, tests, status string) Review {
 	t.Helper()
 	if strings.Contains(source, "precedence:") {
