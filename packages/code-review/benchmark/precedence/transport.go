@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+// invoke runs the absolute REVIEW_PRECEDENCE_BIN with a ten-second deadline.
+// The caller provides an exclusive directory and cleans up request.json and
+// the mode-specific reply. Encoding, file, process (including timeout) and
+// reply decoding errors are returned to the caller.
 func invoke(folder, mode string, payload request, output any) error {
 	tool := os.Getenv("REVIEW_PRECEDENCE_BIN")
 	if !filepath.IsAbs(tool) {
