@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Literal, TypedDict, Union
 from unittest.mock import patch
 
 
@@ -22,6 +23,55 @@ import npm
 import release
 
 
+class SourcePackage(npm.OptionalPackageFields):
+    """Producer metadata includes lifecycle scripts that must never run."""
+
+    name: str
+    version: str
+    type: Literal["module"]
+    exports: dict[str, str]
+    scripts: dict[str, str]
+
+
+class InstalledDependency(TypedDict):
+    """Offline dependency with an unavailable optional platform package."""
+
+    name: str
+    version: str
+    optionalDependencies: dict[str, str]
+    scripts: dict[str, str]
+
+
+class TargetFiles(TypedDict):
+    """Explicit source selection shared by both distribution formats."""
+
+    name: str
+    source: str
+    files: list[str]
+
+
+class NpmTarget(TargetFiles):
+    """JavaScript release with the package managers to exercise."""
+
+    kind: Literal["npm"]
+    consumers: list[str]
+
+
+class NuGetTarget(TargetFiles):
+    """The public package ID and assembly scope are independent."""
+
+    kind: Literal["nuget"]
+    scope: str
+
+
+class ReleaseManifest(TypedDict):
+    """Version one input to the local dry run."""
+
+    schema: Literal[1]
+    version: str
+    targets: list[Union[NpmTarget, NuGetTarget]]
+
+
 class DryRunTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -33,7 +83,7 @@ class DryRunTests(unittest.TestCase):
         (self.javascript / "dist/index.js").write_text("export const answer = 42;\n")
         (self.javascript / "dist/index.d.ts").write_text("export declare const answer: number;\n")
         (self.javascript / "dist/extra.js").write_text("throw new Error('unselected');\n")
-        self.metadata = {
+        self.metadata: SourcePackage = {
             "name": "@fixture/arithmetic",
             "version": "1.2.3",
             "private": True,
@@ -42,14 +92,14 @@ class DryRunTests(unittest.TestCase):
             "scripts": {"prepack": "exit 7", "install": "exit 8"},
         }
         self.write_metadata()
-        self.target = {
+        self.target: NpmTarget = {
             "kind": "npm",
             "name": self.metadata["name"],
             "source": "client",
             "files": ["dist/index.js", "dist/index.d.ts"],
             "consumers": ["npm"],
         }
-        self.manifest = {"schema": 1, "version": "1.2.3", "targets": [self.target]}
+        self.manifest: ReleaseManifest = {"schema": 1, "version": "1.2.3", "targets": [self.target]}
 
     def write_metadata(self):
         (self.javascript / "package.json").write_text(json.dumps(self.metadata))
@@ -58,23 +108,22 @@ class DryRunTests(unittest.TestCase):
         (self.root / "sdk-release.json").write_text(json.dumps(self.manifest))
         return release.read_release(self.root, "sdk-release.json")
 
+    def assert_invalid_release(self, payload, message=None):
+        """Bypass the fixture types to test deliberately invalid input at the JSON boundary."""
+        path = self.root / "invalid.json"
+        path.write_text(json.dumps(payload))
+        with self.assertRaisesRegex(ValueError, message or ".*"):
+            release.read_release(self.root, path.name)
+
     def test_rejects_unknown_settings_and_targets(self):
         for key in ("publish", "registry", "token", "command", "dryRun"):
             with self.subTest(key=key):
-                self.manifest[key] = True
-                with self.assertRaises(ValueError):
-                    self.load()
-                del self.manifest[key]
-                self.target[key] = True
-                with self.assertRaises(ValueError):
-                    self.load()
-                del self.target[key]
-        self.manifest["targets"].append(self.target)
-        with self.assertRaisesRegex(ValueError, "duplicate"):
-            self.load()
-        self.target["kind"] = "future"
-        with self.assertRaisesRegex(ValueError, "unsupported target"):
-            self.load()
+                self.assert_invalid_release({**self.manifest, key: True})
+                invalid = {**self.target, key: True}
+                self.assert_invalid_release({**self.manifest, "targets": [invalid]})
+        self.assert_invalid_release({**self.manifest, "targets": [self.target, self.target]}, "duplicate")
+        unknown = {**self.target, "kind": "future"}
+        self.assert_invalid_release({**self.manifest, "targets": [unknown]}, "unsupported target")
 
     def test_example_and_schema_agree(self):
         schema = release.read_json(PACKAGE / "schemas/sdk-release-v1.schema.json")
@@ -94,8 +143,9 @@ class DryRunTests(unittest.TestCase):
                 path = directory / filename
                 path.parent.mkdir(exist_ok=True)
                 path.write_text("fixture")
-        self.manifest = example
-        targets = self.load().targets
+        path = self.root / "sdk-release.json"
+        path.write_bytes((PACKAGE / "examples/testpipe.json").read_bytes())
+        targets = release.read_release(self.root, path.name).targets
         self.assertEqual(len(targets), 2)
         self.assertEqual(targets[0].name, "DockPipe.TestPipe")
         self.assertEqual(targets[0].scope, "TestPipe")
@@ -104,11 +154,7 @@ class DryRunTests(unittest.TestCase):
         for field, value in (("schema", True), ("schema", 2), ("version", "01.2.3"),
                              ("version", "latest"), ("targets", [])):
             with self.subTest(field=field, value=value):
-                original = self.manifest[field]
-                self.manifest[field] = value
-                with self.assertRaises(ValueError):
-                    self.load()
-                self.manifest[field] = original
+                self.assert_invalid_release({**self.manifest, field: value})
         # Raw input exercises duplicate JSON keys, which a dict cannot represent.
         (self.root / "bad.json").write_text('{"schema":1,"schema":2}')
         with self.assertRaisesRegex(ValueError, "duplicate"):
@@ -119,11 +165,8 @@ class DryRunTests(unittest.TestCase):
                              ("files", ["dist/../package.json"]), ("files", [".npmrc"]),
                              ("consumers", ["npm", "publish"]), ("consumers", ["yarn"])):
             with self.subTest(field=field):
-                original = self.target[field]
-                self.target[field] = value
-                with self.assertRaises(ValueError):
-                    self.load()
-                self.target[field] = original
+                invalid = {**self.target, field: value}
+                self.assert_invalid_release({**self.manifest, "targets": [invalid]})
         (self.javascript / "dist/link.js").symlink_to("index.js")
         self.target["files"].append("dist/link.js")
         with self.assertRaisesRegex(ValueError, "links"):
@@ -150,8 +193,9 @@ class DryRunTests(unittest.TestCase):
             npm.metadata(target, "1.2.3")
 
     def test_rejects_package_local_import_mappings(self):
-        self.metadata["imports"] = {"#answer": "./dist/index.js"}
-        self.write_metadata()
+        # Package-local mappings are forbidden in the portable source fixture.
+        invalid = {**self.metadata, "imports": {"#answer": "./dist/index.js"}}
+        (self.javascript / "package.json").write_text(json.dumps(invalid))
         with self.assertRaisesRegex(ValueError, "imports"):
             npm.metadata(self.load().targets[0], "1.2.3")
 
@@ -212,7 +256,7 @@ class DryRunTests(unittest.TestCase):
         })
         dependency = self.javascript / "node_modules" / "direct"
         dependency.mkdir(parents=True)
-        dependency_metadata = {
+        dependency_metadata: InstalledDependency = {
             "name": "direct",
             "version": "2.0.0",
             "optionalDependencies": {"unavailable-platform": "2.0.0"},
