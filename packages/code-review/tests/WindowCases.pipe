@@ -14,7 +14,7 @@ public Class WindowCases {
             string.Utf8Length(view.Previous) > 1536)
             return Result<void,string>.Failure("review.window_bounds");
         var material = ContextMaterial("file", before, view.Lines, List<Excerpt>.Empty(), "");
-        string schema = try ReviewSchema.BuildAt("scope", material, view.First);
+        string schema = try ReviewSchema.BuildAt("scope", material, view.First, token);
         if (string.Utf8IndexOf(schema, "\"T91\"", 0) < 0 || string.Utf8IndexOf(schema, "\"T1\"", 0) >= 0)
             return Result<void,string>.Failure("review.window_ids");
         var unchanged = WindowPlanner.Select(before, before, token);
