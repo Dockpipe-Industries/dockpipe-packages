@@ -16,6 +16,7 @@ expected=(
     dockpipe-objective-execution
     dockpipe-package-authoring
     dockpipe-pr-stacks
+    dockpipe-repository-setup
     dockpipe-task-handoff
     dockpipe-token-optimization
     dockpipe-yaml-workflows
