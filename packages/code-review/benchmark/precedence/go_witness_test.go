@@ -75,8 +75,9 @@ func call(name string, args []any) string {
 	return name + "(" + strings.Join(literals, ", ") + ")"
 }
 
-// Compile only the invented functions. Use the unmutated function as an
-// independent executable reference for every reported counterexample.
+// TestCompiledGoWitnesses uses the Go toolchain to replay reported counterexamples
+// against synthetic controls and mutants. It requires the verified policy
+// executable selected by REVIEW_PRECEDENCE_BIN.
 func TestCompiledGoWitnesses(t *testing.T) {
 	var fixtures, checks strings.Builder
 	fixtures.WriteString("package main\nfunc address[T any](value T) *T { return &value }\n")
@@ -158,6 +159,9 @@ func TestCompiledGoWitnesses(t *testing.T) {
 	t.Logf("clean controls=%d verified mutants=%d probes=%d", controls, mutants, probes)
 }
 
+// TestGoBranchForms checks how alternative Go control flow affects the inferred
+// verdict. It requires the verified policy executable selected by
+// REVIEW_PRECEDENCE_BIN.
 func TestGoBranchForms(t *testing.T) {
 	bodies := []string{
 		`func pick(primary, secondary *bool, fallback bool) bool {
@@ -199,6 +203,9 @@ func TestGoBranchForms(t *testing.T) {
 	}
 }
 
+// TestAbstentions checks that ambiguous and unsupported resolvers produce no
+// actionable finding. It requires the verified policy executable selected by
+// REVIEW_PRECEDENCE_BIN.
 func TestAbstentions(t *testing.T) {
 	source := `package example
 func unknown(a,b *bool, base bool) bool { return base }
@@ -225,6 +232,8 @@ func unknownHelper(s string) string { return s }
 	}
 }
 
+// TestInvalidInput rejects malformed syntax, invalid types and shadowed builtins
+// during admission.
 func TestInvalidInput(t *testing.T) {
 	for _, source := range []string{
 		"package bad; func incomplete(",
@@ -237,6 +246,9 @@ func TestInvalidInput(t *testing.T) {
 	}
 }
 
+// TestLiteralBoundary checks that a source literal triggers a probe that
+// distinguishes a bug from its control. It requires the verified policy executable
+// selected by REVIEW_PRECEDENCE_BIN.
 func TestLiteralBoundary(t *testing.T) {
 	// The fixed input set alone misses this defect.
 	source := `package example

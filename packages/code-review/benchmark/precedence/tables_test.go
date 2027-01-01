@@ -69,7 +69,10 @@ func TestLimit(t *testing.T) {
     }
 }`
 
-// Only compiled, local fixtures authored here are passed to this helper.
+// runFixture writes only locally authored synthetic Go sources to a temporary
+// directory and runs go test there. If shouldFail is set, the output must show
+// a failed test assertion. A compiler error alone does not qualify. File write
+// errors and unexpected subprocess results stop the calling test.
 func runFixture(t *testing.T, source, tests string, shouldFail bool) {
 	t.Helper()
 	dir := t.TempDir()
@@ -90,6 +93,9 @@ func runFixture(t *testing.T, source, tests string, shouldFail bool) {
 	}
 }
 
+// TestTables compares the inferred verdict with go test results for synthetic
+// pointer and presence tables. It requires the verified policy executable selected
+// by REVIEW_PRECEDENCE_BIN.
 func TestTables(t *testing.T) {
 	broken := strings.Replace(implementation, "local != nil", `local != nil && *local != ""`, 1)
 	variants := []struct{ source, broken, tests string }{
@@ -113,6 +119,9 @@ func TestTables(t *testing.T) {
 	}
 }
 
+// TestTableUncertainty checks that unsupported table control flow or incomplete
+// assertions cannot establish a policy. It requires the verified policy executable
+// selected by REVIEW_PRECEDENCE_BIN.
 func TestTableUncertainty(t *testing.T) {
 	for _, change := range [][2]string{
 		{"t.Errorf", "t.Logf"},
@@ -136,6 +145,9 @@ func TestTableUncertainty(t *testing.T) {
 	expect(t, packageLine+opposite+implementation, pointerTests, "abstain")
 }
 
+// TestTableCombined checks how table examples interact with a documented order and
+// special-case inputs. It requires the verified policy executable selected by
+// REVIEW_PRECEDENCE_BIN.
 func TestTableCombined(t *testing.T) {
 	standalone := strings.Replace(pointerTests, "if got := Pick(tc.local, tc.remote, tc.base); got != tc.want", "got := Pick(tc.local, tc.remote, tc.base)\n            if got != tc.want", 1)
 	order := "// Pick checks local before remote, falling back to base.\n"
@@ -155,6 +167,9 @@ func TestTableCombined(t *testing.T) {
 	expect(t, packageLine+order+"// Empty strings are skipped.\n"+implementation, standalone, "abstain")
 }
 
+// TestTableBool checks that explicit false values remain distinguishable from
+// absent boolean inputs. It requires the verified policy executable selected by
+// REVIEW_PRECEDENCE_BIN.
 func TestTableBool(t *testing.T) {
 	source := `package config
 func Active(local bool, localSet bool, env bool, envSet bool, base bool) bool {

@@ -58,6 +58,9 @@ const zeros = `
 `
 const suiteText = testOpening + fallbackChecks + collision + zeros + "}"
 
+// TestInferFromExamples checks that complete examples justify a policy and expose
+// a changed resolver. It requires the verified policy executable selected by
+// REVIEW_PRECEDENCE_BIN.
 func TestInferFromExamples(t *testing.T) {
 	broken := strings.Replace(implementation, "local != nil", `local != nil && *local != ""`, 1)
 	for _, doc := range []string{"", orderDoc, fullDoc} {
@@ -74,6 +77,9 @@ func TestInferFromExamples(t *testing.T) {
 	expect(t, packageLine+fullDoc+exception, suiteText, "flagged")
 }
 
+// TestIncompleteGoAssertions requires abstention when the assertions cannot
+// establish a reliable policy. It requires the verified policy executable selected
+// by REVIEW_PRECEDENCE_BIN.
 func TestIncompleteGoAssertions(t *testing.T) {
 	for _, tests := range []string{
 		testOpening + fallbackChecks + zeros + "}",
@@ -91,6 +97,9 @@ func TestIncompleteGoAssertions(t *testing.T) {
 	expect(t, packageLine+implementation, contrary, "flagged")
 }
 
+// TestSeparatePresence distinguishes an unset input from an explicit zero using
+// separate presence flags. It requires the verified policy executable selected by
+// REVIEW_PRECEDENCE_BIN.
 func TestSeparatePresence(t *testing.T) {
 	source := packageLine + `func Limit(site int, siteOK bool, user int, userSet bool, defaultLimit int) int {
         if userSet && user != 0 {
@@ -120,6 +129,9 @@ func TestLimits(t *testing.T) {
 	expect(t, source, strings.Replace(tests, "got != 3", "got != got", 1), "abstain")
 }
 
+// TestNonNilContract checks that a non-nil pointer to false outranks later
+// defaults when the contract requires it. It requires the verified policy
+// executable selected by REVIEW_PRECEDENCE_BIN.
 func TestNonNilContract(t *testing.T) {
 	doc := "// Enabled returns the first non-nil value from flag and setting, or base if both are nil.\n"
 	body := `func Enabled(setting, flag *bool, base bool) bool {
@@ -136,11 +148,16 @@ func TestNonNilContract(t *testing.T) {
 	expect(t, packageLine+body, "", "abstain")
 }
 
+// TestGoBinaryStringIsNotReplacedInTransit requires abstention when an invalid
+// UTF-8 literal cannot round-trip. It requires the verified policy executable
+// selected by REVIEW_PRECEDENCE_BIN.
 func TestGoBinaryStringIsNotReplacedInTransit(t *testing.T) {
 	body := strings.Replace(implementation, "local != nil", `local != nil && *local != "\xff"`, 1)
 	expect(t, packageLine+fullDoc+body, "", "abstain")
 }
 
+// TestMissingPolicyIsAnError clears REVIEW_PRECEDENCE_BIN and checks that a
+// missing policy engine fails the review.
 func TestMissingPolicyIsAnError(t *testing.T) {
 	t.Setenv("REVIEW_PRECEDENCE_BIN", "")
 	if _, err := ReviewSource(packageLine + fullDoc + implementation); err == nil {
