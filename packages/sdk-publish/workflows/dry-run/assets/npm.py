@@ -12,6 +12,25 @@ from local_tools import run
 from release import NPM_NAME, VERSION, Target, read_json, require, source_path
 
 
+class OptionalPackageFields(TypedDict, total=False):
+    """Source fields retained when declared by the producer."""
+
+    private: bool
+    types: str
+    engines: dict[str, str]
+    dependencies: dict[str, str]
+
+
+class PackageManifest(OptionalPackageFields):
+    """Selected ESM archive contents, without lifecycle hooks."""
+
+    name: str
+    version: str
+    type: str
+    exports: dict[str, str]
+    files: list[str]
+
+
 class PnpmSettings(TypedDict):
     """Pin the consumer's transitive packages to local archives."""
 
@@ -41,7 +60,7 @@ def exact_dependencies(values: dict) -> None:
                 "npm dependencies require exact stable versions")
 
 
-def metadata(target: Target, version: str) -> dict:
+def metadata(target: Target, version: str) -> PackageManifest:
     """Accept an explicit ESM entry and optional types, keeping private packages private."""
     data = read_json(source_path(target.source, "package.json"))
     require(data.get("name") == target.name and data.get("version") == version,
@@ -63,9 +82,26 @@ def metadata(target: Target, version: str) -> dict:
 
     exact_dependencies(data.get("dependencies", {}))
     require(target.name not in data.get("dependencies", {}), "self-dependency is forbidden")
-    fields = ("name", "version", "private", "type", "exports", "engines", "dependencies")
-    result = {key: data[key] for key in fields if key in data}
-    result["files"] = list(target.files)
+    result: PackageManifest = {
+        "name": target.name,
+        "version": version,
+        "type": "module",
+        "exports": exports,
+        "files": list(target.files),
+    }
+    if "private" in data:
+        result["private"] = data["private"]
+    if "types" in data:
+        require("types" in exports and data["types"] == exports["types"],
+                "npm types must match the declaration export")
+        result["types"] = data["types"]
+    if "engines" in data:
+        engines = data["engines"]
+        require(isinstance(engines, dict) and all(isinstance(value, str) for value in engines.values()),
+                "invalid npm engines")
+        result["engines"] = engines
+    if "dependencies" in data:
+        result["dependencies"] = data["dependencies"]
     return result
 
 

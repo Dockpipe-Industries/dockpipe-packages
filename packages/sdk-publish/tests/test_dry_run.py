@@ -139,6 +139,16 @@ class DryRunTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     npm.metadata(target, "1.2.3")
 
+    def test_keeps_only_matching_declaration_paths(self):
+        target = self.load().targets[0]
+        self.metadata["types"] = "./dist/index.d.ts"
+        self.write_metadata()
+        self.assertEqual(npm.metadata(target, "1.2.3")["types"], self.metadata["types"])
+        self.metadata["types"] = "./missing.d.ts"
+        self.write_metadata()
+        with self.assertRaisesRegex(ValueError, "types"):
+            npm.metadata(target, "1.2.3")
+
     def test_rejects_package_local_import_mappings(self):
         self.metadata["imports"] = {"#answer": "./dist/index.js"}
         self.write_metadata()

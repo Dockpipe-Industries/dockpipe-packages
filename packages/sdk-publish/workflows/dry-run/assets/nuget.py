@@ -5,9 +5,23 @@ import shutil
 import xml.etree.ElementTree as xml
 import zipfile
 from pathlib import Path
+from typing import TypedDict
 
 from local_tools import run
 from release import Target, require
+
+
+class DotnetSdk(TypedDict):
+    """Select the installed .NET 8 feature band for packaging and consumption."""
+
+    version: str
+    rollForward: str
+
+
+class GlobalConfiguration(TypedDict):
+    """The global.json file shared by the disposable projects."""
+
+    sdk: DotnetSdk
 
 
 def project(directory: Path, name: str, version: str, consumer: bool, assembly: str = "") -> None:
@@ -42,7 +56,7 @@ def package(target: Target, version: str, work: Path, output: Path) -> Path:
                       encoding="utf-8")
     for filename in ("Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props"):
         (work / filename).write_text("<Project/>", encoding="utf-8")
-    sdk = {"sdk": {"version": "8.0.100", "rollForward": "latestFeature"}}
+    sdk: GlobalConfiguration = {"sdk": {"version": "8.0.100", "rollForward": "latestFeature"}}
     (work / "global.json").write_text(json.dumps(sdk), encoding="utf-8")
 
     source = work / "library"
