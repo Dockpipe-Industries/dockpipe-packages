@@ -23,6 +23,7 @@ Pipeon source currently requires repository access.
 | [native-sdk](packages/native-sdk) | Product/native SDK packaging support |
 | [pipelang](packages/pipelang/README.md) | Standalone language-command workflows |
 | [remote](packages/remote/README.md) | Remote-edge provider helper |
+| [sdk-publish](packages/sdk-publish/README.md) | Offline NuGet and npm packaging and installation checks |
 | [secrets](packages/secrets/README.md) | Resolver-backed secret environments |
 | [terraform](packages/terraform) | Shared Terraform package helpers |
 | [vm](packages/vm/README.md) | VM lifecycle, tools and workflow examples |

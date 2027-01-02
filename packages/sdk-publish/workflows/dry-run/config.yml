@@ -1,0 +1,14 @@
+name: dry-run
+namespace: sdk-publish
+description: Package selected SDK inputs and test local installs with no delivery step.
+docker_preflight: false
+vault: none
+vars:
+  SDK_RELEASE_MANIFEST: sdk-release.json
+steps:
+  - id: package
+    kind: host
+    cwd: artifacts
+    scopes:
+      source: repo
+    run: assets/run.sh
