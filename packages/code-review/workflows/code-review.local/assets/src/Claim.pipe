@@ -1,0 +1,14 @@
+module Dockpipe.Review;
+
+public Record Claim {
+    public string Path;
+    public string Provider;
+    public int? Line;
+    public string Evidence;
+    public string? Support;
+    public string? Focus;
+    public string Scenario;
+    public string Severity;
+    public int Confidence;
+    public string Fix;
+}

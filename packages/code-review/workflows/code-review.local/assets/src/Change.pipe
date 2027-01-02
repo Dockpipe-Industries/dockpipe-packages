@@ -1,0 +1,8 @@
+module Dockpipe.Review;
+
+public Record Change {
+    public string Path;
+    public string Previous;
+    public string Identity;
+    public string Status;
+}

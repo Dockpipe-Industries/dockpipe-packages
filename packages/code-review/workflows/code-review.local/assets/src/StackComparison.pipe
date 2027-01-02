@@ -1,0 +1,10 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+
+public json(snake_case) Record StackComparison {
+    public string Pin;
+    public bool Partial;
+    public int RunTokens;
+    public List<Comparison> Layers;
+}

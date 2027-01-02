@@ -1,0 +1,11 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+
+public json(snake_case) Record Comparison {
+    public string Pin;
+    public bool Partial;
+    public List<Finding> Findings;
+    public int RunTokens;
+    public string Cost;
+}

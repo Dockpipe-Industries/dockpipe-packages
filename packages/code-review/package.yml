@@ -1,0 +1,9 @@
+schema: 1
+kind: package
+name: code-review
+version: 0.1.0
+title: Local code review
+description: Preview one Git layer and replay bounded offline reviews.
+license: Apache-2.0
+test:
+  script: tests/run.sh

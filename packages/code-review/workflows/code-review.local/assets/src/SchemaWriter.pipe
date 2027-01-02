@@ -1,0 +1,90 @@
+module Dockpipe.Review;
+
+import PipeLang.Json;
+import PipeLang.Packages;
+
+/// <summary>Write one strict response schema to a caller-owned, bounded JSON output.</summary>
+public Class SchemaWriter {
+    private JsonValueOutput writer;
+
+    public SchemaWriter(JsonValueOutput output) {
+        this.writer = output;
+    }
+
+    public Result<void,string> Write(string scope, List<string> targets, List<string> support) {
+        try BeginRecord("scope,findings");
+        var scopes = List<string>.Empty();
+        scopes.Add(scope);
+        try StringField("scope", scopes);
+        try writer.Name("findings");
+        try BeginType("array");
+        try writer.Name("maxItems");
+        try writer.WriteInteger(8);
+        try writer.Name("items");
+        try WriteFinding(targets, support);
+        try writer.EndObject();
+        try writer.EndObject();
+
+        return writer.EndObject();
+    }
+
+    private Result<void,string> WriteFinding(List<string> targets, List<string> support) {
+        try BeginRecord("path,provider,evidence,focus,support,scenario,severity,confidence,fix");
+        var anyText = List<string>.Empty();
+        try StringField("path", anyText);
+        try StringField("provider", Format.Fields("codex", ","));
+        try StringField("evidence", targets);
+        try StringField("focus", anyText);
+        try StringField("support", support);
+        try StringField("scenario", anyText);
+        try StringField("severity", Format.Fields("low,medium,high,critical", ","));
+        try writer.Name("confidence");
+        try BeginType("integer");
+        try writer.Name("minimum");
+        try writer.WriteInteger(0);
+        try writer.Name("maximum");
+        try writer.WriteInteger(100);
+        try writer.EndObject();
+        try StringField("fix", anyText);
+        try writer.EndObject();
+
+        return writer.EndObject();
+    }
+
+    private Result<void,string> BeginType(string kind) {
+        try writer.BeginObject();
+        try writer.Name("type");
+
+        return writer.WriteText(kind);
+    }
+
+    private Result<void,string> BeginRecord(string required) {
+        try BeginType("object");
+        try writer.Name("additionalProperties");
+        try writer.WriteBoolean(false);
+        try WriteList("required", Format.Fields(required, ","));
+        try writer.Name("properties");
+
+        return writer.BeginObject();
+    }
+
+    private Result<void,string> StringField(string name, List<string> choices) {
+        try writer.Name(name);
+        try BeginType("string");
+
+        if (choices.Count > 0)
+            try WriteList("enum", choices);
+
+        return writer.EndObject();
+    }
+
+    private Result<void,string> WriteList(string name, List<string> values) {
+        try writer.Name(name);
+        try writer.BeginArray();
+
+        for (int i = 0; i < values.Count; i = i + 1)
+            try writer.WriteText(values.At(i));
+
+        return writer.EndArray();
+    }
+}

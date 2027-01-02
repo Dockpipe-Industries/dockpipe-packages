@@ -1,0 +1,25 @@
+{
+  "protocol": "pipelang.source-library-references.v1",
+  "libraries": [
+    {
+      "sdk_library": "PipeLang.Core",
+      "sdk_manifest_sha256": "fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b"
+    },
+    {
+      "sdk_library": "PipeLang.Json",
+      "sdk_manifest_sha256": "fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b"
+    },
+    {
+      "sdk_library": "PipeLang.Processes",
+      "sdk_manifest_sha256": "fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b"
+    },
+    {
+      "sdk_library": "PipeLang.Packages",
+      "sdk_manifest_sha256": "fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b"
+    },
+    {
+      "sdk_library": "PipeLang.Native",
+      "sdk_manifest_sha256": "fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b"
+    }
+  ]
+}
