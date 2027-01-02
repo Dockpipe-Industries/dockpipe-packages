@@ -32,10 +32,6 @@ const (
 	childExitObservationWindow = 25 * time.Millisecond
 )
 
-// DisconnectReason is a closed, safe classification. It never contains a
-// child exit message, provider response, or transport payload.
-type DisconnectReason string
-
 const (
 	DisconnectStartupFailure         DisconnectReason = "startup_failure"
 	DisconnectStartupDeadline        DisconnectReason = "startup_deadline"
@@ -70,16 +66,6 @@ const (
 	DisconnectTransportOwnership     DisconnectReason = "transport_ownership"
 )
 
-// Deadlines bound the supervisor itself. They are not a substitute for future
-// native workspace-write, writable-root, network, or review policy on turns.
-type Deadlines struct {
-	Startup  time.Duration
-	Shutdown time.Duration
-	Kill     time.Duration
-	Liveness time.Duration
-	Request  time.Duration
-}
-
 func (d Deadlines) validate() error {
 	if d.Startup <= 0 || d.Shutdown <= 0 || d.Kill <= 0 || d.Liveness <= 0 || d.Request <= 0 {
 		return errors.New("startup, shutdown, kill, liveness, and request deadlines must be positive")
@@ -90,35 +76,6 @@ func (d Deadlines) validate() error {
 		}
 	}
 	return nil
-}
-
-// Child is the sole process instance owned by a Supervisor. Its streams remain
-// private: CAS-03 only observes JSONL framing and never exposes or stores data.
-type Child interface {
-	Stdin() io.WriteCloser
-	Stdout() io.ReadCloser
-	Wait() error
-	Kill() error
-}
-
-// Launcher starts a direct host child. It must honor ctx during startup and
-// must not start a listener, shell, or fallback process.
-type Launcher interface {
-	Start(context.Context) (Child, error)
-	validateLaunch() error
-}
-
-// HostLauncher starts one executable directly with inherited host placement.
-// It deliberately does not invoke a shell and discards stderr rather than
-// retaining provider output.
-type HostLauncher struct {
-	Executable     string
-	Args           []string
-	ReadOnly       bool
-	StableWire     bool
-	inspectionOnly bool
-	inspectSection InspectionSection
-	detachedReview *LifecyclePolicy
 }
 
 func (l HostLauncher) validateLaunch() error {
@@ -153,10 +110,15 @@ func (l HostLauncher) Start(ctx context.Context) (Child, error) {
 		args = append(args, "--strict-config", "-c", `sandbox_workspace_write.exclude_slash_tmp=true`, "-c", `sandbox_workspace_write.exclude_tmpdir_env_var=true`)
 	}
 	if l.ReadOnly || l.inspectionOnly {
-		disabledFeatures = readOnlyDisabledFeatures
+		disabledFeatures = readOnlyFeatures()
 		args = append(args, readOnlyLaunchOptions...)
 		if l.ReadOnly && !l.inspectionOnly {
 			args = append(args, "-c", `mcp_servers={}`, "-c", `plugins={}`)
+			restricted, err := restrictPromptServers(args)
+			if err != nil {
+				return nil, err
+			}
+			args = restricted
 		}
 	}
 	for _, feature := range disabledFeatures {
@@ -212,33 +174,10 @@ func isShell(executable string) bool {
 	}
 }
 
-type commandChild struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
-}
-
 func (c commandChild) Stdin() io.WriteCloser { return c.stdin }
 func (c commandChild) Stdout() io.ReadCloser { return c.stdout }
 func (c commandChild) Wait() error           { return c.cmd.Wait() }
 func (c commandChild) Kill() error           { return c.cmd.Process.Kill() }
-
-// ShutdownRecord records bounded graceful shutdown and kill escalation without
-// preserving child output or protocol data.
-type ShutdownRecord struct {
-	RequestedAt     time.Time
-	GraceExpiredAt  time.Time
-	KillRequestedAt time.Time
-	ExitedAt        time.Time
-	Forced          bool
-	ExitSuccessful  bool
-	NoChild         bool
-}
-
-type launchResult struct {
-	child Child
-	err   error
-}
 
 // Supervisor projects its process lifecycle as provider-neutral state events.
 // It owns exactly one child and never retries, resumes, replays, or falls back.
@@ -277,6 +216,7 @@ type Supervisor struct {
 	recoveryEvidence       string
 	lifecycle              lifecycleState
 	lastNotification       string
+	orderingContext        string
 	configurationWarning   noticeState
 	skillsChanged          noticeState
 	remoteStatus           remoteStatusNotice
@@ -311,15 +251,6 @@ type Supervisor struct {
 	shutdownBudgetMu    sync.Mutex
 	shutdownBy          time.Time
 	shutdownWake        chan struct{}
-}
-
-// DurableIdentity supplies package-owned opaque references that remain unique
-// across short-lived consumer processes. It carries no provider or prompt
-// data; recovery still requires a separately persisted verified-idle snapshot.
-type DurableIdentity struct {
-	RecoveryEvidence     string
-	ProcessIncarnationID string
-	ConnectionID         string
 }
 
 var supervisorReferences atomic.Uint64

@@ -20,13 +20,6 @@ var (
 	ErrCancellationApprovalPending = errors.New("app server turn is awaiting an approval decision")
 )
 
-type pendingCancellation struct {
-	intent                providersession.CancellationIntent
-	interruptAcknowledged bool
-	expired               bool
-	timer                 *time.Timer
-}
-
 // Cancel requests interruption of exactly the active turn. Its successful
 // return acknowledges delivery only: the session remains running until the
 // correlated interrupted terminal notification is received.
@@ -212,16 +205,6 @@ func (s *Supervisor) expireCancellation(correlation providersession.Correlation)
 	s.fail(DisconnectRequestDeadline)
 }
 
-type interruptResponse struct {
-	Thread struct {
-		ID string `json:"id"`
-	} `json:"thread"`
-	Turn struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
-	} `json:"turn"`
-}
-
 func projectInterrupt(result json.RawMessage) (string, string, bool, DisconnectReason) {
 	if containsModelReroute(result) {
 		return "", "", false, DisconnectModelRerouted
@@ -288,7 +271,7 @@ func (s *Supervisor) terminalEventLocked(params eventParams) (providersession.Ev
 	if (s.lifecycle.manualCompaction == compactionPending && status == "completed") ||
 		(!s.lifecycle.turnNotified && status == "completed") ||
 		(status == "completed" && s.lifecycle.review != noReview && s.lifecycle.review != reviewExited) ||
-		(s.lifecycle.itemID != "" && !failedCompaction && (s.lifecycle.cancellation == nil || status != "interrupted")) {
+		((s.lifecycle.itemID != "" || s.lifecycle.pendingReasoning != "") && !failedCompaction && (s.lifecycle.cancellation == nil || status != "interrupted")) {
 		return providersession.Event{}, DisconnectEventOrdering
 	}
 	turnID := s.lifecycle.turnID
