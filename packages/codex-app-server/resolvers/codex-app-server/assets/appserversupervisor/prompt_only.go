@@ -15,6 +15,7 @@ func readOnlyFeatures() []string {
 	if os.Getenv("DOCKPIPE_AGENTS_PROMPT_ONLY") == "1" {
 		return slices.Concat(readOnlyDisabledFeatures, []string{"shell_tool", "unified_exec", "shell_snapshot"})
 	}
+
 	return readOnlyDisabledFeatures
 }
 
@@ -27,15 +28,19 @@ func restrictPromptServers(args []string) ([]string, error) {
 	if os.Getenv("DOCKPIPE_AGENTS_PROMPT_ONLY") != "1" || names == "" {
 		return args, nil
 	}
+
 	if len(names) > 4096 {
 		return nil, errors.New("too many MCP server names")
 	}
+
 	for _, name := range strings.Split(names, ",") {
 		if !serverName.MatchString(name) {
 			return nil, errors.New("invalid MCP server name")
 		}
+
 		args = append(args, "-c", "mcp_servers."+name+".enabled=false")
 	}
+
 	return args, nil
 }
 
@@ -56,8 +61,10 @@ func confirmedEphemeral(result json.RawMessage) bool {
 		!uniqueJSONObjectKeys(response.Thread, "ephemeral") {
 		return false
 	}
+
 	var thread struct {
 		Ephemeral bool `json:"ephemeral"`
 	}
+
 	return json.Unmarshal(response.Thread, &thread) == nil && thread.Ephemeral
 }

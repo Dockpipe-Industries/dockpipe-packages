@@ -24,6 +24,7 @@ public Class SchemaWriter {
         try WriteFinding(targets, support);
         try writer.EndObject();
         try writer.EndObject();
+
         return writer.EndObject();
     }
 
@@ -46,12 +47,14 @@ public Class SchemaWriter {
         try writer.EndObject();
         try StringField("fix", anyText);
         try writer.EndObject();
+
         return writer.EndObject();
     }
 
     private Result<void,string> BeginType(string kind) {
         try writer.BeginObject();
         try writer.Name("type");
+
         return writer.WriteText(kind);
     }
 
@@ -61,22 +64,27 @@ public Class SchemaWriter {
         try writer.WriteBoolean(false);
         try WriteList("required", Format.Fields(required, ","));
         try writer.Name("properties");
+
         return writer.BeginObject();
     }
 
     private Result<void,string> StringField(string name, List<string> choices) {
         try writer.Name(name);
         try BeginType("string");
+
         if (choices.Count > 0)
             try WriteList("enum", choices);
+
         return writer.EndObject();
     }
 
     private Result<void,string> WriteList(string name, List<string> values) {
         try writer.Name(name);
         try writer.BeginArray();
+
         for (int i = 0; i < values.Count; i = i + 1)
             try writer.WriteText(values.At(i));
+
         return writer.EndArray();
     }
 }

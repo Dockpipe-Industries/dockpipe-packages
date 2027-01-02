@@ -11,6 +11,7 @@ public Class Tracking {
             return "fixed";
         if (previous == "fixed" || previous == "recurring")
             return "recurring";
+
         return "open";
     }
 
@@ -19,6 +20,7 @@ public Class Tracking {
             if (item.Line == prior.Line && item.Scenario == prior.Scenario && item.Evidence == prior.Evidence)
                 return true;
         }
+
         return false;
     }
 
@@ -30,6 +32,7 @@ public Class Tracking {
                 item.Scenario == prior.Scenario && item.Evidence == prior.Evidence)
                 return false;
         }
+
         return true;
     }
 
@@ -42,15 +45,19 @@ public Class Tracking {
             return Result<void,string>.Cancelled("review.cancelled");
         if (present.IsFailure)
             return Result<void,string>.Failure("review.history_unavailable");
+
         var events = List<Transition>.Empty();
         if (present.Value.scalar != 0) {
             var bytes = try File.ReadBytes(file, 65536, token);
             var limits = new JsonReadLimits { inputBytes = 65536 };
             var prior = try HistoryJsonCodec.DecodeOwned(bytes, limits, true, token);
+
             if (prior.Version != 1 || prior.Repository != preview.Comparison.Repository)
                 return Result<void,string>.Failure("review.history_scope");
+
             events = prior.Events;
         }
+
         int count = events.Count;
         for (int i = 0; i < rows.Count; i = i + 1) {
             var row = rows.At(i);
@@ -64,6 +71,7 @@ public Class Tracking {
                             events.Add(Transition(preview.Pin, row.Path, prior.Line, prior.Scenario, prior.Evidence, status));
                     }
                 }
+
                 foreach (Finding finding in row.Findings) {
                     bool known = false;
                     foreach (Transition eventItem in events) {
@@ -71,17 +79,21 @@ public Class Tracking {
                             eventItem.Scenario == finding.Scenario && eventItem.Evidence == finding.Evidence)
                             known = true;
                     }
+
                     if (!known)
                         events.Add(Transition(preview.Pin, row.Path, finding.Line, finding.Scenario, finding.Evidence, "open"));
                 }
             }
         }
+
         if (events.Count > 128)
             return Result<void,string>.Failure("review.history_full");
+
         if (events.Count != count) {
             var data = try HistoryJsonCodec.EncodeOwned(History(1, preview.Comparison.Repository, events), 65536, false, token);
             try File.WriteBytesAtomic(file, data, 65536, token);
         }
+
         return Result<void,string>.Success();
     }
 }

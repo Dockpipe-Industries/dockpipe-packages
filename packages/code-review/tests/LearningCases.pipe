@@ -12,10 +12,12 @@ public Class LearningCases {
             return Result<void,string>.Success();
         if (expectedLine == 0 || findings.Count != 1)
             return Result<void,string>.Failure("review.learning_count");
+
         var item = findings.At(0);
         if (item.Line != expectedLine || item.Provider != "local-learning" ||
             !Findings.Valid(item, path, source))
             return Result<void,string>.Failure("review.learning_anchor");
+
         return Result<void,string>.Success();
     }
 
@@ -36,6 +38,7 @@ public Class LearningCases {
         try Check("Range.java", "", "if (n >= 500 && n <= 500) {\n    return 1;\n}", 0, token);
         try Check("range.cpp", "", "if (n < 19 && n > 9) {\n    return 1;\n}", 0, token);
         try Check("range.js", "", "if (n < 50 || n > 50) {\n    return 1;\n}", 0, token);
+
         return Runtime.Print("PASS local guard learning and inherited suppression", token);
     }
 }

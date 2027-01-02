@@ -45,6 +45,7 @@ func execute(statements []ast.Stmt, env map[string]any) (any, token.Pos, bool) {
 			return nil, 0, false
 		}
 	}
+
 	return nil, 0, true
 }
 
@@ -94,5 +95,6 @@ func evaluate(expression ast.Expr, env map[string]any) (any, bool) {
 			return (left == right) == (node.Op == token.EQL), true
 		}
 	}
+
 	return nil, false
 }

@@ -76,11 +76,13 @@ func TestLimit(t *testing.T) {
 func runFixture(t *testing.T, source, tests string, shouldFail bool) {
 	t.Helper()
 	dir := t.TempDir()
+
 	for name, data := range map[string]string{"resolver.go": source, "resolver_test.go": tests} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
+
 	cmd := exec.Command("go", "test", "-count=1", "resolver.go", "resolver_test.go")
 	cmd.Dir = dir
 	output, err := cmd.CombinedOutput()
@@ -104,16 +106,19 @@ func TestTables(t *testing.T) {
 		{numbers, strings.Replace(numbers, "if userSet", "if user != 0 || userSet", 1), numberTests},
 		{numbers, strings.Replace(numbers, "return base", "return 0", 1), numberTests},
 	}
+
 	for _, fixture := range variants {
 		for _, defective := range []bool{false, true} {
 			source, status := fixture.source, "clean"
 			if defective {
 				source, status = fixture.broken, "flagged"
 			}
+
 			review := expect(t, source, fixture.tests, status)
 			if review.Probes != 6 {
 				t.Fatal(review)
 			}
+
 			runFixture(t, source, fixture.tests, defective)
 		}
 	}
@@ -139,8 +144,10 @@ func TestTableUncertainty(t *testing.T) {
 		if tests == pointerTests {
 			t.Fatal("missing mutation", change)
 		}
+
 		expect(t, packageLine+implementation, tests, "abstain")
 	}
+
 	opposite := "// Pick uses base as the fallback. remote overrides local. Empty strings count as set.\n"
 	expect(t, packageLine+opposite+implementation, pointerTests, "abstain")
 }
@@ -157,6 +164,7 @@ func TestTableCombined(t *testing.T) {
 	if review.Probes != 6 {
 		t.Fatal(review)
 	}
+
 	runFixture(t, source, standalone, false)
 	// Distinguish a literal outside the original test evidence from an
 	// explicit assertion that the same literal wins.

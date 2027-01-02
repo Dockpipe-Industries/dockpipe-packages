@@ -14,14 +14,18 @@ func expect(t *testing.T, source, tests, status string) Review {
 	if strings.Contains(source, "precedence:") {
 		t.Fatal("annotation leaked into inference test")
 	}
+
 	reviews, err := ReviewWithTests(source, tests)
 	if err != nil || len(reviews) != 1 || reviews[0].Status != status {
 		t.Fatalf("want %s, got %+v %v\n%s\n%s", status, reviews, err, source, tests)
 	}
+
 	if status == "abstain" && (reviews[0].Probes != 0 || len(reviews[0].Findings) != 0) {
 		t.Fatal("abstention retained partial results")
 	}
+
 	t.Logf("inference status=%s evidence=%s", reviews[0].Status, reviews[0].Evidence)
+
 	return reviews[0]
 }
 
@@ -63,6 +67,7 @@ const suiteText = testOpening + fallbackChecks + collision + zeros + "}"
 // REVIEW_PRECEDENCE_BIN.
 func TestInferFromExamples(t *testing.T) {
 	broken := strings.Replace(implementation, "local != nil", `local != nil && *local != ""`, 1)
+
 	for _, doc := range []string{"", orderDoc, fullDoc} {
 		expect(t, packageLine+doc+implementation, suiteText, "clean")
 		finding := expect(t, packageLine+doc+broken, suiteText, "flagged")
@@ -70,10 +75,12 @@ func TestInferFromExamples(t *testing.T) {
 			t.Fatal(finding)
 		}
 	}
+
 	exception := strings.Replace(implementation, "local != nil", `local != nil && *local != "default"`, 1)
 	if review := expect(t, packageLine+exception, suiteText, "clean"); review.Probes != 6 {
 		t.Fatal(review)
 	}
+
 	expect(t, packageLine+fullDoc+exception, suiteText, "flagged")
 }
 
@@ -92,6 +99,7 @@ func TestIncompleteGoAssertions(t *testing.T) {
 	} {
 		expect(t, packageLine+implementation, tests, "abstain")
 	}
+
 	contrary := strings.Replace(suiteText, collision, strings.Replace(collision, `!= "red"`, `!= "gold"`, 1), 1)
 	expect(t, packageLine+fullDoc+implementation, contrary, "abstain")
 	expect(t, packageLine+implementation, contrary, "flagged")
@@ -124,6 +132,7 @@ func TestLimits(t *testing.T) {
 	if !strings.Contains(review.Evidence, "user before site") || !strings.Contains(review.Evidence, "ignore zero=true") {
 		t.Fatal(review)
 	}
+
 	expect(t, strings.Replace(source, "userSet && user != 0", "userSet", 1), tests, "flagged")
 	expect(t, strings.ReplaceAll(source, "siteOK", "valid"), tests, "abstain")
 	expect(t, source, strings.Replace(tests, "got != 3", "got != got", 1), "abstain")
