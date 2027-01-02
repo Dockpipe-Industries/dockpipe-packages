@@ -30,8 +30,8 @@ Windows x64 and Windows ARM64. Only Linux x64 runs in the catalog hook.
 
 For Windows cross-builds on Linux, set `REVIEW_TOOLCHAIN` to a writable
 bundle containing the pinned Linux x64 SDK under `sdk/`. Use LLVM 22
-(`LLVM_ROOT`) and the LLVM-MinGW UCRT toolchain (`LLVM_MINGW_ROOT`).
-Download the matching Windows tarballs from the [same SDK release](https://github.com/Dockpipe-Industries/pipelang/releases/tag/sdk-dev-609e5fa16998c6a57675cdeb1cd05e7b8aab96f6).
+(`LLVM_ROOT`) and the LLVM-MinGW 20260616 UCRT toolchain (`LLVM_MINGW_ROOT`).
+Download the matching Windows tarballs from the [same SDK release](https://github.com/Dockpipe-Industries/pipelang/releases/tag/sdk-dev-e2f4dab806f4719befc6824474fece38a6eab48f).
 Run from the catalog root with `archives` and `output` set to absolute directories.
 
 ```bash

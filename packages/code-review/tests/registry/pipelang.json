@@ -1,1 +1,28 @@
-{"protocol":"pipelang.packages.v1","registry":"pipelang-production","sdk_sha256":"fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b","dependencies":["PipeLang.Analysis@0.1.0","PipeLang.Learning@0.1.0"],"publishers":[{"name":"PipeLang.Analysis","publisher":"pipelang"},{"name":"PipeLang.Learning","publisher":"pipelang"}]}
+{
+  "protocol": "pipelang.packages.v1",
+  "registry": "pipelang-production",
+  "sdk_sha256": "fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b",
+  "dependencies": [
+    "PipeLang.Analysis@0.1.0",
+    "PipeLang.Learning@0.1.0"
+  ],
+  "publishers": [
+    {
+      "name": "PipeLang.Analysis",
+      "publisher": "pipelang"
+    },
+    {
+      "name": "PipeLang.Learning",
+      "publisher": "pipelang"
+    }
+  ],
+  "sdk_imports": {
+    "libraries": [
+      "PipeLang.Core",
+      "PipeLang.Json",
+      "PipeLang.Processes",
+      "PipeLang.Packages",
+      "PipeLang.Native"
+    ]
+  }
+}

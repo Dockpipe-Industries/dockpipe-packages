@@ -6,15 +6,15 @@ public Class EvidenceIds {
         string digest,
         string path,
         CancellationToken token) {
-        string hash = try Runtime.Hash("citations-v3:" + pin + ":" + digest + ":" + path, token);
+        string hash = try Runtime.Hash("citations-v3:${pin}:${digest}:${path}", token);
         return Result<string,string>.Success(string.Utf8Slice(hash, 0, 24));
     }
 
     public static string Key(int source, int line) {
         if (source == 0)
-            return "T" + string.FromInt(line);
+            return "T${line}";
 
-        return "E" + string.FromInt(source) + "." + string.FromInt(line);
+        return "E${source}.${line}";
     }
 
     public static string Render(int source, int first, List<string> lines) {

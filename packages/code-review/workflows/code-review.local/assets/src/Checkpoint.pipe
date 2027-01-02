@@ -189,7 +189,7 @@ public Class Checkpoint {
     }
 
     private string CleanKey(string scope, Change change) {
-        return scope + ":" + string.FromInt(string.Utf8Length(change.Path)) + ":" + change.Path + change.Identity;
+        return "${scope}:${string.Utf8Length(change.Path)}:${change.Path}${change.Identity}";
     }
 
     private Result<bool,string> Restore(string file,
@@ -244,7 +244,7 @@ public Class Checkpoint {
         Layer layer,
         CancellationToken token) {
         string root = preview.Comparison.Repository;
-        string scope = string.FromInt(string.Utf8Length(root)) + ":" + root + preview.Comparison.Parent + ":" + policy + ":" + context;
+        string scope = "${string.Utf8Length(root)}:${root}${preview.Comparison.Parent}:${policy}:${context}";
 
         foreach (Change change in preview.Comparison.Changes) {
             string slot = file + "." + string.FromInt(rows.Count);

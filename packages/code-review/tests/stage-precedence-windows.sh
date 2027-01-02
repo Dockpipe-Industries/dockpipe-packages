@@ -12,11 +12,11 @@ mingw=${LLVM_MINGW_ROOT:?Select the LLVM-MinGW UCRT toolchain}
 case "$target" in
     windows-x64)
         architecture=x86_64
-        digest=bda8f809bab8f6080699bacc2534107f7f672be3bb3f5b67dc5e48e74606e23e
+        digest=a95d7fdb83a84510dca5493ed4ba567fe93a440f7c068d7853e39939581713b5
         ;;
     windows-arm64)
         architecture=aarch64
-        digest=f44ddb0edbc0b2fb5921433524e50e7925925ab2b3488594d59ceea5c823ad02
+        digest=7fd9fc83171ae5d9ca8ccfe8a20f6ca192ec778462bc3b1782712d7800c2335c
         ;;
     *)
         echo "Unsupported Windows target $target" >&2
