@@ -66,6 +66,7 @@ def program(exercise, changed, seed):
     else:
         lines.extend(['    if (computed := (' + expression + ')) is None:',
                       '        return None', '    return computed'])
+
     return lines
 
 
@@ -85,6 +86,7 @@ else:
     print("pass")
 """
     outcomes = []
+
     for source in (bad, good, good, bad):
         file = root / 'exercise.py'
         file.write_text('\n'.join(source) + '\n' + test)
@@ -92,64 +94,84 @@ else:
                                 timeout=4, capture_output=True, check=True)
         if result.stderr:
             raise ValueError('unexpected diagnostic')
+
         outcomes.append(result.stdout.strip())
+
     if not outcomes[0] or outcomes[0] == 'pass' or outcomes != [outcomes[0], 'pass', 'pass', outcomes[0]]:
         return None
+
     receipt = dict(task=exercise.name, seed=seed, bad=bad, good=good,
                    line=changed + 1, check=test, outcomes=outcomes)
+
     return receipt
 
 
 def fit(records):
     positive = Counter()
     background = Counter()
+
     for record in records:
         for index, line in enumerate(record['bad'], 1):
             group = positive if index == record['line'] else background
             group.update(feature for feature in FEATURES if feature in line)
             group['total'] += 1
+
     weights = {}
+
     for feature in FEATURES:
         prob = (positive[feature] + 1) / (positive['total'] + 2)
         base = (background[feature] + 1) / (background['total'] + 2)
         weights[feature] = round(10 * math.log(prob / base))
+
     return weights
 
 
 def main():
     if len(sys.argv) != 2:
         raise SystemExit('Pass a fresh private output directory')
+
     folder = Path(sys.argv[1])
     folder.mkdir(mode=0o700)
     if {x.name for x in TRAIN}.intersection(x.name for x in VALIDATE):
         raise ValueError('split overlap')
+
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         for name, exercises in [('training', TRAIN), ('validation', VALIDATE)]:
             rows = []
             seen = set()
+
             for task in exercises:
                 for seed in range(4):
                     receipt = trial(task, seed, Path(temp))
                     if receipt is None:
                         continue
+
                     if receipt['outcomes'][0] == 'pass':
                         raise ValueError('missing witness')
+
                     key = tuple(receipt['bad'])
                     if key in seen:
                         continue
+
                     seen.add(key)
                     rows.append(receipt)
+
             if {row['task'] for row in rows} != {task.name for task in exercises}:
                 raise ValueError('unverified task')
+
             (folder / (name + '.json')).write_text(json.dumps(rows, indent=2) + '\n')
             if name == 'training':
                 weights = fit(rows)
                 (folder / 'weights.json').write_text(json.dumps(weights, indent=2) + '\n')
+
             hits = 0
+
             for row in rows:
                 scores = [sum(value for key, value in weights.items() if key in line) for line in row['bad']]
                 hits += scores.index(max(scores)) + 1 == row['line']
+
             print(name, len(exercises), 'families', len(rows), 'witnesses', hits, 'top lines')
+
     print(hashlib.sha256((folder / 'weights.json').read_bytes()).hexdigest())
 
 
