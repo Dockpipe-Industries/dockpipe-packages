@@ -46,6 +46,7 @@ def project(directory: Path, name: str, version: str, consumer: bool, assembly: 
         xml.SubElement(properties, "ImplicitUsings").text = "enable"
         xml.SubElement(properties, "Nullable").text = "enable"
         xml.SubElement(properties, "AllowUnsafeBlocks").text = "true"
+
     xml.ElementTree(root).write(directory / "Sdk.csproj", encoding="utf-8")
 
 
@@ -54,14 +55,17 @@ def package(target: Target, version: str, work: Path, output: Path) -> Path:
     config = work / "NuGet.Config"
     config.write_text("<configuration><packageSources><clear/></packageSources></configuration>",
                       encoding="utf-8")
+
     for filename in ("Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props"):
         (work / filename).write_text("<Project/>", encoding="utf-8")
+
     sdk: GlobalConfiguration = {"sdk": {"version": "8.0.100", "rollForward": "latestFeature"}}
     (work / "global.json").write_text(json.dumps(sdk), encoding="utf-8")
 
     source = work / "library"
     assembly_name = target.scope or target.name
     project(source, target.name, version, consumer=False, assembly=assembly_name)
+
     for filename in target.files:
         shutil.copyfile(target.source / filename, source / filename)
 
@@ -71,6 +75,7 @@ def package(target: Target, version: str, work: Path, output: Path) -> Path:
     run(source, "dotnet", "pack", "--no-restore", "-c", "Release", "-o", str(feed))
 
     archive = feed / f"{target.name}.{version}.nupkg"
+
     with zipfile.ZipFile(archive) as package_file:
         assembly = package_file.read(f"lib/net8.0/{assembly_name}.dll")
         metadata = xml.fromstring(package_file.read(f"{target.name}.nuspec"))
@@ -83,4 +88,5 @@ def package(target: Target, version: str, work: Path, output: Path) -> Path:
     run(consumer, "dotnet", "build", "--no-restore", "-c", "Release")
     installed = consumer / "bin" / "Release" / "net8.0" / f"{assembly_name}.dll"
     require(installed.read_bytes() == assembly, "NuGet consumer received different bytes")
+
     return shutil.copyfile(archive, output / archive.name)

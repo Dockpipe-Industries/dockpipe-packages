@@ -112,6 +112,7 @@ class DryRunTests(unittest.TestCase):
         """Bypass the fixture types to test deliberately invalid input at the JSON boundary."""
         path = self.root / "invalid.json"
         path.write_text(json.dumps(payload))
+
         with self.assertRaisesRegex(ValueError, message or ".*"):
             release.read_release(self.root, path.name)
 
@@ -121,6 +122,7 @@ class DryRunTests(unittest.TestCase):
                 self.assert_invalid_release({**self.manifest, key: True})
                 invalid = {**self.target, key: True}
                 self.assert_invalid_release({**self.manifest, "targets": [invalid]})
+
         self.assert_invalid_release({**self.manifest, "targets": [self.target, self.target]}, "duplicate")
         unknown = {**self.target, "kind": "future"}
         self.assert_invalid_release({**self.manifest, "targets": [unknown]}, "unsupported target")
@@ -132,17 +134,20 @@ class DryRunTests(unittest.TestCase):
         self.assertEqual(schema["properties"]["schema"]["const"], example["schema"])
         self.assertRegex(example["version"], schema["properties"]["version"]["pattern"])
         rules = schema["properties"]["targets"]["items"]
+
         for target in example["targets"]:
             directory = self.root / target["source"]
             directory.mkdir(parents=True)
             language = rules["then"] if target["kind"] == "nuget" else rules["else"]
             properties = language["properties"]
             self.assertRegex(target["name"], properties["name"]["pattern"])
+
             for filename in target["files"]:
                 self.assertRegex(filename, properties["files"]["items"]["pattern"])
                 path = directory / filename
                 path.parent.mkdir(exist_ok=True)
                 path.write_text("fixture")
+
         path = self.root / "sdk-release.json"
         path.write_bytes((PACKAGE / "examples/testpipe.json").read_bytes())
         targets = release.read_release(self.root, path.name).targets
@@ -157,6 +162,7 @@ class DryRunTests(unittest.TestCase):
                 self.assert_invalid_release({**self.manifest, field: value})
         # Raw input exercises duplicate JSON keys, which a dict cannot represent.
         (self.root / "bad.json").write_text('{"schema":1,"schema":2}')
+
         with self.assertRaisesRegex(ValueError, "duplicate"):
             release.read_release(self.root, "bad.json")
 
@@ -167,18 +173,22 @@ class DryRunTests(unittest.TestCase):
             with self.subTest(field=field):
                 invalid = {**self.target, field: value}
                 self.assert_invalid_release({**self.manifest, "targets": [invalid]})
+
         (self.javascript / "dist/link.js").symlink_to("index.js")
         self.target["files"].append("dist/link.js")
+
         with self.assertRaisesRegex(ValueError, "links"):
             self.load()
 
     def test_rejects_publish_configuration_and_mutable_dependencies(self):
         target = self.load().targets[0]
+
         for field, value in (("publishConfig", {}), ("dependencies", {"example": "latest"}),
                              ("version", "1.2.4"), ("exports", {"import": "./dist/extra.js"})):
             with self.subTest(field=field):
                 data = {**self.metadata, field: value}
                 (self.javascript / "package.json").write_text(json.dumps(data))
+
                 with self.assertRaises(ValueError):
                     npm.metadata(target, "1.2.3")
 
@@ -189,6 +199,7 @@ class DryRunTests(unittest.TestCase):
         self.assertEqual(npm.metadata(target, "1.2.3")["types"], self.metadata["types"])
         self.metadata["types"] = "./missing.d.ts"
         self.write_metadata()
+
         with self.assertRaisesRegex(ValueError, "types"):
             npm.metadata(target, "1.2.3")
 
@@ -196,6 +207,7 @@ class DryRunTests(unittest.TestCase):
         # Package-local mappings are forbidden in the portable source fixture.
         invalid = {**self.metadata, "imports": {"#answer": "./dist/index.js"}}
         (self.javascript / "package.json").write_text(json.dumps(invalid))
+
         with self.assertRaisesRegex(ValueError, "imports"):
             npm.metadata(self.load().targets[0], "1.2.3")
 
@@ -213,17 +225,21 @@ class DryRunTests(unittest.TestCase):
     def test_process_boundary(self):
         with patch.dict(os.environ, {"NPM_TOKEN": "fixture", "NODE_OPTIONS": "fixture"}):
             env = local_tools.environment(self.root)
+
         self.assertNotIn("NPM_TOKEN", env)
         self.assertNotIn("NODE_OPTIONS", env)
         self.assertEqual(env["COREPACK_ENABLE_NETWORK"], "0")
         self.assertEqual(env["NPM_CONFIG_OFFLINE"], "true")
+
         with patch.object(local_tools.subprocess, "Popen") as popen:
             for tool in ("npm", "yarn", "pnpm", "dotnet", "git", "gh"):
                 for action in ("publish", "push", "nuget", "tag", "release"):
                     with self.assertRaises(ValueError):
                         local_tools.run(self.root, tool, action)
+
             popen.assert_not_called()
             popen.return_value.__enter__.return_value.wait.return_value = 0
+
             for manager in ("npm", "pnpm", "yarn"):
                 local_tools.run(self.javascript, manager, "install")
                 self.assertEqual(popen.call_args.args[0],
@@ -232,14 +248,17 @@ class DryRunTests(unittest.TestCase):
     def test_failure_preserves_existing_output(self):
         self.output.mkdir()
         (self.output / "existing").write_text("keep")
+
         with self.assertRaisesRegex(ValueError, "must be new"):
             dry_run.prepare(self.load(), self.output)
+
         self.assertEqual((self.output / "existing").read_text(), "keep")
 
     def test_install_failure_exposes_no_candidates(self):
         with patch.object(npm, "install", side_effect=ValueError("install failed")):
             with self.assertRaisesRegex(ValueError, "install failed"):
                 dry_run.prepare(self.load(), self.output)
+
         self.assertFalse(self.output.exists())
 
     def test_offline_consumer_installs(self):
@@ -278,10 +297,12 @@ class DryRunTests(unittest.TestCase):
         self.assertTrue(client["private"])
         self.assertEqual(library["destination"], "nuget.org")
         self.assertEqual(library["installs"], ["dotnet"])
+
         for artifact in receipt["artifacts"]:
             contents = (self.output / artifact["filename"]).read_bytes()
             self.assertEqual(len(contents), artifact["bytes"])
             self.assertEqual(hashlib.sha256(contents).hexdigest(), artifact["sha256"])
+
         with tarfile.open(self.output / client["filename"]) as archive:
             self.assertEqual(set(archive.getnames()), {
                 "package/package.json", "package/dist/index.js", "package/dist/index.d.ts",
@@ -290,4 +311,5 @@ class DryRunTests(unittest.TestCase):
             self.assertTrue(data["private"])
             self.assertNotIn("scripts", data)
             self.assertEqual(data["dependencies"], self.metadata["dependencies"])
+
         self.assertEqual(release.read_json(dependency / "package.json"), dependency_metadata)

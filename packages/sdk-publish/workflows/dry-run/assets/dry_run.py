@@ -28,6 +28,7 @@ def prepare(release: Release, output: Path) -> Report:
         scratch = Path(temporary)
         bundle = Path(staging) / "bundle"
         bundle.mkdir()
+
         for index, target in enumerate(release.targets):
             work = scratch / str(index)
             work.mkdir()
@@ -40,6 +41,7 @@ def prepare(release: Release, output: Path) -> Report:
                 destination = "registry.npmjs.org"
             else:
                 raise ValueError("unsupported target")
+
             artifacts.append(Artifact(
                 kind=target.kind,
                 name=target.name,
@@ -55,6 +57,7 @@ def prepare(release: Release, output: Path) -> Report:
         receipt = json.dumps(asdict(report), indent=2) + "\n"
         (bundle / "report.json").write_text(receipt, encoding="utf-8")
         bundle.rename(output)
+
         return report
 
 
@@ -71,11 +74,13 @@ def main() -> None:
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+
     try:
         release = read_release(args.root.resolve(strict=True), args.manifest)
         prepare(release, args.output.absolute())
     except (ValueError, OSError, TimeoutExpired) as error:
         sys.exit(f"SDK dry run failed: {error}")
+
     print(f"SDK dry run completed: {args.output / 'report.json'}")
 
 

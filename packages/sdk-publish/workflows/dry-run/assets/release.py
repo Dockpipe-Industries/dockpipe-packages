@@ -67,16 +67,19 @@ def read_json(path: Path) -> dict:
     require(path.is_file() and path.stat().st_size <= 256 * 1024, "missing or oversized JSON")
     data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
     require(isinstance(data, dict), "expected JSON object")
+
     return data
 
 
 def source_path(root: Path, relative: str) -> Path:
     """Resolve a validated relative input without crossing filesystem links."""
     path = root
+
     for part in relative.split("/"):
         require(part not in {"", ".", ".."}, "invalid relative path")
         path = path / part
         require(not path.is_symlink(), "source links are forbidden")
+
     return path
 
 
@@ -95,12 +98,14 @@ def parse_target(root: Path, item: dict) -> Target:
     fields = {"kind", "name", "source", "files"}
     if kind == "npm":
         fields.add("consumers")
+
     scope = ""
     if kind == "nuget" and "scope" in item:
         fields.add("scope")
         scope = item["scope"]
         require(isinstance(scope, str) and len(scope) <= 100 and re.fullmatch(NUGET_NAME, scope),
                 "invalid assembly name")
+
     require(set(item) == fields, "unexpected or missing target fields")
 
     name = item["name"]
@@ -126,6 +131,7 @@ def parse_target(root: Path, item: dict) -> Target:
         path = source_path(directory, filename)
         require(path.is_file() and 0 < path.stat().st_size <= MAX_FILE,
                 f"missing, empty or oversized file: {filename}")
+
     return Target(kind, name, directory, files, consumers, scope)
 
 
@@ -142,4 +148,5 @@ def read_release(root: Path, manifest: str) -> Release:
     targets = tuple(parse_target(root, item) for item in items)
     identities = {(target.kind, target.name.lower()) for target in targets}
     require(len(identities) == len(targets), "duplicate release target")
+
     return Release(version, targets)

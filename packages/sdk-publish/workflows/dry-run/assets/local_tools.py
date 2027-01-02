@@ -53,6 +53,7 @@ def run(cwd: Path, tool: str, action: str, *arguments: str) -> None:
     command = [tool, action]
     if tool != "dotnet":
         command.extend(["--offline", "--ignore-scripts"])
+
     command.extend(arguments)
 
     with subprocess.Popen(command, cwd=cwd, env=environment(cwd.parent / "home"),
@@ -63,4 +64,5 @@ def run(cwd: Path, tool: str, action: str, *arguments: str) -> None:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
             raise
+
     require(status == 0, f"{tool} {action} failed ({status})")
