@@ -15,7 +15,6 @@ source into this repository or use a sibling checkout as an implicit dependency.
 
 ## Rules
 
-- Preserve blank lines between logical sections. Do not compress or remove spacing that aids readability.
 - Keep product behavior in the owning package's YAML, assets, scripts and tests.
 - Use Dockpipe workflows as repository build, test and release entrypoints.
 - Put workflow-specific scripts beside `config.yml`; shared helpers belong at
@@ -90,3 +89,19 @@ build and verify it before use. Compare old and new plans, including headers,
 signature sidecars, dry runs and failure paths. A failed payload receipt or
 a change to any metadata file must block every metadata write. Test the
 installed artifact outside the source checkout before retiring the old path.
+
+## Readability review
+
+Write authored code for the next maintainer. Preserve blank lines between
+logical sections. Do not compress or remove spacing that aids readability.
+Apply the same standard to tests, examples, scripts and authored templates.
+
+- Give each statement its own line. Separate guard clauses, setup, domain
+  decisions, side effects and result handling. Keep related statements together.
+- Name values for their purpose and units. Give repeated dimensions, limits
+  and protocol values a single meaningful name where the language permits.
+- Keep the main path easy to scan. Extract cohesive operations at the owning
+  layer when supported. Preserve error, cancellation and cleanup behavior.
+- Read the final diff method by method. Check names, spacing, control flow and
+  contracts. Never remove structure to save tokens. Edit the source of generated
+  code and verify its output.

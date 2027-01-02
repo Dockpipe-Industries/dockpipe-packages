@@ -8,6 +8,7 @@ from train_windows import FEATURES
 def render(weights):
     if list(weights) != list(FEATURES) or not all(type(v) is int and -100 <= v <= 100 for v in weights.values()):
         raise ValueError('invalid weight table')
+
     result = [
         'module Dockpipe.Review;',
         '',
@@ -17,11 +18,14 @@ def render(weights):
         '    public static int Score(string line) {',
         '        int score = 0;',
     ]
+
     for feature, value in weights.items():
         operator = '+' if value >= 0 else '-'
         result.append(f'        if (string.Utf8IndexOf(line, "{feature}", 0) >= 0)')
         result.append(f'            score = score {operator} {abs(value)};')
+
     result.extend(['        return score;', '    }', '}', ''])
+
     return '\n'.join(result)
 
 

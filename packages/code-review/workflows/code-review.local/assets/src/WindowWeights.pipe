@@ -29,6 +29,7 @@ public Class WindowWeights {
             score = score + 35;
         if (string.Utf8IndexOf(line, " = ", 0) >= 0)
             score = score + 10;
+
         return score;
     }
 }

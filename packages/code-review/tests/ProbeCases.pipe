@@ -11,6 +11,7 @@ public Class ProbeCases {
         string usage = "unsent_compact is counted in usage";
         string evidence = "UNSENT_FLAG = old";
         string fix = "Include unsent_compact.";
+
         if (Route(path, evidence, usage, fix) != "unsent-compact,compact-usage" ||
             Route(path, evidence, "unrelated", fix) != "unmapped" ||
             Route(path, evidence, usage, "change something else") != "unmapped" ||
@@ -19,6 +20,7 @@ public Class ProbeCases {
             Route(path, "UNION ALL", "writer creates duplicate alerts", "Use UNION") != "writer-alert" ||
             Route(path, "UNION ALL", "writer creates duplicate alerts", "../probe") != "unmapped")
             return Result<void,string>.Failure("review.probe_scope");
+
         if (Route("src/workspace_files.py", "if version is None or index is not None or line is not None:",
                 "default index rejects search", "index=None") != "default-page" ||
             Route("src/backend.py", "not report.answer.strip()", "truncated answer with omitted objective",
@@ -37,6 +39,7 @@ public Class ProbeCases {
             Route(path, evidence, "other\nSupport: " + usage, fix) != "unmapped" ||
             Route(path, "UNION ALL", "writer creates duplicate alerts", "use unsent_compact") != "unmapped")
             return Result<void,string>.Failure("review.probe_ambiguity");
+
         return Result<void,string>.Success();
     }
 }
