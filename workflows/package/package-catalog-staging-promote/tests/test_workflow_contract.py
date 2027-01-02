@@ -26,6 +26,7 @@ class WorkflowContractTest(unittest.TestCase):
             self.assertIn('tooling/bootstrap_dockpipe.py', text)
             self.assertNotIn('tooling/bootstrap_runtime_core.py', text)
             self.assertIn('tooling/fetch_sdk_release.py', text)
+
         linux = '\n'.join(step.get('run', '') for step in self.jobs['test']['steps'])
         windows = '\n'.join(step.get('run', '') for step in self.jobs['test-windows']['steps'])
         self.assertIn('workflows/codeql.build/config.yml', linux)
@@ -85,6 +86,7 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertEqual({item['platform'] for item in consumer['strategy']['matrix']['include']},
                          {'linux-amd64', 'windows-amd64', 'darwin-arm64'})
         self.assertEqual(consumer['needs'], ['catalog-prepare', 'catalog-upload'])
+
         for name, job in self.jobs.items():
             if name.startswith('catalog-'):
                 self.assertNotIn('continue-on-error', job)
@@ -92,8 +94,10 @@ class WorkflowContractTest(unittest.TestCase):
                     self.assertEqual(job['environment'], 'release-staging')
                 else:
                     self.assertNotIn('environment', job)
+
                 for step in job['steps']:
                     self.assertNotIn('continue-on-error', step)
+
         for name in ['catalog-prepare', 'catalog-consumer', 'catalog-promotion-contracts']:
             self.assertNotIn('secrets.', str(self.jobs[name]))
 
@@ -104,10 +108,12 @@ class WorkflowContractTest(unittest.TestCase):
                 if step.get('uses', '').startswith('actions/download-artifact@')
             ]
             self.assertTrue(downloads, name)
+
             for step in downloads:
                 self.assertIn('github.run_id', step['with']['name'])
                 self.assertIn('github.run_attempt', step['with']['name'])
                 self.assertNotIn('run-id', step['with'])
+
         for name in ['catalog-upload', 'catalog-promote']:
             environments = [step['env'] for step in self.jobs[name]['steps'] if 'env' in step]
             self.assertEqual(len(environments), 1)
@@ -126,6 +132,7 @@ class WorkflowContractTest(unittest.TestCase):
             token_steps = [step for step in job['steps'] if 'GH_TOKEN' in step.get('env', {})]
             self.assertEqual(len(token_steps), 1)
             self.assertEqual(token_steps[0]['env']['GH_TOKEN'], '${{ github.token }}')
+
         consumer = self.jobs['catalog-consumer']
         self.assertNotIn('GH_TOKEN', str(consumer))
         self.assertNotIn('env', consumer)
