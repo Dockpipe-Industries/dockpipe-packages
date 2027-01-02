@@ -1,0 +1,10 @@
+schema: 1
+kind: workflow
+name: cran.update
+namespace: cran-package
+version: 0.1.0
+title: CRAN release update
+description: Prepare CRAN metadata for a version update.
+license: Apache-2.0
+platforms: [deb]
+depends: [prepare]

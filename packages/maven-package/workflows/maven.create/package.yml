@@ -1,0 +1,10 @@
+schema: 1
+kind: workflow
+name: maven.create
+namespace: maven-package
+version: 0.1.0
+title: Maven Central first release
+description: Prepare Maven Central metadata for a first release.
+license: Apache-2.0
+platforms: [deb]
+depends: [prepare]

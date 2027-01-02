@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": 1
+    },
+    "policies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "ecosystem": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "pattern": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "workflow": {
+            "type": "string"
+          },
+          "environment": {
+            "type": "string"
+          },
+          "workflow_seen": {
+            "type": "boolean"
+          },
+          "environment_seen": {
+            "type": "boolean"
+          },
+          "requirement": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "ecosystem",
+          "identity",
+          "status",
+          "owner",
+          "pattern",
+          "repository",
+          "workflow",
+          "environment",
+          "workflow_seen",
+          "environment_seen",
+          "requirement"
+        ]
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "policies"
+  ]
+}

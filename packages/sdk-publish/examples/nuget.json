@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "ecosystem": "nuget",
+  "action": "create",
+  "version": "1.0.0",
+  "previous": "",
+  "description": "TestPipe reporting SDK",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/Dockpipe-Industries/testpipe",
+  "scope": "TestPipe",
+  "archive_url": "",
+  "archive_sha256": "",
+  "archive_sha512": "",
+  "name": "DockPipe.TestPipe",
+  "source": "sdk/csharp/TestPipe",
+  "files": [
+    "Native.cs",
+    "Outcome.cs",
+    "Report.cs",
+    "ReportHandle.cs",
+    "TestPipeException.cs"
+  ]
+}

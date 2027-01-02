@@ -1,0 +1,10 @@
+schema: 1
+kind: workflow
+name: rubygems.create
+namespace: rubygems-package
+version: 0.1.0
+title: RubyGems first release
+description: Prepare RubyGems metadata for a first release.
+license: Apache-2.0
+platforms: [deb]
+depends: [prepare]

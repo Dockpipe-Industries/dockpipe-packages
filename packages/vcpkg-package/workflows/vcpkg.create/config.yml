@@ -1,0 +1,14 @@
+name: vcpkg.create
+namespace: vcpkg-package
+description: Prepare vcpkg metadata for a first release.
+docker_preflight: false
+vault: none
+vars:
+  PUBLISHING_MANIFEST: publishing.json
+steps:
+  - id: prepare
+    workflow: prepare
+    package: sdk-publish
+    vars:
+      PUBLISHING_ACTION: create
+      PUBLISHING_ECOSYSTEM: vcpkg

@@ -1,0 +1,27 @@
+name: prepare
+namespace: sdk-publish
+description: Prepare local release metadata for review.
+docker_preflight: false
+vault: none
+vars:
+  PUBLISHING_ACTION: ""
+  PUBLISHING_ECOSYSTEM: ""
+  PUBLISHING_MANIFEST: publishing.json
+steps:
+  - id: candidate
+    kind: host
+    cwd: artifacts
+    scopes:
+      source: repo
+    cmd: |
+      set -eu
+      driver="${PUBLISHING_BIN:?Set the absolute Publishing.Driver path}"
+      expected="${PUBLISHING_SHA256:?Set the trusted Publishing.Driver SHA-256}"
+      test "${driver#/}" != "$driver"
+      actual="$(sha256sum < "$driver")"
+      test "${actual%% *}" = "$expected"
+      source_root="$("$DOCKPIPE_BIN" scope source)"
+      output="$(mktemp -d "$PWD/candidate.XXXXXXXX")"
+      printf 'Local output %s/release\n' "$output"
+      exec "$driver" "$PUBLISHING_ACTION" "$PUBLISHING_ECOSYSTEM" "$source_root" "$PUBLISHING_MANIFEST" "$output" \
+        "${PUBLISHING_TOOLS:-$PATH}" "${SDK_NATIVE_PREFIX:-}" "${PIPELANG_BIN:-}" "$driver"

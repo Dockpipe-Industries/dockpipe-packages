@@ -1,0 +1,10 @@
+schema: 1
+kind: workflow
+name: composer.create
+namespace: composer-package
+version: 0.1.0
+title: Composer first release
+description: Prepare Composer metadata for a first release.
+license: Apache-2.0
+platforms: [deb]
+depends: [prepare]

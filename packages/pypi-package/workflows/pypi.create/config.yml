@@ -1,0 +1,14 @@
+name: pypi.create
+namespace: pypi-package
+description: Prepare PyPI metadata for a first release.
+docker_preflight: false
+vault: none
+vars:
+  PUBLISHING_MANIFEST: publishing.json
+steps:
+  - id: prepare
+    workflow: prepare
+    package: sdk-publish
+    vars:
+      PUBLISHING_ACTION: create
+      PUBLISHING_ECOSYSTEM: pypi

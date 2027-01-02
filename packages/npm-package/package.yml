@@ -1,0 +1,11 @@
+schema: 1
+kind: package
+name: npm-package
+version: 0.1.0
+title: npm release preparation
+author: Dockpipe
+license: Apache-2.0
+repository: https://github.com/Dockpipe-Industries/dockpipe-packages
+platforms: [deb]
+description: Prepare first releases and updates for npm through sdk-publish.
+tags: [sdk, npm, release]

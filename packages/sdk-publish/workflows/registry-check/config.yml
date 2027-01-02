@@ -1,0 +1,25 @@
+name: registry-check
+namespace: sdk-publish
+description: Review configured publisher requirements without contacting registries.
+docker_preflight: false
+vault: none
+vars:
+  SDK_RELEASE_MANIFEST: registries.json
+steps:
+  - id: candidate
+    kind: host
+    cwd: artifacts
+    scopes:
+      source: repo
+    cmd: |
+      set -eu
+      driver="${PUBLISHING_BIN:?Set the absolute Publishing.Driver path}"
+      expected="${PUBLISHING_SHA256:?Set the trusted Publishing.Driver SHA-256}"
+      test "${driver#/}" != "$driver"
+      actual="$(sha256sum < "$driver")"
+      test "${actual%% *}" = "$expected"
+      source_root="$("$DOCKPIPE_BIN" scope source)"
+      output="$(mktemp -d "$PWD/candidate.XXXXXXXX")"
+      printf 'Local output %s/release\n' "$output"
+      exec "$driver" registry-check sdk "$source_root" "$SDK_RELEASE_MANIFEST" "$output" \
+        "${PUBLISHING_TOOLS:-$PATH}" "${SDK_NATIVE_PREFIX:-}" "${PIPELANG_BIN:-}" "$driver"

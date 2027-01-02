@@ -1,14 +1,25 @@
 name: dry-run
 namespace: sdk-publish
-description: Package selected SDK inputs and test local installs with no delivery step.
+description: Build local SDK archives and report offline checks.
 docker_preflight: false
 vault: none
 vars:
   SDK_RELEASE_MANIFEST: sdk-release.json
 steps:
-  - id: package
+  - id: candidate
     kind: host
     cwd: artifacts
     scopes:
       source: repo
-    run: assets/run.sh
+    cmd: |
+      set -eu
+      driver="${PUBLISHING_BIN:?Set the absolute Publishing.Driver path}"
+      expected="${PUBLISHING_SHA256:?Set the trusted Publishing.Driver SHA-256}"
+      test "${driver#/}" != "$driver"
+      actual="$(sha256sum < "$driver")"
+      test "${actual%% *}" = "$expected"
+      source_root="$("$DOCKPIPE_BIN" scope source)"
+      output="$(mktemp -d "$PWD/candidate.XXXXXXXX")"
+      printf 'Local output %s/release\n' "$output"
+      exec "$driver" dry-run sdk "$source_root" "$SDK_RELEASE_MANIFEST" "$output" \
+        "${PUBLISHING_TOOLS:-$PATH}" "${SDK_NATIVE_PREFIX:-}" "${PIPELANG_BIN:-}" "$driver"
