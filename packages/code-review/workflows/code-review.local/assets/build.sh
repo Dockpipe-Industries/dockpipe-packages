@@ -10,11 +10,30 @@ digest=fba28b0404371fe5b1da64ea4a4670aaea69515468f798a4d1e0275d7535e51b
 echo "$digest  $manifest" | sha256sum -c --status
 echo "163e3faad524298d4b3c68398c5d9427bd278f0c7385f889723bddf84de198e7  $sdk/bin/pipelang" | sha256sum -c --status
 
-target=linux-x64
-link="$bundle/link"
-provider="$bundle/platform/host.json"
-link_digest=ca6c217980e110d89cf37111435cef4601253c7fc0ceb4148142d79586ba4aed
-provider_digest=54ebd6e125d6c207a06e0f478f2ed823a85caf8197822eaf5260b6a69d34c592
+target=${3:-linux-x64}
+case "$entry/$target" in
+    */linux-x64)
+        link="$bundle/link"
+        provider="$bundle/platform/host.json"
+        link_digest=ca6c217980e110d89cf37111435cef4601253c7fc0ceb4148142d79586ba4aed
+        provider_digest=54ebd6e125d6c207a06e0f478f2ed823a85caf8197822eaf5260b6a69d34c592
+        ;;
+    Precedence/windows-x64|Precedence/windows-arm64)
+        link="$bundle/$target"
+        provider="$link/sdk/share/pipelang-model/native-application/platform.json"
+        if [[ "$target" == windows-x64 ]]; then
+            link_digest=d8800153260dc5bc0dbb24e61c43eac3639ff3f0aac539e7fec977fec7867512
+            provider_digest=69a91c9159cb2b46b99c7ed55b3f58d01b3d03995db993b104dafd649245f2cd
+        else
+            link_digest=f9d3b233f31d67165dc060c6d527efa5683853cc63055d82a29a369f3ccbff40
+            provider_digest=b0c81e7450d86473cfc8a7b551008ef05ac7f1599ec71ef7010771ba26c24f57
+        fi
+        ;;
+    *)
+        echo "Unsupported reviewer target $target for $entry" >&2
+        exit 2
+        ;;
+esac
 
 # The offline reviewer uses the same training code as the learning experiment.
 # Staging keeps generated library references and copied sources outside the package.

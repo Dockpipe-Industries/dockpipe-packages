@@ -1,0 +1,138 @@
+module Dockpipe.Review;
+
+import PipeLang.Core;
+
+public Class Inference {
+    /// <summary>Validate the wire kind before assigning its canonical zero.</summary>
+    private static Result<string,string> Zero(string kind) {
+        if (kind == "bool")
+            return Result<string,string>.Success("false");
+        if (kind == "int")
+            return Result<string,string>.Success("0");
+        if (kind == "string")
+            return Result<string,string>.Success("");
+
+        return Result<string,string>.Failure("unsupported scalar");
+    }
+
+    /// <summary>Missing layers never override. A supplied zero may inherit.</summary>
+    public static pure bool Overrides<T>(bool supplied, T value, T zero, bool ignoreZero)
+        where T : IEquatable<T> {
+        return supplied && (!ignoreZero || !value.Equals(zero));
+    }
+
+    /// <summary>Resolve a probe and name the rule that selected its value.</summary>
+    public static Resolution Resolve(Policy policy, Inputs row) {
+        bool left = Overrides<string>(row.LeftSet, row.Left, policy.Zero, policy.IgnoreLeft);
+        bool right = Overrides<string>(row.RightSet, row.Right, policy.Zero, policy.IgnoreRight);
+
+        if (!left && !right)
+            return Resolution(row.Fallback, "fallback");
+
+        bool useLeft = left && (!right || !policy.Reverse);
+        string value = row.Right;
+
+        if (useLeft)
+            value = row.Left;
+        if (value == policy.Zero)
+            return Resolution(value, "explicit-zero");
+        if (useLeft != policy.Reverse)
+            return Resolution(value, "higher-layer");
+
+        return Resolution(value, "lower-layer");
+    }
+
+    private static bool Covered(List<Assertion> examples, string zero) {
+        bool first = false;
+        bool second = false;
+        bool neither = false;
+        bool collision = false;
+
+        foreach (Assertion example in examples) {
+            var row = example.Arguments;
+            if (row.LeftSet && row.RightSet)
+                collision = collision || row.Left != row.Right;
+            else if (row.LeftSet)
+                first = first || (row.Left != zero && row.Left != row.Fallback);
+            else if (row.RightSet)
+                second = second || (row.Right != zero && row.Right != row.Fallback);
+            else
+                neither = neither || row.Fallback != zero;
+        }
+
+        return first && second && neither && collision;
+    }
+
+    private static bool Paired(string name, string flag) {
+        return flag == "${name}Set" || flag == "${name}Present" || flag == "${name}OK";
+    }
+
+    private static bool Compatible(Facts facts, string text, Policy candidate) {
+        if (!Documentation.Accepts(facts, text, candidate))
+            return false;
+
+        foreach (Assertion example in facts.Examples) {
+            var result = Resolve(candidate, example.Arguments);
+            if (result.Value != example.Want)
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>Require one uniform policy consistent with all available evidence.</summary>
+    public static Result<Policy,string> Choose(Facts facts) {
+        if (facts.Gap != "")
+            return Result<Policy,string>.Failure(facts.Gap);
+
+        string zero = try Zero(facts.Kind);
+        string text = Documentation.Normalize(facts);
+
+        if (!facts.Nullable && string.Utf8IndexOf(text, "precedence: ", 0) != 0 &&
+            (!Paired(facts.First, facts.FirstFlag) || !Paired(facts.Second, facts.SecondFlag)))
+            return Result<Policy,string>.Failure("ambiguous presence flags");
+
+        if (text == "" && !Covered(facts.Examples, zero))
+            return Result<Policy,string>.Failure("missing layer or fallback evidence");
+
+        var candidates = List<Policy>.Empty();
+        var flags = List<bool>.Empty();
+        flags.Add(false);
+        flags.Add(true);
+
+        foreach (bool reverse in flags) {
+            foreach (bool ignoreLeft in flags) {
+                foreach (bool ignoreRight in flags) {
+                    var candidate = Policy(zero, reverse, ignoreLeft, ignoreRight);
+                    if (Compatible(facts, text, candidate))
+                        candidates.Add(candidate);
+                }
+            }
+        }
+
+        if (candidates.Count != 1)
+            return Result<Policy,string>.Failure("${candidates.Count} compatible policies");
+
+        var chosen = candidates.At(0);
+        if (chosen.IgnoreLeft != chosen.IgnoreRight)
+            return Result<Policy,string>.Failure("mixed zero policy");
+
+        return Result<Policy,string>.Success(chosen);
+    }
+
+    /// <summary>Describe the evidence and chosen priority in the adapter report.</summary>
+    public static string Explain(Facts facts, Policy policy) {
+        string basis = "tests";
+        if (facts.Documentation != "") {
+            basis = "documentation";
+            if (facts.Examples.Count > 0)
+                basis = "documentation and tests";
+        }
+
+        string order = "${facts.First} before ${facts.Second}";
+        if (policy.Reverse)
+            order = "${facts.Second} before ${facts.First}";
+
+        return "${basis} (${facts.Examples.Count} assertions): ${order} then ${facts.DefaultName}, ignore zero=${policy.IgnoreLeft}";
+    }
+}

@@ -1,0 +1,7 @@
+module Dockpipe.Review;
+
+/// <summary>A probe can supply an explicit zero or leave the layer unset.</summary>
+public Record LayerOption {
+    public string Value;
+    public bool Present;
+}

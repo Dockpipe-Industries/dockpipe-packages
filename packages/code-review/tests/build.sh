@@ -18,5 +18,6 @@ cp "$tests"/*.pipe "$work/src/"
 "$work/build.sh" "$destination/example-score" ExampleScore
 "$work/build.sh" "$work/schema-cases" SchemaCases
 PIPELANG_APPLICATION_STEPS=1048576 timeout 15 "$work/schema-cases"
+"$tests/build-precedence.sh" "$destination/precedence"
 cd "$destination"
-sha256sum review suite stack-suite example-score > SHA256SUMS
+sha256sum review suite stack-suite example-score precedence > SHA256SUMS

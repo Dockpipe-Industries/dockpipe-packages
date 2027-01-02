@@ -1,0 +1,8 @@
+module Dockpipe.Review;
+
+public Record Policy {
+    public string Zero;
+    public bool Reverse;
+    public bool IgnoreLeft;
+    public bool IgnoreRight;
+}
