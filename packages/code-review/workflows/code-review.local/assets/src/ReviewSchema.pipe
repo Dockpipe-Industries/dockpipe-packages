@@ -4,39 +4,51 @@ import PipeLang.Json;
 
 /// <summary>Constrain a Codex response to visible IDs. Citations independently validates the result.</summary>
 public Class ReviewSchema {
-    public static Result<string,string> Build(string scope, ContextMaterial material, CancellationToken token) {
+    public static Result<string,string> Build(string scope,
+        ContextMaterial material,
+        CancellationToken token) {
         return BuildAt(scope, material, 1, token);
     }
 
     /// <summary>Restrict the response schema to the absolute IDs visible in a selected window.</summary>
-    public static Result<string,string> BuildAt(string scope, ContextMaterial material, int first, CancellationToken token) {
+    public static Result<string,string> BuildAt(string scope,
+        ContextMaterial material,
+        int first,
+        CancellationToken token) {
         var targets = List<string>.Empty();
         var support = List<string>.Empty();
         int count = 0;
+
         for (int source = 0; source <= material.Excerpts.Count; source = source + 1) {
             var excerpt = Excerpt(material.Path, first, "", material.After);
             if (source > 0)
                 excerpt = material.Excerpts.At(source - 1);
+
             for (int i = 0; i < excerpt.Lines.Count; i = i + 1) {
                 if (string.Utf8Length(Citations.Trim(excerpt.Lines.At(i))) >= 4) {
                     count = count + 1;
                     if (count > 450)
                         return Result<string,string>.Failure("review.schema_limit");
+
                     string key = EvidenceIds.Key(source, excerpt.Start + i);
                     support.Add(key);
+
                     if (source == 0)
                         targets.Add(key);
                 }
             }
         }
+
         if (targets.Count == 0 || count < 2)
             return Result<string,string>.Failure("review.no_citable_pair");
 
         var reader = Json.CreateReader();
         var writer = Json.CreateValueOutput(reader, 65536);
+
         try {
             var schema = new SchemaWriter(writer);
             try schema.Write(scope, targets, support);
+
             var encoded = try writer.Finish(token);
             return Result<string,string>.Success(encoded.DecodeUtf8());
         } finally {

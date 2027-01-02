@@ -22,6 +22,7 @@ func goZero(t types.Type) (any, bool) {
 	case types.Typ[types.String]:
 		return "", true
 	}
+
 	return nil, false
 }
 
@@ -45,34 +46,42 @@ func ReviewWithTests(source, tests string) ([]Review, error) {
 	if err != nil {
 		return nil, err
 	}
+
 	suite, err := parseSuite(files, file, tests)
 	if err != nil {
 		return nil, err
 	}
+
 	config := types.Config{}
 	pkg, err := config.Check("resolver", files, []*ast.File{file}, nil)
 	if err != nil {
 		return nil, err
 	}
+
 	for _, name := range []string{"true", "false", "nil"} {
 		if pkg.Scope().Lookup(name) != nil {
 			return nil, fmt.Errorf("shadowed predeclared identifier: %s", name)
 		}
 	}
+
 	var reviews []Review
+
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Recv != nil || fn.Body == nil || fn.Name.Name == "init" || fn.Name.Name == "_" {
 			continue
 		}
+
 		signature := pkg.Scope().Lookup(fn.Name.Name).Type().(*types.Signature)
 		facts := extract(fn, signature, suite)
 		review, err := exchange(files, fn, signature.Params(), facts)
 		if err != nil {
 			return nil, err
 		}
+
 		reviews = append(reviews, review)
 	}
+
 	return reviews, nil
 }
 
@@ -91,24 +100,29 @@ func extract(fn *ast.FuncDecl, sig *types.Signature, suite *testSuite) sourceFac
 	if (!pointers && params.Len() != 5) || sig.Results().Len() != 1 || sig.TypeParams().Len() != 0 {
 		return facts
 	}
+
 	if sig.Results().At(0).Name() != "" {
 		return facts
 	}
+
 	result := sig.Results().At(0).Type()
 	zero, valid := goZero(result)
 	if !valid || params.At(params.Len()-1).Type() != result {
 		return facts
 	}
+
 	for i := 0; i < params.Len(); i++ {
 		name := params.At(i).Name()
 		if name == "" || name == "_" || name == "true" || name == "false" || name == "nil" {
 			return facts
 		}
 	}
+
 	second := 2
 	if pointers {
 		second = 1
 	}
+
 	for _, i := range []int{0, second} {
 		if pointers {
 			if !types.Identical(params.At(i).Type(), types.NewPointer(result)) {
@@ -128,11 +142,13 @@ func extract(fn *ast.FuncDecl, sig *types.Signature, suite *testSuite) sourceFac
 		facts.FirstFlag = params.At(1).Name()
 		facts.SecondFlag = params.At(3).Name()
 	}
+
 	rows, supported := suite.examples(facts.Name, params, zero)
 	if !supported {
 		facts.Gap = "unsupported test use"
 		return facts
 	}
+
 	for _, row := range rows {
 		arguments := inputs{fmt.Sprint(row.left.value), row.left.set, fmt.Sprint(row.right.value), row.right.set, fmt.Sprint(row.fallback)}
 		if !utf8.ValidString(arguments.Left) || !utf8.ValidString(arguments.Right) ||
@@ -140,8 +156,10 @@ func extract(fn *ast.FuncDecl, sig *types.Signature, suite *testSuite) sourceFac
 			facts.Gap = "non-UTF-8 Go string"
 			return facts
 		}
+
 		facts.Examples = append(facts.Examples, assertion{arguments, fmt.Sprint(row.want)})
 	}
+
 	facts.Gap = ""
 	ast.Inspect(fn.Body, func(node ast.Node) bool {
 		literal, ok := node.(*ast.BasicLit)
@@ -153,10 +171,13 @@ func extract(fn *ast.FuncDecl, sig *types.Signature, suite *testSuite) sourceFac
 					facts.Gap = "non-UTF-8 Go string"
 					return false
 				}
+
 				facts.Literals = append(facts.Literals, text)
 			}
 		}
+
 		return true
 	})
+
 	return facts
 }

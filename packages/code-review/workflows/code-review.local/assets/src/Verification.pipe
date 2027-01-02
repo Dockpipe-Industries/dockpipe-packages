@@ -5,11 +5,13 @@ public Class Verification {
     private static bool Assertion(string observation) {
         if (string.Utf8Length(observation) != 74 || !string.StartsWith(observation, "assertion:"))
             return false;
+
         for (int index = 10; index < 74; index = index + 1) {
             int digit = string.ByteAtOr(observation, index, -1);
             if (!(digit >= 48 && digit <= 57) && !(digit >= 97 && digit <= 102))
                 return false;
         }
+
         return true;
     }
 
@@ -21,6 +23,7 @@ public Class Verification {
             return "pass";
         if (Assertion(first))
             return "failed";
+
         return "unverified";
     }
 
@@ -30,12 +33,14 @@ public Class Verification {
             return "unverified";
         if (original == "pass" && Assertion(proposed))
             return "regression";
+
         if (kind == "reproducer") {
             if (Assertion(original) && proposed == "pass")
                 return "reproduced";
             if (original == "pass" && proposed == "pass")
                 return "contradicted";
         }
+
         return "unverified";
     }
 }

@@ -4,6 +4,7 @@ public Class Probes {
     private static List<string> Domain(Facts facts, string zero) {
         var values = List<string>.Empty();
         values.Add(zero);
+
         if (facts.Kind == "string") {
             values.Add("blue");
             values.Add("green");
@@ -15,6 +16,7 @@ public Class Probes {
         } else {
             values.Add("true");
         }
+
         int limit = values.Count + 4;
         foreach (string literal in facts.Literals) {
             bool seen = false;
@@ -22,9 +24,11 @@ public Class Probes {
                 if (existing == literal)
                     seen = true;
             }
+
             if (!seen && values.Count < limit && string.Utf8Length(literal) <= 128)
                 values.Add(literal);
         }
+
         return values;
     }
 
@@ -33,12 +37,14 @@ public Class Probes {
         var probes = List<Inputs>.Empty();
         foreach (Assertion example in facts.Examples)
             probes.Add(example.Arguments);
+
         var alternate = Policy(policy.Zero, policy.Reverse, !policy.IgnoreLeft, !policy.IgnoreRight);
         if (Documentation.Accepts(facts, Documentation.Normalize(facts), alternate))
             return probes;
 
         var values = Domain(facts, policy.Zero);
         var options = List<LayerOption>.Empty();
+
         foreach (string value in values) {
             options.Add(LayerOption(value, true));
             if (!facts.Nullable || value == policy.Zero)
@@ -51,6 +57,7 @@ public Class Probes {
                     probes.Add(Inputs(left.Value, left.Present, right.Value, right.Present, fallback));
             }
         }
+
         return probes;
     }
 
@@ -66,18 +73,22 @@ public Class Probes {
         List<Observation> observations) {
         if (observations.Count != probes.Count || probes.Count == 0)
             return Abstain("incomplete observations");
+
         var findings = List<Witness>.Empty();
         string status = "clean";
+
         for (int i = 0; i < probes.Count; i = i + 1) {
             var actual = observations.At(i);
             if (actual.Line <= 0)
                 return Abstain("unsupported operation");
+
             var expected = Inference.Resolve(policy, probes.At(i));
             if (expected.Value != actual.Value && findings.Count == 0) {
                 status = "flagged";
                 findings.Add(Witness(i, actual.Line, expected.Rule, expected.Value, actual.Value));
             }
         }
+
         return Verdict(status, Inference.Explain(facts, policy), probes.Count, findings);
     }
 }

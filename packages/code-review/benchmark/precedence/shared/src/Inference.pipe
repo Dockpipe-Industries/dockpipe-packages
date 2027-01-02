@@ -11,6 +11,7 @@ public Class Inference {
             return Result<string,string>.Success("0");
         if (kind == "string")
             return Result<string,string>.Success("");
+
         return Result<string,string>.Failure("unsupported scalar");
     }
 
@@ -24,16 +25,20 @@ public Class Inference {
     public static Resolution Resolve(Policy policy, Inputs row) {
         bool left = Overrides<string>(row.LeftSet, row.Left, policy.Zero, policy.IgnoreLeft);
         bool right = Overrides<string>(row.RightSet, row.Right, policy.Zero, policy.IgnoreRight);
+
         if (!left && !right)
             return Resolution(row.Fallback, "fallback");
+
         bool useLeft = left && (!right || !policy.Reverse);
         string value = row.Right;
+
         if (useLeft)
             value = row.Left;
         if (value == policy.Zero)
             return Resolution(value, "explicit-zero");
         if (useLeft != policy.Reverse)
             return Resolution(value, "higher-layer");
+
         return Resolution(value, "lower-layer");
     }
 
@@ -42,6 +47,7 @@ public Class Inference {
         bool second = false;
         bool neither = false;
         bool collision = false;
+
         foreach (Assertion example in examples) {
             var row = example.Arguments;
             if (row.LeftSet && row.RightSet)
@@ -53,6 +59,7 @@ public Class Inference {
             else
                 neither = neither || row.Fallback != zero;
         }
+
         return first && second && neither && collision;
     }
 
@@ -69,6 +76,7 @@ public Class Inference {
             if (result.Value != example.Want)
                 return false;
         }
+
         return true;
     }
 
@@ -76,11 +84,14 @@ public Class Inference {
     public static Result<Policy,string> Choose(Facts facts) {
         if (facts.Gap != "")
             return Result<Policy,string>.Failure(facts.Gap);
+
         string zero = try Zero(facts.Kind);
         string text = Documentation.Normalize(facts);
+
         if (!facts.Nullable && string.Utf8IndexOf(text, "precedence: ", 0) != 0 &&
             (!Paired(facts.First, facts.FirstFlag) || !Paired(facts.Second, facts.SecondFlag)))
             return Result<Policy,string>.Failure("ambiguous presence flags");
+
         if (text == "" && !Covered(facts.Examples, zero))
             return Result<Policy,string>.Failure("missing layer or fallback evidence");
 
@@ -88,6 +99,7 @@ public Class Inference {
         var flags = List<bool>.Empty();
         flags.Add(false);
         flags.Add(true);
+
         foreach (bool reverse in flags) {
             foreach (bool ignoreLeft in flags) {
                 foreach (bool ignoreRight in flags) {
@@ -100,9 +112,11 @@ public Class Inference {
 
         if (candidates.Count != 1)
             return Result<Policy,string>.Failure("${candidates.Count} compatible policies");
+
         var chosen = candidates.At(0);
         if (chosen.IgnoreLeft != chosen.IgnoreRight)
             return Result<Policy,string>.Failure("mixed zero policy");
+
         return Result<Policy,string>.Success(chosen);
     }
 
@@ -118,6 +132,7 @@ public Class Inference {
         string order = "${facts.First} before ${facts.Second}";
         if (policy.Reverse)
             order = "${facts.Second} before ${facts.First}";
+
         return "${basis} (${facts.Examples.Count} assertions): ${order} then ${facts.DefaultName}, ignore zero=${policy.IgnoreLeft}";
     }
 }
