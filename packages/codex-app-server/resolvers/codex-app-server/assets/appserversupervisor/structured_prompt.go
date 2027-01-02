@@ -11,6 +11,7 @@ func ValidReviewSchema(schema string) bool {
 	if !promptOnlyReview() || !ephemeralReviewRequested() || len(schema) == 0 || len(schema) > 12288 {
 		return false
 	}
+
 	var root struct {
 		Type                 string `json:"type"`
 		AdditionalProperties *bool  `json:"additionalProperties"`
@@ -31,6 +32,7 @@ func (s *Supervisor) StartStructuredPromptWithClaim(ctx context.Context,
 		!validTransientPrompt(prompt) || !ValidReviewSchema(schema) {
 		return LifecycleReference{}, s.rejectLifecycle(DisconnectLifecycleRejected)
 	}
+
 	input := turnStartInput{
 		items:        promptImageItems(prompt, InlineImages{}),
 		outputSchema: json.RawMessage(schema),

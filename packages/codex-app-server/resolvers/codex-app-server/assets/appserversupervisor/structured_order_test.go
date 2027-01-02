@@ -26,7 +26,9 @@ func startReviewOrderingFixture(t *testing.T) *Supervisor {
 	if err := <-started; err != nil {
 		t.Fatal(err)
 	}
+
 	_ = nextEvent(t, s)
+
 	return s
 }
 
@@ -43,6 +45,7 @@ func expectReviewEvent(t *testing.T, s *Supervisor, method, raw, item string) {
 	if reason := s.handleNotification(method, json.RawMessage(raw)); reason != "" {
 		t.Fatalf("%s: %s", method, reason)
 	}
+
 	event := nextEvent(t, s)
 	if event.Correlation.ActivityID != item {
 		t.Fatalf("%s: wrong item %q", method, event.Correlation.ActivityID)
@@ -87,6 +90,7 @@ func TestStructuredReviewRejectsInvalidOverlap(t *testing.T) {
 			if got := s.handleNotification(test.method, json.RawMessage(test.params)); got != test.want {
 				t.Fatalf("got %s, want %s", got, test.want)
 			}
+
 			if test.name == "duplicate" && s.OrderingContext() != "item_start/item_agent active=none+reasoning" {
 				t.Fatal("expected bounded category-only diagnostic")
 			}
